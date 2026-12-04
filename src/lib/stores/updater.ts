@@ -3,6 +3,9 @@ import { getVersion } from '@tauri-apps/api/app';
 import {
   checkAvailableUpdate,
   downloadAndApplyUpdate,
+  restartApplication,
+  closeCachedUpdate,
+  UpdateCheckError,
   type UpdateInfo,
   type UpdateProgress,
 } from '$lib/utils/updater';
@@ -27,37 +30,78 @@ export interface UpdaterState {
   isBannerVisible: boolean;
   isModalOpen: boolean;
   lastCheckedAt: number | null;
+  skippedVersion: string | null;
+  snoozeUntil: number | null;
 }
+
+const SKIP_KEY = 'ldchat-update-skip-version';
+const SNOOZE_KEY = 'ldchat-update-snooze-until';
+const AUTO_CHECK_KEY = 'ldchat-auto-update-check';
+const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const SNOOZE_MS = 24 * 60 * 60 * 1000;
 
 const initialProgress: UpdateProgress = {
   status: 'idle',
   downloadedBytes: 0,
   totalBytes: 0,
   percentage: 0,
+  speedBps: 0,
+  etaSeconds: 0,
 };
+
+function readStorage(key: string): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string | null) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    /* storage may be unavailable */
+  }
+}
 
 function createUpdaterStore() {
   const store = writable<UpdaterState>({
     status: 'idle',
-    currentVersion: '0.1.0',
+    currentVersion: '0.1.3',
     updateInfo: null,
     progress: { ...initialProgress },
     errorMessage: null,
     isBannerVisible: false,
     isModalOpen: false,
     lastCheckedAt: null,
+    skippedVersion: readStorage(SKIP_KEY),
+    snoozeUntil: Number(readStorage(SNOOZE_KEY)) || null,
   });
 
   const { subscribe, update } = store;
+  let inFlight = false;
+
+  function autoCheckEnabled(): boolean {
+    return readStorage(AUTO_CHECK_KEY) !== 'false';
+  }
+
+  function isSnoozed(): boolean {
+    const until = get(store).snoozeUntil;
+    return typeof until === 'number' && until > Date.now();
+  }
 
   async function resolveCurrentVersion(): Promise<string> {
     if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
-      return '0.1.0';
+      return get(store).currentVersion;
     }
     try {
-      const v = await getVersion();
-      update((s) => ({ ...s, currentVersion: v }));
-      return v;
+      const version = (await getVersion()).replace(/^v/i, '');
+      update((s) => ({ ...s, currentVersion: version }));
+      return version;
     } catch {
       return get(store).currentVersion;
     }
@@ -66,120 +110,208 @@ function createUpdaterStore() {
   return {
     subscribe,
 
+    shouldAutoCheck: autoCheckEnabled,
+    checkIntervalMs: CHECK_INTERVAL_MS,
+
+    setAutoCheck(enabled: boolean) {
+      writeStorage(AUTO_CHECK_KEY, enabled ? 'true' : 'false');
+      update((s) => ({ ...s }));
+    },
+
     async initVersion() {
       await resolveCurrentVersion();
     },
 
     async checkForUpdates(silent = false): Promise<UpdateInfo | null> {
       const current = get(store);
-      if (current.status === 'downloading' || current.status === 'installing') {
+      if (
+        current.status === 'downloading' ||
+        current.status === 'installing' ||
+        inFlight
+      ) {
         return current.updateInfo;
       }
 
       await resolveCurrentVersion();
-
-      update((s) => ({
-        ...s,
-        status: 'checking',
-        errorMessage: null,
-      }));
+      inFlight = true;
+      update((s) => ({ ...s, status: 'checking', errorMessage: null }));
 
       try {
         const info = await checkAvailableUpdate();
-        if (info) {
+
+        if (!info) {
           update((s) => ({
             ...s,
-            status: 'available',
-            currentVersion: info.currentVersion || s.currentVersion,
-            updateInfo: info,
-            isBannerVisible: true,
+            status: 'uptodate',
+            updateInfo: null,
+            isBannerVisible: false,
             lastCheckedAt: Date.now(),
           }));
-          if (!silent) {
-            toastStore.info(`Yeni sürüm mevcut: v${info.version}`);
-          }
-          return info;
+          return null;
         }
+
+        const state = get(store);
+        const version = info.version;
+        const skipped = state.skippedVersion === version;
+        const showBanner = !skipped && !isSnoozed();
 
         update((s) => ({
           ...s,
-          status: 'uptodate',
-          updateInfo: null,
+          status: 'available',
+          currentVersion: info.currentVersion || s.currentVersion,
+          updateInfo: info,
+          isBannerVisible: showBanner,
+          lastCheckedAt: Date.now(),
+          errorMessage: null,
+        }));
+
+        if (!silent) {
+          if (skipped) {
+            toastStore.info(`v${version} bu sürüm için atlandı olarak işaretli.`);
+          } else {
+            toastStore.info(`Yeni sürüm mevcut: v${version}`);
+          }
+        }
+        return info;
+      } catch (err: unknown) {
+        const message =
+          err instanceof UpdateCheckError
+            ? err.message
+            : err instanceof Error
+              ? err.message
+              : String(err ?? 'Güncelleme denetimi başarısız.');
+        update((s) => ({
+          ...s,
+          status: 'error',
+          errorMessage: message,
           isBannerVisible: false,
           lastCheckedAt: Date.now(),
         }));
+        if (!silent) {
+          toastStore.error(message);
+        }
         return null;
-      } catch (err: any) {
-        const msg = err?.message || String(err) || 'Güncelleme denetimi başarısız.';
-        update((s) => ({
-          ...s,
-          status: silent ? 'idle' : 'error',
-          errorMessage: silent ? null : msg,
-          lastCheckedAt: Date.now(),
-        }));
-        return null;
+      } finally {
+        inFlight = false;
       }
     },
 
     async startInstall(): Promise<void> {
       const state = get(store);
       if (!state.updateInfo) return;
-      if (state.status === 'downloading' || state.status === 'installing') return;
+      if (
+        state.status === 'downloading' ||
+        state.status === 'installing' ||
+        state.status === 'ready'
+      ) {
+        return;
+      }
 
       update((s) => ({
         ...s,
         status: 'downloading',
         errorMessage: null,
-        progress: {
-          status: 'downloading',
-          downloadedBytes: 0,
-          totalBytes: 0,
-          percentage: 0,
-        },
+        isModalOpen: true,
+        isBannerVisible: false,
+        progress: { ...initialProgress, status: 'downloading' },
       }));
 
       try {
         await downloadAndApplyUpdate((progress) => {
           update((s) => ({
             ...s,
-            status: progress.status === 'idle' ? s.status : progress.status,
+            status:
+              progress.status === 'idle' || progress.status === 'error'
+                ? s.status
+                : progress.status,
             progress,
             errorMessage: progress.errorMessage ?? null,
           }));
         });
-      } catch (err: any) {
-        const msg = err?.message || String(err) || 'Güncelleme indirilemedi.';
+
+        update((s) => ({ ...s, status: 'ready', progress: { ...s.progress, status: 'ready' } }));
+        toastStore.success('Güncelleme kuruldu. Yeniden başlatınca aktif olacak.');
+        void this.restartNow(true);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err ?? '');
         update((s) => ({
           ...s,
           status: 'error',
-          errorMessage: msg,
+          errorMessage: message || 'Güncelleme indirilemedi.',
+          isModalOpen: true,
         }));
-        toastStore.error(`Güncelleme başarısız: ${msg}`);
+        toastStore.error(`Güncelleme başarısız: ${message || 'bilinmeyen hata'}`);
       }
     },
 
-    openModal() {
+    /** Relaunch into the freshly installed build. */
+    async restartNow(automatic = false): Promise<void> {
+      try {
+        await restartApplication();
+      } catch {
+        update((s) => ({
+          ...s,
+          status: s.status === 'ready' ? 'ready' : s.status,
+          errorMessage: automatic
+            ? null
+            : 'Uygulama otomatik yeniden başlatılamadı. LD Chat’i kapatıp yeniden açın.',
+        }));
+        if (!automatic) {
+          toastStore.info('LD Chat’i kapatıp yeniden açarak güncellemeyi tamamlayabilirsin.');
+        }
+      }
+    },
+
+    /** Hide the banner for 24 hours without losing the pending update. */
+    snoozeBanner() {
+      const until = Date.now() + SNOOZE_MS;
+      writeStorage(SNOOZE_KEY, String(until));
+      update((s) => ({ ...s, snoozeUntil: until, isBannerVisible: false }));
+    },
+
+    /** Never nag again for this exact version (still reachable from Settings). */
+    skipVersion() {
+      const version = get(store).updateInfo?.version ?? null;
+      writeStorage(SKIP_KEY, version);
       update((s) => ({
         ...s,
-        isModalOpen: true,
+        skippedVersion: version,
         isBannerVisible: false,
+        isModalOpen: false,
       }));
+    },
+
+    clearSkip() {
+      writeStorage(SKIP_KEY, null);
+      update((s) => ({ ...s, skippedVersion: null }));
+    },
+
+    openModal() {
+      update((s) => ({ ...s, isModalOpen: true, isBannerVisible: false }));
     },
 
     dismissModal() {
       const state = get(store);
-      if (state.status === 'downloading' || state.status === 'installing' || state.status === 'ready') {
+      if (
+        state.status === 'downloading' ||
+        state.status === 'installing' ||
+        state.status === 'ready'
+      ) {
         return;
       }
       update((s) => ({
         ...s,
         isModalOpen: false,
-        isBannerVisible: s.updateInfo ? true : s.isBannerVisible,
+        isBannerVisible: s.updateInfo ? !isSnoozed() && s.skippedVersion !== s.updateInfo.version : s.isBannerVisible,
       }));
     },
 
     dismissBanner() {
-      update((s) => ({ ...s, isBannerVisible: false }));
+      this.snoozeBanner();
+    },
+
+    async dispose() {
+      await closeCachedUpdate();
     },
   };
 }

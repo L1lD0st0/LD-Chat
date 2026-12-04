@@ -392,22 +392,30 @@
     if (splashTimeout) clearTimeout(splashTimeout);
     mounted = true;
 
-    // Silent background OTA update check (reuses cached startup settings)
+    // Silent background OTA update check (reuses cached startup settings).
+    // The store decides whether to show the banner (skipped/snoozed versions stay quiet).
     if ('__TAURI_INTERNALS__' in window) {
+      void updaterStore.initVersion();
       updaterTimer = setTimeout(async () => {
+        let shouldCheck = cachedAutoUpdateCheck;
         try {
-          let shouldCheck = cachedAutoUpdateCheck;
           if (shouldCheck === null) {
             const { settingsApi } = await getTauriApi();
             const s = await withTimeout(settingsApi.get(), 3000);
             shouldCheck = s?.autoUpdateCheck ?? true;
           }
-          if (shouldCheck) {
-            await updaterStore.checkForUpdates(true);
-          }
-        } catch {
+        } catch { /* keep default */ }
+        updaterStore.setAutoCheck(shouldCheck !== false);
+        if (shouldCheck !== false && updaterStore.shouldAutoCheck()) {
           await updaterStore.checkForUpdates(true);
         }
+        // Re-check periodically while the app stays open (6h).
+        if (updaterInterval) clearInterval(updaterInterval);
+        updaterInterval = setInterval(() => {
+          if (updaterStore.shouldAutoCheck() && navigator.onLine) {
+            void updaterStore.checkForUpdates(true);
+          }
+        }, updaterStore.checkIntervalMs);
       }, 2500);
     }
 
@@ -424,11 +432,13 @@
   let isOffline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
   let splashTimeout: ReturnType<typeof setTimeout> | undefined;
   let updaterTimer: ReturnType<typeof setTimeout> | undefined;
+  let updaterInterval: ReturnType<typeof setInterval> | undefined;
 
   onDestroy(() => {
     layoutDestroyed = true;
     if (splashTimeout) clearTimeout(splashTimeout);
     if (updaterTimer) clearTimeout(updaterTimer);
+    if (updaterInterval) clearInterval(updaterInterval);
     cleanupWebviewGuard?.();
     cleanupPtt?.();
     cleanupNetwork?.();

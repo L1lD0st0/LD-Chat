@@ -33,14 +33,21 @@
   }
 
   async function toggleAutoCheck(enabled: boolean) {
+    updaterStore.setAutoCheck(enabled);
     if (!settings) return;
     try {
       settings = await settingsApi.update({ ...settings, autoUpdateCheck: enabled });
-      toastStore.success('Güncelleme tercihi kaydedildi.');
+      toastStore.success(enabled ? 'Otomatik güncelleme denetimi açık.' : 'Otomatik güncelleme denetimi kapalı.');
     } catch {
       toastStore.error('Tercih kaydedilemedi.');
     }
   }
+
+  const lastCheckedLabel = $derived(
+    updater.lastCheckedAt
+      ? new Date(updater.lastCheckedAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })
+      : null
+  );
 
   function formatBytes(bytes?: number | null): string {
     if (!bytes || bytes <= 0) return '0 B';
@@ -56,7 +63,7 @@
         Mevcut Sürüm: <strong>v{updater.currentVersion}</strong>
       </div>
       <div class="veil-updater-plat-tag">
-        OTA Kanalı: ttmadethat.shop · İmzalı Güncelleme
+        OTA Kanalı: ttmadethat.shop · İmzalı güncelleme{lastCheckedLabel ? ` · Son denetim ${lastCheckedLabel}` : ''}
       </div>
     </div>
 
@@ -75,6 +82,20 @@
     <div class="veil-updater-error">
       <Icon name="warning" size={16} />
       <span>{updater.errorMessage || 'Güncelleme sunucusuna ulaşılamadı.'}</span>
+      <button class="btn btn-secondary btn-sm" onclick={check} disabled={checking}>
+        Tekrar Dene
+      </button>
+    </div>
+  {:else if updater.status === 'ready'}
+    <div class="veil-updater-banner uptodate">
+      <Icon name="download" size={20} />
+      <div class="veil-updater-uptodate-body">
+        <strong>Güncelleme kuruldu</strong>
+        <p>Yeni sürümü kullanmak için LD Chat'i yeniden başlat.</p>
+        <button class="btn btn-primary btn-sm" onclick={() => updaterStore.restartNow()}>
+          Yeniden Başlat
+        </button>
+      </div>
     </div>
   {:else if updater.updateInfo}
     <div class="veil-updater-banner available">
@@ -123,7 +144,7 @@
           disabled={installing}
         >
           <Icon name="download" size={15} />
-          <span>{installing ? 'İndiriliyor ve Kuruluyor…' : 'Şimdi Güncelle & Yeniden Başlat'}</span>
+          <span>{installing ? 'İndiriliyor ve Kuruluyor…' : 'Güncelle ve Kur'}</span>
         </button>
 
         <button
@@ -133,6 +154,16 @@
         >
           <span>Detaylar</span>
         </button>
+
+        {#if updater.skippedVersion === updater.updateInfo.version}
+          <button class="btn btn-ghost btn-sm" onclick={() => updaterStore.clearSkip()}>
+            Atlamayı geri al
+          </button>
+        {:else}
+          <button class="btn btn-ghost btn-sm" onclick={() => updaterStore.skipVersion()}>
+            Bu sürümü atla
+          </button>
+        {/if}
       </div>
     </div>
   {:else if updater.status === 'uptodate'}

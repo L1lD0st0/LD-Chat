@@ -111,7 +111,7 @@
     { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Tüm Verileri Temizle', description: 'Yerel depolanan tüm mesaj geçmişini, anahtarları ve önbelleği kalıcı olarak siler.', keywords: ['temizle', 'clear', 'sil', 'veri temizleme', 'sifırla'] },
 
     // About
-    { tabId: 'about', tabLabel: 'Hakkında', tabIcon: 'info', title: 'veilanon Sürümü & Güncellemeler', description: 'Mevcut sürüm detayları, lisans bilgileri ve GitHub güncelleme kontrolü.', keywords: ['sürüm', 'güncelleme', 'versiyon', 'update', 'github', 'hakkında', 'lisans'] },
+    { tabId: 'about', tabLabel: 'Hakkında', tabIcon: 'info', title: 'LD Chat Sürümü & Güncellemeler', description: 'Tek tıkla güncelleme, otomatik denetim, sürüm notları ve lisans bilgileri.', keywords: ['sürüm', 'güncelleme', 'update', 'güncelle ve kur', 'otomatik denetim', 'sürüm notu', 'hakkında', 'lisans', 'versiyon'] },
   ];
 
   let searchQuery = $state('');

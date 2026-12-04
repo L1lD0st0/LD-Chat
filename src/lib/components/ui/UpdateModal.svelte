@@ -75,6 +75,14 @@
             <div class="ld-progress-track">
               <div class="ld-progress-fill" style:width="{updater.progress.percentage}%"></div>
             </div>
+            {#if updater.progress.speedBps}
+              <div class="ld-progress-secondary">
+                <span>{formatBytes(updater.progress.speedBps)}/sn</span>
+                {#if updater.progress.etaSeconds}
+                  <span>· yaklaşık {updater.progress.etaSeconds} sn</span>
+                {/if}
+              </div>
+            {/if}
           </div>
         {:else if updater.status === 'installing'}
           <div class="ld-status-box info">
@@ -84,7 +92,7 @@
         {:else if updater.status === 'ready'}
           <div class="ld-status-box success">
             <Icon name="check" size={16} />
-            <span>Güncelleme tamamlandı. Uygulama yeniden başlatılıyor…</span>
+            <span>Güncelleme kuruldu. Aktif olması için uygulamayı yeniden başlat.</span>
           </div>
         {:else if updater.status === 'error'}
           <div class="ld-status-box error">
@@ -95,38 +103,57 @@
       </div>
 
       <div class="ld-update-footer">
-        {#if !isBusy}
-          <button
-            type="button"
-            class="btn btn-secondary"
-            onclick={() => updaterStore.dismissModal()}
-          >
-            Daha Sonra
-          </button>
-        {/if}
-
-        {#if updater.status === 'error'}
-          <button
-            type="button"
-            class="btn btn-danger"
-            onclick={() => updaterStore.startInstall()}
-          >
-            Tekrar Dene
-          </button>
-        {:else if !isBusy}
+        {#if updater.status === 'ready'}
           <button
             type="button"
             class="btn btn-primary"
-            onclick={() => updaterStore.startInstall()}
+            onclick={() => updaterStore.restartNow()}
           >
-            <Icon name="download" size={15} />
-            <span>Şimdi Güncelle</span>
+            <Icon name="refresh-cw" size={15} />
+            <span>Yeniden Başlat</span>
           </button>
-        {:else if updater.status !== 'ready'}
+        {:else if updater.status === 'downloading' || updater.status === 'installing'}
           <button type="button" class="btn btn-secondary" disabled>
             <div class="veil-spinner veil-spinner-sm"></div>
-            <span>İşlem Yapılıyor…</span>
+            <span>{updater.status === 'downloading' ? 'İndiriliyor…' : 'Kuruluyor…'}</span>
           </button>
+        {:else}
+          <div class="ld-update-footer-left">
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onclick={() => updaterStore.skipVersion()}
+              title="Bu sürüm için bir daha hatırlatma"
+            >
+              Bu sürümü atla
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onclick={() => updaterStore.dismissModal()}
+            >
+              Daha Sonra
+            </button>
+          </div>
+
+          {#if updater.status === 'error'}
+            <button
+              type="button"
+              class="btn btn-danger"
+              onclick={() => updaterStore.startInstall()}
+            >
+              Tekrar Dene
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="btn btn-primary"
+              onclick={() => updaterStore.startInstall()}
+            >
+              <Icon name="download" size={15} />
+              <span>Güncelle ve Kur</span>
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
@@ -159,7 +186,7 @@
   .ld-update-top-bar {
     height: 3px;
     width: 100%;
-    background: linear-gradient(90deg, #2589c8, #67c7e8);
+    background: #10b981;
   }
 
   .ld-update-header {
@@ -327,10 +354,25 @@
   .ld-update-footer {
     display: flex;
     align-items: center;
-    justify-content: flex-end;
+    justify-content: space-between;
     gap: 10px;
     padding: 14px 22px;
     border-top: 1px solid var(--veil-border-subtle);
     background: var(--veil-bg-base);
+  }
+
+  .ld-update-footer-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ld-progress-secondary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 11px;
+    color: #9ca3af;
   }
 </style>

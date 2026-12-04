@@ -1,8 +1,8 @@
-﻿# ==============================================================================
+# ==============================================================================
 # LD Chat - Self-Hosted OTA Dağıtım & Yayınlama Otomasyonu
 # ==============================================================================
 param(
-    [string]$Notes = "LD Chat - Gizlilik öncelikli masaüstü iletişim platformu güncellemesi.",
+    [string]$Notes = "",
     [switch]$SkipBuild = $false,
     [string]$ServerHost = "116.202.14.171",
     [string]$SshKey = "$env:USERPROFILE\.ssh\id_ed25519",
@@ -43,6 +43,20 @@ $tauriConfigPath = Join-Path $projectRoot "src-tauri\tauri.conf.json"
 $tauriConfig = Get-Content $tauriConfigPath -Raw | ConvertFrom-Json
 $version = $tauriConfig.version
 Write-Host "[BILGI] Paketlenecek Sürüm: v$version" -ForegroundColor Yellow
+
+# Otomatik sürüm notları: son commit başlıkları (Notes boş bırakıldıysa)
+if ([string]::IsNullOrWhiteSpace($Notes)) {
+    try {
+        $logLines = & git log -12 --pretty=format:"- %s" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $logLines) {
+            $Notes = ((@("LD Chat v$version") + $logLines) -join "`n")
+        }
+    } catch { /* git yoksa varsayılan nota düş */ }
+    if ([string]::IsNullOrWhiteSpace($Notes)) {
+        $Notes = "LD Chat v$version - iyileştirmeler ve hata düzeltmeleri."
+    }
+    Write-Host "[BILGI] Sürüm notları git geçmişinden oluşturuldu." -ForegroundColor DarkGray
+}
 
 # 3. Derleme ve İmzalama (npm run tauri build)
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "C:\Users\lildosto\.cargo_targets\ld-chat" }
