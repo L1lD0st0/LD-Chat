@@ -56,18 +56,18 @@ export interface NoiseSuppressionModeOption {
 
 export const NOISE_SUPPRESSION_MODE_OPTIONS: NoiseSuppressionModeOption[] = [
   {
-    value: 'deepfilternet3',
-    label: 'DeepFilterNet3 AI (Önerilen — En Yüksek Kalite)',
-    description:
-      '48 kHz tam bant sinir ağı (Krisp alternatifi). Mekanik klavye, fare tıklaması, kapı sesi ve arka plan konuşmalarını sesini bozmadan temizler.',
-    badge: 'AI Ultra · 48 kHz',
-  },
-  {
     value: 'rnnoise',
-    label: 'RNNoise AI (Hafif / Düşük CPU)',
+    label: 'RNNoise AI (Varsayılan — Dengeli)',
     description:
       '48 kHz ultra hafif yapay zeka filtresi (~%1 CPU). Fan, dip gürültüsü ve temel klavye sesleri için düşük sistem yüküyle çalışır.',
     badge: 'AI Hafif · 48 kHz',
+  },
+  {
+    value: 'deepfilternet3',
+    label: 'DeepFilterNet3 AI (En Yüksek Kalite)',
+    description:
+      '48 kHz tam bant sinir ağı (Krisp alternatifi). Mekanik klavye, fare tıklaması, kapı sesi ve arka plan konuşmalarını sesini bozmadan temizler.',
+    badge: 'AI Ultra · 48 kHz',
   },
   {
     value: 'webrtc',
@@ -110,5 +110,5 @@ export function resolveNoiseSuppressionMode(
   if (settings?.noiseSuppression === false) {
     return 'off';
   }
-  return 'deepfilternet3';
+  return 'rnnoise';
 }

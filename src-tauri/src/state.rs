@@ -261,8 +261,8 @@ pub enum Theme {
 pub enum NoiseSuppressionMode {
     Off,
     Webrtc,
-    Rnnoise,
     #[default]
+    Rnnoise,
     Deepfilternet3,
 }
 
@@ -306,7 +306,7 @@ impl Default for AppSettings {
             output_device_id: None,
             video_device_id: None,
             noise_suppression: true,
-            noise_suppression_mode: NoiseSuppressionMode::Deepfilternet3,
+            noise_suppression_mode: NoiseSuppressionMode::Rnnoise,
             echo_cancellation: true,
             auto_gain_control: true,
             push_to_talk: false,
@@ -636,7 +636,7 @@ mod tests {
         );
 
         let settings = AppSettings::default();
-        assert_eq!(settings.noise_suppression_mode, NoiseSuppressionMode::Deepfilternet3);
+        assert_eq!(settings.noise_suppression_mode, NoiseSuppressionMode::Rnnoise);
         assert!(settings.noise_suppression);
         assert!(settings.auto_gain_control);
 

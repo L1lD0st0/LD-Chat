@@ -150,7 +150,7 @@ function createMediaStore() {
     isE2ee: false,
     e2eeScope: '',
     latencyMs: null,
-    activeNoiseSuppression: 'deepfilternet3',
+    activeNoiseSuppression: 'rnnoise',
     participants: [],
   });
 
@@ -165,6 +165,11 @@ function createMediaStore() {
   let localAudioCtx: AudioContext | null = null;
   let localAnalyser: AnalyserNode | null = null;
   let localVadTimer: ReturnType<typeof setInterval> | null = null;
+  /** Last time each participant was reported as an active speaker (ms). */
+  const speakingSeenAt = new Map<string, number>();
+  let speakingWatchdog: ReturnType<typeof setInterval> | null = null;
+  /** Fallback mode (no local VAD): last time the server reported the local mic as active. */
+  let localSpeakingSeenAt = 0;
   let isJoining = false;
   let previewStream: MediaStream | null = null;
 
@@ -546,6 +551,46 @@ function createMediaStore() {
     localAnalyser = null;
   }
 
+  /**
+   * Remote speaking is event driven: LiveKit only re-emits ActiveSpeakersChanged
+   * when the set changes, so a lost "stopped speaking" event left the green ring
+   * latched on. Clear any speaking flag that has not been refreshed for 2.2s.
+   */
+  function startSpeakingWatchdog() {
+    if (speakingWatchdog) return;
+    const SPEAKING_TTL_MS = 2200;
+    speakingWatchdog = setInterval(() => {
+      const now = Date.now();
+      const state = get({ subscribe });
+      let changed = false;
+      const participants = state.participants.map((p) => {
+        if (!p.isSpeaking) return p;
+        const seen = speakingSeenAt.get(p.id);
+        if (seen !== undefined && now - seen < SPEAKING_TTL_MS) return p;
+        changed = true;
+        return { ...p, isSpeaking: false };
+      });
+      if (changed) update(s => ({ ...s, participants }));
+      if (
+        !localVadTimer &&
+        state.isSpeaking &&
+        !state.isMuted &&
+        localSpeakingSeenAt > 0 &&
+        now - localSpeakingSeenAt > SPEAKING_TTL_MS
+      ) {
+        localSpeakingSeenAt = 0;
+        update(s => ({ ...s, isSpeaking: false }));
+      }
+    }, 400);
+  }
+
+  function stopSpeakingWatchdog() {
+    if (speakingWatchdog) {
+      clearInterval(speakingWatchdog);
+      speakingWatchdog = null;
+    }
+  }
+
   /** Refresh the local mic/camera/screen state from the room's real tracks. */
   function syncLocalState() {
     if (!room) return;
@@ -609,7 +654,8 @@ function createMediaStore() {
     activeKeyProvider = null;
     stopLatencyProbe();
     stopLocalVad();
-    destroyActiveNsProcessor();
+    stopSpeakingWatchdog();
+    speakingSeenAt.clear();    destroyActiveNsProcessor();
     if (typeof document !== 'undefined') {
       document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
         try {
@@ -885,16 +931,32 @@ function createMediaStore() {
           if (room !== r) return;
           const activeSpeakers = speakers || [];
           const speakerSids = new Set(activeSpeakers.map((sp: any) => sp.sid || sp.identity));
-          const lp = r.localParticipant;
-          const isLocalSpeaking = lp ? (lp.isMicrophoneEnabled && (speakerSids.has(lp.sid) || speakerSids.has(lp.identity))) : false;
+          const now = Date.now();
+          // Local speaking state is owned by the local VAD (post-processing RMS),
+          // so the room-level list never latches it on. Server VAD keeps echoing
+          // the local participant when the mic picks up speaker output.
           update(state => ({
             ...state,
-            isSpeaking: state.isMuted ? false : (state.isSpeaking || isLocalSpeaking),
             participants: state.participants.map(p => ({
               ...p,
               isSpeaking: !p.isMuted && (speakerSids.has(p.id) || speakerSids.has(p.name)),
             })),
           }));
+          if (!localVadTimer) {
+            const lp = r.localParticipant;
+            const isLocalSpeaking = lp
+              ? lp.isMicrophoneEnabled && (speakerSids.has(lp.sid) || speakerSids.has(lp.identity))
+              : false;
+            if (isLocalSpeaking) localSpeakingSeenAt = now;
+            update(state => ({
+              ...state,
+              isSpeaking: state.isMuted ? false : isLocalSpeaking,
+            }));
+          }
+          for (const sp of activeSpeakers) {
+            const key = sp.sid || sp.identity;
+            if (key) speakingSeenAt.set(key, now);
+          }
         };
 
         r.on(RoomEvent.LocalTrackPublished, refresh);
@@ -913,6 +975,7 @@ function createMediaStore() {
         r.on(RoomEvent.ParticipantConnected, (p) => {
           if (p && typeof p.on === 'function') {
             p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+              if (speaking) speakingSeenAt.set(p.sid, Date.now());
               update(state => ({
                 ...state,
                 participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
@@ -972,6 +1035,7 @@ function createMediaStore() {
           }
         });
 
+        startSpeakingWatchdog();
         await r.connect(tokenResp.url, tokenResp.token);
         room = r;
 
@@ -1016,6 +1080,7 @@ function createMediaStore() {
             }
             if (p && typeof p.on === 'function') {
               p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+                if (speaking) speakingSeenAt.set(p.sid, Date.now());
                 update(state => ({
                   ...state,
                   participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
