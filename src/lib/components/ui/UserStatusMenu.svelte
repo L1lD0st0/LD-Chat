@@ -40,6 +40,7 @@
     placement = 'up',
     showLabel = true,
     actions = [],
+    statusText = '',
     class: className = '',
   }: {
     name?: string;
@@ -50,6 +51,8 @@
     showLabel?: boolean;
     /** Extra menu actions rendered below the status list (settings, mic…). */
     actions?: Array<{ icon: IconName; label: string; danger?: boolean; onClick: () => void }>;
+    /** Optional second line override (e.g. “Sesli aramada”). */
+    statusText?: string;
     class?: string;
   } = $props();
 
@@ -239,8 +242,10 @@
     {#if showLabel}
       <span class="veil-status-trigger-label">
         <span class="veil-user-name">{name}</span>
-        <span class="veil-status-trigger-sub" title={customStatus || STATUS_LABELS[current]}>
-          {#if customStatus}
+        <span class="veil-status-trigger-sub" title={statusText || customStatus || STATUS_LABELS[current]}>
+          {#if statusText}
+            <span class="veil-custom-status-text">{statusText}</span>
+          {:else if customStatus}
             <span class="veil-custom-status-text">{customStatus}</span>
           {:else}
             {STATUS_LABELS[current]}

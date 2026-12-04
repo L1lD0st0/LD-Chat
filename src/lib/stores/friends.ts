@@ -35,6 +35,8 @@ function createFriendsStore() {
 
   const knownIncomingIds = new Set<string>();
   let hasInitialized = false;
+  /** True once the list has been fetched at least once for the current session. */
+  let loadedOnce = false;
   let loadTimer: ReturnType<typeof setTimeout> | null = null;
   let inFlightLoad: Promise<FriendInfo[]> | null = null;
   let pendingReload = false;
@@ -61,14 +63,36 @@ function createFriendsStore() {
     }, delayMs);
   }
 
+  function sameFriends(a: FriendInfo[], b: FriendInfo[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const x = a[i];
+      const y = b[i];
+      if (
+        x.userId !== y.userId ||
+        x.status !== y.status ||
+        x.onlineStatus !== y.onlineStatus ||
+        x.username !== y.username ||
+        x.displayName !== y.displayName ||
+        (x.avatarHash ?? null) !== (y.avatarHash ?? null)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   async function doLoad(): Promise<FriendInfo[]> {
     if (inFlightLoad) {
       pendingReload = true;
       return inFlightLoad;
     }
 
-    const isInitialEmpty = get({ subscribe }).friends.length === 0;
-    if (isInitialEmpty) {
+    // Stale-while-revalidate: a spinner only for the very first, empty load.
+    const currentState = get({ subscribe });
+    const isFirstLoad = !loadedOnce && currentState.friends.length === 0;
+    if (isFirstLoad) {
       update(s => ({ ...s, loading: true, error: null }));
     }
 
@@ -109,9 +133,16 @@ function createFriendsStore() {
           }
         }
 
-        set({ friends, loading: false, error: null });
+        loadedOnce = true;
+        const previous = get({ subscribe }).friends;
+        if (!sameFriends(previous, friends)) {
+          set({ friends, loading: false, error: null });
+        } else if (get({ subscribe }).loading || get({ subscribe }).error) {
+          update(s => ({ ...s, loading: false, error: null }));
+        }
         return friends;
       } catch (err) {
+        // Keep the list we already have; only surface the error, never blank the UI.
         update(s => ({ ...s, loading: false, error: String(err) }));
         return get({ subscribe }).friends;
       } finally {
@@ -345,6 +376,7 @@ function createFriendsStore() {
       inFlightLoad = null;
       knownIncomingIds.clear();
       hasInitialized = false;
+      loadedOnce = false;
       set({ friends: [], loading: false, error: null });
     },
   };

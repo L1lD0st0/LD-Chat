@@ -19,6 +19,12 @@
   let roles = $state<RoleInfo[]>([]);
   let loading = $state(false);
 
+  // Stale-while-revalidate caches — a spinner is only allowed for a genuinely
+  // empty first load; every later refresh updates the list in place.
+  const memberCache = new Map<string, MemberInfo[]>();
+  const roleCache = new Map<string, RoleInfo[]>();
+  let loadSeq = 0;
+
   let menuOpen = $state(false);
   let menuX = $state(0);
   let menuY = $state(0);
@@ -30,25 +36,89 @@
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
 
+  function sameMemberList(a: MemberInfo[], b: MemberInfo[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const x = a[i];
+      const y = b[i];
+      if (
+        x.userId !== y.userId ||
+        x.username !== y.username ||
+        x.displayName !== y.displayName ||
+        (x.avatarHash ?? null) !== (y.avatarHash ?? null) ||
+        x.onlineStatus !== y.onlineStatus ||
+        x.roleIds.length !== y.roleIds.length ||
+        x.roleIds.some((id, idx) => id !== y.roleIds[idx])
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sameRoleList(a: RoleInfo[], b: RoleInfo[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i].id !== b[i].id || a[i].name !== b[i].name || a[i].color !== b[i].color) return false;
+    }
+    return true;
+  }
+
+  function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timeout')), ms);
+      promise.then(
+        (value) => { clearTimeout(timer); resolve(value); },
+        (err) => { clearTimeout(timer); reject(err); }
+      );
+    });
+  }
+
+  async function refreshMembers(targetSpaceId: string | null = spaceId): Promise<void> {
+    if (!targetSpaceId) {
+      members = [];
+      roles = [];
+      loading = false;
+      return;
+    }
+
+    const seq = ++loadSeq;
+    const cachedMembers = memberCache.get(targetSpaceId);
+    const cachedRoles = roleCache.get(targetSpaceId);
+    if (cachedMembers) members = cachedMembers;
+    if (cachedRoles) roles = cachedRoles;
+
+    const showSpinner = !cachedMembers && members.length === 0;
+    if (showSpinner) loading = true;
+
+    try {
+      const [nextMembers, nextRoles] = await withTimeout(
+        Promise.all([memberApi.list(targetSpaceId), roleApi.list(targetSpaceId)]),
+        8000
+      );
+      if (seq !== loadSeq) return;
+      memberCache.set(targetSpaceId, nextMembers);
+      roleCache.set(targetSpaceId, nextRoles);
+      if (!sameMemberList(members, nextMembers)) members = nextMembers;
+      if (!sameRoleList(roles, nextRoles)) roles = nextRoles;
+    } catch {
+      // Keep whatever is on screen; a failed refresh must never blank the list.
+    } finally {
+      if (seq === loadSeq) loading = false;
+    }
+  }
+
   $effect(() => {
     const id = spaceId;
     if (!id) {
       members = [];
+      roles = [];
+      loading = false;
       return;
     }
-    loading = true;
-    let cancelled = false;
-    void memberApi.list(id).then((m) => {
-      if (!cancelled) members = m;
-    }).catch(() => {
-      if (!cancelled) members = [];
-    }).finally(() => {
-      if (!cancelled) loading = false;
-    });
-    void roleApi.list(id).then((r) => {
-      if (!cancelled) roles = r;
-    }).catch(() => {});
-    return () => { cancelled = true; };
+    void refreshMembers(id);
   });
 
   onMount(() => {
@@ -57,9 +127,7 @@
     unlisteners.push(
       listen('roles:changed', (e: { payload?: { spaceId?: string } }) => {
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
-          roleApi.list(spaceId).then((r) => (roles = r)).catch(() => {});
-          memberApi.list(spaceId).then((m) => (members = m)).catch(() => {});
-          reloadMembersImmediate();
+          void refreshMembers(spaceId);
         }
       })
     );
@@ -67,7 +135,7 @@
     unlisteners.push(
       listen('members:changed', (e: { payload?: { spaceId?: string } }) => {
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
-          memberApi.list(spaceId).then((m) => (members = m)).catch(() => {});
+          void refreshMembers(spaceId);
         }
       })
     );
@@ -432,12 +500,7 @@
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function reloadMembersImmediate() {
-    if (!spaceId) return;
-    try {
-      const [m, r] = await Promise.all([memberApi.list(spaceId), roleApi.list(spaceId)]);
-      members = m;
-      roles = r;
-    } catch { /* keep previous list */ }
+    await refreshMembers();
   }
 
   function reloadMembers() {
