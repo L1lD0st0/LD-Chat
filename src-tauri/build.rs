@@ -71,8 +71,74 @@ fn main() {
         );
     }
 
-    tauri_build::build()
+    tauri_build::build();
+
+    embed_test_comctl32_manifest();
 }
+
+/// Windows/GNU test harnesses link against the system `comctl32.dll` v5, which
+/// does not export `TaskDialogIndirect` (imported by the Tauri/windows stack).
+/// The app binary gets a v6 manifest from the Tauri build; unit-test binaries do
+/// not, and die at load time with STATUS_ENTRYPOINT_NOT_FOUND. Embed a minimal
+/// v6 activation-context manifest into test targets only.
+#[cfg(windows)]
+fn embed_test_comctl32_manifest() {
+    use std::process::Command;
+
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    // MSVC builds receive their manifest from tauri-build; only the GNU
+    // toolchain test binaries need this explicit comctl32 v6 context.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if !target.contains("windows-gnu") {
+        return;
+    }
+    let out_dir = std::path::PathBuf::from(out_dir);
+    let manifest_path = out_dir.join("test-comctl32.manifest");
+    let rc_path = out_dir.join("test-comctl32.rc");
+    let obj_path = out_dir.join("test-comctl32.res.o");
+
+    let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
+
+    // Best-effort: builds without windres (MSVC toolchain) simply skip this.
+    if Command::new("windres").arg("--version").output().is_err() {
+        return;
+    }
+    if std::fs::write(&manifest_path, manifest).is_err() {
+        return;
+    }
+    let rc = format!(
+        "1 24 \"{}\"\n",
+        manifest_path.display().to_string().replace('\\', "/")
+    );
+    if std::fs::write(&rc_path, rc).is_err() {
+        return;
+    }
+    let compiled = Command::new("windres")
+        .arg(&rc_path)
+        .arg("-O")
+        .arg("coff")
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if compiled {
+        println!("cargo:rustc-link-arg={}", obj_path.display());
+    }
+}
+
+#[cfg(not(windows))]
+fn embed_test_comctl32_manifest() {}
 
 const EMBEDDABLE_KEYS: &[&str] = &[
     "VEILANON_SUPABASE_URL",

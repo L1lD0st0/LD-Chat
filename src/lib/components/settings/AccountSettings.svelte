@@ -820,11 +820,13 @@
   }
   .veil-profile-hero-top {
     display: flex;
-    align-items: flex-end;
+    align-items: flex-start;
     justify-content: space-between;
-    margin-top: -36px;
+    margin-top: 0;
+    padding-top: 0;
     position: relative;
     z-index: 2;
+    gap: var(--space-3);
   }
   .veil-profile-hero-top :global(.veil-avatar) {
     border: 4px solid var(--veil-bg-elevated);
@@ -834,8 +836,14 @@
   .veil-avatar-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: var(--space-2);
+    margin-top: 12px;
     margin-bottom: var(--space-1);
+    align-self: flex-start;
+    position: relative;
+    z-index: 3;
+    min-width: 0;
   }
   .veil-profile-info { min-width: 0; }
   .veil-profile-name {
@@ -861,7 +869,12 @@
   .veil-form-hint.veil-checking { color: var(--veil-text-muted); font-size: var(--text-xs); margin-top: 2px; display: inline-flex; align-items: center; gap: 6px; }
   .veil-spinner-xs { width: 12px; height: 12px; border-width: 1.5px; }
 
-  .veil-avatar-edit { position: relative; flex-shrink: 0; }
+  .veil-avatar-edit {
+    position: relative;
+    z-index: 10;
+    flex-shrink: 0;
+    margin-top: -44px;
+  }
   .veil-avatar-edit-btn {
     position: absolute;
     inset: 0;

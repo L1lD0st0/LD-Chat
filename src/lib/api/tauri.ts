@@ -451,6 +451,8 @@ export const messageApi = {
   send(input: {
     channelId: string;
     content: string;
+    /** Optimistic bubble id — shared with the local/server row for id-based reconciliation. */
+    messageId?: string | null;
     messageType?: string | null;
     replyToId?: string | null;
     disappearSeconds?: number | null;

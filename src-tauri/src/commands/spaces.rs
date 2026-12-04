@@ -1264,7 +1264,7 @@ pub async fn channels_create(
 
     // Welcome all existing space members into the new E2EE channel automatically.
     if !matches!(channel_type, ChannelType::Category) {
-        if let Err(e) = super::mls::sync_channel_inner(&state, &channel.id).await {
+        if let Err(e) = super::mls::sync_channel_with_timeout(&state, &channel.id).await {
             warn!("Auto-MLS sync after channel creation failed for {}: {}", channel.id, e);
         }
     }

@@ -16,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -42,6 +43,35 @@ const MAX_CONCURRENT_ADD_RETRIES: usize = 3;
 
 pub const MLS_PENDING_HANDSHAKE_MSG: &str =
     "Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda kanal otomatik olarak açılacak.";
+
+/// Hard cap for one full MLS sync (Welcome/Commit/KeyPackage network chain)
+/// when a message send or a UI command is waiting on it. Without this cap the
+/// chain is a sequence of HTTP calls (each allowed its own client timeout), so a
+/// stalled endpoint could keep a send spinning for a minute or more.
+pub(crate) const MLS_SYNC_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const MLS_SYNC_TIMEOUT_MSG: &str =
+    "Mesaj gönderilemedi: şifreli kanal el sıkışması zaman aşımına uğradı.";
+
+/// Run one MLS sync behind a hard timeout. The inner function serializes on a
+/// per-channel lock, so this also bounds the time a caller can wait behind a
+/// concurrent sync. Cancellation is safe: the lock guard is dropped and the
+/// next sync re-reads/rewrites the session from SQLite.
+pub(crate) async fn sync_channel_with_timeout(
+    state: &AppState,
+    channel_id: &Uuid,
+) -> VeilResult<MlsChannelStatus> {
+    match tokio::time::timeout(MLS_SYNC_TIMEOUT, sync_channel_inner(state, channel_id)).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                "SEND_MESSAGE_TIMEOUT channel={} stage=mls_sync timeout_ms={}",
+                channel_id,
+                MLS_SYNC_TIMEOUT.as_millis()
+            );
+            Err(VeilError::Network(MLS_SYNC_TIMEOUT_MSG.into()))
+        }
+    }
+}
 
 static CHANNEL_LOCKS: Lazy<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
     Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
@@ -1338,7 +1368,7 @@ pub(crate) async fn sync_space_inner(
 
     let mut statuses = Vec::with_capacity(channel_ids.len());
     for cid in channel_ids {
-        match sync_channel_inner(state, &cid).await {
+        match sync_channel_with_timeout(state, &cid).await {
             Ok(st) => statuses.push(st),
             Err(e) => {
                 debug!("MLS sync skipped for channel {}: {}", cid, e);
@@ -1410,7 +1440,7 @@ pub(crate) async fn sync_all_inner(state: &AppState) -> VeilResult<Vec<MlsChanne
 
     let mut statuses = Vec::with_capacity(channel_ids.len());
     for cid in channel_ids {
-        match sync_channel_inner(state, &cid).await {
+        match sync_channel_with_timeout(state, &cid).await {
             Ok(st) => statuses.push(st),
             Err(e) => {
                 debug!("MLS sync_all skipped channel {}: {}", cid, e);
@@ -1487,7 +1517,8 @@ pub(crate) async fn encrypt_channel_message(
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
 
     // Ensure session is initialized / welcomes & commits applied before encrypting.
-    let status = match sync_channel_inner(state, channel_id).await {
+    // Bounded: a stalled MLS network chain must never hang the send for minutes.
+    let status = match sync_channel_with_timeout(state, channel_id).await {
         Ok(status) => status,
         Err(e) => {
             error!(
@@ -1542,12 +1573,23 @@ pub(crate) async fn decrypt_channel_messages(
 
     if uncached.is_empty() {
         // Still ensure handshake state is synced best-effort when opening an empty/cached channel.
-        let _ = sync_channel_inner(state, channel_id).await;
+        let _ = sync_channel_with_timeout(state, channel_id).await;
         return Ok(results);
     }
 
     // 2. Sync Welcome/Commits BEFORE attempting decryption so epoch matches incoming messages.
-    let status = sync_channel_inner(state, channel_id).await?;
+    let status = match sync_channel_with_timeout(state, channel_id).await {
+        Ok(status) => status,
+        Err(e) => {
+            // A sync timeout is a "not ready yet" for the read path: keep whatever
+            // we already decrypted instead of failing the whole channel load.
+            warn!(
+                "MLS read sync did not finish for channel {}: {} (showing cached/locked)",
+                channel_id, e
+            );
+            return Ok(results);
+        }
+    };
     if !status.ready {
         // Graceful waiting UX — do not fail load_messages/sync_messages with a raw error.
         return Ok(results);
@@ -1786,7 +1828,7 @@ pub async fn mls_consume_welcome(input: MlsJoinInput, state: State<'_, AppState>
 
     // If caller did not pass explicit signer_private, use the automatic local KeyPackage store.
     if input.signer_private.trim().is_empty() {
-        let status = sync_channel_inner(&state, &channel_id).await?;
+        let status = sync_channel_with_timeout(&state, &channel_id).await?;
         if status.ready {
             return Ok(());
         }
@@ -1854,7 +1896,7 @@ pub async fn mls_call_key(
     }
 
     // Auto-sync Welcome / Commits / Member additions BEFORE exporting the voice E2EE key!
-    let status = sync_channel_inner(&state, &channel_uuid).await?;
+    let status = sync_channel_with_timeout(&state, &channel_uuid).await?;
     if !status.ready {
         return Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()));
     }
@@ -1879,7 +1921,7 @@ pub async fn mls_sync_channel(
     state: State<'_, AppState>,
 ) -> Result<MlsChannelStatus, VeilError> {
     let channel_uuid = parse_channel_id(&channel_id)?;
-    sync_channel_inner(&state, &channel_uuid).await
+    sync_channel_with_timeout(&state, &channel_uuid).await
 }
 
 /// Bir topluluktaki tüm metin ve ses kanalları için tam MLS senkronizasyonu.

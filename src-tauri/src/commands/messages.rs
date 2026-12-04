@@ -9,6 +9,7 @@ use chrono::Utc;
 use tracing::{info, debug, warn, error};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use std::time::{Duration, Instant};
 
 use crate::state::AppState;
 use crate::config;
@@ -26,6 +27,97 @@ pub(crate) const MLS_IV_PLACEHOLDER: &str = "mls";
 /// Local-only marker: the row holds plaintext encrypted with the deterministic
 /// channel key and is waiting for its MLS group before the real send.
 const MLS_PENDING_META: &str = "mls_pending";
+
+/// Hard cap for the remote delivery stage (including channel/membership repair
+/// requests). The HTTP client itself is already capped at 10 s per request; this
+/// bounds the whole multi-request insert so a send cannot sit for a minute.
+const SEND_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Typed, user-facing timeout reason. The local row is always kept.
+pub(crate) const SEND_TIMEOUT_MSG: &str =
+    "Mesaj gönderilemedi: sunucu yanıt vermedi (zaman aşımı).";
+
+/// How a failed delivery is persisted locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendFailureKind {
+    /// Transport outage: keep it in the offline queue and retry automatically.
+    Queued,
+    /// Server verdict or timeout: keep the local row, show the real reason.
+    Failed,
+}
+
+/// True when a typed error came from one of our hard stage timeouts.
+fn is_timeout_error(e: &VeilError) -> bool {
+    match e {
+        VeilError::Network(message) => {
+            message == SEND_TIMEOUT_MSG
+                || message == super::mls::MLS_SYNC_TIMEOUT_MSG
+                || message.contains("zaman aşımı")
+        }
+        // A per-request reqwest timeout (10 s) is a timeout, not a generic
+        // offline condition: it must reach the UI as a visible failure.
+        VeilError::NetworkError(err) => err.is_timeout(),
+        _ => false,
+    }
+}
+
+/// A timeout must surface as a visible failure, not be downgraded to a silent
+/// "queued" (the user would then wait forever for a retry that cannot land).
+/// Everything else that is a transport outage keeps the existing queue path.
+fn classify_send_failure(e: &VeilError) -> SendFailureKind {
+    if is_timeout_error(e) {
+        SendFailureKind::Failed
+    } else if is_offline_error(e) {
+        SendFailureKind::Queued
+    } else {
+        SendFailureKind::Failed
+    }
+}
+
+/// Run one blocking stage behind a hard timeout, returning a typed error.
+async fn await_stage<T, F>(stage: &'static str, budget: Duration, future: F) -> VeilResult<T>
+where
+    F: std::future::Future<Output = VeilResult<T>>,
+{
+    match tokio::time::timeout(budget, future).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                "SEND_MESSAGE_TIMEOUT stage={} timeout_ms={}",
+                stage,
+                budget.as_millis()
+            );
+            Err(VeilError::Network(SEND_TIMEOUT_MSG.into()))
+        }
+    }
+}
+
+/// Mark the already-persisted local row as failed and tell the UI why.
+/// The row is never deleted: a failed message must stay visible and retryable.
+async fn mark_local_send_failed(
+    state: &AppState,
+    channel_id: &Uuid,
+    message_id: &Uuid,
+    error: &VeilError,
+) {
+    {
+        let db = state.db.read().await;
+        if let Err(update_err) = db.update_message_status(message_id, &MessageStatus::Failed) {
+            warn!(
+                "Could not mark message {} failed locally: {}",
+                message_id, update_err
+            );
+        }
+    }
+    let _ = state.app.emit(
+        "veilanon:message-failed",
+        serde_json::json!({
+            "channelId": channel_id.to_string(),
+            "messageId": message_id.to_string(),
+            "error": error.to_string(),
+        }),
+    );
+}
 
 // ── DM ratchet helpers ──────────────────────────────────────────────────────
 
@@ -299,8 +391,10 @@ async fn load_or_create_ratchet(
     // against the device key it fetched for us; a mismatch triggers a bogus DH
     // ratchet and an "invalid tag" on every single message.
     let ratchet = RatchetState::new(device.dh_private_bytes(), &own_dh_public, &peer_dh, root)?;
-    // Persist immediately: a concurrent read (the key-ready reload) must load
-    // this session instead of creating a second one and re-emitting the event.
+    // Persist immediately: a concurrent read must load this session instead of
+    // creating a second one. The "key ready" UI event is emitted by
+    // `decrypt_batch` only when a rebuild actually decrypts something — emitting
+    // it here on every creation caused a sync ↔ reload feedback loop.
     {
         let ratchet_json =
             serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
@@ -309,15 +403,6 @@ async fn load_or_create_ratchet(
             warn!("Could not persist new DM session for {}: {}", channel_id, e);
         }
     }
-    // A brand-new session means the peer key just became usable: pending DMs can
-    // be flushed and any "locked" messages can be retried by the UI.
-    let _ = state.app.emit(
-        "veilanon:dm-key-ready",
-        serde_json::json!({
-            "channelId": channel_id.to_string(),
-            "peerId": peer.to_string(),
-        }),
-    );
     Ok((ratchet, peer))
 }
 
@@ -598,6 +683,7 @@ async fn decrypt_batch(
     // fresh handshake sync may consume a Welcome or apply pending Commits that
     // arrived after the first attempt.
     let mut session_rebuilt = false;
+    let mut recovered_after_rebuild = 0usize;
     let failed_idx: Vec<usize> = decrypted
         .iter()
         .enumerate()
@@ -625,7 +711,10 @@ async fn decrypt_batch(
                             continue;
                         }
                         match ratchet_decrypt(&db_guard, &db_key, &mut fresh, msg) {
-                            Ok(content) => decrypted[*idx] = Some(content),
+                            Ok(content) => {
+                                decrypted[*idx] = Some(content);
+                                recovered_after_rebuild += 1;
+                            }
                             Err(reason) => error!(
                                 "DM_DECRYPT_FAILED channel={} message={} reason={} attempt=rebuild",
                                 channel_id, msg.id, reason
@@ -639,10 +728,29 @@ async fn decrypt_batch(
                     if let Ok(json) = serde_json::to_string(&fresh) {
                         let _ = db_guard.save_dm_session(channel_id, &peer, &json, Some(&db_key));
                     }
+                    // Only a real recovery means "the peer key just became
+                    // usable": pending DMs can flush and locked rows can be
+                    // retried by the UI. Emitting on every rebuild (even when
+                    // zero messages decrypted) caused an infinite
+                    // sync → dm-key-ready → reload loop.
+                    if recovered_after_rebuild > 0 {
+                        info!(
+                            "DM_KEY_READY channel={} peer={} recovered={}",
+                            channel_id, peer, recovered_after_rebuild
+                        );
+                        let _ = state.app.emit(
+                            "veilanon:dm-key-ready",
+                            serde_json::json!({
+                                "channelId": channel_id.to_string(),
+                                "peerId": peer.to_string(),
+                                "recovered": recovered_after_rebuild,
+                            }),
+                        );
+                    }
                 }
             }
         } else if is_e2ee {
-            if let Err(e) = super::mls::sync_channel_inner(state, channel_id).await {
+            if let Err(e) = super::mls::sync_channel_with_timeout(state, channel_id).await {
                 warn!("MLS retry sync failed for channel {}: {}", channel_id, e);
             }
             if let Ok(map) = super::mls::decrypt_channel_messages(state, channel_id, &messages).await {
@@ -724,6 +832,11 @@ pub(crate) async fn purge_expired(state: &AppState) {
 pub struct SendMessageInput {
     pub channel_id: String,
     pub content: String, // Plaintext — encrypted here in Rust
+    /// Optional client-generated message id (the optimistic bubble id). Reusing
+    /// it keeps the local row, the server row and the UI bubble on one id, so a
+    /// retry or a sync can reconcile by id instead of guessing by content.
+    #[serde(default)]
+    pub message_id: Option<String>,
     pub message_type: Option<String>,
     pub reply_to_id: Option<String>,
     pub disappear_seconds: Option<u64>,
@@ -868,6 +981,61 @@ async fn insert_message_remote(
     identity_id: &uuid::Uuid,
     payload: &serde_json::Value,
 ) -> VeilResult<()> {
+    let message_id = payload
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let started = Instant::now();
+    let result = await_stage(
+        "http_insert",
+        SEND_HTTP_TIMEOUT,
+        insert_message_remote_inner(state, channel_id, identity_id, payload),
+    )
+    .await;
+    // A request-level reqwest timeout happens before the outer 12 s cap; turn it
+    // into the same typed, user-facing timeout reason.
+    let result = match result {
+        Err(VeilError::NetworkError(err)) if err.is_timeout() => {
+            warn!(
+                "SEND_MESSAGE_TIMEOUT channel={} message={} stage=http_insert cause=request_timeout",
+                channel_id, message_id
+            );
+            Err(VeilError::Network(SEND_TIMEOUT_MSG.into()))
+        }
+        other => other,
+    };
+    match &result {
+        Ok(()) => info!(
+            "SEND_MESSAGE_TIMING channel={} message={} stage=http_insert elapsed_ms={} status=ok",
+            channel_id,
+            message_id,
+            started.elapsed().as_millis()
+        ),
+        Err(e) if is_timeout_error(e) => warn!(
+            "SEND_MESSAGE_TIMEOUT channel={} message={} stage=http_insert timeout_ms={} elapsed_ms={}",
+            channel_id,
+            message_id,
+            SEND_HTTP_TIMEOUT.as_millis(),
+            started.elapsed().as_millis()
+        ),
+        Err(e) => warn!(
+            "SEND_MESSAGE_TIMING channel={} message={} stage=http_insert elapsed_ms={} status=error error={}",
+            channel_id,
+            message_id,
+            started.elapsed().as_millis(),
+            e
+        ),
+    }
+    result
+}
+
+async fn insert_message_remote_inner(
+    state: &AppState,
+    channel_id: &uuid::Uuid,
+    identity_id: &uuid::Uuid,
+    payload: &serde_json::Value,
+) -> VeilResult<()> {
     super::auth::ensure_supabase_session(state).await;
 
     // 1. Direct insert, checking the status AND the returned row count.
@@ -998,6 +1166,140 @@ async fn insert_message_remote(
 }
 
 
+/// Outcome of the encryption stage. `MlsWaiting`/`DmWaiting` still produce a
+/// locally persisted, retryable row (shown as `waiting_key`) — never an error.
+enum OutboundEncryption {
+    Ready {
+        ciphertext: String,
+        iv: String,
+        crypto_meta: Option<String>,
+    },
+    MlsWaiting {
+        ciphertext: String,
+        iv: String,
+        crypto_meta: Option<String>,
+    },
+    DmWaiting {
+        peer_id: Uuid,
+    },
+}
+
+enum WaitingReason {
+    MlsGroupNotReady,
+    DmPeerKey(Uuid),
+}
+
+/// Encrypt one outbound message for its channel type. All network stages inside
+/// this helper are bounded: the MLS sync in `encrypt_channel_message` uses the
+/// 8 s wrapper, and the DM ratchet path only performs cached-key lookups plus a
+/// bounded Supabase refresh.
+async fn encrypt_outbound(
+    state: &AppState,
+    channel_id: &Uuid,
+    message_id: &Uuid,
+    input: &SendMessageInput,
+    is_dm: bool,
+    is_e2ee: bool,
+) -> VeilResult<OutboundEncryption> {
+    if is_dm {
+        match ratchet_encrypt(state, channel_id, message_id, input.content.as_bytes()).await {
+            Ok((ct, nonce, meta)) => Ok(OutboundEncryption::Ready {
+                ciphertext: ct,
+                iv: nonce,
+                crypto_meta: Some(meta),
+            }),
+            Err(VeilError::PeerKeyMissing) => {
+                let peer_id = peer_id_from_dm_channel(state, channel_id)
+                    .await
+                    .map_err(|e| {
+                        error!(
+                            "DM send failed: cannot resolve peer for channel {}: {}",
+                            channel_id, e
+                        );
+                        e
+                    })?;
+                Ok(OutboundEncryption::DmWaiting { peer_id })
+            }
+            Err(e) => Err(e),
+        }
+    } else if is_e2ee {
+        match super::mls::encrypt_channel_message(state, channel_id, message_id, &input.content).await
+        {
+            Ok(ct) => Ok(OutboundEncryption::Ready {
+                ciphertext: B64.encode(&ct),
+                iv: MLS_IV_PLACEHOLDER.to_string(),
+                crypto_meta: Some("mls".to_string()),
+            }),
+            // No MLS group yet: keep the message locally (channel-key ciphertext,
+            // flushable) and report `waiting_key` instead of a hard failure.
+            Err(e) if is_mls_pending(&e) => {
+                warn!(
+                    "MLS_PENDING_SEND channel={} message={} action=queued_local",
+                    channel_id, message_id
+                );
+                let msg_key = derive_channel_message_key(channel_id, message_id)?;
+                let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
+                Ok(OutboundEncryption::MlsWaiting {
+                    ciphertext: B64.encode(&ct),
+                    iv: B64.encode(&nonce),
+                    crypto_meta: Some(MLS_PENDING_META.to_string()),
+                })
+            }
+            Err(e) => {
+                error!(
+                    "MLS_ENCRYPT_FAILED channel={} message={} stage=encrypt error={}",
+                    channel_id, message_id, e
+                );
+                Err(e)
+            }
+        }
+    } else {
+        let msg_key = derive_channel_message_key(channel_id, message_id)?;
+        let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
+        Ok(OutboundEncryption::Ready {
+            ciphertext: B64.encode(&ct),
+            iv: B64.encode(&nonce),
+            crypto_meta: None,
+        })
+    }
+}
+
+/// IPC response for a send that has already been persisted locally.
+async fn build_send_response(
+    state: &AppState,
+    identity: &crate::models::user::Identity,
+    input: &SendMessageInput,
+    message_id: &Uuid,
+    status: &str,
+    created_at: i64,
+    disappears_at: Option<i64>,
+) -> MessageResponse {
+    let channel_uuid = Uuid::parse_str(&input.channel_id).unwrap_or_default();
+    let sender = {
+        let db = state.db.read().await;
+        resolve_sender_info(&db, &channel_uuid, &identity.id, Some(identity))
+    };
+    MessageResponse {
+        id: message_id.to_string(),
+        channel_id: input.channel_id.clone(),
+        sender_id: identity.id.to_string(),
+        sender_name: sender.name,
+        sender_avatar_hash: sender.avatar_hash,
+        sender_role_color: sender.role_color,
+        content: Some(input.content.clone()),
+        message_type: "text".into(),
+        status: status.into(),
+        reply_to_id: input.reply_to_id.clone(),
+        pinned: false,
+        reactions: Vec::new(),
+        attachments: input.attachments.clone(),
+        edited_at: None,
+        created_at,
+        deleted_at: None,
+        disappears_at,
+    }
+}
+
 /// Send an encrypted message
 /// Content is encrypted in Rust before leaving this command
 #[tauri::command]
@@ -1005,6 +1307,7 @@ pub async fn send_message(
     input: SendMessageInput,
     state: State<'_, AppState>,
 ) -> Result<MessageResponse, VeilError> {
+    let started = Instant::now();
     let identity = state.get_or_restore_identity().await;
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?.clone();
     
@@ -1018,8 +1321,18 @@ pub async fn send_message(
     let channel_id = Uuid::parse_str(&input.channel_id)
         .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
     
-    // Message ID binds the deterministic per-message key
-    let message_id = Uuid::new_v4();
+    // Message ID binds the deterministic per-message key. Prefer the id the UI
+    // already put on its optimistic bubble so local row, server row and bubble
+    // stay on one id (retry/sync can reconcile by id).
+    let message_id = input
+        .message_id
+        .as_deref()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .unwrap_or_else(Uuid::new_v4);
+    info!(
+        "SEND_MESSAGE_TIMING channel={} message={} stage=start elapsed_ms=0",
+        channel_id, message_id
+    );
 
     // 1:1 DMs use the Double-Ratchet session (forward secrecy); E2EE group
     // channels use MLS; other space channels use the deterministic per-message key.
@@ -1045,150 +1358,14 @@ pub async fn send_message(
     }
     drop(db);
 
-    // Key readiness: without an authenticated Supabase session the peer-device /
-    // MLS key lookups below return 401 and get misread as "no key yet". Refresh
-    // the session first so a real exchange can happen before encrypting.
-    if config::configured("VEILANON_SUPABASE_URL") {
-        super::auth::ensure_supabase_session(&state).await;
-    }
-
-    let mut mls_waiting = false;
-    let (ciphertext_b64, iv_b64, crypto_meta) = if is_dm {
-        match ratchet_encrypt(&state, &channel_id, &message_id, input.content.as_bytes()).await {
-            Ok((ct, nonce, meta)) => (ct, nonce, Some(meta)),
-            Err(VeilError::PeerKeyMissing) => {
-                let peer_id = match peer_id_from_dm_channel(&state, &channel_id).await {
-                    Ok(peer) => peer,
-                    Err(e) => {
-                        error!(
-                            "DM send failed: cannot resolve peer for channel {}: {}",
-                            channel_id, e
-                        );
-                        return Err(e);
-                    }
-                };
-                let db = state.db.read().await;
-                let reply_uuid = input.reply_to_id.as_ref().and_then(|id| Uuid::parse_str(id).ok());
-                let disappears_ts = input.disappear_seconds.map(|secs| {
-                    (chrono::Utc::now() + chrono::Duration::seconds(secs as i64)).timestamp()
-                });
-                let db_key = state.get_db_key().await;
-                (*db).insert_pending_dm_encrypted(
-                    &message_id,
-                    &channel_id,
-                    &peer_id,
-                    &input.content,
-                    "text",
-                    reply_uuid.as_ref(),
-                    &input.attachments,
-                    disappears_ts,
-                    db_key.as_ref(),
-                )?;
-                drop(db);
-                let temp_msg = Message {
-                    id: message_id,
-                    channel_id,
-                    sender_id: identity.id,
-                    sender_device_id: identity.device_id,
-                    content: Some(input.content.clone()),
-                    ciphertext: String::new(),
-                    iv: String::new(),
-                    crypto_meta: None,
-                    message_type: MessageType::Text,
-                    status: MessageStatus::WaitingKey,
-                    reply_to_id: reply_uuid,
-                    pinned: false,
-                    reactions: Vec::new(),
-                    attachments: input.attachments.clone(),
-                    edited_at: None,
-                    created_at: chrono::Utc::now(),
-                    deleted_at: None,
-                    disappears_at: disappears_ts.map(|ts| chrono::DateTime::from_timestamp(ts, 0).unwrap_or_else(chrono::Utc::now)),
-                    schema_version: 1,
-                };
-                let db = state.db.read().await;
-                if let Err(e) = db.insert_message(&temp_msg) {
-                    warn!("Could not store queued DM message {} locally: {}", message_id, e);
-                }
-                drop(db);
-                warn!(
-                    "DM message {} for channel {} queued: peer {} key not registered yet",
-                    message_id, channel_id, peer_id
-                );
-                let _ = state.app.emit(
-                    "veilanon:message-key-waiting",
-                    serde_json::json!({
-                        "channelId": channel_id.to_string(),
-                        "messageId": message_id.to_string(),
-                        "peerId": peer_id.to_string(),
-                    }),
-                );
-                let sender = {
-                    let db = state.db.read().await;
-                    resolve_sender_info(&db, &channel_id, &identity.id, Some(&identity))
-                };
-                return Ok(MessageResponse {
-                    id: message_id.to_string(),
-                    channel_id: input.channel_id,
-                    sender_id: identity.id.to_string(),
-                    sender_name: sender.name,
-                    sender_avatar_hash: sender.avatar_hash,
-                    sender_role_color: sender.role_color,
-                    content: Some(input.content),
-                    message_type: "text".into(),
-                    status: "waiting_key".into(),
-                    reply_to_id: input.reply_to_id,
-                    pinned: false,
-                    reactions: Vec::new(),
-                    attachments: input.attachments,
-                    edited_at: None,
-                    created_at: chrono::Utc::now().timestamp(),
-                    deleted_at: None,
-                    disappears_at: disappears_ts,
-                });
-            }
-            Err(e) => return Err(e),
-        }
-    } else if is_e2ee {
-        match super::mls::encrypt_channel_message(&state, &channel_id, &message_id, &input.content)
-            .await
-        {
-            Ok(ct) => (B64.encode(&ct), MLS_IV_PLACEHOLDER.to_string(), Some("mls".to_string())),
-            // No MLS group yet: keep the message locally (channel-key ciphertext,
-            // flushable) and report `waiting_key` instead of a hard failure.
-            Err(e) if is_mls_pending(&e) => {
-                warn!(
-                    "MLS_PENDING_SEND channel={} message={} action=queued_local",
-                    channel_id, message_id
-                );
-                let msg_key = derive_channel_message_key(&channel_id, &message_id)?;
-                let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
-                mls_waiting = true;
-                (
-                    B64.encode(&ct),
-                    B64.encode(&nonce),
-                    Some(MLS_PENDING_META.to_string()),
-                )
-            }
-            Err(e) => {
-                error!(
-                    "MLS_ENCRYPT_FAILED channel={} message={} stage=encrypt error={}",
-                    channel_id, message_id, e
-                );
-                return Err(e);
-            }
-        }
-    } else {
-        let msg_key = derive_channel_message_key(&channel_id, &message_id)?;
-        let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
-        (B64.encode(&ct), B64.encode(&nonce), None)
-    };
-    
+    // Persist the outbound row BEFORE any network / MLS wait. This is the local
+    // truth the UI can retry from even if every remote stage below times out.
+    // Ciphertext/iv are filled in right after encryption (same row, same id).
     let now = Utc::now();
-    let disappears_at = input.disappear_seconds
+    let disappears_at = input
+        .disappear_seconds
         .filter(|&secs| secs > 0)
         .map(|secs| now + chrono::Duration::seconds(secs as i64));
-    
     let msg_type = if let Some(first_att) = input.attachments.first() {
         if let Some(ref mime) = first_att.mime_type_hint {
             if mime.starts_with("image/") {
@@ -1206,19 +1383,20 @@ pub async fn send_message(
     } else {
         MessageType::Text
     };
+    let reply_to_id = input.reply_to_id.as_ref().and_then(|id| Uuid::parse_str(id).ok());
 
-    let message = Message {
+    let mut message = Message {
         id: message_id,
         channel_id,
         sender_id: identity.id,
         sender_device_id: identity.device_id,
         content: Some(input.content.clone()), // Only in memory, not stored
-        ciphertext: ciphertext_b64,
-        iv: iv_b64,
-        crypto_meta,
+        ciphertext: String::new(),
+        iv: String::new(),
+        crypto_meta: None,
         message_type: msg_type,
         status: MessageStatus::Sending,
-        reply_to_id: input.reply_to_id.as_ref().and_then(|id| Uuid::parse_str(id).ok()),
+        reply_to_id,
         pinned: false,
         reactions: Vec::new(),
         attachments: input.attachments.clone(),
@@ -1228,19 +1406,115 @@ pub async fn send_message(
         disappears_at,
         schema_version: 1,
     };
-    
-    // Store in local DB (ciphertext only)
     {
         let db = state.db.read().await;
         db.insert_message(&message)?;
     }
+    info!(
+        "SEND_MESSAGE_TIMING channel={} message={} stage=local_insert elapsed_ms={} status=ok",
+        channel_id,
+        message_id,
+        started.elapsed().as_millis()
+    );
 
-    // The MLS group is not ready yet: keep the row as `waiting_key` and let the
-    // background flush send it as soon as the handshake completes. UI shows
-    // "Anahtar bekleniyor" instead of "Gönderilemedi".
-    if mls_waiting {
+    // Key readiness: without an authenticated Supabase session the peer-device /
+    // MLS key lookups below return 401 and get misread as "no key yet". Refresh
+    // the session first so a real exchange can happen before encrypting.
+    let session_started = Instant::now();
+    if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(&state).await;
+    }
+    info!(
+        "SEND_MESSAGE_TIMING channel={} message={} stage=ensure_supabase_session elapsed_ms={} status=ok",
+        channel_id,
+        message_id,
+        session_started.elapsed().as_millis()
+    );
+
+    // Encryption (DM ratchet / MLS sync+encrypt / channel key). The MLS sync is
+    // internally capped at 8 s; any error keeps the row and marks it failed.
+    let encrypt_started = Instant::now();
+    let encrypted = match encrypt_outbound(&state, &channel_id, &message_id, &input, is_dm, is_e2ee).await {
+        Ok(encrypted) => encrypted,
+        Err(e) => {
+            error!(
+                "SEND_MESSAGE_FAILED channel={} message={} stage=encrypt elapsed_ms={} error={}",
+                channel_id,
+                message_id,
+                encrypt_started.elapsed().as_millis(),
+                e
+            );
+            mark_local_send_failed(&state, &channel_id, &message_id, &e).await;
+            info!(
+                "SEND_MESSAGE_TIMING channel={} message={} stage=total elapsed_ms={} status=failed",
+                channel_id,
+                message_id,
+                started.elapsed().as_millis()
+            );
+            return Err(e);
+        }
+    };
+
+    let (ciphertext_b64, iv_b64, crypto_meta, waiting_reason) = match encrypted {
+        OutboundEncryption::Ready {
+            ciphertext,
+            iv,
+            crypto_meta,
+        } => (ciphertext, iv, crypto_meta, None),
+        OutboundEncryption::MlsWaiting {
+            ciphertext,
+            iv,
+            crypto_meta,
+        } => (
+            ciphertext,
+            iv,
+            crypto_meta,
+            Some(WaitingReason::MlsGroupNotReady),
+        ),
+        OutboundEncryption::DmWaiting { peer_id } => {
+            let reply_uuid = input.reply_to_id.as_ref().and_then(|id| Uuid::parse_str(id).ok());
+            let disappears_ts = disappears_at.map(|dt| dt.timestamp());
+            let db_key = state.get_db_key().await;
+            {
+                let db = state.db.read().await;
+                if let Err(e) = (*db).insert_pending_dm_encrypted(
+                    &message_id,
+                    &channel_id,
+                    &peer_id,
+                    &input.content,
+                    "text",
+                    reply_uuid.as_ref(),
+                    &input.attachments,
+                    disappears_ts,
+                    db_key.as_ref(),
+                ) {
+                    warn!(
+                        "Could not store pending DM plaintext for {}: {}",
+                        message_id, e
+                    );
+                }
+            }
+            (String::new(), String::new(), None, Some(WaitingReason::DmPeerKey(peer_id)))
+        }
+    };
+
+    message.ciphertext = ciphertext_b64.clone();
+    message.iv = iv_b64.clone();
+    message.crypto_meta = crypto_meta.clone();
+
+    if let Some(reason) = waiting_reason {
+        // The group/peer key is not ready yet: keep the row as `waiting_key` and
+        // let the background flush send it as soon as the handshake completes.
         {
             let db = state.db.read().await;
+            if let Err(e) = db.update_message_crypto(
+                &message_id,
+                &message.ciphertext,
+                &message.iv,
+                message.crypto_meta.as_deref(),
+            ) {
+                warn!("Could not store queued message {} locally: {}", message_id, e);
+            }
             if let Err(e) = db.update_message_status(&message_id, &MessageStatus::WaitingKey) {
                 warn!(
                     "Could not mark message {} as waiting_key locally: {}",
@@ -1248,42 +1522,79 @@ pub async fn send_message(
                 );
             }
         }
-        let _ = state.app.emit(
-            "veilanon:message-key-waiting",
-            serde_json::json!({
-                "channelId": channel_id.to_string(),
-                "messageId": message_id.to_string(),
-                "reason": "mls_group_not_ready",
-            }),
+        match reason {
+            WaitingReason::MlsGroupNotReady => {
+                let _ = state.app.emit(
+                    "veilanon:message-key-waiting",
+                    serde_json::json!({
+                        "channelId": channel_id.to_string(),
+                        "messageId": message_id.to_string(),
+                        "reason": "mls_group_not_ready",
+                    }),
+                );
+                warn!(
+                    "SERVER_MESSAGE_QUEUED channel={} message={} reason=mls_group_not_ready (auto-flush on group ready)",
+                    channel_id, message_id
+                );
+            }
+            WaitingReason::DmPeerKey(peer_id) => {
+                let _ = state.app.emit(
+                    "veilanon:message-key-waiting",
+                    serde_json::json!({
+                        "channelId": channel_id.to_string(),
+                        "messageId": message_id.to_string(),
+                        "peerId": peer_id.to_string(),
+                    }),
+                );
+                warn!(
+                    "DM message {} for channel {} queued: peer {} key not registered yet",
+                    message_id, channel_id, peer_id
+                );
+            }
+        }
+        info!(
+            "SEND_MESSAGE_TIMING channel={} message={} stage=encrypt elapsed_ms={} status=waiting_key",
+            channel_id,
+            message_id,
+            encrypt_started.elapsed().as_millis()
         );
-        warn!(
-            "SERVER_MESSAGE_QUEUED channel={} message={} reason=mls_group_not_ready (auto-flush on group ready)",
-            channel_id, message_id
+        info!(
+            "SEND_MESSAGE_TIMING channel={} message={} stage=total elapsed_ms={} status=waiting_key",
+            channel_id,
+            message_id,
+            started.elapsed().as_millis()
         );
-        let sender = {
-            let db = state.db.read().await;
-            resolve_sender_info(&db, &channel_id, &identity.id, Some(&identity))
-        };
-        return Ok(MessageResponse {
-            id: message_id.to_string(),
-            channel_id: input.channel_id,
-            sender_id: identity.id.to_string(),
-            sender_name: sender.name,
-            sender_avatar_hash: sender.avatar_hash,
-            sender_role_color: sender.role_color,
-            content: Some(input.content),
-            message_type: "text".into(),
-            status: "waiting_key".into(),
-            reply_to_id: input.reply_to_id,
-            pinned: false,
-            reactions: Vec::new(),
-            attachments: input.attachments,
-            edited_at: None,
-            created_at: now.timestamp(),
-            deleted_at: None,
-            disappears_at: disappears_at.map(|dt| dt.timestamp()),
-        });
+        return Ok(build_send_response(
+            &state,
+            &identity,
+            &input,
+            &message_id,
+            "waiting_key",
+            now.timestamp(),
+            disappears_at.map(|dt| dt.timestamp()),
+        )
+        .await);
     }
+
+    // Persist the real ciphertext on the already-inserted row before the network
+    // stage: even if the insert times out, the plaintext is recoverable locally
+    // for a manual/automatic retry.
+    {
+        let db = state.db.read().await;
+        db.update_message_crypto(
+            &message_id,
+            &message.ciphertext,
+            &message.iv,
+            message.crypto_meta.as_deref(),
+        )?;
+    }
+    info!(
+        "SEND_MESSAGE_TIMING channel={} message={} stage=encrypt elapsed_ms={} status=ok crypto_meta={}",
+        channel_id,
+        message_id,
+        encrypt_started.elapsed().as_millis(),
+        message.crypto_meta.as_deref().unwrap_or("none")
+    );
 
     let payload = message_payload(
         &message,
@@ -1293,13 +1604,28 @@ pub async fn send_message(
     );
 
     // Only a transport outage is queued for retry. A server rejection (auth,
-    // RLS, FK, validation, 0 rows written) fails the message loudly: local
-    // status, an event for MessageItem, and a typed error for the UI.
+    // RLS, FK, validation, 0 rows written) or a stage timeout fails the message
+    // loudly: local status, an event for MessageItem, and a typed error for the
+    // UI. The local row is kept in every case.
+    let insert_started = Instant::now();
     let delivery = if config::configured("VEILANON_SUPABASE_URL") {
         insert_message_remote(&state, &channel_id, &identity.id, &payload).await
     } else {
         Err(VeilError::NotConfigured("Sunucu bağlantısı yapılandırılmamış.".into()))
     };
+    let http_status = match &delivery {
+        Ok(()) => "ok",
+        Err(e) if is_timeout_error(e) => "timeout",
+        Err(e) if is_offline_error(e) => "offline",
+        Err(_) => "error",
+    };
+    info!(
+        "SEND_MESSAGE_TIMING channel={} message={} stage=http_insert elapsed_ms={} status={}",
+        channel_id,
+        message_id,
+        insert_started.elapsed().as_millis(),
+        http_status
+    );
 
     // Permanent proof line: confirms the real row-count/verdict of the insert.
     match &delivery {
@@ -1324,7 +1650,7 @@ pub async fn send_message(
             db.update_message_status(&message_id, &MessageStatus::Sent)?;
             ("sent", None)
         }
-        Err(e) if is_offline_error(&e) => {
+        Err(e) if classify_send_failure(&e) == SendFailureKind::Queued => {
             let db = state.db.read().await;
             let queued = QueuedMessage {
                 id: message_id,
@@ -1342,53 +1668,46 @@ pub async fn send_message(
                 "Message {} rejected for channel {}: {}",
                 message_id, channel_id, e
             );
-            let db = state.db.read().await;
-            if let Err(update_err) = db.update_message_status(&message_id, &MessageStatus::Failed) {
-                warn!("Could not mark message {} failed locally: {}", message_id, update_err);
-            }
-            drop(db);
-            let _ = state.app.emit(
-                "veilanon:message-failed",
-                serde_json::json!({
-                    "channelId": channel_id.to_string(),
-                    "messageId": message_id.to_string(),
-                    "error": e.to_string(),
-                }),
-            );
+            mark_local_send_failed(&state, &channel_id, &message_id, &e).await;
             ("failed", Some(e))
         }
     };
 
     debug!("Message delivery status: {}", status); // No content or IDs in log
+    // Late backend success (e.g. the UI watchdog already marked the bubble
+    // failed): let the store reconcile by id without waiting for a reload.
+    if status == "sent" || status == "queued" {
+        let _ = state.app.emit(
+            "veilanon:message-status",
+            serde_json::json!({
+                "channelId": channel_id.to_string(),
+                "messageId": message_id.to_string(),
+                "status": status,
+            }),
+        );
+    }
+    info!(
+        "SEND_MESSAGE_TIMING channel={} message={} stage=total elapsed_ms={} status={}",
+        channel_id,
+        message_id,
+        started.elapsed().as_millis(),
+        status
+    );
 
     if let Some(e) = send_error {
         return Err(e);
     }
 
-    let sender = {
-        let db = state.db.read().await;
-        resolve_sender_info(&db, &channel_id, &identity.id, Some(&identity))
-    };
-
-    Ok(MessageResponse {
-        id: message_id.to_string(),
-        channel_id: input.channel_id,
-        sender_id: identity.id.to_string(),
-        sender_name: sender.name,
-        sender_avatar_hash: sender.avatar_hash,
-        sender_role_color: sender.role_color,
-        content: Some(input.content),
-        message_type: "text".into(),
-        status: status.into(),
-        reply_to_id: input.reply_to_id,
-        pinned: false,
-        reactions: Vec::new(),
-        attachments: input.attachments,
-        edited_at: None,
-        created_at: now.timestamp(),
-        deleted_at: None,
-        disappears_at: disappears_at.map(|dt| dt.timestamp()),
-    })
+    Ok(build_send_response(
+        &state,
+        &identity,
+        &input,
+        &message_id,
+        status,
+        now.timestamp(),
+        disappears_at.map(|dt| dt.timestamp()),
+    )
+    .await)
 }
 
 /// Load messages for a channel (decrypted)
@@ -1408,8 +1727,12 @@ pub async fn load_messages(
     purge_expired(&state).await;
 
     let db = state.db.read().await;
-    let messages = db.get_messages(&channel_uuid, before_uuid.as_ref(), limit.unwrap_or(50))?;
+    let mut messages = db.get_messages(&channel_uuid, before_uuid.as_ref(), limit.unwrap_or(50))?;
     drop(db);
+    // Skip rows whose send is still encrypting (persisted before the network
+    // stage with empty ciphertext). They belong to an optimistic bubble the UI
+    // already renders; returning them would clobber it with an empty body.
+    messages.retain(|m| !(m.status == MessageStatus::Sending && m.ciphertext.is_empty()));
 
     info!(
         "Loaded {} message(s) for channel (limit {})",
@@ -2352,7 +2675,7 @@ pub(crate) async fn flush_pending_mls_messages(state: &AppState) {
     };
 
     for channel_id in channel_ids {
-        match super::mls::sync_channel_inner(state, &channel_id).await {
+        match super::mls::sync_channel_with_timeout(state, &channel_id).await {
             Ok(status) if status.ready => {}
             Ok(status) => {
                 debug!(
@@ -2531,6 +2854,109 @@ mod tests {
             super::super::mls::MLS_PENDING_HANDSHAKE_MSG.into()
         )));
         assert!(!is_mls_pending(&VeilError::PermissionDenied));
+    }
+
+    #[tokio::test]
+    async fn stage_timeout_is_typed_and_fails_visibly() {
+        let err = await_stage::<(), _>("unit_test", Duration::from_millis(10), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        })
+        .await
+        .expect_err("must time out");
+
+        assert!(is_timeout_error(&err));
+        match &err {
+            VeilError::Network(message) => assert_eq!(message, SEND_TIMEOUT_MSG),
+            other => panic!("expected typed Network timeout, got {other:?}"),
+        }
+        // A timeout must never be silently downgraded to the offline queue.
+        assert_eq!(classify_send_failure(&err), SendFailureKind::Failed);
+    }
+
+    #[test]
+    fn send_failure_classification_keeps_timeout_and_server_errors_visible() {
+        assert_eq!(
+            classify_send_failure(&VeilError::Network(SEND_TIMEOUT_MSG.into())),
+            SendFailureKind::Failed
+        );
+        assert_eq!(
+            classify_send_failure(&VeilError::Network(
+                super::super::mls::MLS_SYNC_TIMEOUT_MSG.into()
+            )),
+            SendFailureKind::Failed
+        );
+        assert_eq!(
+            classify_send_failure(&VeilError::Network("network request failed".into())),
+            SendFailureKind::Queued
+        );
+        assert_eq!(
+            classify_send_failure(&VeilError::ServerError { code: 503 }),
+            SendFailureKind::Queued
+        );
+        assert_eq!(
+            classify_send_failure(&VeilError::ServerError { code: 400 }),
+            SendFailureKind::Failed
+        );
+        assert_eq!(
+            classify_send_failure(&VeilError::PermissionDenied),
+            SendFailureKind::Failed
+        );
+    }
+
+    #[test]
+    fn local_row_survives_send_failure() {
+        use crate::db::Database;
+
+        let path = std::env::temp_dir().join(format!("ldchat-send-test-{}.db", Uuid::new_v4()));
+        let message_id = Uuid::new_v4();
+        let channel_id = Uuid::new_v4();
+        {
+            let db = Database::open(&path).expect("open temp db");
+            db.run_migrations().expect("run migrations");
+            db.execute(
+                "INSERT INTO channels (id, name) VALUES (?1, 'test')",
+                rusqlite::params![channel_id.to_string()],
+            )
+            .expect("seed channel");
+
+            // send_message persists this exact row BEFORE any network wait.
+            let msg = Message {
+                id: message_id,
+                channel_id,
+                sender_id: Uuid::new_v4(),
+                sender_device_id: Uuid::new_v4(),
+                content: Some("merhaba".into()),
+                ciphertext: String::new(),
+                iv: String::new(),
+                crypto_meta: None,
+                message_type: MessageType::Text,
+                status: MessageStatus::Sending,
+                reply_to_id: None,
+                pinned: false,
+                reactions: Vec::new(),
+                attachments: Vec::new(),
+                edited_at: None,
+                created_at: Utc::now(),
+                deleted_at: None,
+                disappears_at: None,
+                schema_version: 1,
+            };
+            db.insert_message(&msg).expect("early local insert");
+
+            // Encryption fills the same row; a failed/timed-out send only flips
+            // its status. It is never deleted.
+            db.update_message_crypto(&message_id, "Y2lwaGVy", "aXY=", Some("mls"))
+                .expect("store ciphertext");
+            db.update_message_status(&message_id, &MessageStatus::Failed)
+                .expect("mark failed");
+
+            let row = db.get_message(&message_id).expect("read row").expect("row kept");
+            assert_eq!(row.status, MessageStatus::Failed);
+            assert_eq!(row.ciphertext, "Y2lwaGVy");
+            assert_eq!(row.iv, "aXY=");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

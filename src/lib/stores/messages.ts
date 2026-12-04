@@ -74,6 +74,115 @@ function shortSendError(err: unknown): string {
     .slice(0, 200);
 }
 
+/** Hard client-side cap for one send IPC call. The backend caps its own stages
+ *  (8 s MLS + 12 s HTTP), so a UI-level 15 s watchdog is only a safety net. */
+const CLIENT_SEND_TIMEOUT_MS = 15_000;
+
+/** Statuses that exist only locally and must never be dropped by a server merge. */
+const LOCAL_UNCONFIRMED_STATUSES: ReadonlySet<Message['status']> = new Set([
+  'sending',
+  'failed',
+  'queued',
+  'waiting_key',
+]);
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
+
+function isMlsPendingError(err: unknown): boolean {
+  const text = String(err instanceof Error ? err.message : err);
+  return text.includes('el sıkışması bekleniyor') || text.includes('MLS_PENDING');
+}
+
+/**
+ * Merge server rows into a local list without ever dropping local-only rows
+ * (`sending` / `failed` / `queued` / `waiting_key`).
+ *
+ * - Rows are matched by id first (the optimistic temp id is now sent to Rust,
+ *   so the server row comes back with the same id).
+ * - Legacy/foreign rows fall back to a sender+content+time heuristic, limited
+ *   to unconfirmed local rows and a 60 s window.
+ * - With `keepAllLocal` (sync / older-page loads) every local row survives;
+ *   without it (first page) only still-unconfirmed local rows are kept.
+ */
+function mergeMessages(
+  local: Message[],
+  incoming: Message[],
+  opts: { keepAllLocal?: boolean; currentUserId?: string | null; reconcileWindowSeconds?: number } = {}
+): Message[] {
+  const { keepAllLocal = false, currentUserId = null, reconcileWindowSeconds = 60 } = opts;
+  const usedLocalIds = new Set<string>();
+  const incomingIds = new Set<string>();
+  const localById = new Map<string, Message>(local.map((m) => [m.id, m]));
+  const merged: Message[] = [];
+
+  const isSameAuthor = (candidate: Message): boolean =>
+    candidate.isOwn === true ||
+    candidate.senderId === 'self' ||
+    (!!currentUserId && candidate.senderId === currentUserId);
+
+  for (const remote of incoming) {
+    incomingIds.add(remote.id);
+    let base = localById.get(remote.id);
+    if (base) {
+      usedLocalIds.add(base.id);
+    } else {
+      // Legacy fallback: reconcile an optimistic row that has no shared id yet.
+      let best: Message | undefined;
+      let bestDelta = Number.POSITIVE_INFINITY;
+      for (const candidate of local) {
+        if (usedLocalIds.has(candidate.id)) continue;
+        if (!LOCAL_UNCONFIRMED_STATUSES.has(candidate.status)) continue;
+        if (!isSameAuthor(candidate)) continue;
+        // Do not "confirm" a bubble with a row the server could not decrypt.
+        if (remote.status === 'locked') continue;
+        if ((candidate.content ?? '') !== (remote.content ?? '')) continue;
+        const delta = Math.abs((candidate.createdAt || 0) - (remote.createdAt || 0));
+        if (delta <= reconcileWindowSeconds && delta < bestDelta) {
+          best = candidate;
+          bestDelta = delta;
+        }
+      }
+      if (best) {
+        base = best;
+        usedLocalIds.add(best.id);
+      }
+    }
+
+    merged.push({
+      ...(base ?? {}),
+      ...remote,
+      content: remote.content ?? base?.content ?? null,
+      attachments: remote.attachments && remote.attachments.length > 0
+        ? remote.attachments
+        : (base?.attachments ?? []),
+      isOwn: base?.isOwn ?? (remote.senderId === 'self' || (!!currentUserId && remote.senderId === currentUserId)),
+      sendError: null,
+      status: remote.status,
+      createdAt: remote.createdAt || base?.createdAt || 0,
+    });
+  }
+
+  for (const candidate of local) {
+    if (incomingIds.has(candidate.id) || usedLocalIds.has(candidate.id)) continue;
+    if (!keepAllLocal && !LOCAL_UNCONFIRMED_STATUSES.has(candidate.status)) continue;
+    merged.push(candidate);
+  }
+
+  merged.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  // Deduplicate by id, keeping the later (merged) entry.
+  const byId = new Map<string, Message>();
+  for (const m of merged) byId.set(m.id, m);
+  return [...byId.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+
 function loadChannelCache(channelId: string): Message[] {
   if (typeof window === 'undefined' || !channelId) return [];
   try {
@@ -102,10 +211,13 @@ function createMessageStore() {
   let dmKeyReadyUnlisten: (() => void) | null = null;
   let keyWaitingUnlisten: (() => void) | null = null;
   let messageFailedUnlisten: (() => void) | null = null;
+  let messageStatusUnlisten: (() => void) | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let dmSyncTimer: ReturnType<typeof setInterval> | null = null;
   const typingTimers: Record<string, ReturnType<typeof setTimeout>> = {};
   const mlsSyncInFlight = new Map<string, Promise<void>>();
+  /** One in-flight `syncChannel` per channel (poll + realtime + loadMessages). */
+  const syncInFlight = new Map<string, Promise<void>>();
 
   function isGroupMlsChannel(channelId: string): boolean {
     try {
@@ -311,6 +423,19 @@ function createMessageStore() {
           }
         );
       } catch { /* ignored */ }
+      try {
+        // Backend confirmed a send after the UI watchdog already gave up:
+        // reconcile the same bubble by id instead of leaving it failed.
+        messageStatusUnlisten = await listen<{ channelId?: string; messageId?: string; status?: Message['status'] }>(
+          'veilanon:message-status',
+          (event) => {
+            const { channelId, messageId, status } = event.payload ?? {};
+            if (channelId && messageId && status) {
+              this.patchMessage(channelId, messageId, { status, sendError: null });
+            }
+          }
+        );
+      } catch { /* ignored */ }
       if (!pollTimer) {
         pollTimer = setInterval(() => {
           try {
@@ -332,8 +457,21 @@ function createMessageStore() {
       }
     },
 
-    /** Merge remote rows for a channel into the local store. */
+    /** Merge remote rows for a channel into the local store.
+     *  Coalesced per channel: the 5 s poll, realtime events and loadMessages can
+     *  all race into here, and overlapping IPC bursts were a major source of UI
+     *  stalls. One in-flight sync per channel is enough. */
     async syncChannel(channelId: string) {
+      const existing = syncInFlight.get(channelId);
+      if (existing) return existing;
+      const run = this.syncChannelOnce(channelId).finally(() => {
+        syncInFlight.delete(channelId);
+      });
+      syncInFlight.set(channelId, run);
+      return run;
+    },
+
+    async syncChannelOnce(channelId: string) {
       try {
         const fresh = await invoke<Message[]>('sync_messages', { channelId });
         if (!fresh.length) return;
@@ -349,67 +487,43 @@ function createMessageStore() {
           currentUsername = auth.identity?.username?.toLowerCase() ?? null;
         } catch { /* ignored */ }
 
-        let hasChanges = false;
-        const merged = [...existing];
-        const incomingForNotify: Message[] = [];
+        // Never notify for own rows (including optimistic ones reconciled by id
+        // or by the content heuristic).
+        const incomingForNotify = fresh.filter((m) => {
+          if (known.has(m.id)) return false;
+          if (m.senderId === 'self' || (!!currentUserId && m.senderId === currentUserId)) return false;
+          const reconcilesLocal = existing.some(
+            (x) =>
+              LOCAL_UNCONFIRMED_STATUSES.has(x.status) &&
+              (x.isOwn === true || x.senderId === 'self' || x.senderId === currentUserId) &&
+              (x.content ?? '') === (m.content ?? '') &&
+              Math.abs((x.createdAt || 0) - (m.createdAt || 0)) <= 60
+          );
+          return !reconcilesLocal;
+        });
 
-        for (const m of fresh) {
-          const prev = known.get(m.id);
-          if (!prev) {
-            // Check if there is an optimistic sending message with the same content and sender from the last 15 seconds
-            const optIdx = merged.findIndex(
-              (x) =>
-                (x.status === 'sending' || x.status === 'waiting_key') &&
-                x.senderId === (currentUserId || 'self') &&
-                x.content === m.content &&
-                Math.abs((x.createdAt || 0) - (m.createdAt || 0)) < 15
-            );
-            if (optIdx !== -1) {
-              // Reconcile optimistic item with confirmed remote message
-              merged[optIdx] = {
-                ...m,
-                attachments: (m.attachments && m.attachments.length > 0) ? m.attachments : merged[optIdx].attachments,
-                isOwn: true,
-              };
-              known.set(m.id, merged[optIdx]);
-              hasChanges = true;
-            } else {
-              merged.push(m);
-              known.set(m.id, m);
-              hasChanges = true;
-              if (m.senderId !== 'self' && (!currentUserId || m.senderId !== currentUserId)) {
-                incomingForNotify.push(m);
-              }
-            }
-          } else {
-            const hasContentUpdate = m.content !== null && m.content !== undefined && m.content !== prev.content;
-            const hasOtherUpdate =
-              prev.reactions?.length !== m.reactions?.length ||
-              prev.pinned !== m.pinned ||
+        const merged = mergeMessages(existing, fresh, {
+          keepAllLocal: true,
+          currentUserId,
+        });
+
+        const changed =
+          merged.length !== existing.length ||
+          merged.some((m, i) => {
+            const prev = existing[i];
+            return (
+              !prev ||
+              prev.id !== m.id ||
               prev.status !== m.status ||
+              prev.content !== m.content ||
+              prev.pinned !== m.pinned ||
               prev.editedAt !== m.editedAt ||
-              prev.deletedAt !== m.deletedAt;
-
-            if (hasContentUpdate || hasOtherUpdate) {
-              const idx = merged.findIndex(x => x.id === m.id);
-              if (idx !== -1) {
-                merged[idx] = {
-                  ...prev,
-                  ...m,
-                  // Preserve existing decrypted content if remote row returned null
-                  content: (m.content !== null && m.content !== undefined) ? m.content : prev.content,
-                  attachments: (m.attachments && m.attachments.length > 0) ? m.attachments : prev.attachments,
-                  isOwn: prev.isOwn ?? (m.senderId === currentUserId || m.senderId === 'self'),
-                };
-                hasChanges = true;
-              }
-            }
-          }
-        }
-
-        if (!hasChanges) return;
-
-        merged.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+              prev.deletedAt !== m.deletedAt ||
+              (prev.reactions?.length ?? 0) !== (m.reactions?.length ?? 0) ||
+              (prev.attachments?.length ?? 0) !== (m.attachments?.length ?? 0)
+            );
+          });
+        if (!changed) return;
 
         saveChannelCache(channelId, merged);
 
@@ -424,7 +538,6 @@ function createMessageStore() {
         // Notification and unread badge dispatch
         const ui = get(uiStore);
         const isCurrentActiveChannel = (ui.activeChannelId === channelId || ui.activeDmId === channelId);
-        const isDocumentFocused = typeof document !== 'undefined' ? document.hasFocus() : true;
 
         const spaces = get(spaceStore);
         let channelName = '';
@@ -472,7 +585,17 @@ function createMessageStore() {
       }
     },
 
-    async sendMessage(channelId: string, content: string, replyToId?: string, attachments: Message['attachments'] = []) {
+    /**
+     * Send a message. `existing` lets "Tekrar dene" reuse the same bubble id
+     * instead of deleting the row and creating a duplicate.
+     */
+    async sendMessage(
+      channelId: string,
+      content: string,
+      replyToId?: string,
+      attachments: Message['attachments'] = [],
+      existing?: Message,
+    ) {
       // Optimistic update
       let currentUser: { id: string; displayName: string; username: string; avatarHash: string | null } | null = null;
       try {
@@ -488,28 +611,40 @@ function createMessageStore() {
         }
       } catch { /* ignored */ }
 
-      const tempId = crypto.randomUUID();
-      const tempMsg: Message = {
-        id: tempId,
-        channelId,
-        senderId: currentUser?.id ?? 'self',
-        senderName: currentUser?.displayName || currentUser?.username || 'Sen',
-        senderAvatarHash: currentUser?.avatarHash ?? null,
-        content,
-        messageType: 'text',
-        status: 'sending',
-        replyToId: replyToId ?? null,
-        pinned: false,
-        reactions: [],
-        attachments,
-        editedAt: null,
-        createdAt: Date.now() / 1000,
-        disappearsAt: null,
-        isOwn: true,
-      };
+      const tempId = existing?.id ?? crypto.randomUUID();
+      const tempMsg: Message = existing
+        ? {
+            ...existing,
+            channelId,
+            content,
+            attachments,
+            replyToId: replyToId ?? null,
+            status: 'sending',
+            sendError: null,
+            isOwn: true,
+          }
+        : {
+            id: tempId,
+            channelId,
+            senderId: currentUser?.id ?? 'self',
+            senderName: currentUser?.displayName || currentUser?.username || 'Sen',
+            senderAvatarHash: currentUser?.avatarHash ?? null,
+            content,
+            messageType: 'text',
+            status: 'sending',
+            replyToId: replyToId ?? null,
+            pinned: false,
+            reactions: [],
+            attachments,
+            editedAt: null,
+            createdAt: Date.now() / 1000,
+            disappearsAt: null,
+            isOwn: true,
+          };
 
       update(s => {
-        const nextList = [...(s.byChannel[channelId] ?? []), tempMsg];
+        const list = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== tempId);
+        const nextList = [...list, tempMsg].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
         saveChannelCache(channelId, nextList);
         return {
           ...s,
@@ -521,35 +656,45 @@ function createMessageStore() {
       });
 
       try {
-        await ensureChannelMlsSynced(channelId);
-        const sent = await invoke<Message>('send_message', {
-          input: { channelId, content, replyToId, attachments }
-        });
+        // No pre-send MLS gate: `send_message` performs its own bounded (8 s)
+        // MLS sync. Awaiting a serialized, unbounded sync here was what showed
+        // a ~60 s spinner before the send even started. A `waiting_key` result
+        // is a valid, retryable outcome — the bubble stays.
+        const sent = await withTimeout(
+          invoke<Message>('send_message', {
+            input: { channelId, content, replyToId, attachments, messageId: tempId }
+          }),
+          CLIENT_SEND_TIMEOUT_MS,
+          'Zaman aşımı: sunucu 15 saniye içinde yanıt vermedi.'
+        );
 
-        // Replace temp with confirmed
+        // Replace the optimistic bubble with the confirmed server row. The row
+        // id is shared now, so this is a direct id match; keep a fallback append
+        // in case a background sync already dropped/re-added the row.
         update(s => {
           const list = s.byChannel[channelId] ?? [];
-          const alreadyHasSent = list.some((m: Message) => m.id === sent.id);
-          let nextList: Message[];
-          if (alreadyHasSent) {
-            // Already reconciled by syncChannel — just remove temp message and ensure attachments
-            nextList = list
-              .filter((m: Message) => m.id !== tempId)
-              .map((m: Message) => m.id === sent.id ? {
-                ...m,
-                ...sent,
-                attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
-                isOwn: true,
-              } : m);
-          } else {
-            nextList = list.map((m: Message) =>
-              m.id === tempId ? {
-                ...sent,
-                attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
-                isOwn: true
-              } : m
-            );
+          let replaced = false;
+          let nextList: Message[] = list.map((m: Message) => {
+            if (m.id !== tempId && m.id !== sent.id) return m;
+            replaced = true;
+            return {
+              ...m,
+              ...sent,
+              attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : (m.attachments ?? attachments),
+              isOwn: true,
+              sendError: null,
+            };
+          });
+          if (!replaced) {
+            nextList = [...nextList, {
+              ...sent,
+              attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
+              isOwn: true,
+              sendError: null,
+            }];
           }
+          const byId = new Map<string, Message>(nextList.map((m) => [m.id, m]));
+          nextList = [...byId.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
           saveChannelCache(channelId, nextList);
           return {
             ...s,
@@ -560,30 +705,30 @@ function createMessageStore() {
           };
         });
       } catch (err) {
-        const errMsg = String(err);
-        const sendError = shortSendError(err);
-        if (errMsg.includes('el sıkışması bekleniyor')) {
-          setMlsPendingState(channelId, errMsg.replace(/^Error:\s*/, ''));
-          // Drop failed optimistic bubble instead of leaving a broken message while waiting for handshake.
-          update(s => {
-            const nextList = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== tempId);
-            saveChannelCache(channelId, nextList);
+        const errMsg = shortSendError(err);
+        const pending = isMlsPendingError(err);
+        // Backend timeouts already carry a precise typed reason
+        // ("… sunucu yanıt vermedi (zaman aşımı)."); show it verbatim.
+        const sendError = pending
+          ? 'Şifreli anahtar el sıkışması bekleniyor — mesaj sırada.'
+          : errMsg;
+        if (pending) {
+          setMlsPendingState(channelId, errMsg);
+        }
+        // NEVER remove the bubble. It becomes `waiting_key` or `failed` in
+        // place and keeps the real reason for the retry tooltip. Only the user
+        // can delete it.
+        update(s => {
+          const nextList: Message[] = (s.byChannel[channelId] ?? []).map((m: Message) => {
+            if (m.id !== tempId) return m;
+            // A late sync already confirmed it — never downgrade a sent bubble.
+            if (m.status === 'sent' || m.status === 'delivered' || m.status === 'read') return m;
             return {
-              ...s,
-              byChannel: {
-                ...s.byChannel,
-                [channelId]: nextList,
-              },
+              ...m,
+              status: pending ? ('waiting_key' as const) : ('failed' as const),
+              sendError,
             };
           });
-          toastStore.info('Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda mesaj gönderebilirsiniz.');
-          return;
-        }
-        // Mark as failed, keeping the real reason for the retry tooltip.
-        update(s => {
-          const nextList: Message[] = (s.byChannel[channelId] ?? []).map((m: Message) =>
-            m.id === tempId ? { ...m, status: 'failed' as const, sendError } : m
-          );
           saveChannelCache(channelId, nextList);
           return {
             ...s,
@@ -593,32 +738,22 @@ function createMessageStore() {
             },
           };
         });
+        if (pending) {
+          toastStore.info('Şifreli anahtar el sıkışması bekleniyor — mesaj sırada, hazır olunca otomatik gönderilecek.');
+          return;
+        }
         throw err;
       }
     },
 
-    /** Retry a failed send: drop the failed bubble (and its local row) and send
-     *  the same content again. Used by "Gönderilemedi • Tekrar dene". */
+    /** Retry a failed/waiting send in place. The bubble and its id are kept
+     *  (no filtering, no local-row delete): a failed message must stay visible. */
     async retrySend(channelId: string, message: Message) {
       const content = message.content ?? '';
       if (!content.trim() && (!message.attachments || message.attachments.length === 0)) return;
       const replyToId = message.replyToId ?? undefined;
       const attachments = message.attachments ?? [];
-
-      update(s => {
-        const nextList = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== message.id);
-        saveChannelCache(channelId, nextList);
-        return {
-          ...s,
-          byChannel: { ...s.byChannel, [channelId]: nextList },
-        };
-      });
-      // Remove the failed local row so it cannot come back as a locked duplicate
-      // after a reload (best effort: it may never have reached the server).
-      if (message.id && !message.id.startsWith('temp')) {
-        try { await invoke('delete_message', { messageId: message.id }); } catch { /* local row already gone */ }
-      }
-      await this.sendMessage(channelId, content, replyToId, attachments);
+      await this.sendMessage(channelId, content, replyToId, attachments, message);
     },
 
     async loadMessages(channelId: string, beforeId?: string) {
@@ -640,7 +775,13 @@ function createMessageStore() {
       update(s => ({ ...s, loading: { ...s.loading, [channelId]: true } }));
       try {
         if (!beforeId) {
-          await ensureChannelMlsSynced(channelId);
+          // Best-effort key readiness, bounded: a hung MLS sync must never keep
+          // the message list (or the send path) waiting. The poll retries it.
+          await withTimeout(
+            ensureChannelMlsSynced(channelId),
+            10_000,
+            'MLS sync timeout'
+          ).catch(() => { /* proceed with local rows */ });
         }
         const messages = await invoke<Message[]>('load_messages', {
           channelId,
@@ -648,22 +789,21 @@ function createMessageStore() {
           limit: 50,
         });
 
+        let currentUserId: string | null = null;
+        try {
+          currentUserId = get(authStore).identity?.id ?? null;
+        } catch { /* ignored */ }
+
         update(s => {
           const currentList = s.byChannel[channelId] ?? [];
-          const sendingMsgs = currentList.filter(m => m.status === 'sending' || m.status === 'queued' || m.status === 'waiting_key');
-          
-          let finalMessages: Message[];
-          if (beforeId) {
-            finalMessages = [...messages, ...currentList];
-          } else if (messages.length > 0) {
-            // Keep any in-flight sending messages that haven't confirmed yet
-            const confirmedIds = new Set(messages.map(m => m.id));
-            const stillSending = sendingMsgs.filter(m => !confirmedIds.has(m.id));
-            finalMessages = [...messages, ...stillSending];
-          } else {
-            finalMessages = currentList.length > 0 ? currentList : messages;
-          }
-          
+          // Never drop local `sending`/`failed`/`queued`/`waiting_key` bubbles.
+          // Older-page loads keep every local row; first page keeps the
+          // unconfirmed ones that the server page does not know about yet.
+          const finalMessages = mergeMessages(currentList, messages, {
+            keepAllLocal: Boolean(beforeId),
+            currentUserId,
+          });
+
           if (finalMessages.length > 0) {
             saveChannelCache(channelId, finalMessages);
           }
@@ -795,7 +935,11 @@ function createMessageStore() {
     },
 
     async retryMlsHandshake(channelId: string) {
-      await ensureChannelMlsSynced(channelId);
+      await withTimeout(
+        ensureChannelMlsSynced(channelId),
+        10_000,
+        'MLS sync timeout'
+      ).catch(() => { /* keep the pending banner; poll retries */ });
       if (!get({ subscribe }).mlsPending[channelId]) {
         await this.loadMessages(channelId);
       }
@@ -821,12 +965,13 @@ function createMessageStore() {
         try { mlsPendingUnlisten(); } catch { /* ignore */ }
         mlsPendingUnlisten = null;
       }
-      for (const unlisten of [dmKeyReadyUnlisten, keyWaitingUnlisten, messageFailedUnlisten]) {
+      for (const unlisten of [dmKeyReadyUnlisten, keyWaitingUnlisten, messageFailedUnlisten, messageStatusUnlisten]) {
         try { unlisten?.(); } catch { /* ignore */ }
       }
       dmKeyReadyUnlisten = null;
       keyWaitingUnlisten = null;
       messageFailedUnlisten = null;
+      messageStatusUnlisten = null;
       if (typeof window !== 'undefined') {
         try {
           const keysToRemove: string[] = [];

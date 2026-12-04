@@ -19,6 +19,17 @@ pub struct ApiClient {
     active_proxy: Option<String>,
 }
 
+/// Upper bound for one control-plane REST/auth request. A send must fail fast
+/// with a typed error instead of hanging for the old 30 s (and two sequential
+/// calls then looked like a ~60 s freeze in the UI).
+pub const API_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// TCP/TLS connect budget — a dead network path fails before any request body
+/// is even sent.
+pub const API_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Storage object transfers (encrypted file upload/download) legitimately take
+/// longer than a JSON control-plane call; they opt into this per request.
+pub const STORAGE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Content type for a storage object path. `avatars`/`banners` buckets only
 /// accept image MIME types, so uploads that are stored as images must declare
 /// the real one; anything else stays a generic binary blob.
@@ -55,7 +66,11 @@ pub struct SupabaseUser {
 impl ApiClient {
     pub fn build_http_client(proxy_url: Option<&str>) -> VeilResult<Client> {
         let mut builder = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            // No single request may silently consume a minute of the UI's time.
+            // connect_timeout covers a black-holed TCP/TLS handshake; timeout
+            // covers a server that accepted the request but never answers.
+            .connect_timeout(API_CONNECT_TIMEOUT)
+            .timeout(API_REQUEST_TIMEOUT)
             .connection_verbose(false); // No verbose logging — prevents token leakage
 
         if let Some(proxy_str) = proxy_url {
@@ -403,6 +418,7 @@ impl ApiClient {
             .header("Content-Type", content_type)
             .header("x-upsert", "true")
             .body(bytes.clone())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await?;
         if resp.status().is_client_error() {
@@ -413,6 +429,7 @@ impl ApiClient {
                 .header("Content-Type", content_type)
                 .header("x-upsert", "true")
                 .body(bytes)
+                .timeout(STORAGE_TRANSFER_TIMEOUT)
                 .send()
                 .await?;
             self.check_status(put_resp.status())?;
@@ -433,6 +450,7 @@ impl ApiClient {
             .get(&public_url)
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await;
 
@@ -450,6 +468,7 @@ impl ApiClient {
             .get(&auth_url)
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await;
 
@@ -467,6 +486,7 @@ impl ApiClient {
             .get(&direct_url)
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await?;
         self.check_status(resp.status())?;
