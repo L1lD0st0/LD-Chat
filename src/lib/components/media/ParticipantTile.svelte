@@ -1,0 +1,756 @@
+<script lang="ts">
+  import { onMount, onDestroy } from 'svelte';
+  import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
+  import type { Participant, Room, Track as TrackType } from 'livekit-client';
+  import { mediaStore } from '$lib/stores/media';
+  import { authStore } from '$lib/stores/auth';
+  import { uiStore } from '$lib/stores/ui';
+  import { toastStore } from '$lib/stores/notifications';
+  import { settingsApi } from '$lib/api/tauri';
+  import Avatar from '../ui/Avatar.svelte';
+  import Icon from '../ui/Icon.svelte';
+  import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
+  import { copyText } from '$lib/utils/clipboard';
+
+  let {
+    participant,
+    isLocal = false,
+    room = null,
+    compact = false,
+    focused = false,
+    onSelect,
+    onDoubleClick,
+  }: {
+    participant: Participant;
+    isLocal?: boolean;
+    room?: Room | null;
+    compact?: boolean;
+    focused?: boolean;
+    onSelect?: () => void;
+    onDoubleClick?: () => void;
+  } = $props();
+
+  const auth = $derived($authStore);
+  const media = $derived($mediaStore);
+
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let menuOpen = $state(false);
+  let menuX = $state(0);
+  let menuY = $state(0);
+  let menuItems = $state<ContextMenuItem[]>([]);
+  let volumePopOpen = $state(false);
+  let userVolume = $state(100);
+  let isMirrored = $state(true);
+
+  let isTrackAttached = $state(false);
+  let remoteVideoActive = $state(false);
+  let remoteMicActive = $state(true);
+  let remoteSpeaking = $state(false);
+
+  // Track currently attached to `videoEl` (non-reactive refs to prevent reactive effect loops / re-attach churn)
+  let attachedTrack: TrackType | null = null;
+  let attachedNode: HTMLVideoElement | null = null;
+  let attachedState = false;
+
+  // Click / double-click disambiguation timer (only needed when both onSelect and onDoubleClick are supplied)
+  let clickTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearClickTimer() {
+    if (clickTimer) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+    }
+  }
+
+  $effect(() => {
+    if (!isLocal && participant?.sid) {
+      const savedVol = mediaStore.getParticipantVolume(participant.sid);
+      userVolume = Math.round(savedVol * 100);
+    }
+  });
+
+  onMount(() => {
+    settingsApi.get().then((s) => {
+      if (s.mirrorCamera !== undefined) {
+        isMirrored = s.mirrorCamera;
+      }
+    }).catch(() => {});
+  });
+
+  onDestroy(() => {
+    clearClickTimer();
+    if (attachedTrack && attachedNode) {
+      try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
+    }
+    if (attachedNode) {
+      attachedNode.srcObject = null;
+    }
+    attachedTrack = null;
+    attachedNode = null;
+  });
+
+  const isVideoOn = $derived(isLocal ? media.isCameraOn : remoteVideoActive);
+  const isMicOn = $derived(isLocal ? !media.isMuted : remoteMicActive);
+  const isSpeaking = $derived(
+    isLocal
+      ? (!media.isMuted && media.isSpeaking)
+      : (remoteSpeaking && remoteMicActive)
+  );
+
+  const participantName = $derived(
+    isLocal
+      ? (auth.identity?.displayName || auth.identity?.username || 'Sen')
+      : (participant.name ?? participant.identity)
+  );
+
+  const avatarHash = $derived.by(() => {
+    if (isLocal) return auth.identity?.avatarHash ?? null;
+    try {
+      if (participant.metadata) {
+        const meta = JSON.parse(participant.metadata);
+        return meta.avatarHash || meta.avatar_hash || null;
+      }
+    } catch { /* ignored */ }
+    return null;
+  });
+
+  const avatarSize = $derived(compact ? 'md' : '2xl');
+
+  function detachCurrent(node: HTMLVideoElement | null) {
+    if (attachedTrack && node) {
+      try { attachedTrack.detach(node); } catch { /* best effort */ }
+    }
+    if (node) {
+      node.srcObject = null;
+    }
+    attachedTrack = null;
+    attachedNode = null;
+    attachedState = false;
+    isTrackAttached = false;
+  }
+
+  function syncVideoAttachment(
+    node: HTMLVideoElement | null,
+    currentRoom: Room | null,
+    p: Participant,
+    local: boolean,
+    localCamOn: boolean,
+  ) {
+    if (!node) return;
+
+    if (local) {
+      if (!localCamOn) {
+        if (attachedTrack || attachedState) {
+          detachCurrent(node);
+        }
+        return;
+      }
+
+      const lp =
+        currentRoom?.localParticipant ??
+        (typeof (p as unknown as { getTrackPublication?: unknown })?.getTrackPublication === 'function' ? p : null);
+      const pub = lp?.getTrackPublication?.(Track.Source.Camera);
+      const track = (pub?.track ?? (pub as unknown as { videoTrack?: TrackType })?.videoTrack) as TrackType | undefined;
+
+      if (track && track.kind === Track.Kind.Video) {
+        if (attachedTrack !== track || attachedNode !== node || !attachedState) {
+          if (attachedTrack && attachedNode) {
+            try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
+          }
+          attachedTrack = track;
+          attachedNode = node;
+          try {
+            track.attach(node);
+          } catch {
+            if (track.mediaStreamTrack) {
+              node.srcObject = new MediaStream([track.mediaStreamTrack]);
+            }
+          }
+        }
+        node.muted = true;
+        node.autoplay = true;
+        node.playsInline = true;
+        if (node.paused) {
+          void node.play().catch(() => {});
+        }
+        attachedState = true;
+        isTrackAttached = true;
+      } else if (attachedTrack || attachedState) {
+        detachCurrent(node);
+      }
+      return;
+    }
+
+    // Remote participant
+    if (!p) return;
+    const camPub = typeof p.getTrackPublication === 'function'
+      ? p.getTrackPublication(Track.Source.Camera)
+      : undefined;
+    const isSubbed = Boolean(
+      camPub?.isEnabled &&
+      camPub?.isSubscribed &&
+      camPub?.track &&
+      camPub.track.kind === Track.Kind.Video
+    );
+    remoteVideoActive = isSubbed;
+    remoteMicActive = p.isMicrophoneEnabled;
+    remoteSpeaking = p.isSpeaking;
+
+    if (isSubbed && camPub?.track) {
+      if (attachedTrack !== camPub.track || attachedNode !== node || !attachedState) {
+        if (attachedTrack && attachedNode) {
+          try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
+        }
+        attachedTrack = camPub.track;
+        attachedNode = node;
+        try {
+          camPub.track.attach(node);
+        } catch {
+          if (camPub.track.mediaStreamTrack) {
+            node.srcObject = new MediaStream([camPub.track.mediaStreamTrack]);
+          }
+        }
+      }
+      node.muted = true;
+      node.autoplay = true;
+      node.playsInline = true;
+      if (node.paused) {
+        void node.play().catch(() => {});
+      }
+      attachedState = true;
+      isTrackAttached = true;
+    } else if (attachedTrack || attachedState) {
+      detachCurrent(node);
+    }
+  }
+
+  // Event-driven reactive sync — zero setInterval polling!
+  $effect(() => {
+    const node = videoEl;
+    const currentRoom = room;
+    const p = participant;
+    const local = isLocal;
+    const localCamOn = media.isCameraOn;
+    // Also react when media.participants updates (e.g. mute/speaking/video changes from mediaStore)
+    void media.participants;
+
+    if (!node) return;
+
+    const runSync = () => syncVideoAttachment(node, currentRoom, p, local, localCamOn);
+    runSync();
+
+    const pHasEvents = p && typeof p.on === 'function' && typeof p.off === 'function';
+    if (pHasEvents) {
+      p.on(ParticipantEvent.TrackSubscribed, runSync);
+      p.on(ParticipantEvent.TrackUnsubscribed, runSync);
+      p.on(ParticipantEvent.TrackMuted, runSync);
+      p.on(ParticipantEvent.TrackUnmuted, runSync);
+      p.on(ParticipantEvent.LocalTrackPublished, runSync);
+      p.on(ParticipantEvent.LocalTrackUnpublished, runSync);
+      p.on(ParticipantEvent.IsSpeakingChanged, runSync);
+    }
+
+    const rHasEvents = currentRoom && typeof currentRoom.on === 'function' && typeof currentRoom.off === 'function';
+    if (rHasEvents) {
+      currentRoom.on(RoomEvent.LocalTrackPublished, runSync);
+      currentRoom.on(RoomEvent.LocalTrackUnpublished, runSync);
+      currentRoom.on(RoomEvent.TrackSubscribed, runSync);
+      currentRoom.on(RoomEvent.TrackUnsubscribed, runSync);
+      currentRoom.on(RoomEvent.TrackMuted, runSync);
+      currentRoom.on(RoomEvent.TrackUnmuted, runSync);
+    }
+
+    return () => {
+      if (pHasEvents) {
+        p.off(ParticipantEvent.TrackSubscribed, runSync);
+        p.off(ParticipantEvent.TrackUnsubscribed, runSync);
+        p.off(ParticipantEvent.TrackMuted, runSync);
+        p.off(ParticipantEvent.TrackUnmuted, runSync);
+        p.off(ParticipantEvent.LocalTrackPublished, runSync);
+        p.off(ParticipantEvent.LocalTrackUnpublished, runSync);
+        p.off(ParticipantEvent.IsSpeakingChanged, runSync);
+      }
+      if (rHasEvents) {
+        currentRoom.off(RoomEvent.LocalTrackPublished, runSync);
+        currentRoom.off(RoomEvent.LocalTrackUnpublished, runSync);
+        currentRoom.off(RoomEvent.TrackSubscribed, runSync);
+        currentRoom.off(RoomEvent.TrackUnsubscribed, runSync);
+        currentRoom.off(RoomEvent.TrackMuted, runSync);
+        currentRoom.off(RoomEvent.TrackUnmuted, runSync);
+      }
+    };
+  });
+
+  function isInteractiveTarget(target: EventTarget | null): boolean {
+    const el = target as HTMLElement | null;
+    if (!el) return false;
+    return !!el.closest('button, input, a, .veil-vol-pop, .veil-vol-pop-backdrop');
+  }
+
+  function handleTileClick(e: MouseEvent) {
+    if (!onSelect || isInteractiveTarget(e.target)) return;
+    if (onDoubleClick) {
+      clearClickTimer();
+      clickTimer = setTimeout(() => {
+        clickTimer = null;
+        onSelect();
+      }, 210);
+    } else {
+      onSelect();
+    }
+  }
+
+  function handleTileDblClick(e: MouseEvent) {
+    if (!onDoubleClick || isInteractiveTarget(e.target)) return;
+    clearClickTimer();
+    onDoubleClick();
+  }
+
+  function handleTileKeydown(e: KeyboardEvent) {
+    if (!onSelect || isInteractiveTarget(e.target)) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onSelect();
+    }
+  }
+
+  async function toggleMirror() {
+    const next = !isMirrored;
+    isMirrored = next;
+    try {
+      await settingsApi.update({ mirrorCamera: next });
+    } catch { /* best effort */ }
+  }
+
+  function applyVolume(vol: number) {
+    userVolume = vol;
+    if (!isLocal) {
+      mediaStore.setParticipantVolume(participant.sid, vol / 100);
+    }
+  }
+
+  function openContextMenu(e: MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const focusMenuItems: ContextMenuItem[] = onSelect
+      ? [
+          {
+            label: focused ? 'Odaktan Çık' : 'Odağa Al',
+            icon: focused ? 'minimize-2' : 'maximize-2',
+            onClick: () => onSelect(),
+          },
+          { label: '', separator: true },
+        ]
+      : [];
+
+    if (isLocal) {
+      menuItems = [
+        ...focusMenuItems,
+        {
+          label: media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat',
+          icon: media.isMuted ? 'mic-off' : 'mic',
+          onClick: () => void mediaStore.toggleMute(),
+        },
+        {
+          label: media.isCameraOn ? 'Kamerayı Kapat' : 'Kamerayı Aç',
+          icon: media.isCameraOn ? 'camera' : 'video-off',
+          onClick: () => void mediaStore.toggleCamera(),
+        },
+        {
+          label: isMirrored ? 'Kamera Aynalamayı Kapat' : 'Kamerayı Aynala',
+          icon: 'camera',
+          onClick: () => void toggleMirror(),
+        },
+        {
+          label: media.isDeafened ? 'Kulaklığı Aç' : 'Kulaklığı Kapat',
+          icon: 'volume',
+          onClick: () => void mediaStore.toggleDeafen(),
+        },
+        { label: '', separator: true },
+        {
+          label: 'Kullanıcı Adını Kopyala',
+          icon: 'copy',
+          onClick: async () => {
+            await copyText(`@${auth.identity?.username || participantName}`);
+            toastStore.success('Kullanıcı adı kopyalandı.');
+          },
+        },
+        {
+          label: 'Ses & Görüntü Ayarları',
+          icon: 'settings',
+          onClick: () => uiStore.openModal('settings'),
+        },
+      ];
+    } else {
+      menuItems = [
+        ...focusMenuItems,
+        {
+          label: 'Kullanıcı Sesi',
+          icon: 'volume',
+          isSlider: true,
+          sliderValue: userVolume,
+          sliderMin: 0,
+          sliderMax: 200,
+          onSliderChange: (val: number) => {
+            applyVolume(val);
+          },
+        },
+        {
+          label: userVolume === 0 ? 'Sesi Aç' : 'Kullanıcıyı Sustur',
+          icon: userVolume === 0 ? 'volume' : 'volume-x',
+          onClick: () => applyVolume(userVolume === 0 ? 100 : 0),
+        },
+        { label: '', separator: true },
+        {
+          label: 'Profili Gör',
+          icon: 'user',
+          onClick: () => {
+            uiStore.openModal('user-profile', {
+              userId: participant.identity,
+              username: participant.name ?? participant.identity,
+              displayName: participant.name ?? participant.identity,
+              avatarHash,
+            });
+          },
+        },
+        {
+          label: 'Kullanıcı Adını Kopyala',
+          icon: 'copy',
+          onClick: async () => {
+            await copyText(`@${participant.name ?? participant.identity}`);
+            toastStore.success('Kullanıcı adı kopyalandı.');
+          },
+        },
+        {
+          label: 'Kullanıcı ID\'sini Kopyala',
+          icon: 'copy',
+          onClick: async () => {
+            await copyText(participant.identity);
+            toastStore.success('Kullanıcı ID\'si kopyalandı.');
+          },
+        },
+      ];
+    }
+    menuX = e.clientX;
+    menuY = e.clientY;
+    menuOpen = true;
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div
+  class="veil-participant-tile"
+  class:speaking={isSpeaking}
+  class:video-on={isVideoOn && isTrackAttached}
+  class:compact
+  class:focused
+  class:clickable={!!onSelect}
+  onclick={handleTileClick}
+  ondblclick={handleTileDblClick}
+  onkeydown={handleTileKeydown}
+  oncontextmenu={openContextMenu}
+  role={onSelect ? 'button' : 'region'}
+  tabindex={onSelect ? 0 : undefined}
+  aria-label={focused ? `${participantName} (odakta — çıkmak için tıkla, tam ekran için çift tıkla)` : `${participantName}${onSelect ? ' — odaklamak için tıkla' : ''}`}
+>
+  <video
+    class="veil-tile-video"
+    class:mirrored={isLocal && isMirrored}
+    class:contain={focused}
+    bind:this={videoEl}
+    muted
+    autoplay
+    playsinline
+    aria-hidden="true"
+  ></video>
+
+  <div class="veil-tile-fallback" aria-hidden="true">
+    <div class="veil-tile-avatar-wrap" class:speaking={isSpeaking} class:focused-avatar={focused}>
+      <Avatar
+        name={participantName}
+        size={avatarSize}
+        hash={avatarHash}
+      />
+    </div>
+  </div>
+
+  {#if onSelect && !focused && !compact}
+    <div class="veil-tile-focus-hint" aria-hidden="true">
+      <Icon name="maximize-2" size={12} />
+      <span>Odakla</span>
+    </div>
+  {/if}
+
+  <div class="veil-tile-meta">
+    <span class="veil-tile-name">
+      {#if isSpeaking}
+        <span class="veil-tile-speaking-dot" title="Konuşuyor" aria-label="Konuşuyor"></span>
+      {/if}
+      <span class="veil-tile-label">{isLocal ? 'Sen' : participantName}</span>
+      {#if !isMicOn}
+        <span class="veil-tile-muted" title="Sesi kapalı" aria-label="Sesi kapalı">
+          <Icon name="mic-off" size={12} />
+        </span>
+      {/if}
+      {#if !isLocal && userVolume !== 100}
+        <span class="veil-tile-vol-badge">%{userVolume}</span>
+      {/if}
+    </span>
+  </div>
+
+  {#if volumePopOpen}
+    <div class="veil-vol-pop-backdrop" onclick={() => (volumePopOpen = false)} aria-hidden="true"></div>
+    <div class="veil-vol-pop" role="dialog" aria-label="Ses seviyesi ayarı">
+      <div class="veil-vol-pop-title">{participantName} Ses Seviyesi</div>
+      <div class="veil-vol-pop-row">
+        <input
+          type="range"
+          min="0"
+          max="200"
+          value={userVolume}
+          oninput={(e) => applyVolume(Number((e.target as HTMLInputElement).value))}
+          class="veil-slider"
+        />
+        <span class="veil-vol-pop-val">%{userVolume}</span>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" onclick={() => (volumePopOpen = false)}>Tamam</button>
+    </div>
+  {/if}
+</div>
+
+<ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
+
+<style>
+  .veil-participant-tile {
+    position: relative;
+    border-radius: 12px;
+    background: #13171e;
+    overflow: hidden;
+    border: 1px solid #222834;
+    transition: border-color 0.15s ease;
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: none;
+    box-sizing: border-box;
+    user-select: none;
+  }
+
+  .veil-participant-tile.clickable {
+    cursor: pointer;
+  }
+
+  .veil-participant-tile.clickable:not(.focused):hover {
+    border-color: #343d4e;
+  }
+
+  .veil-participant-tile.clickable:focus-visible {
+    outline: 2px solid #10b981;
+    outline-offset: 2px;
+  }
+
+  .veil-participant-tile.speaking {
+    border: 2px solid #10b981;
+    box-shadow: none;
+  }
+
+  .veil-participant-tile.focused {
+    background: #0b0d11;
+  }
+
+  .veil-tile-video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+    background: #000;
+  }
+
+  .veil-tile-video.contain {
+    object-fit: contain;
+  }
+
+  .veil-tile-video.mirrored {
+    transform: scaleX(-1);
+  }
+
+  .veil-participant-tile.video-on .veil-tile-video { display: block; }
+  .veil-participant-tile.video-on .veil-tile-fallback { display: none; }
+
+  .veil-tile-fallback {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    background: #13171e;
+  }
+
+  .veil-tile-avatar-wrap {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    transition: border-color 0.15s ease;
+  }
+
+  .veil-tile-avatar-wrap.speaking {
+    border-color: #10b981;
+  }
+
+  .veil-tile-avatar-wrap.focused-avatar {
+    transform: scale(1.2);
+  }
+
+  .veil-tile-avatar-wrap :global(.veil-avatar-fallback) {
+    background: #1e2430;
+    color: #e5e7eb;
+    border: 1px solid #2a3242;
+    font-weight: 600;
+  }
+
+  .veil-tile-focus-hint {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 8;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: rgba(11, 13, 17, 0.84);
+    border: 1px solid #252b36;
+    color: #e5e7eb;
+    font-size: 11px;
+    font-weight: 500;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+    pointer-events: none;
+  }
+
+  .veil-participant-tile.clickable:hover .veil-tile-focus-hint {
+    opacity: 1;
+  }
+
+  .veil-tile-meta {
+    position: absolute;
+    bottom: 10px;
+    left: 10px;
+    right: auto;
+    max-width: calc(100% - 20px);
+    padding: 4px 10px;
+    background: rgba(11, 13, 17, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 6px;
+    font-size: 12px;
+    color: #f3f4f6;
+    z-index: 10;
+    pointer-events: none;
+  }
+
+  .veil-tile-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+    min-width: 0;
+  }
+
+  .veil-tile-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .veil-tile-speaking-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #10b981;
+    flex-shrink: 0;
+  }
+
+  .veil-tile-muted {
+    color: #f87171;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .veil-tile-vol-badge {
+    font-size: 10px;
+    background: #1a1f28;
+    border: 1px solid #2a313e;
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #9ca3af;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .veil-vol-pop {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 100;
+    background: var(--veil-bg-surface, #1e2230);
+    border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.12));
+    border-radius: var(--radius-lg, 10px);
+    padding: var(--space-3, 12px);
+    box-shadow: var(--shadow-2xl, 0 20px 40px rgba(0, 0, 0, 0.6));
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2, 8px);
+    width: 200px;
+  }
+
+  .veil-vol-pop-title {
+    font-size: var(--text-xs, 12px);
+    font-weight: 700;
+    color: var(--veil-text-primary, #f1f5f9);
+  }
+
+  .veil-vol-pop-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2, 8px);
+    font-size: var(--text-xs, 12px);
+    color: var(--veil-text-secondary, #94a3b8);
+  }
+
+  .veil-vol-pop-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 99;
+  }
+
+  .veil-vol-pop-val {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+  }
+
+  .veil-participant-tile.compact {
+    border-radius: 10px;
+  }
+
+  .veil-participant-tile.compact .veil-tile-meta {
+    bottom: 6px;
+    left: 6px;
+    max-width: calc(100% - 12px);
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+</style>

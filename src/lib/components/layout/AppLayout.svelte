@@ -1,0 +1,534 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { uiStore } from '$lib/stores/ui';
+  import { spaceStore } from '$lib/stores/spaces';
+  import { authStore } from '$lib/stores/auth';
+  import { mediaStore } from '$lib/stores/media';
+  import { messageStore } from '$lib/stores/messages';
+  import { friendsStore } from '$lib/stores/friends';
+  import { mlsApi } from '$lib/api/tauri';
+  import { handleDeepLink } from '$lib/utils/deeplink';
+  import { streamerMode } from '$lib/stores/streamerMode';
+  import Sidebar from './Sidebar.svelte';
+  import StreamerBanner from './StreamerBanner.svelte';
+  import ChannelList from './ChannelList.svelte';
+  import MemberList from './MemberList.svelte';
+  import ChatView from '../chat/ChatView.svelte';
+  import SettingsModal from '../settings/SettingsModal.svelte';
+
+  const HomePromise = import('./Home.svelte');
+  import CreateSpace from '../spaces/CreateSpace.svelte';
+  import CreateChannelModal from '../spaces/CreateChannelModal.svelte';
+  import CreateGroupDmModal from '../social/CreateGroupDmModal.svelte';
+  import InviteModal from '../spaces/InviteModal.svelte';
+  import SpaceSettings from '../spaces/SpaceSettings.svelte';
+  import ChannelSettingsModal from '../spaces/ChannelSettingsModal.svelte';
+  import RoleEditor from '../spaces/RoleEditor.svelte';
+  import UserProfile from '../social/UserProfile.svelte';
+  import VideoCall from '../media/VideoCall.svelte';
+  import BottomUserBar from './BottomUserBar.svelte';
+  import Modal from '../ui/Modal.svelte';
+  import ConfirmDialog from '../ui/ConfirmDialog.svelte';
+  import InputDialog from '../ui/InputDialog.svelte';
+
+  const ui = $derived($uiStore);
+  const media = $derived($mediaStore);
+  const spaces = $derived($spaceStore);
+  const activeMlsPendingMessage = $derived(
+    ui.activeChannelId ? ($messageStore.mlsPending[ui.activeChannelId] ?? null) : null
+  );
+  let retryingMls = $state(false);
+
+  async function retryActiveMlsHandshake() {
+    const cid = ui.activeChannelId;
+    if (!cid || retryingMls) return;
+    retryingMls = true;
+    try {
+      await messageStore.retryMlsHandshake(cid);
+    } finally {
+      retryingMls = false;
+    }
+  }
+
+  const activeDmChannel = $derived(spaces.dmChannels.find(d => d.id === ui.activeDmId) ?? null);
+  const isGroupDm = $derived(activeDmChannel?.channelType === 'group_dm');
+  // MemberList yalnızca Sunucularda veya Grup DM'lerde açılır; 1:1 DM'de asla açılmaz.
+  const canShowMembers = $derived(Boolean(ui.activeChannelId) || (Boolean(ui.activeDmId) && isGroupDm));
+  const shouldRenderMembers = $derived(ui.showMemberList && canShowMembers);
+
+  const modalData = $derived(ui.modalData as { displayName?: string; username?: string; spaceId?: string; channelId?: string } | null);
+  const profileTitle = $derived(modalData?.displayName ?? modalData?.username ?? 'Profil');
+  const spaceModalTitle = $derived(
+    modalData?.spaceId ? spaces.spaces.find(s => s.id === modalData.spaceId)?.name : null
+  );
+
+  let manualStreamerDisable = $state(false);
+  let userExplicitlyDisabled = $state(false);
+  let wasAutoEnabled = $state(false);
+
+  let bgVideoEl: HTMLVideoElement | undefined = $state();
+
+  /** Background media must NEVER emit audio. Enforced at bind, metadata load and src swaps. */
+  function enforceBgVideoSilent(el: HTMLVideoElement | null | undefined) {
+    if (!el) return;
+    el.muted = true;
+    el.volume = 0;
+  }
+
+  $effect(() => {
+    enforceBgVideoSilent(bgVideoEl);
+  });
+
+  $effect(() => {
+    if (media.isScreenSharing && $streamerMode.autoEnableOnScreenShare && !$streamerMode.enabled && !manualStreamerDisable && !userExplicitlyDisabled) {
+      wasAutoEnabled = true;
+      streamerMode.setEnabled(true);
+    }
+  });
+
+  $effect(() => {
+    if (!media.isScreenSharing && wasAutoEnabled && $streamerMode.autoDisableOnScreenShareEnd && $streamerMode.enabled) {
+      streamerMode.setEnabled(false);
+    }
+    if (!media.isScreenSharing) {
+      manualStreamerDisable = false;
+      userExplicitlyDisabled = false;
+      wasAutoEnabled = false;
+    }
+  });
+
+  // Timed playlist playback: interval advances the active playlist; skipped while hidden.
+  $effect(() => {
+    const mode = ui.playbackMode;
+    const intervalSec = ui.playbackIntervalSec;
+    const itemCount = ui.playlists.find(p => p.id === ui.activePlaylistId)?.items.length ?? 0;
+    if (mode !== 'timed' || itemCount < 2) return;
+
+    const timer = setInterval(() => {
+      if (!document.hidden) uiStore.advancePlayback();
+    }, Math.max(1, intervalSec) * 1000);
+
+    return () => clearInterval(timer);
+  });
+
+  function toggleStreamerManual() {
+    if ($streamerMode.enabled) {
+      userExplicitlyDisabled = true;
+    }
+    streamerMode.toggle();
+  }
+
+  function closeModal() {
+    uiStore.closeModal();
+  }
+
+  function openStreamerSettings() {
+    uiStore.setSettingsTab('streamer');
+    uiStore.openModal('settings');
+  }
+
+  import { listen } from '@tauri-apps/api/event';
+  import { onDestroy } from 'svelte';
+
+  const unlistens: Array<() => void> = [];
+  let destroyed = false;
+
+  /**
+   * Per-resource debounced + in-flight coalescing scheduler.
+   * Prevents rapid bursts of realtime events from triggering overlapping IPC storms.
+   */
+  function createCoalescedReloader(fn: () => Promise<unknown> | void, delayMs: number) {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let inFlight = false;
+    let pendingAfterFlight = false;
+
+    const run = async () => {
+      timer = null;
+      if (destroyed) return;
+      if (inFlight) {
+        pendingAfterFlight = true;
+        return;
+      }
+      inFlight = true;
+      try {
+        await fn();
+      } catch { /* ignored */ } finally {
+        inFlight = false;
+        if (pendingAfterFlight && !destroyed) {
+          pendingAfterFlight = false;
+          schedule(delayMs);
+        }
+      }
+    };
+
+    const schedule = (customDelay = delayMs) => {
+      if (destroyed) return;
+      if (inFlight) {
+        pendingAfterFlight = true;
+        return;
+      }
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => { void run(); }, customDelay);
+    };
+
+    const cancel = () => {
+      pendingAfterFlight = false;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    return { schedule, cancel };
+  }
+
+  const spacesReloader = createCoalescedReloader(() => spaceStore.loadSpaces(), 180);
+  const dmsReloader = createCoalescedReloader(() => spaceStore.loadDms(), 220);
+  const channelsReloader = createCoalescedReloader(() => {
+    const sid = $uiStore.activeSpaceId;
+    if (sid) return spaceStore.loadChannels(sid);
+  }, 180);
+  const selfProfileReloader = createCoalescedReloader(() => authStore.refreshRemoteProfile(), 200);
+  const mlsAllSyncer = createCoalescedReloader(async () => {
+    await mlsApi.publishKeyPackages().catch(() => {});
+    const statuses = await mlsApi.syncAll().catch(() => []);
+    for (const st of statuses) {
+      messageStore.setMlsPending(st.channelId, st.pendingHandshake && !st.ready ? st.statusMessage : null);
+    }
+  }, 320);
+
+  async function syncMlsChannelReactive(channelId?: string | null) {
+    if (!channelId) {
+      mlsAllSyncer.schedule(120);
+      return;
+    }
+    try {
+      const st = await mlsApi.syncChannel(channelId);
+      messageStore.setMlsPending(st.channelId, st.pendingHandshake && !st.ready ? st.statusMessage : null);
+      if (st.ready && (st.consumedWelcome || st.appliedCommits > 0 || st.addedMembers > 0)) {
+        void mediaStore.refreshE2eeKey(channelId);
+        if ($uiStore.activeChannelId === channelId) {
+          void messageStore.loadMessages(channelId);
+        }
+      }
+    } catch {
+      // Best-effort reactive sync
+    }
+  }
+
+  function addRealtimeListener<T>(eventName: string, handler: (e: { payload: T }) => void) {
+    listen<T>(eventName, handler)
+      .then((u) => {
+        if (destroyed) u();
+        else unlistens.push(u);
+      })
+      .catch(() => {});
+  }
+
+  onMount(() => {
+    void spaceStore.loadSpaces().then(() => {
+      mlsAllSyncer.schedule(80);
+    });
+    spaceStore.loadDms();
+    void friendsStore.load();
+    unlistens.push(friendsStore.initRealtime(() => $authStore.identity?.id ?? null));
+    void messageStore.initRealtime(() => ui.activeChannelId ?? ui.activeDmId);
+
+    // Publish OpenMLS KeyPackages immediately on login / session restore.
+    void mlsApi.publishKeyPackages().catch(() => {});
+
+    addRealtimeListener('spaces:changed', () => {
+      spacesReloader.schedule();
+      mlsAllSyncer.schedule(350);
+    });
+
+    addRealtimeListener<{ spaceId: string }>('space:deleted', (e) => {
+      if (ui.activeSpaceId === e.payload?.spaceId) {
+        uiStore.navigate(null, null);
+      }
+      spacesReloader.schedule(60);
+    });
+
+    addRealtimeListener<{ id?: string; channel_id?: string }>('channels:changed', (e) => {
+      if ($uiStore.activeSpaceId) {
+        channelsReloader.schedule();
+      }
+      dmsReloader.schedule();
+      const cid = e.payload?.id ?? e.payload?.channel_id;
+      if (cid) {
+        void syncMlsChannelReactive(cid);
+      } else {
+        mlsAllSyncer.schedule(350);
+      }
+    });
+
+    addRealtimeListener<{ id?: string; avatar_hash?: string | null; banner_hash?: string | null; display_name?: string; username?: string }>('user:updated', (e) => {
+      const payload = e.payload ?? {};
+      const self = $authStore.identity;
+      if (self && (!payload.id || payload.id === self.id)) {
+        selfProfileReloader.schedule();
+      }
+      spacesReloader.schedule();
+      dmsReloader.schedule();
+    });
+
+    addRealtimeListener('space:updated', () => {
+      spacesReloader.schedule();
+    });
+
+    addRealtimeListener('roles:changed', () => {
+      if ($uiStore.activeSpaceId) {
+        channelsReloader.schedule();
+      }
+    });
+
+    addRealtimeListener('members:changed', () => {
+      if ($uiStore.activeSpaceId) {
+        channelsReloader.schedule();
+      }
+      dmsReloader.schedule();
+      // When a new member joins a space, online MLS members automatically welcome them.
+      mlsAllSyncer.schedule(320);
+    });
+
+    addRealtimeListener<{ channel_id?: string; user_id?: string }>('mls:welcome', (e) => {
+      const selfId = $authStore.identity?.id;
+      const targetUser = e.payload?.user_id;
+      if (targetUser && selfId && targetUser !== selfId) return;
+      void syncMlsChannelReactive(e.payload?.channel_id ?? null);
+    });
+
+    addRealtimeListener<{ channel_id?: string }>('mls:commit', (e) => {
+      void syncMlsChannelReactive(e.payload?.channel_id ?? null);
+    });
+
+    addRealtimeListener<{ user_id?: string; consumed?: boolean }>('mls:key-package', (e) => {
+      const selfId = $authStore.identity?.id;
+      if (e.payload?.consumed) return;
+      if (e.payload?.user_id && selfId && e.payload.user_id === selfId) return;
+      mlsAllSyncer.schedule(350);
+    });
+
+    addRealtimeListener<{ channelId?: string; ready?: boolean }>('mls:session-updated', (e) => {
+      const cid = e.payload?.channelId;
+      if (cid && e.payload?.ready) {
+        void mediaStore.refreshE2eeKey(cid);
+      }
+    });
+
+    addRealtimeListener<{ connected?: boolean }>('veilanon:realtime-status', (e) => {
+      if (e.payload?.connected) {
+        mlsAllSyncer.schedule(450);
+      }
+    });
+
+    addRealtimeListener('presence:changed', () => {
+      dmsReloader.schedule();
+    });
+
+    addRealtimeListener('friends:changed', () => {
+      dmsReloader.schedule();
+    });
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    spacesReloader.cancel();
+    dmsReloader.cancel();
+    channelsReloader.cancel();
+    selfProfileReloader.cancel();
+    mlsAllSyncer.cancel();
+    for (const u of unlistens) {
+      try { u(); } catch { /* ignored */ }
+    }
+    unlistens.length = 0;
+  });
+</script>
+
+<StreamerBanner onOpenSettings={openStreamerSettings} onToggle={toggleStreamerManual} />
+
+{#if ui.customBgVideo || ui.customBgImage}
+  <div class="veil-media-bg" aria-hidden="true">
+    {#if ui.customBgVideo}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video
+        class="veil-media-bg-content"
+        src={ui.customBgVideo}
+        autoplay
+        muted
+        loop
+        playsinline
+        preload="metadata"
+        controlsList="nodownload noremoteplayback"
+        disablePictureInPicture
+        disableremoteplayback
+        bind:this={bgVideoEl}
+        onloadedmetadata={() => enforceBgVideoSilent(bgVideoEl)}
+        style="opacity: {ui.customBgOpacity};"
+        onerror={() => uiStore.clearMediaOnError()}
+      ></video>
+    {:else if ui.customBgImage}
+      <img
+        class="veil-media-bg-content"
+        src={ui.customBgImage}
+        alt=""
+        style="opacity: {ui.customBgOpacity};"
+        onerror={() => uiStore.clearMediaOnError()}
+      />
+    {/if}
+    <div class="veil-media-scrim"></div>
+  </div>
+{/if}
+
+<div
+  class="veil-app"
+  class:with-members={shouldRenderMembers}
+  class:veil-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
+  data-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
+>
+  <!-- Space sidebar -->
+  <Sidebar />
+
+  <!-- Channel list (conditionally visible on mobile) -->
+  <ChannelList open={ui.showChannelList} />
+
+  <!-- Bottom-left Unified User Bar (anchored to extreme bottom-left corner) -->
+  <BottomUserBar />
+
+  <!-- Main content area -->
+  <main class="veil-main">
+    {#if ui.activeChannelId && activeMlsPendingMessage}
+      <div class="veil-mls-pending-banner" role="status" aria-live="polite">
+        <div class="veil-mls-pending-dot" aria-hidden="true"></div>
+        <span class="veil-mls-pending-text">{activeMlsPendingMessage}</span>
+        <button
+          type="button"
+          class="veil-mls-pending-retry"
+          disabled={retryingMls}
+          onclick={() => void retryActiveMlsHandshake()}
+        >
+          {retryingMls ? 'Kontrol ediliyor…' : 'Yenile'}
+        </button>
+      </div>
+    {/if}
+    {#if ui.activeChannelId || ui.activeDmId}
+      <ChatView
+        channelId={ui.activeChannelId ?? ui.activeDmId ?? ''}
+        isDm={!ui.activeChannelId}
+      />
+    {:else if ui.activeSpaceId}
+      <div class="veil-channel-loading-wrap" style="flex:1;display:flex;align-items:center;justify-content:center;height:100%;min-height:300px;">
+        <div class="veil-spinner"></div>
+      </div>
+    {:else}
+      {#await HomePromise then { default: Home }}
+        <Home />
+      {:catch}
+        <div class="veil-home-loading"><div class="veil-spinner"></div></div>
+      {/await}
+    {/if}
+  </main>
+
+  <!-- Member list (rendered only for spaces and group DMs) -->
+  {#if shouldRenderMembers}
+    <MemberList />
+  {/if}
+</div>
+
+<!-- Modals -->
+{#if ui.openModal === 'settings'}
+  <SettingsModal />
+{:else if ui.openModal === 'create-space'}
+  <Modal open title="Topluluk Oluştur" onClose={closeModal}>
+    <CreateSpace />
+  </Modal>
+{:else if ui.openModal === 'create-channel'}
+  <Modal open title="Kanal Oluştur" onClose={closeModal}>
+    <CreateChannelModal />
+  </Modal>
+{:else if ui.openModal === 'create-group-dm'}
+  <Modal open title="Yeni Grup Sohbeti" onClose={closeModal}>
+    <CreateGroupDmModal />
+  </Modal>
+{:else if ui.openModal === 'invite'}
+  <Modal open title="Davet" onClose={closeModal}>
+    <InviteModal />
+  </Modal>
+{:else if ui.openModal === 'user-profile'}
+  <Modal open title={profileTitle} onClose={closeModal}>
+    <UserProfile />
+  </Modal>
+{:else if ui.openModal === 'channel-edit'}
+  <Modal open title="Kanal Ayarları & İzinler" size="xl" onClose={closeModal}>
+    <ChannelSettingsModal />
+  </Modal>
+{:else if ui.openModal === 'channel-settings' || ui.openModal === 'space-settings'}
+  {#if modalData?.channelId}
+    <Modal open title="Kanal Ayarları & İzinler" size="xl" onClose={closeModal}>
+      <ChannelSettingsModal />
+    </Modal>
+  {:else}
+    <Modal open title={spaceModalTitle ?? 'Topluluk Ayarları'} size="xl" onClose={closeModal}>
+      <SpaceSettings />
+    </Modal>
+  {/if}
+{:else if ui.openModal === 'role-editor'}
+  <Modal open title="Rol" onClose={closeModal}>
+    <RoleEditor />
+  </Modal>
+{/if}
+
+<!-- Custom confirmation dialog — replaces browser/webview confirm() -->
+<ConfirmDialog />
+<!-- Custom input dialog — replaces browser/webview prompt() -->
+<InputDialog />
+
+<style>
+  .veil-main { position: relative; }
+  .veil-mls-pending-banner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    background: color-mix(in srgb, var(--veil-brand, #7c3aed) 14%, var(--veil-bg-elevated, #151822));
+    border-bottom: 1px solid color-mix(in srgb, var(--veil-brand, #7c3aed) 32%, transparent);
+    color: var(--veil-text-primary, #eef2ff);
+    font-size: 12.5px;
+    line-height: 1.35;
+    z-index: 20;
+  }
+  .veil-mls-pending-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--veil-brand, #8b5cf6);
+    flex-shrink: 0;
+    animation: veil-mls-pulse 1.6s ease-in-out infinite;
+  }
+  .veil-mls-pending-text {
+    flex: 1;
+    min-width: 0;
+  }
+  .veil-mls-pending-retry {
+    border: 1px solid color-mix(in srgb, var(--veil-brand, #8b5cf6) 45%, transparent);
+    background: color-mix(in srgb, var(--veil-brand, #8b5cf6) 20%, transparent);
+    color: inherit;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .veil-mls-pending-retry:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--veil-brand, #8b5cf6) 32%, transparent);
+  }
+  .veil-mls-pending-retry:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  @keyframes veil-mls-pulse {
+    0%, 100% { opacity: 0.45; transform: scale(0.92); }
+    50% { opacity: 1; transform: scale(1.15); }
+  }
+</style>

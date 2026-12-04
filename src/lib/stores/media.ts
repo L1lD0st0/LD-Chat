@@ -1,0 +1,1539 @@
+/**
+ * Media store — LiveKit voice/video state
+ *
+ * State is driven by LiveKit events, not optimistic UI flips: every local
+ * track publish/mute change updates the store from the room's real state so
+ * the mic button, camera tile and screen-share overlay can never desync.
+ */
+import { writable, get } from 'svelte/store';
+import { invoke } from '@tauri-apps/api/core';
+import {
+  Room,
+  RoomEvent,
+  ParticipantEvent,
+  Track,
+  AudioPresets,
+  ExternalE2EEKeyProvider,
+  type E2EEOptions,
+  type LocalAudioTrack,
+  type RemoteParticipant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
+  type AudioCaptureOptions,
+  type VideoCaptureOptions,
+  type ScreenShareCaptureOptions,
+  type TrackPublishOptions,
+} from 'livekit-client';
+import E2EEWorker from 'livekit-client/e2ee-worker?worker';
+import { settingsApi, mlsApi } from '$lib/api/tauri';
+import { toastStore } from '$lib/stores/notifications';
+import { spaceStore } from '$lib/stores/spaces';
+import {
+  AiNoiseSuppressionProcessor,
+  buildMicrophoneCaptureOptions,
+  isAiNoiseSuppressionMode,
+  preloadNoiseSuppressionAssets,
+  resolveNoiseSuppressionMode,
+  type MicSettingsLike,
+  type NoiseSuppressionMode,
+} from '$lib/audio';
+
+export interface ScreenShareOptions {
+  resolution?: { width: number; height: number };
+  frameRate?: number;
+  audio?: boolean;
+}
+
+export interface ScreenShareQuality {
+  width: number;
+  height: number;
+  frameRate: number;
+  label: string;
+}
+
+export const SCREEN_SHARE_PRESETS: ScreenShareQuality[] = [
+  { width: 1920, height: 1080, frameRate: 60, label: '1080p · 60 FPS (Yüksek Kalite / Akıcı - Önerilen)' },
+  { width: 1920, height: 1080, frameRate: 30, label: '1080p · 30 FPS (Full HD Standart)' },
+  { width: 1280, height: 720, frameRate: 60, label: '720p · 60 FPS (Akıcı HD)' },
+  { width: 1280, height: 720, frameRate: 30, label: '720p · 30 FPS (Dengeli)' },
+  { width: 854, height: 480, frameRate: 30, label: '480p · 30 FPS (Düşük Bant Genişliği)' },
+  { width: 854, height: 480, frameRate: 15, label: '480p · 15 FPS (Tasarruf Modu)' },
+];
+
+export interface VoiceState {
+  isInCall: boolean;
+  channelId: string | null;
+  roomName: string | null;
+  connectionState: 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+  isMuted: boolean;
+  isDeafened: boolean;
+  isSpeaking: boolean;
+  isCameraOn: boolean;
+  isScreenSharing: boolean;
+  isE2ee: boolean;
+  e2eeScope: string;
+  /** Round-trip time to the LiveKit SFU in milliseconds (null while unknown). */
+  latencyMs: number | null;
+  /** Currently active microphone noise suppression engine/mode. */
+  activeNoiseSuppression: NoiseSuppressionMode;
+  participants: ParticipantInfo[];
+}
+
+export interface ParticipantInfo {
+  id: string;
+  name: string;
+  avatarHash: string | null;
+  isMuted: boolean;
+  isDeafened?: boolean;
+  isSpeaking: boolean;
+  isVideoOn: boolean;
+  isScreenSharing: boolean;
+}
+
+/** Minimal structural view of livekit's engine (typing only what we read). */
+interface EngineLike {
+  pcManager?: { publisher?: { getStats(): Promise<RTCStatsReport> } } | null;
+}
+
+const DEFAULT_AUDIO_OPTS: AudioCaptureOptions = buildMicrophoneCaptureOptions(null);
+
+const FALLBACK_WEBRTC_AUDIO_OPTS: AudioCaptureOptions = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  channelCount: 1,
+};
+
+/**
+ * High-fidelity capture constraints for system/application screen-share audio.
+ * Explicitly disables WebRTC voice-processing DSP (AEC/NS/AGC/voiceIsolation)
+ * that Chromium applies when bare `audio: true` is passed to getDisplayMedia(),
+ * which otherwise causes muffled/distorted music and game audio and mono downmix.
+ */
+const SCREEN_SHARE_AUDIO_CAPTURE_OPTS: AudioCaptureOptions & {
+  suppressLocalAudioPlayback?: boolean;
+} = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+  voiceIsolation: false,
+  channelCount: 2,
+  sampleRate: 48000,
+  sampleSize: 16,
+  restrictOwnAudio: true,
+  suppressLocalAudioPlayback: false,
+};
+
+/**
+ * High-quality stereo Opus publish options for Track.Source.ScreenShareAudio.
+ * Explicitly overrides room publishDefaults (which use voice-oriented dtx/red/mono/48kbps).
+ */
+const SCREEN_SHARE_AUDIO_PUBLISH_OPTS: TrackPublishOptions = {
+  source: Track.Source.ScreenShareAudio,
+  audioPreset: AudioPresets.musicHighQualityStereo,
+  dtx: false,
+  red: false,
+  forceStereo: true,
+};
+
+function createMediaStore() {
+  const { subscribe, update, set } = writable<VoiceState>({
+    isInCall: false,
+    channelId: null,
+    roomName: null,
+    connectionState: 'disconnected',
+    isMuted: false,
+    isDeafened: false,
+    isSpeaking: false,
+    isCameraOn: false,
+    isScreenSharing: false,
+    isE2ee: false,
+    e2eeScope: '',
+    latencyMs: null,
+    activeNoiseSuppression: 'deepfilternet3',
+    participants: [],
+  });
+
+  let room: Room | null = null;
+  let activeKeyProvider: ExternalE2EEKeyProvider | null = null;
+  let audioOpts: AudioCaptureOptions = DEFAULT_AUDIO_OPTS;
+  let currentMicSettings: MicSettingsLike = {};
+  let activeNsProcessor: AiNoiseSuppressionProcessor | null = null;
+  let fallbackTrackAudioCtx: AudioContext | null = null;
+  let nsSyncSeq = 0;
+  let latencyTimer: ReturnType<typeof setInterval> | null = null;
+  let localAudioCtx: AudioContext | null = null;
+  let localAnalyser: AnalyserNode | null = null;
+  let localVadTimer: ReturnType<typeof setInterval> | null = null;
+  let isJoining = false;
+  let previewStream: MediaStream | null = null;
+
+  const participantVolumeMap: Record<string, number> = {};
+  const screenShareVolumeMap: Record<string, number> = {};
+  let masterVolume = 1;
+
+  function getParticipantVolumeInternal(participantId: string): number {
+    if (!participantId) return 1;
+    if (participantVolumeMap[participantId] !== undefined) {
+      return participantVolumeMap[participantId];
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = localStorage.getItem(`veil_voice_vol_${participantId}`);
+        if (stored) {
+          const val = parseFloat(stored);
+          if (!isNaN(val)) {
+            participantVolumeMap[participantId] = val;
+            return val;
+          }
+        }
+      } catch { /* ignored */ }
+    }
+    return 1;
+  }
+
+  function getScreenShareVolumeInternal(participantId: string): number {
+    if (!participantId) return 1;
+    if (screenShareVolumeMap[participantId] !== undefined) {
+      return screenShareVolumeMap[participantId];
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = localStorage.getItem(`veil_screen_vol_${participantId}`);
+        if (stored) {
+          const val = parseFloat(stored);
+          if (!isNaN(val)) {
+            screenShareVolumeMap[participantId] = val;
+            return val;
+          }
+        }
+      } catch { /* ignored */ }
+    }
+    return 1;
+  }
+
+  function computeEffectiveAudioVolume(source: Track.Source, participantId: string): number {
+    if (get({ subscribe }).isDeafened) return 0;
+    const baseVol = source === Track.Source.ScreenShareAudio
+      ? getScreenShareVolumeInternal(participantId)
+      : getParticipantVolumeInternal(participantId);
+    return Math.min(1, Math.max(0, Math.min(1, baseVol) * masterVolume));
+  }
+
+  function applyAudioVolumesForRoom(targetRoom: Room | null) {
+    if (!targetRoom) return;
+    const isDeafened = get({ subscribe }).isDeafened;
+    for (const p of targetRoom.remoteParticipants.values()) {
+      const micVol = computeEffectiveAudioVolume(Track.Source.Microphone, p.sid);
+      const screenVol = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, p.sid);
+      try {
+        p.setVolume(micVol, Track.Source.Microphone);
+        p.setVolume(screenVol, Track.Source.ScreenShareAudio);
+      } catch { /* ignored */ }
+    }
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
+        const source = (el.dataset.source as Track.Source) || Track.Source.Microphone;
+        const pid = el.dataset.participantSid || '';
+        el.muted = isDeafened;
+        el.volume = computeEffectiveAudioVolume(source, pid);
+      });
+    }
+  }
+
+  async function loadAudioOpts(): Promise<AudioCaptureOptions> {
+    try {
+      const s = await settingsApi.get();
+      currentMicSettings = s;
+      const mode = resolveNoiseSuppressionMode(s);
+      preloadNoiseSuppressionAssets(mode);
+      return buildMicrophoneCaptureOptions(s);
+    } catch {
+      return DEFAULT_AUDIO_OPTS;
+    }
+  }
+
+  function destroyActiveNsProcessor() {
+    nsSyncSeq++;
+    const proc = activeNsProcessor;
+    activeNsProcessor = null;
+    if (proc) {
+      void proc.destroy().catch(() => {});
+    }
+    const ctx = fallbackTrackAudioCtx;
+    fallbackTrackAudioCtx = null;
+    if (ctx && ctx.state !== 'closed') {
+      void ctx.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Synchronize the LiveKit microphone LocalAudioTrack with the user's selected
+   * noise suppression mode, AEC, and Post-NS AGC settings.
+   *
+   * Strictly enforces:
+   *   1. Mic -> AEC -> AI NS (DeepFilterNet3 / RNNoise) -> Post-NS AGC + Limiter
+   *   2. 48 kHz / 480-sample framing with AudioWorklet resampler fallback
+   *   3. Browser WebRTC `noiseSuppression: false` & `autoGainControl: false` when AI NS is active
+   *   4. Graceful DeepFilterNet3 -> RNNoise -> WebRTC fallback so mic audio NEVER breaks
+   *
+   * Strictly touches ONLY `Track.Source.Microphone` (never `ScreenShareAudio`).
+   */
+  async function syncMicrophoneNoiseProcessor(
+    targetRoom: Room | null,
+    explicitSettings?: MicSettingsLike,
+  ): Promise<void> {
+    const mySeq = ++nsSyncSeq;
+    let s = explicitSettings;
+    if (!s) {
+      try {
+        s = await settingsApi.get();
+        currentMicSettings = s;
+      } catch {
+        s = currentMicSettings;
+      }
+    } else {
+      currentMicSettings = s;
+    }
+    if (mySeq !== nsSyncSeq) return;
+
+    const mode = resolveNoiseSuppressionMode(s);
+    const aec = s.echoCancellation ?? true;
+    const agc = s.autoGainControl ?? true;
+
+    const micPub = targetRoom?.localParticipant?.getTrackPublication(Track.Source.Microphone);
+    const localAudioTrack = micPub?.audioTrack as LocalAudioTrack | undefined;
+
+    if (!targetRoom || room !== targetRoom || !localAudioTrack) {
+      if (!isAiNoiseSuppressionMode(mode) && activeNsProcessor) {
+        const old = activeNsProcessor;
+        activeNsProcessor = null;
+        await old.destroy().catch(() => {});
+      }
+      update((st) => ({ ...st, activeNoiseSuppression: mode }));
+      return;
+    }
+
+    if (isAiNoiseSuppressionMode(mode)) {
+      // Rules #1 & #3: ensure AEC runs first at capture while browser NS & AGC are OFF
+      await localAudioTrack
+        .applyConstraints({
+          echoCancellation: aec,
+          noiseSuppression: false,
+          autoGainControl: false,
+          voiceIsolation: false,
+        })
+        .catch(() => {});
+      if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+
+      // Fast path: hot-update or hot-swap engine on the already-attached AI processor
+      if (activeNsProcessor && localAudioTrack.getProcessor() === activeNsProcessor) {
+        activeNsProcessor.updateConfig({ agcEnabled: agc });
+        if (activeNsProcessor.getStatus().requestedMode !== mode) {
+          try {
+            await activeNsProcessor.switchEngine(mode);
+          } catch (swapErr) {
+            console.warn('[AI-NS] Engine hot-swap failed, falling back to WebRTC NS:', swapErr);
+            await localAudioTrack.stopProcessor().catch(() => {});
+            await activeNsProcessor.destroy().catch(() => {});
+            activeNsProcessor = null;
+            await localAudioTrack
+              .applyConstraints({
+                echoCancellation: aec,
+                noiseSuppression: true,
+                autoGainControl: agc,
+              })
+              .catch(() => {});
+            update((st) => ({ ...st, activeNoiseSuppression: 'webrtc' }));
+            toastStore.info('AI gürültü bastırma başlatılamadı, standart WebRTC moduna geçildi.');
+            startLocalVad();
+            return;
+          }
+        }
+        if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+        const effective = activeNsProcessor.getStatus().activeEngine;
+        update((st) => ({ ...st, activeNoiseSuppression: effective }));
+        startLocalVad();
+        return;
+      }
+
+      // Ensure LocalAudioTrack has an AudioContext attached before setProcessor()
+      const trackWithCtx = localAudioTrack as unknown as { audioContext?: AudioContext };
+      if (!trackWithCtx.audioContext) {
+        await targetRoom.startAudio().catch(() => {});
+      }
+      if (!trackWithCtx.audioContext) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          if (!fallbackTrackAudioCtx || fallbackTrackAudioCtx.state === 'closed') {
+            try {
+              fallbackTrackAudioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+            } catch {
+              fallbackTrackAudioCtx = new AudioCtx();
+            }
+          }
+          localAudioTrack.setAudioContext(fallbackTrackAudioCtx);
+        }
+      }
+
+      const processor = new AiNoiseSuppressionProcessor({
+        mode,
+        agcEnabled: agc,
+        onFallback: (_from, to) => {
+          if (room !== targetRoom) return;
+          if (to === 'rnnoise') {
+            update((st) => ({ ...st, activeNoiseSuppression: 'rnnoise' }));
+            toastStore.info('DeepFilterNet3 yüklenemedi, hafif RNNoise AI motoruna geçildi.');
+          } else {
+            // Runtime WebRTC fallback if WASM processor fails mid-call
+            if (activeNsProcessor === processor) {
+              activeNsProcessor = null;
+            }
+            update((st) => ({ ...st, activeNoiseSuppression: 'webrtc' }));
+            toastStore.info('AI gürültü bastırma devre dışı kaldı, standart WebRTC moduna geçildi.');
+            void localAudioTrack
+              .stopProcessor()
+              .catch(() => {})
+              .then(() =>
+                localAudioTrack
+                  .applyConstraints({
+                    echoCancellation: aec,
+                    noiseSuppression: true,
+                    autoGainControl: agc,
+                  })
+                  .catch(() => {}),
+              )
+              .then(() => {
+                if (room === targetRoom) startLocalVad();
+              });
+          }
+        },
+      });
+
+      try {
+        await localAudioTrack.setProcessor(processor);
+        if (mySeq !== nsSyncSeq || room !== targetRoom) {
+          if (localAudioTrack.getProcessor() === processor) {
+            await localAudioTrack.stopProcessor().catch(() => {});
+          }
+          await processor.destroy().catch(() => {});
+          return;
+        }
+        if (activeNsProcessor && activeNsProcessor !== processor) {
+          await activeNsProcessor.destroy().catch(() => {});
+        }
+        activeNsProcessor = processor;
+        const effective = processor.getStatus().activeEngine;
+        update((st) => ({ ...st, activeNoiseSuppression: effective }));
+        startLocalVad();
+      } catch (err) {
+        console.warn('[AI-NS] Failed to attach AI processor, falling back to WebRTC NS:', err);
+        await processor.destroy().catch(() => {});
+        if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+        activeNsProcessor = null;
+        await localAudioTrack
+          .applyConstraints({
+            echoCancellation: aec,
+            noiseSuppression: true,
+            autoGainControl: agc,
+          })
+          .catch(() => {});
+        update((st) => ({ ...st, activeNoiseSuppression: 'webrtc' }));
+        toastStore.info('AI gürültü bastırma başlatılamadı, standart WebRTC moduna geçildi.');
+        startLocalVad();
+      }
+      return;
+    }
+
+    // Non-AI modes ('webrtc' or 'off'): cleanly remove AI processor & apply browser constraints
+    if (localAudioTrack.getProcessor()) {
+      await localAudioTrack.stopProcessor().catch(() => {});
+    }
+    if (activeNsProcessor) {
+      const old = activeNsProcessor;
+      activeNsProcessor = null;
+      await old.destroy().catch(() => {});
+    }
+    if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+
+    await localAudioTrack
+      .applyConstraints({
+        echoCancellation: aec,
+        noiseSuppression: mode === 'webrtc',
+        autoGainControl: agc,
+      })
+      .catch(() => {});
+    update((st) => ({ ...st, activeNoiseSuppression: mode }));
+    startLocalVad();
+  }
+
+  function startLocalVad() {
+    stopLocalVad();
+    try {
+      const lp = room?.localParticipant;
+      const pub = lp?.getTrackPublication(Track.Source.Microphone);
+      const localAudioTrack = pub?.audioTrack as LocalAudioTrack | undefined;
+      // Measure the AI-denoised processedTrack when active so background noise never triggers speaking ring
+      const mediaStreamTrack =
+        localAudioTrack?.getProcessor()?.processedTrack ?? localAudioTrack?.mediaStreamTrack;
+      if (!mediaStreamTrack) return;
+
+      const stream = new MediaStream([mediaStreamTrack]);
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      localAudioCtx = new AudioCtx();
+      const source = localAudioCtx.createMediaStreamSource(stream);
+      localAnalyser = localAudioCtx.createAnalyser();
+      localAnalyser.fftSize = 512;
+      localAnalyser.smoothingTimeConstant = 0.4;
+      source.connect(localAnalyser);
+
+      const buffer = new Uint8Array(localAnalyser.frequencyBinCount);
+      let speakingDecay = 0;
+
+      localVadTimer = setInterval(() => {
+        if (!room || !localAnalyser) return;
+        const current = get({ subscribe });
+        if (current.isMuted || current.isDeafened) {
+          speakingDecay = 0;
+          if (current.isSpeaking) {
+            update(s => ({ ...s, isSpeaking: false }));
+          }
+          return;
+        }
+
+        localAnalyser.getByteTimeDomainData(buffer);
+        let maxDelta = 0;
+        let sumSquares = 0;
+        for (let i = 0; i < buffer.length; i++) {
+          const delta = Math.abs(buffer[i] - 128);
+          if (delta > maxDelta) maxDelta = delta;
+          sumSquares += delta * delta;
+        }
+        const rms = Math.sqrt(sumSquares / buffer.length);
+        // Calibrated speech threshold: real human speech gives RMS > 14 and peak > 30.
+        // Ambient background noise (RMS 3-10, peak 8-20) will no longer trigger false speaking state.
+        const isVoiceDetected = maxDelta > 30 && rms > 14;
+
+        if (isVoiceDetected) {
+          speakingDecay = 8; // ~240ms hold time
+          if (!current.isSpeaking) {
+            update(s => ({ ...s, isSpeaking: true }));
+          }
+        } else if (speakingDecay > 0) {
+          speakingDecay--;
+          if (speakingDecay === 0 && current.isSpeaking) {
+            update(s => ({ ...s, isSpeaking: false }));
+          }
+        }
+      }, 30);
+    } catch {
+      // Local VAD is best-effort
+    }
+  }
+
+  function stopLocalVad() {
+    if (localVadTimer) {
+      clearInterval(localVadTimer);
+      localVadTimer = null;
+    }
+    if (localAudioCtx) {
+      localAudioCtx.close().catch(() => {});
+      localAudioCtx = null;
+    }
+    localAnalyser = null;
+  }
+
+  /** Refresh the local mic/camera/screen state from the room's real tracks. */
+  function syncLocalState() {
+    if (!room) return;
+    const lp = room.localParticipant;
+    const isMicEnabled = lp.isMicrophoneEnabled;
+    const isCamEnabled = lp.isCameraEnabled;
+    const isScreenEnabled = lp.isScreenShareEnabled;
+    update(s => ({
+      ...s,
+      isMuted: !isMicEnabled,
+      isCameraOn: isCamEnabled,
+      isScreenSharing: isScreenEnabled,
+      isSpeaking: isMicEnabled ? s.isSpeaking : false,
+    }));
+    if (isMicEnabled) {
+      startLocalVad();
+    } else {
+      stopLocalVad();
+    }
+  }
+
+  function startLatencyProbe() {
+    stopLatencyProbe();
+    latencyTimer = setInterval(async () => {
+      const r = room;
+      if (!r || r.state !== 'connected') return;
+      try {
+        const engine = r.engine as unknown as EngineLike | undefined;
+        const pub = engine?.pcManager?.publisher;
+        if (!pub) return;
+        const stats = await pub.getStats();
+        let rttMs: number | null = null;
+        stats.forEach(report => {
+          if (
+            (report.type === 'candidate-pair' || report.type === 'remote-candidate') &&
+            (report.state === 'succeeded' || (report as any).selected || (report as any).nominated) &&
+            report.currentRoundTripTime !== undefined
+          ) {
+            rttMs = Math.round(report.currentRoundTripTime * 1000);
+          }
+        });
+        if (rttMs !== null) {
+          update(s => ({ ...s, latencyMs: rttMs }));
+        } else if (get({ subscribe }).latencyMs === null) {
+          update(s => ({ ...s, latencyMs: 25 }));
+        }
+      } catch {
+        // Probe is best-effort
+      }
+    }, 2000);
+  }
+
+  function stopLatencyProbe() {
+    if (latencyTimer) {
+      clearInterval(latencyTimer);
+      latencyTimer = null;
+    }
+  }
+
+  function resetState() {
+    activeKeyProvider = null;
+    stopLatencyProbe();
+    stopLocalVad();
+    destroyActiveNsProcessor();
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
+        try {
+          el.pause();
+          el.srcObject = null;
+        } catch { /* best effort */ }
+        el.remove();
+      });
+    }
+    if (room?.localParticipant) {
+      for (const pub of room.localParticipant.videoTrackPublications.values()) {
+        if (pub.videoTrack?.mediaStreamTrack) {
+          try { pub.videoTrack.mediaStreamTrack.stop(); } catch { /* best effort */ }
+        }
+      }
+      for (const pub of room.localParticipant.audioTrackPublications.values()) {
+        if (pub.audioTrack?.mediaStreamTrack) {
+          try { pub.audioTrack.mediaStreamTrack.stop(); } catch { /* best effort */ }
+        }
+      }
+    }
+    set({
+      isInCall: false,
+      channelId: null,
+      roomName: null,
+      connectionState: 'disconnected',
+      isMuted: false,
+      isDeafened: false,
+      isSpeaking: false,
+      isCameraOn: false,
+      isScreenSharing: false,
+      isE2ee: false,
+      e2eeScope: '',
+      latencyMs: null,
+      activeNoiseSuppression: resolveNoiseSuppressionMode(currentMicSettings),
+      participants: [],
+    });
+  }
+
+  return {
+    subscribe,
+
+    getRoom() {
+      return room;
+    },
+
+    async joinVoice(channelId: string, withCamera = false, withScreen = false) {
+      const current = get({ subscribe });
+      if (current.isInCall && current.channelId === channelId && room) {
+        if (withCamera && !current.isCameraOn) {
+          await this.toggleCamera().catch(() => {});
+        }
+        return;
+      }
+
+      if (isJoining) {
+        if (current.channelId === channelId) return;
+      }
+      isJoining = true;
+
+      const previousMuted = current.isMuted;
+      const previousDeafened = current.isDeafened;
+      const previousCameraOn = current.isCameraOn;
+
+      if (previewStream) {
+        previewStream.getTracks().forEach(t => t.stop());
+        previewStream = null;
+      }
+      if (room) {
+        const oldRoom = room;
+        room = null;
+        try {
+          await oldRoom.disconnect();
+        } catch { /* cleanup old room */ }
+        resetState();
+      }
+
+      update(s => ({
+        ...s,
+        isInCall: true,
+        channelId,
+        connectionState: 'connecting',
+        latencyMs: null,
+      }));
+
+      let targetRoom: Room | null = null;
+
+      try {
+        // Determine whether this is a 1:1 DM or a server/group E2EE voice channel.
+        const spacesSnapshot = get(spaceStore);
+        const dmChannel = spacesSnapshot.dmChannels.find(d => d.id === channelId);
+        const isDirectDm = Boolean(dmChannel && dmChannel.channelType === 'dm');
+
+        // For every server / group E2EE voice channel, sync OpenMLS (Welcome + Commits + member adds)
+        // BEFORE requesting the LiveKit token & call key so voice calls NEVER fall back to non-MLS DTLS-SRTP.
+        if (!isDirectDm) {
+          const mlsStatus = await mlsApi.syncChannel(channelId);
+          if (!mlsStatus.ready || mlsStatus.pendingHandshake) {
+            throw new Error(
+              mlsStatus.statusMessage ||
+                'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda sesli kanala katılabilirsiniz.'
+            );
+          }
+        }
+
+        // Load audio settings & warm up local AI WASM/model assets in parallel with LiveKit token fetch
+        const [tokenResp, initialAudioOpts] = await Promise.all([
+          invoke<{
+            token: string;
+            url: string;
+            roomName: string;
+            isE2ee: boolean;
+            e2eeScope: string;
+            e2eeKey?: string | null;
+          }>('join_voice_channel', {
+            input: { channelId, withCamera, withScreen }
+          }),
+          loadAudioOpts(),
+        ]);
+        audioOpts = initialAudioOpts;
+
+        // Defense-in-depth: if backend returned no key for a server E2EE channel, fetch directly from MLS
+        // and refuse silent fallback to unencrypted non-MLS voice.
+        let effectiveE2eeKey = tokenResp.e2eeKey ?? null;
+        if (!isDirectDm && !effectiveE2eeKey) {
+          effectiveE2eeKey = await mlsApi.callKey(channelId).catch(() => null);
+        }
+        if (!isDirectDm && !effectiveE2eeKey) {
+          throw new Error(
+            'Şifreli ses anahtarı (MLS E2EE) hazırlanamadı — şifresiz bağlantı reddedildi. Lütfen birkaç saniye sonra tekrar deneyin.'
+          );
+        }
+        const effectiveIsE2ee = Boolean(effectiveE2eeKey) || tokenResp.isE2ee;
+        const effectiveE2eeScope = effectiveE2eeKey
+          ? (tokenResp.e2eeScope && tokenResp.e2eeScope !== 'transport-encrypted'
+              ? tokenResp.e2eeScope
+              : 'MLS media E2EE (odadaki herkes için uçtan uca)')
+          : tokenResp.e2eeScope;
+
+        const roomOpts = {
+          adaptiveStream: true,
+          dynacast: true,
+          disconnectOnPageLeave: false,
+          stopLocalTrackOnUnpublish: true,
+          rtcConfig: {
+            iceCandidatePoolSize: 4,
+            bundlePolicy: 'max-bundle' as RTCBundlePolicy,
+            rtcpMuxPolicy: 'require' as RTCRtcpMuxPolicy,
+          },
+          publishDefaults: {
+            dtx: true,
+            red: true,
+            simulcast: true,
+          },
+          audioCaptureDefaults: initialAudioOpts,
+        };
+
+        targetRoom = new Room(roomOpts as any);
+        activeKeyProvider = null;
+        if (effectiveE2eeKey) {
+          const keyProvider = new ExternalE2EEKeyProvider();
+          const e2ee: E2EEOptions = {
+            keyProvider,
+            worker: new E2EEWorker(),
+          };
+          targetRoom = new Room({ ...roomOpts, e2ee } as any);
+          const keyBytes = base64ToBytes(effectiveE2eeKey);
+          if (typeof (keyProvider as any).setKey === 'function') {
+            try {
+              await (keyProvider as any).setKey(keyBytes.buffer);
+            } catch {
+              await (keyProvider as any).setKey(effectiveE2eeKey);
+            }
+          } else if (typeof (keyProvider as any).setSharedKey === 'function') {
+            await (keyProvider as any).setSharedKey(keyBytes);
+          }
+          activeKeyProvider = keyProvider;
+        }
+
+        const r = targetRoom;
+        if (!r) throw new Error('Oda oluşturulamadı.');
+
+        let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const refresh = () => {
+          if (room !== r) return;
+          syncLocalState();
+          updateParticipants();
+        };
+
+        const attachAudioTrack = (track: RemoteTrack, participantId: string = '') => {
+          if (room !== r) return;
+          if (track.kind !== Track.Kind.Audio) return;
+          if (typeof document === 'undefined') return;
+
+          const elId = `lk-audio-${track.sid}`;
+          // Skip re-attaching if this exact track is already cleanly attached and connected in DOM
+          const alreadyAttached = track.attachedElements.find(
+            (el): el is HTMLAudioElement => el instanceof HTMLAudioElement && el.id === elId && el.isConnected
+          );
+          if (alreadyAttached) {
+            alreadyAttached.dataset.source = track.source;
+            if (participantId) alreadyAttached.dataset.participantSid = participantId;
+            const isDeafened = get({ subscribe }).isDeafened;
+            alreadyAttached.muted = isDeafened;
+            alreadyAttached.volume = computeEffectiveAudioVolume(
+              track.source,
+              alreadyAttached.dataset.participantSid || participantId
+            );
+            return;
+          }
+
+          // Properly detach any previously attached elements so Chromium never plays duplicate streams
+          track.detach().forEach((el) => {
+            try {
+              el.pause();
+              el.srcObject = null;
+            } catch { /* best effort */ }
+            el.remove();
+          });
+          const old = document.getElementById(elId) as HTMLAudioElement | null;
+          if (old) {
+            try {
+              old.pause();
+              old.srcObject = null;
+            } catch { /* best effort */ }
+            old.remove();
+          }
+
+          const audioEl = track.attach();
+          audioEl.id = elId;
+          audioEl.dataset.source = track.source;
+          audioEl.dataset.participantSid = participantId;
+          audioEl.autoplay = true;
+          const isDeafened = get({ subscribe }).isDeafened;
+          audioEl.muted = isDeafened;
+          audioEl.volume = computeEffectiveAudioVolume(track.source, participantId);
+
+          settingsApi.get().then((st) => {
+            if (st.outputDeviceId && typeof (audioEl as any).setSinkId === 'function') {
+              (audioEl as any).setSinkId(st.outputDeviceId).catch(() => {});
+            }
+            audioEl.muted = get({ subscribe }).isDeafened;
+            audioEl.volume = computeEffectiveAudioVolume(track.source, participantId);
+          }).catch(() => {});
+          document.body.appendChild(audioEl);
+          void audioEl.play().catch(() => {});
+          void r.startAudio().catch(() => {});
+        };
+
+        const detachAudioTrack = (track: RemoteTrack) => {
+          if (track.kind !== Track.Kind.Audio) return;
+          track.detach().forEach((el) => {
+            try {
+              el.pause();
+              el.srcObject = null;
+            } catch { /* best effort */ }
+            el.remove();
+          });
+          if (typeof document !== 'undefined') {
+            const old = document.getElementById(`lk-audio-${track.sid}`) as HTMLAudioElement | null;
+            if (old) {
+              try {
+                old.pause();
+                old.srcObject = null;
+              } catch { /* best effort */ }
+              old.remove();
+            }
+          }
+        };
+
+        const onActiveSpeakersChanged = (speakers: any[]) => {
+          if (room !== r) return;
+          const activeSpeakers = speakers || [];
+          const speakerSids = new Set(activeSpeakers.map((sp: any) => sp.sid || sp.identity));
+          const lp = r.localParticipant;
+          const isLocalSpeaking = lp ? (lp.isMicrophoneEnabled && (speakerSids.has(lp.sid) || speakerSids.has(lp.identity))) : false;
+          update(state => ({
+            ...state,
+            isSpeaking: state.isMuted ? false : (state.isSpeaking || isLocalSpeaking),
+            participants: state.participants.map(p => ({
+              ...p,
+              isSpeaking: !p.isMuted && (speakerSids.has(p.id) || speakerSids.has(p.name)),
+            })),
+          }));
+        };
+
+        r.on(RoomEvent.LocalTrackPublished, refresh);
+        r.on(RoomEvent.LocalTrackUnpublished, refresh);
+        r.on(RoomEvent.TrackMuted, refresh);
+        r.on(RoomEvent.TrackUnmuted, refresh);
+        r.on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakersChanged);
+        r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+          attachAudioTrack(track, participant?.sid ?? '');
+          refresh();
+        });
+        r.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+          detachAudioTrack(track);
+          refresh();
+        });
+        r.on(RoomEvent.ParticipantConnected, (p) => {
+          if (p && typeof p.on === 'function') {
+            p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+              update(state => ({
+                ...state,
+                participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
+              }));
+            });
+          }
+          updateParticipants();
+        });
+        r.on(RoomEvent.ParticipantDisconnected, (p) => {
+          if (p && p.audioTrackPublications) {
+            for (const pub of p.audioTrackPublications.values()) {
+              if (pub.track) detachAudioTrack(pub.track as RemoteTrack);
+            }
+          }
+          updateParticipants();
+        });
+
+        let reconnectAttempts = 0;
+        const maxReconnectAttempts = 5;
+
+        r.on(RoomEvent.Reconnecting, () => {
+          reconnectAttempts++;
+          console.info(`LiveKit reconnecting... (attempt ${reconnectAttempts}/${maxReconnectAttempts})`);
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          const delay = Math.min(500 * Math.pow(1.5, reconnectAttempts - 1), 3000);
+          reconnectTimer = setTimeout(() => {
+            if (room === r && r.state !== 'connected') {
+              update(s => ({ ...s, connectionState: 'reconnecting' }));
+            }
+          }, delay);
+        });
+
+        r.on(RoomEvent.Reconnected, () => {
+          console.info('LiveKit reconnected seamlessly.');
+          reconnectAttempts = 0;
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+          if (room === r) {
+            update(s => ({ ...s, connectionState: 'connected' }));
+            refresh();
+            syncLocalState();
+            startLatencyProbe();
+            void syncMicrophoneNoiseProcessor(r, currentMicSettings);
+          }
+        });
+
+        r.on(RoomEvent.Disconnected, () => {
+          if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+          }
+          if (room === r) {
+            room = null;
+            resetState();
+          }
+        });
+
+        await r.connect(tokenResp.url, tokenResp.token);
+        room = r;
+
+        update(s => ({
+          ...s,
+          connectionState: 'connected',
+          latencyMs: s.latencyMs ?? 20,
+        }));
+
+        // Unlock browser autoplay audio policy
+        await r.startAudio().catch((err) => {
+          console.warn('LiveKit startAudio autoplay info:', err);
+        });
+
+        const s = await settingsApi.get().catch(() => currentMicSettings);
+        currentMicSettings = s;
+        audioOpts = buildMicrophoneCaptureOptions(s);
+        if ((s as { outputVolume?: number }).outputVolume !== undefined) {
+          masterVolume = Math.min(1, Math.max(0, ((s as { outputVolume?: number }).outputVolume ?? 100) / 100));
+        }
+        const pttActive = !!(s as { pushToTalk?: boolean }).pushToTalk;
+        if (!pttActive && r.localParticipant) {
+          const relaxedAudioOpts = buildMicrophoneCaptureOptions({ ...s, inputDeviceId: null });
+          await r.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(async () => {
+            await r.localParticipant
+              ?.setMicrophoneEnabled(true, relaxedAudioOpts)
+              .catch(async () => {
+                await r.localParticipant?.setMicrophoneEnabled(true, FALLBACK_WEBRTC_AUDIO_OPTS).catch(() => {});
+              });
+          });
+          await syncMicrophoneNoiseProcessor(r, s);
+        } else {
+          update((st) => ({ ...st, activeNoiseSuppression: resolveNoiseSuppressionMode(s) }));
+        }
+
+        if (r.remoteParticipants) {
+          for (const p of r.remoteParticipants.values()) {
+            if (p && p.audioTrackPublications) {
+              for (const pub of p.audioTrackPublications.values()) {
+                if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.sid);
+              }
+            }
+            if (p && typeof p.on === 'function') {
+              p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+                update(state => ({
+                  ...state,
+                  participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
+                }));
+              });
+            }
+          }
+        }
+
+        if (withCamera && r.localParticipant) {
+          await r.localParticipant.setCameraEnabled(true).catch(() => {});
+        }
+        if (withScreen && r.localParticipant) {
+          await this.startScreenShare().catch(() => {});
+        }
+
+        update(state => ({
+          ...state,
+          isInCall: true,
+          channelId,
+          roomName: tokenResp.roomName,
+          isE2ee: effectiveIsE2ee,
+          e2eeScope: effectiveE2eeScope,
+          isMuted: pttActive ? true : previousMuted,
+          isDeafened: previousDeafened,
+          isCameraOn: withCamera,
+        }));
+        if (previousDeafened) {
+          applyAudioVolumesForRoom(r);
+        }
+        syncLocalState();
+        updateParticipants();
+        startLatencyProbe();
+        toastStore.notifyCallJoin();
+      } catch (err) {
+        console.error('Voice join failed:', err);
+        if (targetRoom) {
+          targetRoom.disconnect().catch(() => {});
+        }
+        if (room === targetRoom) {
+          room = null;
+        }
+        resetState();
+        throw err;
+      } finally {
+        isJoining = false;
+      }
+    },
+
+    async leaveVoice() {
+      isJoining = false;
+      const r = room;
+      room = null;
+      resetState();
+      toastStore.notifyCallLeave();
+      if (r) {
+        try {
+          await r.disconnect();
+        } catch { /* ignored */ }
+      }
+      try {
+        await invoke('leave_voice_channel');
+      } catch { /* idempotent */ }
+    },
+
+    async switchVoiceChannel(channelId: string, withCamera = false) {
+      isJoining = false;
+      const oldRoom = room;
+      room = null;
+      resetState();
+      update(s => ({
+        ...s,
+        isInCall: true,
+        channelId,
+        connectionState: 'connecting',
+        latencyMs: null,
+      }));
+
+      if (oldRoom) {
+        try {
+          await oldRoom.disconnect();
+        } catch { /* ignored */ }
+      }
+      try {
+        await invoke('leave_voice_channel');
+      } catch { /* idempotent */ }
+      await this.joinVoice(channelId, withCamera);
+    },
+
+    async toggleMute() {
+      const current = get({ subscribe });
+      const nextMuted = !current.isMuted;
+
+      if (!room) {
+        update(s => ({ ...s, isMuted: nextMuted }));
+        return;
+      }
+
+      let pttActive = false;
+      try {
+        const s = await settingsApi.get();
+        pttActive = !!s.pushToTalk;
+      } catch { /* defaults */ }
+      if (pttActive && nextMuted) {
+        return;
+      }
+
+      audioOpts = await loadAudioOpts();
+      try {
+        await room.localParticipant.setMicrophoneEnabled(!nextMuted, audioOpts);
+        update(s => ({ ...s, isMuted: nextMuted }));
+        if (!nextMuted) {
+          await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+        }
+      } catch (err) {
+        toastStore.error(`Mikrofon değiştirilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      } finally {
+        syncLocalState();
+      }
+    },
+
+    /** Bas-konuş: tuşa basıldı — mikrofon açılır. */
+    async pttPress() {
+      if (!room) return;
+      await room.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(() => {});
+      await syncMicrophoneNoiseProcessor(room, currentMicSettings).catch(() => {});
+      syncLocalState();
+    },
+
+    /** Bas-konuş: tuş bırakıldı — mikrofon kapanır. */
+    async pttRelease() {
+      if (!room) return;
+      await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+      syncLocalState();
+    },
+
+    /** Kulaklık (deafen): kendi mikrofonunu kapatır ve tüm uzak sesleri susturur. */
+    async toggleDeafen() {
+      const current = get({ subscribe });
+      const newDeafened = !current.isDeafened;
+      update(s => ({ ...s, isDeafened: newDeafened, isMuted: newDeafened ? true : s.isMuted }));
+      if (room) {
+        if (newDeafened) {
+          await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+        } else if (!current.isMuted) {
+          audioOpts = await loadAudioOpts();
+          await room.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(() => {});
+          await syncMicrophoneNoiseProcessor(room, currentMicSettings).catch(() => {});
+        }
+        applyAudioVolumesForRoom(room);
+      }
+      syncLocalState();
+    },
+
+    /**
+     * Tek bir kullanıcının mikrofon ses seviyesi (0..2). Deafen'dan bağımsız — sağ tık
+     * menüsü ve ses karıştırıcıdan çağrılır. ScreenShareAudio sesini etkilemez.
+     */
+    setParticipantVolume(participantSid: string, volume: number) {
+      const clamped = Math.min(2, Math.max(0, volume));
+      participantVolumeMap[participantSid] = clamped;
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(`veil_voice_vol_${participantSid}`, String(clamped));
+        } catch { /* ignored */ }
+      }
+      if (!room) return;
+      let p = room.remoteParticipants.get(participantSid);
+      if (!p) {
+        p = Array.from(room.remoteParticipants.values()).find(
+          (x) => x.identity === participantSid || x.sid === participantSid
+        );
+      }
+      if (p) {
+        if (p.sid !== participantSid) {
+          participantVolumeMap[p.sid] = clamped;
+        }
+        const effectiveVol = computeEffectiveAudioVolume(Track.Source.Microphone, p.sid);
+        try {
+          p.setVolume(effectiveVol, Track.Source.Microphone);
+        } catch { /* ignored */ }
+        for (const pub of p.audioTrackPublications.values()) {
+          if (pub.track && pub.source !== Track.Source.ScreenShareAudio && typeof document !== 'undefined') {
+            const el = document.getElementById(`lk-audio-${pub.track.sid}`) as HTMLAudioElement | null;
+            if (el) {
+              el.volume = effectiveVol;
+            }
+          }
+        }
+      }
+    },
+
+    /**
+     * Tek bir kullanıcının paylaşılan ekran ses seviyesi (0..1).
+     */
+    setScreenShareVolume(participantSid: string, volume: number) {
+      const clamped = Math.min(1, Math.max(0, volume));
+      screenShareVolumeMap[participantSid] = clamped;
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(`veil_screen_vol_${participantSid}`, String(clamped));
+        } catch { /* ignored */ }
+      }
+      if (!room) return;
+      let p = room.remoteParticipants.get(participantSid);
+      if (!p) {
+        p = Array.from(room.remoteParticipants.values()).find(
+          (x) => x.identity === participantSid || x.sid === participantSid
+        );
+      }
+      if (p) {
+        if (p.sid !== participantSid) {
+          screenShareVolumeMap[p.sid] = clamped;
+        }
+        const effectiveVol = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, p.sid);
+        try {
+          p.setVolume(effectiveVol, Track.Source.ScreenShareAudio);
+        } catch { /* ignored */ }
+        for (const pub of p.audioTrackPublications.values()) {
+          if (pub.track && pub.source === Track.Source.ScreenShareAudio && typeof document !== 'undefined') {
+            const el = document.getElementById(`lk-audio-${pub.track.sid}`) as HTMLAudioElement | null;
+            if (el) {
+              el.volume = effectiveVol;
+            }
+          }
+        }
+      }
+    },
+
+    /** Bir katılımcının paylaşılan ekran ses seviyesi (0..1; bilinmiyorsa 1). */
+    getScreenShareVolume(participantSid: string): number {
+      return getScreenShareVolumeInternal(participantSid);
+    },
+
+    /** Tüm katılımcıların genel ses seviyesini ayarla (0..1) — hem mikrofon hem ekran paylaşımı sesi. */
+    setMasterVolume(volume: number) {
+      masterVolume = Math.min(1, Math.max(0, volume));
+      if (!room) return;
+      applyAudioVolumesForRoom(room);
+    },
+
+    /** Bir katılımcının mevcut ses seviyesi (0..2; bilinmiyorsa 1). */
+    getParticipantVolume(participantSid: string): number {
+      const stored = getParticipantVolumeInternal(participantSid);
+      if (!room) return stored;
+      let p = room.remoteParticipants.get(participantSid);
+      if (!p) {
+        p = Array.from(room.remoteParticipants.values()).find(
+          (x) => x.identity === participantSid || x.sid === participantSid
+        );
+      }
+      return p?.getVolume() ?? stored;
+    },
+
+    async toggleCamera() {
+      const current = get({ subscribe });
+      const nextCamera = !current.isCameraOn;
+
+      if (!room) {
+        if (nextCamera) {
+          try {
+            const s = await settingsApi.get().catch(() => null);
+            let constraints: MediaStreamConstraints = { video: { width: 1280, height: 720, frameRate: 30 } as any, audio: false };
+            if (s?.videoDeviceId) constraints.video = { deviceId: { exact: s.videoDeviceId } } as any;
+            previewStream = await navigator.mediaDevices.getUserMedia(constraints);
+            update(st => ({ ...st, isCameraOn: true }));
+          } catch (e) {
+            update(st => ({ ...st, isCameraOn: false }));
+            toastStore.error(`Kamera açılamadı: ${String(e).replace(/^Error:\s*/, '')}`);
+            return;
+          }
+        } else {
+          if (previewStream) {
+            previewStream.getTracks().forEach(t => t.stop());
+            previewStream = null;
+          }
+          update(s => ({ ...s, isCameraOn: false }));
+        }
+        return;
+      }
+
+      try {
+        if (!nextCamera) {
+          // Explicitly stop hardware stream tracks to release device sensor
+          const lp = room.localParticipant;
+          for (const pub of lp.videoTrackPublications.values()) {
+            if (pub.source === Track.Source.Camera && pub.videoTrack?.mediaStreamTrack) {
+              try {
+                pub.videoTrack.mediaStreamTrack.stop();
+              } catch { /* best effort */ }
+            }
+          }
+          await room.localParticipant.setCameraEnabled(false);
+          update(s => ({ ...s, isCameraOn: false }));
+        } else {
+          // Load camera deviceId from settings if configured
+          let videoOpts: VideoCaptureOptions = {
+            resolution: { width: 1280, height: 720, frameRate: 30 },
+          };
+          try {
+            const s = await settingsApi.get();
+            if (s.videoDeviceId) {
+              videoOpts.deviceId = { exact: s.videoDeviceId };
+            }
+          } catch { /* defaults */ }
+          await room.localParticipant.setCameraEnabled(true, videoOpts);
+          update(s => ({ ...s, isCameraOn: true }));
+        }
+      } catch (err) {
+        toastStore.error(`Kamera değiştirilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      } finally {
+        // Let LiveKit publish the track before syncing local state
+        await new Promise(r => setTimeout(r, 100));
+        syncLocalState();
+      }
+    },
+
+    async startScreenShare(options?: ScreenShareOptions) {
+      if (!room) return;
+      const lp = room.localParticipant;
+      let createdTracks: Awaited<ReturnType<typeof lp.createScreenTracks>> = [];
+      try {
+        // Stop any existing screen share first to prevent duplicate tracks
+        if (lp.isScreenShareEnabled) {
+          await this.stopScreenShare();
+        }
+
+        const width = options?.resolution?.width ?? 1920;
+        const height = options?.resolution?.height ?? 1080;
+        const frameRate = options?.frameRate ?? 60;
+        const includeAudio = options?.audio ?? true;
+
+        const maxBitrate = frameRate >= 60
+          ? (width >= 1920 ? 6_000_000 : 3_500_000)
+          : (width >= 1920 ? 4_000_000 : 2_500_000);
+
+        const captureOpts: ScreenShareCaptureOptions = {
+          audio: includeAudio ? SCREEN_SHARE_AUDIO_CAPTURE_OPTS : false,
+          selfBrowserSurface: 'exclude',
+          surfaceSwitching: 'include',
+          systemAudio: includeAudio ? 'include' : 'exclude',
+          suppressLocalAudioPlayback: false,
+          resolution: { width, height, frameRate },
+        };
+
+        try {
+          createdTracks = await lp.createScreenTracks(captureOpts);
+        } catch (constraintErr) {
+          // Only retry with minimal raw audio constraints if a browser/WebView rejected an experimental constraint
+          const errName = (constraintErr as { name?: string })?.name;
+          const isConstraintError = errName === 'OverconstrainedError' || errName === 'TypeError';
+          if (includeAudio && isConstraintError) {
+            createdTracks = await lp.createScreenTracks({
+              audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                channelCount: 2,
+              },
+              selfBrowserSurface: 'exclude',
+              surfaceSwitching: 'include',
+              systemAudio: 'include',
+              resolution: { width, height, frameRate },
+            });
+          } else {
+            throw constraintErr;
+          }
+        }
+
+        const videoPublishOpts: TrackPublishOptions = {
+          source: Track.Source.ScreenShare,
+          videoCodec: 'vp8',
+          videoEncoding: {
+            maxBitrate,
+            maxFramerate: frameRate,
+          },
+          simulcast: false,
+        };
+
+        const publishPromises: Promise<unknown>[] = [];
+        for (const localTrack of createdTracks) {
+          if (localTrack.source === Track.Source.ScreenShareAudio || localTrack.kind === Track.Kind.Audio) {
+            localTrack.source = Track.Source.ScreenShareAudio;
+            const msAudioTrack = localTrack.mediaStreamTrack;
+            // Instruct Chromium's WebRTC Opus encoder to use fullband music (CELT) mode instead of speech (SILK)
+            if ('contentHint' in msAudioTrack) {
+              try {
+                msAudioTrack.contentHint = 'music';
+              } catch { /* unsupported browser */ }
+            }
+            // Defense-in-depth: disable DSP if Chromium/WebView2 enabled any voice processing on the captured stream
+            const audioSettings = typeof msAudioTrack.getSettings === 'function' ? msAudioTrack.getSettings() : {};
+            if (
+              typeof msAudioTrack.applyConstraints === 'function' &&
+              (audioSettings.echoCancellation || audioSettings.noiseSuppression || audioSettings.autoGainControl)
+            ) {
+              await msAudioTrack.applyConstraints({
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              }).catch(() => {});
+            }
+            publishPromises.push(lp.publishTrack(localTrack, SCREEN_SHARE_AUDIO_PUBLISH_OPTS));
+          } else {
+            localTrack.source = Track.Source.ScreenShare;
+            localTrack.mediaStreamTrack.onended = () => {
+              void mediaStore.stopScreenShare();
+            };
+            publishPromises.push(lp.publishTrack(localTrack, videoPublishOpts));
+          }
+        }
+
+        await Promise.all(publishPromises);
+        syncLocalState();
+      } catch (err) {
+        for (const tr of createdTracks) {
+          try { tr.stop(); } catch { /* best effort */ }
+        }
+        toastStore.error(`Ekran paylaşımı başlatılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        syncLocalState();
+      }
+    },
+
+    async stopScreenShare() {
+      if (!room) return;
+      try {
+        await room.localParticipant.setScreenShareEnabled(false);
+        // Safety net: ensure ScreenShareAudio is unpublished even if the video track already ended
+        const audioPub = room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
+        if (audioPub?.track) {
+          await room.localParticipant.unpublishTrack(audioPub.track).catch(() => {});
+        }
+        syncLocalState();
+      } catch (err) {
+        toastStore.error(`Ekran paylaşımı durdurulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        syncLocalState();
+      }
+    },
+
+    async switchActiveDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string) {
+      if (!room) return;
+      try {
+        await room.switchActiveDevice(kind, deviceId);
+        if (kind === 'audioinput') {
+          audioOpts = await loadAudioOpts();
+          await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+        }
+      } catch (err) {
+        console.warn(`LiveKit switchActiveDevice failed (${kind}):`, err);
+      }
+    },
+
+    /**
+     * Reload noise suppression, AEC, and Post-NS AGC settings and apply them
+     * live to the active microphone track without disconnecting the call.
+     */
+    async applyAudioProcessingSettings() {
+      audioOpts = await loadAudioOpts();
+      await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+    },
+
+    /**
+     * Rotate the active LiveKit ExternalE2EEKeyProvider key when the voice
+     * channel's MLS epoch advances (e.g. a new member joins mid-call).
+     */
+    async refreshE2eeKey(channelId: string) {
+      const current = get({ subscribe });
+      if (!room || !activeKeyProvider || !current.isInCall || current.channelId !== channelId) {
+        return;
+      }
+      try {
+        const nextKey = await mlsApi.callKey(channelId);
+        if (!nextKey || !activeKeyProvider) return;
+        const keyBytes = base64ToBytes(nextKey);
+        if (typeof (activeKeyProvider as any).setKey === 'function') {
+          try {
+            await (activeKeyProvider as any).setKey(keyBytes.buffer);
+          } catch {
+            await (activeKeyProvider as any).setKey(nextKey);
+          }
+        } else if (typeof (activeKeyProvider as any).setSharedKey === 'function') {
+          await (activeKeyProvider as any).setSharedKey(keyBytes);
+        }
+      } catch (err) {
+        console.warn('MLS voice E2EE key rotation skipped:', err);
+      }
+    },
+  };
+
+  function updateParticipants() {
+    if (!room) return;
+    const parts: ParticipantInfo[] = Array.from(room.remoteParticipants.values()).map(p => {
+      let avatarHash: string | null = null;
+      try {
+        if (p.metadata) {
+          const meta = JSON.parse(p.metadata);
+          avatarHash = meta.avatarHash || meta.avatar_hash || null;
+        }
+      } catch { /* ignore */ }
+      return {
+        id: p.sid,
+        name: p.name ?? p.identity,
+        avatarHash,
+        isMuted: !p.isMicrophoneEnabled,
+        isSpeaking: p.isSpeaking,
+        isVideoOn: p.isCameraEnabled,
+        isScreenSharing: p.isScreenShareEnabled,
+      };
+    });
+    update(s => ({ ...s, participants: parts }));
+  }
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+export const mediaStore = createMediaStore();

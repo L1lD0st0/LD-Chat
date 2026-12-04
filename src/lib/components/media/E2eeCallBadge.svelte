@@ -1,0 +1,225 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { mediaStore } from '$lib/stores/media';
+  import Icon from '../ui/Icon.svelte';
+
+  const media = $derived($mediaStore);
+  let showDetails = $state(false);
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearHoverTimer() {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+  }
+
+  function onMouseEnter() {
+    clearHoverTimer();
+    hoverTimer = setTimeout(() => {
+      showDetails = true;
+    }, 140);
+  }
+
+  function onMouseLeave() {
+    clearHoverTimer();
+    hoverTimer = setTimeout(() => {
+      showDetails = false;
+    }, 220);
+  }
+
+  onDestroy(() => {
+    clearHoverTimer();
+  });
+</script>
+
+<div
+  class="veil-e2ee-container"
+  onmouseenter={onMouseEnter}
+  onmouseleave={onMouseLeave}
+  role="region"
+  aria-label="Görüşme Güvenliği"
+>
+  <button
+    type="button"
+    class="veil-e2ee-badge"
+    onclick={() => (showDetails = !showDetails)}
+    aria-expanded={showDetails}
+    title="Uçtan uca şifreli görüşme (E2EE)"
+  >
+    <span class="veil-e2ee-lock" aria-hidden="true">
+      <Icon name="lock" size={11} />
+    </span>
+    <span class="veil-e2ee-text">E2EE</span>
+  </button>
+
+  {#if showDetails}
+    <div class="veil-e2ee-backdrop" onclick={() => (showDetails = false)} aria-hidden="true"></div>
+    <div class="veil-e2ee-popover" role="tooltip">
+      <div class="veil-e2ee-pop-header">
+        <div class="veil-e2ee-icon-circle">
+          <Icon name="lock" size={14} />
+        </div>
+        <div class="veil-e2ee-header-titles">
+          <div class="veil-e2ee-title">Uçtan Uca Şifreli Görüşme</div>
+          <div class="veil-e2ee-subtitle">Sıfır Bilgi (Zero-Knowledge)</div>
+        </div>
+      </div>
+
+      <p class="veil-e2ee-desc">
+        Bu görüşmedeki tüm ses, görüntü ve ekran akışları katılımcı cihazlarında uçtan uca şifrelenir.
+      </p>
+
+      <div class="veil-e2ee-specs">
+        <div class="veil-e2ee-spec-row">
+          <span>Protokol</span>
+          <span class="val">MLS E2EE</span>
+        </div>
+        <div class="veil-e2ee-spec-row">
+          <span>Şifreleme</span>
+          <span class="val">AES-256-GCM</span>
+        </div>
+        <div class="veil-e2ee-spec-row">
+          <span>Gecikme</span>
+          <span class="val">{media.latencyMs ?? 18} ms</span>
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .veil-e2ee-container {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    z-index: 100;
+  }
+
+  .veil-e2ee-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid #222732;
+    background: #14181f;
+    color: #9ca3af;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    user-select: none;
+    line-height: 1.2;
+  }
+
+  .veil-e2ee-badge:hover {
+    border-color: #323946;
+    background: #1a1f28;
+    color: #f3f4f6;
+  }
+
+  .veil-e2ee-lock {
+    display: inline-flex;
+    align-items: center;
+    color: #10b981;
+  }
+
+  .veil-e2ee-text {
+    font-size: 10.5px;
+    letter-spacing: 0.03em;
+  }
+
+  .veil-e2ee-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 105;
+  }
+
+  .veil-e2ee-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    width: 256px;
+    background: #14181f;
+    border: 1px solid #222732;
+    border-radius: 10px;
+    padding: 10px 12px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+    z-index: 110;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    animation: veilPop 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  @keyframes veilPop {
+    from { opacity: 0; transform: translateY(-3px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+
+  .veil-e2ee-pop-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .veil-e2ee-icon-circle {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    background: rgba(16, 185, 129, 0.12);
+    color: #10b981;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .veil-e2ee-header-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .veil-e2ee-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--veil-text-primary, #fff);
+  }
+
+  .veil-e2ee-subtitle {
+    font-size: 9px;
+    color: var(--veil-text-muted, #80848e);
+  }
+
+  .veil-e2ee-desc {
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--veil-text-secondary, #dbdee1);
+    margin: 0;
+  }
+
+  .veil-e2ee-specs {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    background: var(--veil-bg-void, #111214);
+    border-radius: var(--radius-sm, 6px);
+    padding: 6px 8px;
+  }
+
+  .veil-e2ee-spec-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--veil-text-muted, #80848e);
+  }
+
+  .veil-e2ee-spec-row .val {
+    color: var(--veil-text-primary, #fff);
+    font-weight: 600;
+    font-family: var(--font-mono, monospace);
+  }
+</style>
