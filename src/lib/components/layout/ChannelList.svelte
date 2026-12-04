@@ -538,6 +538,94 @@
     $permissionsStore.has('manage_roles') ||
     $permissionsStore.has('manage_channels')
   );
+
+  // ── Kanal sıralama (sürükle-bırak, yalnızca yöneticiler) ─────────────
+  const canReorderChannels = $derived(
+    $permissionsStore.isOwner || $permissionsStore.has('manage_channels')
+  );
+  let dragChannelId = $state<string | null>(null);
+  let dragOverId = $state<string | null>(null);
+  let dragOverAfter = $state(false);
+  let reorderBusy = $state(false);
+
+  function channelGroup(ch: Channel): 'text' | 'voice' {
+    return ch.channelType === 'voice' ? 'voice' : 'text';
+  }
+
+  function resetDrag() {
+    dragChannelId = null;
+    dragOverId = null;
+    dragOverAfter = false;
+  }
+
+  function onChannelDragStart(event: DragEvent, ch: Channel) {
+    if (!canReorderChannels) {
+      event.preventDefault();
+      return;
+    }
+    dragChannelId = ch.id;
+    event.dataTransfer?.setData('text/plain', ch.id);
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+  }
+
+  function onChannelDragOver(event: DragEvent, ch: Channel) {
+    if (!dragChannelId || dragChannelId === ch.id) return;
+    const dragged = channels.find(c => c.id === dragChannelId);
+    if (!dragged || channelGroup(dragged) !== channelGroup(ch)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    dragOverAfter = event.clientY > rect.top + rect.height / 2;
+    dragOverId = ch.id;
+  }
+
+  function onChannelDragLeave(ch: Channel) {
+    if (dragOverId === ch.id) dragOverId = null;
+  }
+
+  async function onChannelDrop(event: DragEvent, ch: Channel) {
+    event.preventDefault();
+    const draggedId = dragChannelId;
+    const after = dragOverAfter;
+    resetDrag();
+    if (!draggedId || draggedId === ch.id || !ui.activeSpaceId || reorderBusy) return;
+
+    const dragged = channels.find(c => c.id === draggedId);
+    if (!dragged || channelGroup(dragged) !== channelGroup(ch)) return;
+
+    const groupMembers = channels.filter(c => channelGroup(c) === channelGroup(ch));
+    const fromIdx = groupMembers.findIndex(c => c.id === draggedId);
+    const targetIdx = groupMembers.findIndex(c => c.id === ch.id);
+    if (fromIdx < 0 || targetIdx < 0) return;
+
+    let insertAt = targetIdx + (after ? 1 : 0);
+    const nextGroup = [...groupMembers];
+    nextGroup.splice(fromIdx, 1);
+    if (fromIdx < insertAt) insertAt -= 1;
+    if (insertAt === fromIdx) return;
+    nextGroup.splice(insertAt, 0, dragged);
+
+    // Only this category reorders; other categories keep their positions.
+    let cursor = 0;
+    const orderedIds = channels.map(c =>
+      channelGroup(c) === channelGroup(ch) ? nextGroup[cursor++].id : c.id
+    );
+    const byId = new Map(channels.map(c => [c.id, c]));
+    const optimistic = orderedIds.map((id, index) => ({ ...byId.get(id)!, position: index }));
+    const spaceId = ui.activeSpaceId;
+    const previous = channels;
+    spaceStore.setChannels(spaceId, optimistic);
+    reorderBusy = true;
+    try {
+      const updated = await channelApi.reorder({ spaceId, channelIds: orderedIds });
+      spaceStore.setChannels(spaceId, updated);
+    } catch (err) {
+      spaceStore.setChannels(spaceId, previous);
+      toastStore.error(`Kanal sırası kaydedilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+    } finally {
+      reorderBusy = false;
+    }
+  }
 </script>
 
 <aside class="veil-channels" class:open>
@@ -654,7 +742,17 @@
             class:active={ui.activeChannelId === ch.id}
             class:unread={ch.unreadCount > 0}
             class:mentioned={ch.mentioned}
+            class:dragging={dragChannelId === ch.id}
+            class:drag-before={dragOverId === ch.id && !dragOverAfter}
+            class:drag-after={dragOverId === ch.id && dragOverAfter}
             aria-current={ui.activeChannelId === ch.id ? 'page' : undefined}
+            draggable={canReorderChannels}
+            ondragstart={(e) => onChannelDragStart(e, ch)}
+            ondragover={(e) => onChannelDragOver(e, ch)}
+            ondragleave={() => onChannelDragLeave(ch)}
+            ondrop={(e) => onChannelDrop(e, ch)}
+            ondragend={resetDrag}
+            title={canReorderChannels ? 'Sürükleyerek sırala' : undefined}
             onclick={() => uiStore.navigate(ui.activeSpaceId, ch.id)}
             oncontextmenu={(e) => openChannelMenu(e, ch)}
           >
@@ -712,7 +810,17 @@
                 class:active={ui.activeChannelId === ch.id}
                 class:connected={media.isInCall && media.channelId === ch.id}
                 class:joining={joiningChannelId === ch.id}
+                class:dragging={dragChannelId === ch.id}
+                class:drag-before={dragOverId === ch.id && !dragOverAfter}
+                class:drag-after={dragOverId === ch.id && dragOverAfter}
                 aria-pressed={media.isInCall && media.channelId === ch.id}
+                draggable={canReorderChannels}
+                ondragstart={(e) => onChannelDragStart(e, ch)}
+                ondragover={(e) => onChannelDragOver(e, ch)}
+                ondragleave={() => onChannelDragLeave(ch)}
+                ondrop={(e) => onChannelDrop(e, ch)}
+                ondragend={resetDrag}
+                title={canReorderChannels ? 'Sürükleyerek sırala' : undefined}
                 onclick={() => handleVoiceClick(ch)}
                 oncontextmenu={(e) => openChannelMenu(e, ch)}
               >
@@ -1047,6 +1155,7 @@
   }
   .veil-category-left { gap: 4px; }
   .veil-channel-item {
+    position: relative;
     height: 38px;
     min-height: 38px;
     padding: 7px 10px;
@@ -1060,6 +1169,26 @@
   .veil-channel-item:hover {
     background: #14181f;
     color: #e5e7eb;
+  }
+  .veil-channel-item.dragging {
+    opacity: 0.45;
+  }
+  .veil-channel-item.drag-before::before,
+  .veil-channel-item.drag-after::after {
+    content: '';
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    height: 2px;
+    border-radius: 2px;
+    background: #10b981;
+    pointer-events: none;
+  }
+  .veil-channel-item.drag-before::before {
+    top: -1px;
+  }
+  .veil-channel-item.drag-after::after {
+    bottom: -1px;
   }
   .veil-channel-item.active {
     background: #1b2029;

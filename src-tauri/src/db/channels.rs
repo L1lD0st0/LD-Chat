@@ -677,6 +677,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn reorder_channels(&self, space_id: &Uuid, ordered_channel_ids: &[Uuid]) -> VeilResult<()> {
+        // Positions are ascending in the sidebar, so index order maps 1:1.
+        for (idx, channel_id) in ordered_channel_ids.iter().enumerate() {
+            self.execute(
+                "UPDATE channels SET position = ?1 WHERE id = ?2 AND space_id = ?3",
+                params![idx as i32, channel_id.to_string(), space_id.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn next_role_position(&self, space_id: &Uuid) -> VeilResult<i32> {
         let pos: Option<i32> = self.query_row(
             "SELECT MAX(position) FROM roles WHERE space_id = ?1",

@@ -145,6 +145,13 @@ pub struct ChannelUpdateInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChannelsReorderInput {
+    pub space_id: String,
+    pub channel_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RoleCreateInput {
     pub space_id: String,
     pub name: String,
@@ -1339,6 +1346,73 @@ pub async fn channels_update(
     .await;
 
     Ok(info)
+}
+
+#[tauri::command]
+pub async fn channels_reorder(
+    input: ChannelsReorderInput,
+    state: State<'_, AppState>,
+) -> Result<Vec<ChannelInfo>, VeilError> {
+    let identity = state.get_or_restore_identity().await;
+    let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let space_id = parse_space_id(&input.space_id)?;
+
+    if input.channel_ids.is_empty() {
+        return Err(VeilError::InvalidInput("Kanal listesi boş olamaz".into()));
+    }
+
+    let ordered: Vec<Uuid> = input
+        .channel_ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s).ok())
+        .collect();
+    if ordered.len() != input.channel_ids.len() {
+        return Err(VeilError::InvalidInput("Geçersiz kanal kimliği".into()));
+    }
+
+    {
+        let db = state.db.read().await;
+        let space = db
+            .get_space(&space_id)?
+            .ok_or(VeilError::InvalidInput("Space not found".into()))?;
+        let is_admin = space.owner_id == identity.id
+            || space.is_owner
+            || can_moderate(&db, &space_id, &identity.id, "manage_channels")?;
+        if !is_admin {
+            return Err(VeilError::PermissionDenied);
+        }
+
+        // Every reordered channel must belong to this space.
+        let existing = db.get_channels_for_space(&space_id)?;
+        let existing_ids: std::collections::HashSet<String> =
+            existing.iter().map(|c| c.id.to_string()).collect();
+        if !ordered.iter().all(|id| existing_ids.contains(&id.to_string())) {
+            return Err(VeilError::InvalidInput("Kanal bu sunucuya ait değil".into()));
+        }
+
+        db.reorder_channels(&space_id, &ordered)?;
+    }
+
+    for (idx, channel_id) in ordered.iter().enumerate() {
+        best_effort_update(
+            &state,
+            "channels",
+            &serde_json::json!({ "position": idx as i32 }),
+            &format!("id=eq.{}", channel_id),
+        )
+        .await;
+    }
+
+    let db = state.db.read().await;
+    let rows = db.get_channels_for_space(&space_id)?;
+    let infos: Vec<ChannelInfo> = rows.iter().map(to_channel_info).collect();
+    drop(db);
+
+    let _ = state
+        .app
+        .emit("channels:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
+    info!(count = ordered.len(), "Channels reordered");
+    Ok(infos)
 }
 
 #[tauri::command]

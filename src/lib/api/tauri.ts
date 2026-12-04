@@ -691,6 +691,9 @@ export const channelApi = {
   update(input: { id: string; name?: string; position?: number }) {
     return invoke<ChannelInfo>('channels_update', { input });
   },
+  reorder(input: { spaceId: string; channelIds: string[] }) {
+    return invoke<ChannelInfo[]>('channels_reorder', { input });
+  },
   delete(channelId: string) {
     return invoke<void>('channels_delete', { channelId });
   },

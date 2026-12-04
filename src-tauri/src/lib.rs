@@ -500,6 +500,7 @@ pub fn run() {
             spaces::channels_list,
             spaces::channels_create,
             spaces::channels_update,
+            spaces::channels_reorder,
             spaces::channels_delete,
             spaces::roles_list,
             spaces::roles_create,
