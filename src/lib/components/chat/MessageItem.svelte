@@ -16,6 +16,66 @@
     }
     linkPreviewCache.set(url, value);
   }
+
+  // ── GIF algılama ──────────────────────────────────────────────────────────
+  const URL_PATTERN = /https?:\/\/[^\s<>"'()]+/gi;
+  const MARKDOWN_IMAGE_PATTERN = /!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/;
+
+  function isGifUrl(url: string): boolean {
+    const lower = url.toLowerCase();
+    if (/^https?:\/\/(?:[a-z0-9-]+\.)*giphy\.com\//.test(lower)) return true;
+    return /\.(?:gif|webp)(?:[?#]|$)/.test(lower);
+  }
+
+  /** giphy.com/gifs/<slug>-<id> sayfa bağlantısı ise doğrudan medya URL'ine çevirir. */
+  function gifImageUrl(url: string): string {
+    const page = url.match(/^https?:\/\/(?:www\.)?giphy\.com\/gifs\/(?:[^/?#]+\/)?([^/?#]+)/i);
+    if (page) {
+      const id = page[1].split('-').pop() ?? '';
+      if (/^[a-z0-9]+$/i.test(id)) return `https://i.giphy.com/${id}.gif`;
+    }
+    return url;
+  }
+
+  function trimRest(value: string): string {
+    const rest = value.trim();
+    return /^[.,;:!?]+$/.test(rest) ? '' : rest;
+  }
+
+  interface GifMessage {
+    url: string;
+    imgUrl: string;
+    alt: string;
+    rest: string;
+  }
+
+  function extractGifMessage(content: string): GifMessage | null {
+    if (!content) return null;
+
+    const markdown = content.match(MARKDOWN_IMAGE_PATTERN);
+    if (markdown && isGifUrl(markdown[2])) {
+      return {
+        url: markdown[2],
+        imgUrl: gifImageUrl(markdown[2]),
+        alt: markdown[1]?.trim() || 'GIF',
+        rest: trimRest(content.replace(markdown[0], '')),
+      };
+    }
+
+    for (const match of content.matchAll(URL_PATTERN)) {
+      const url = match[0].replace(/[.,;:!?]+$/, '');
+      if (isGifUrl(url)) {
+        return {
+          url,
+          imgUrl: gifImageUrl(url),
+          alt: 'GIF',
+          rest: trimRest(content.replace(url, '')),
+        };
+      }
+    }
+
+    return null;
+  }
 </script>
 
 <script lang="ts">
@@ -31,7 +91,7 @@
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
   import ExternalLinkModal from '../ui/ExternalLinkModal.svelte';
   import { save } from '@tauri-apps/plugin-dialog';
-  import { tick } from 'svelte';
+  import { tick, onMount } from 'svelte';
   import Icon from '../ui/Icon.svelte';
   import Markdown from '../ui/Markdown.svelte';
   import Avatar from '../ui/Avatar.svelte';
@@ -41,6 +101,11 @@
   import { copyText } from '$lib/utils/clipboard';
   import type { Message } from '$lib/stores/messages';
   import { detectDomains } from '$lib/utils/domainDetector';
+  import {
+    ensureGifFavoritesLoaded,
+    gifFavorites,
+    toggleGifFavorite,
+  } from '$lib/stores/gifFavorites';
 
   interface Attachment {
     fileId: string;
@@ -353,6 +418,31 @@
   const isDeleted = $derived(Boolean(message.deletedAt));
   const displayContent = $derived(isDeleted ? '[Mesaj silindi]' : (message.content ?? ''));
 
+  // ── GIF mesajı (kart olarak çizilir) ────────────────────────────────────
+  const gifMessage = $derived(isDeleted ? null : extractGifMessage(message.content ?? ''));
+  const gifFavorite = $derived.by(() => {
+    const id = gifMessage?.url ?? '';
+    if (!id) return false;
+    return $gifFavorites.some((gif) => gif.id === id);
+  });
+
+  function toggleGifCardFavorite(e: MouseEvent) {
+    e.stopPropagation();
+    if (!gifMessage) return;
+    toggleGifFavorite({
+      id: gifMessage.url,
+      title: gifMessage.alt,
+      previewUrl: gifMessage.imgUrl,
+      fullUrl: gifMessage.url,
+      width: 0,
+      height: 0,
+    });
+  }
+
+  onMount(() => {
+    ensureGifFavoritesLoaded();
+  });
+
   // ── Kaybolan Mesaj Geri Sayım Sayacı (paylaşımlı tek saat deposu) ──────
   let countdown = $state<number | null>(null);
 
@@ -431,7 +521,7 @@
   }
 
   $effect(() => {
-    const url: string | undefined = detectedUrls[0];
+    const url: string | undefined = gifMessage ? undefined : detectedUrls[0];
     linkPreview = null;
     linkPreviewError = false;
     if (!url || message.disappearsAt) {
@@ -592,13 +682,37 @@
         </div>
       {:else if isDeleted}
         {displayContent}
+      {:else if gifMessage}
+        {#if gifMessage.rest}
+          <Markdown content={gifMessage.rest} />
+        {/if}
+        <div class="veil-gif-card">
+          <img
+            class="veil-gif-img"
+            src={gifMessage.imgUrl}
+            alt={gifMessage.alt}
+            loading="lazy"
+            decoding="async"
+          />
+          <button
+            type="button"
+            class="veil-gif-fav"
+            class:on={gifFavorite}
+            aria-pressed={gifFavorite}
+            title={gifFavorite ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+            aria-label={gifFavorite ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+            onclick={toggleGifCardFavorite}
+          >
+            <Icon name="star" size={13} />
+          </button>
+        </div>
       {:else if message.content}
         <Markdown content={displayContent} />
       {/if}
     </div>
 
     <!-- Link Preview Card -->
-    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt}
+    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt && !gifMessage}
       {#if linkPreviewLoading}
         <div class="veil-link-preview-loading">
           <div class="veil-link-preview-skeleton"></div>
@@ -768,6 +882,55 @@
     flex-wrap: wrap;
     gap: var(--space-2);
     margin-top: var(--space-2);
+  }
+
+  /* ── GIF mesaj kartı ─────────────────────────────────────────── */
+  .veil-gif-card {
+    position: relative;
+    display: inline-block;
+    margin-top: var(--space-2);
+    line-height: 0;
+  }
+
+  .veil-gif-img {
+    max-width: 320px;
+    max-height: 260px;
+    border-radius: 12px;
+    object-fit: cover;
+    background: #0E1116;
+    display: block;
+    border: 1px solid var(--veil-border-subtle);
+  }
+
+  .veil-gif-fav {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid #252B36;
+    background: rgba(11, 13, 17, 0.82);
+    color: #9CA3AF;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+  }
+
+  .veil-gif-card:hover .veil-gif-fav,
+  .veil-gif-card:focus-within .veil-gif-fav,
+  .veil-gif-fav.on {
+    opacity: 1;
+  }
+
+  .veil-gif-fav.on,
+  .veil-gif-fav:hover {
+    color: #10B981;
+    border-color: #10B981;
   }
 
   .veil-react-pop {

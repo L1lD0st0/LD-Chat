@@ -252,13 +252,48 @@
     return netLevelLabel(levelFromMode(mode));
   }
 
-  function applyNetLevel(level: number) {
+  const NET_PREFLIGHT: Record<string, { port: number; host: string; label: string }> = {
+    cloudflare_warp: { port: 40000, host: '127.0.0.1', label: 'WARP (port 40000)' },
+    shadowsocks: { port: 1080, host: '127.0.0.1', label: 'Shadowsocks (port 1080)' },
+    tor: { port: 9050, host: '127.0.0.1', label: 'Tor (port 9050)' },
+  };
+
+  let netChecking = $state(false);
+  let netWarning = $state<string | null>(null);
+
+  async function applyNetLevel(level: number) {
     const mode = NET_LEVELS.find((l) => l.level === level)?.mode ?? 'direct';
+    if (netChecking) return;
+    netWarning = null;
+
+    // Pre-flight: never route traffic into a tunnel that is not running.
+    if (mode !== 'direct' && mode !== 'wireguard') {
+      const probe = NET_PREFLIGHT[mode];
+      if (probe) {
+        netChecking = true;
+        let reachable = false;
+        try {
+          reachable = await privacyToolsApi.probeLocalPort(probe.host, probe.port);
+        } catch {
+          reachable = false;
+        } finally {
+          netChecking = false;
+        }
+        if (!reachable) {
+          netWarning = `${probe.label} bilgisayarında çalışmıyor. Önce ${probe.label.split(' (')[0]}'ı başlat, sonra tekrar dene.`;
+          return;
+        }
+      }
+    }
+
     const patch: Partial<NetworkPrivacySettings> = { mode };
-    if (mode === 'tor') patch.proxyPort = 9050;
+    if (mode === 'tor') patch.proxyPort = settings?.networkPrivacy?.proxyPort === 9150 ? 9150 : 9050;
     if (mode === 'cloudflare_warp') patch.proxyPort = 40000;
     if (mode === 'shadowsocks') patch.proxyPort = ssLocalPort || 1080;
     updateNetworkPrivacy(patch);
+    try {
+      await settingsApi.reconnectNetwork();
+    } catch { /* reconnect is best effort */ }
   }
 
   async function applyShadowsocks() {
@@ -299,25 +334,29 @@
     connectionBusy = true;
     try {
       await Promise.all([runAsnLookup(), runTorCheck(), runSkewCheck(), testProxy()]);
+      hasTested = true;
     } finally {
       connectionBusy = false;
     }
   }
 
+  let hasTested = $state(false);
+
   const censorshipDetected = $derived(
-    asnError || (proxyTestResult !== null && !proxyTestResult.connected)
+    hasTested && (asnError || (proxyTestResult !== null && !proxyTestResult.connected))
   );
 
-  const connectionPill = $derived(
-    levelFromMode(settings?.networkPrivacy?.mode ?? 'direct') > 0
-      ? 'Bağlı (Tünel)'
-      : `Bağlı (${asnResult?.country ?? 'Ağ'})`
-  );
+  const connectionPill = $derived.by(() => {
+    if (!hasTested && !proxyTestResult && !asnResult) return 'Test edilmedi';
+    if (proxyTestResult && !proxyTestResult.connected) return 'Bağlı değil';
+    if (levelFromMode(settings?.networkPrivacy?.mode ?? 'direct') > 0) return 'Bağlı (Tünel)';
+    return `Bağlı (${asnResult?.country ?? 'Ağ'})`;
+  });
 
   const speedLabel = $derived(
     proxyTestResult && proxyTestResult.latencyMs > 0
       ? `${proxyTestResult.latencyMs} ms`
-      : (asnLoading ? '…' : '—')
+      : (connectionBusy || asnLoading ? '…' : '—')
   );
 
   async function save(patch: Partial<AppSettings>) {
@@ -519,6 +558,7 @@
             type="button"
             class="level-btn"
             class:active={netLevel === lvl.level}
+            disabled={netChecking}
             aria-pressed={netLevel === lvl.level}
             onclick={() => applyNetLevel(lvl.level)}
           >
@@ -626,8 +666,14 @@
         </div>
       {/if}
 
+      {#if netChecking}
+        <p class="compact-hint">Tünel kontrol ediliyor…</p>
+      {:else if netWarning}
+        <p class="compact-hint err">{netWarning}</p>
+      {/if}
+
       <button type="button" class="compact-link" onclick={() => (advancedOpen = !advancedOpen)}>
-        Özel Proxy / Otomatik Tara {advancedOpen ? 'â–´' : 'â–¾'}
+        Özel Proxy / Otomatik Tara <Icon name={advancedOpen ? 'chevron-down' : 'chevron-up'} size={14} />
       </button>
 
       {#if advancedOpen}
@@ -682,7 +728,9 @@
       <div class="conn-status" class:warn={censorshipDetected}>
         <span class="conn-dot" class:warn={censorshipDetected}></span>
         <span>
-          {#if censorshipDetected}
+          {#if !hasTested && !proxyTestResult && !asnResult}
+            Bağlantıyı test etmek için “Test Et” düğmesine bas.
+          {:else if censorshipDetected}
             İnternetinde kısıtlama algılandı. Daha stabil bağlantı için Orta (Shadowsocks), Yüksek (WireGuard) veya Güçlü (Tor) modunu seçebilirsin.
           {:else}
             Bağlantın güvenli ve sorunsuz çalışıyor.
@@ -697,7 +745,7 @@
       </div>
 
       <button type="button" class="compact-link" onclick={() => (detailsOpen = !detailsOpen)}>
-        Teknik detayları göster {detailsOpen ? 'â–´' : 'â–¾'}
+        Teknik detayları göster <Icon name={detailsOpen ? 'chevron-down' : 'chevron-up'} size={14} />
       </button>
 
       {#if detailsOpen}

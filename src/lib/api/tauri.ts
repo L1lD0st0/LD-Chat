@@ -570,6 +570,9 @@ export const settingsApi = {
   setStartupBehavior(startOnLogin: boolean, minimizeToTray: boolean) {
     return invoke<void>('set_startup_behavior', { startOnLogin, minimizeToTray });
   },
+  reconnectNetwork() {
+    return invoke<void>('network_reconnect');
+  },
 };
 
 export interface Diagnostics {
@@ -1122,6 +1125,9 @@ export const privacyToolsApi = {
   },
   validateWireguardProfile(profileText: string) {
     return invoke<WireguardValidationResult>('validate_wireguard_profile', { profileText });
+  },
+  probeLocalPort(host: string, port: number) {
+    return invoke<boolean>('probe_local_port', { host, port });
   },
   parseShadowsocksUri(uri: string) {
     return invoke<ShadowsocksParseResult>('parse_shadowsocks_uri', { uri });

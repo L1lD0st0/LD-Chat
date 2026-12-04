@@ -1063,6 +1063,18 @@ pub(crate) fn parse_wireguard_conf(text: &str) -> WireguardValidationResult {
     }
 }
 
+/// Pre-flight probe: is a local proxy/tunnel port accepting connections?
+/// Used before switching the traffic mode so a dead tunnel can never lock the app.
+#[tauri::command]
+pub async fn probe_local_port(host: String, port: u16) -> bool {
+    use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
+
+    let target = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() };
+    let addr = format!("{}:{}", target, port);
+    matches!(timeout(Duration::from_millis(1500), TcpStream::connect(&addr)).await, Ok(Ok(_)))
+}
+
 /// Validate a WireGuard configuration profile
 #[tauri::command]
 pub fn validate_wireguard_profile(profile_text: String) -> WireguardValidationResult {

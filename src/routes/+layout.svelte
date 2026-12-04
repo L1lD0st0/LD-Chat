@@ -80,6 +80,29 @@
     return cachedTauriApi;
   }
 
+  /** If a saved tunnel mode is dead at startup, fall back to a direct connection
+   *  instead of leaving the app unable to reach chat/voice. */
+  async function ensureProxyReachable(api: any, np: any) {
+    if (!np || np.mode === 'direct' || np.mode === 'wireguard') return;
+    let port = 0;
+    if (np.mode === 'tor') port = np.proxyPort || 9050;
+    else if (np.mode === 'cloudflare_warp') port = np.proxyPort || 40000;
+    else if (np.mode === 'shadowsocks') port = np.shadowsocks?.localPort || np.proxyPort || 1080;
+    else if (np.mode === 'custom_socks' || np.mode === 'custom_http') port = np.proxyPort || 1080;
+    if (!port) return;
+    let reachable = false;
+    try {
+      reachable = await api.privacyToolsApi.probeLocalPort('127.0.0.1', port);
+    } catch {
+      return;
+    }
+    if (reachable) return;
+    try {
+      await api.settingsApi.update({ networkPrivacy: { ...np, mode: 'direct' } });
+      toastStore.info('Önceki tünel bulunamadı, doğrudan bağlantıya geçildi.');
+    } catch { /* keep saved mode if the update fails */ }
+  }
+
   async function getMediaStore() {
     if (cachedMediaStore) return cachedMediaStore;
     const mod = await import('$lib/stores/media');
@@ -179,6 +202,8 @@
         }
         if (s.accentColor) uiStore.setAccentColor(s.accentColor);
         if (s.amoledMode !== undefined) uiStore.setAmoledMode(s.amoledMode);
+        const api = await getTauriApi();
+        void ensureProxyReachable(api, s.networkPrivacy);
       }
     } catch { /* backend yok (tarayıcı önizleme) */ }
 

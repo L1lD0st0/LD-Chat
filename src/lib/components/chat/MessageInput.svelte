@@ -10,6 +10,8 @@
   import { open, type DialogFilter } from '@tauri-apps/plugin-dialog';
   import Icon, { type IconName } from '../ui/Icon.svelte';
   import EmojiGifPicker from './EmojiGifPicker.svelte';
+  import GifPicker from './GifPicker.svelte';
+  import type { GiphyGif } from '$lib/utils/giphy';
   import { draftStore } from '$lib/stores/drafts';
   import { extractImageFromClipboard } from '$lib/utils/clipboard';
   import type { Message } from '$lib/stores/messages';
@@ -28,6 +30,7 @@
   let inputFocused = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let pickerOpen = $state(false);
+  let gifPickerOpen = $state(false);
   let uploadMenuOpen = $state(false);
   let pendingFiles = $state<Array<{ name: string; fileId: string; r2Key: string; sizeBytes: number; mimeTypeHint: string | null; contentKeyCiphertext?: string | null }>>([]);
   let uploading = $state(false);
@@ -622,6 +625,14 @@
     sendTyping();
   }
 
+  function pickGif(gif: GiphyGif) {
+    gifPickerOpen = false;
+    // GIF de düz metin gibi mevcut gönderme yolundan geçer:
+    // E2EE şifreleme, iyimser yerel yankı ve hata geri yükleme aynı kalır.
+    content = gif.fullUrl;
+    void send();
+  }
+
   function removePending(index: number) {
     pendingFiles = pendingFiles.filter((_, i) => i !== index);
     syncDraft();
@@ -894,19 +905,33 @@
         <Icon name="mic" size={17} />
       </button>
 
-      <button
-        class="btn-send"
-        onclick={send}
-        disabled={(!content.trim() && pendingFiles.length === 0) || sending || uploading}
-        aria-label="Mesaj gönder"
-        title="Gönder (Enter)"
-      >
-        {#if sending}
-          <div class="veil-spinner" style="width:16px;height:16px;border-width:2px;"></div>
-        {:else}
-          <Icon name="arrow-right" size={18} />
+      <div class="veil-send-wrap">
+        <button
+          type="button"
+          class="veil-gif-btn"
+          title="GIF gönder"
+          aria-label="GIF seç"
+          aria-expanded={gifPickerOpen}
+          data-gif-toggle
+          onclick={() => (gifPickerOpen = !gifPickerOpen)}
+        >GIF</button>
+        {#if gifPickerOpen}
+          <GifPicker onPick={pickGif} onClose={() => (gifPickerOpen = false)} />
         {/if}
-      </button>
+        <button
+          class="btn-send"
+          onclick={send}
+          disabled={(!content.trim() && pendingFiles.length === 0) || sending || uploading}
+          aria-label="Mesaj gönder"
+          title="Gönder (Enter)"
+        >
+          {#if sending}
+            <div class="veil-spinner" style="width:16px;height:16px;border-width:2px;"></div>
+          {:else}
+            <Icon name="arrow-right" size={18} />
+          {/if}
+        </button>
+      </div>
     {/if}
   </div>
 </div>
@@ -1008,6 +1033,34 @@
   .veil-upload-menu button:hover { background: var(--veil-bg-overlay); color: var(--veil-text-primary); }
 
   .veil-eg-wrap { position: relative; }
+
+  .veil-send-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    flex-shrink: 0;
+  }
+
+  .veil-gif-btn {
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.6;
+    font-family: inherit;
+    border: 1px solid #252B36;
+    color: #9CA3AF;
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: border-color var(--t-fast), color var(--t-fast);
+  }
+
+  .veil-gif-btn:hover {
+    border-color: #10B981;
+    color: #10B981;
+  }
 
   .veil-message-box-locked {
     display: flex;

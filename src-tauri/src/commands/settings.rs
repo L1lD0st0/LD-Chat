@@ -80,6 +80,14 @@ pub async fn update_settings(
     Ok(saved)
 }
 
+/// Re-establish the realtime WebSocket connection after a network/proxy change.
+#[tauri::command]
+pub async fn network_reconnect(state: State<'_, AppState>) -> Result<(), VeilError> {
+    let network = state.network.read().await;
+    network.realtime.force_reconnect();
+    Ok(())
+}
+
 /// Get about information for the About screen
 #[tauri::command]
 pub async fn get_about_info() -> Result<AboutInfo, VeilError> {

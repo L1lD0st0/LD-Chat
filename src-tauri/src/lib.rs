@@ -482,6 +482,7 @@ pub fn run() {
             // Settings
             settings::get_settings,
             settings::update_settings,
+            settings::network_reconnect,
             settings::get_about_info,
             settings::set_startup_behavior,
             settings::export_data,
@@ -577,6 +578,7 @@ pub fn run() {
             privacy_tools::detect_local_tor_services,
             privacy_tools::detect_system_vpn_services,
             privacy_tools::validate_wireguard_profile,
+            privacy_tools::probe_local_port,
             privacy_tools::parse_shadowsocks_uri,
             privacy_tools::get_privacy_endpoints_and_relays,
             // Media Scrape
