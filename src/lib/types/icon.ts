@@ -64,6 +64,8 @@ export type IconName =
   | 'radio'
   | 'arrow-up'
   | 'arrow-down'
+  | 'chevron-up'
+  | 'chevron-down'
   | 'shield-alert'
   | 'lock-closed'
   | 'clock'

@@ -63,7 +63,7 @@
     ondblclick={toggleMaximize}
   >
     <img
-      src="/brand/ld-chat-logo.svg"
+      src="/brand/ldchat-256.png"
       alt="LD Chat"
       class="ld-titlebar-logo"
       draggable="false"

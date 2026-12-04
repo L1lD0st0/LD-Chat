@@ -1,15 +1,30 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { mediaStore } from '$lib/stores/media';
   import { spaceStore } from '$lib/stores/spaces';
+  import { settingsApi } from '$lib/api/tauri';
   import UserStatusMenu from '../ui/UserStatusMenu.svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
+  import DevicePopover from '$lib/components/media/DevicePopover.svelte';
+  import AudioProcessingControls from '$lib/components/media/AudioProcessingControls.svelte';
+
+  type MenuKind = 'mic' | 'output' | 'camera' | 'noise' | null;
 
   const auth = $derived($authStore);
   const ui = $derived($uiStore);
   const media = $derived($mediaStore);
   const spaces = $derived($spaceStore);
+
+  let openMenu = $state<MenuKind>(null);
+  let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
+    input: null,
+    output: null,
+    video: null,
+  });
+
+  const noiseOn = $derived(media.activeNoiseSuppression !== 'off');
 
   const channelName = $derived(
     (function() {
@@ -29,6 +44,52 @@
         : `${media.latencyMs ?? 20} ms`
   );
 
+  onMount(() => {
+    void loadDevices();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') openMenu = null;
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  async function loadDevices() {
+    try {
+      const s = await settingsApi.get();
+      deviceIds = {
+        input: s.inputDeviceId ?? null,
+        output: s.outputDeviceId ?? null,
+        video: s.videoDeviceId ?? null,
+      };
+    } catch { /* defaults */ }
+  }
+
+  async function pickDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string) {
+    deviceIds = {
+      input: kind === 'audioinput' ? deviceId : deviceIds.input,
+      output: kind === 'audiooutput' ? deviceId : deviceIds.output,
+      video: kind === 'videoinput' ? deviceId : deviceIds.video,
+    };
+    try {
+      await mediaStore.switchActiveDevice(kind, deviceId);
+    } catch { /* live switch is best effort */ }
+    try {
+      const s = await settingsApi.get();
+      const patch =
+        kind === 'audioinput'
+          ? { inputDeviceId: deviceId }
+          : kind === 'audiooutput'
+            ? { outputDeviceId: deviceId }
+            : { videoDeviceId: deviceId };
+      await settingsApi.update({ ...s, ...patch });
+      window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
+    } catch { /* persistence is best effort */ }
+  }
+
+  function toggleMenu(menu: Exclude<MenuKind, null>) {
+    openMenu = openMenu === menu ? null : menu;
+  }
+
   function navigateToCallChannel() {
     if (!media.channelId) return;
     const dm = spaces.dmChannels.find(d => d.id === media.channelId);
@@ -47,14 +108,20 @@
 
   async function toggleScreenShare() {
     try {
-      if (media.isScreenSharing) {
-        await mediaStore.stopScreenShare();
-      } else {
-        await mediaStore.startScreenShare();
-      }
+      if (media.isScreenSharing) await mediaStore.stopScreenShare();
+      else await mediaStore.startScreenShare();
     } catch { /* media store already surfaces the failure */ }
   }
 </script>
+
+{#if openMenu}
+  <button
+    type="button"
+    class="dock-backdrop"
+    aria-label="Menüyü kapat"
+    onclick={() => (openMenu = null)}
+  ></button>
+{/if}
 
 <div class="veil-bottom-bar" role="region" aria-label="Kullanıcı ve ses paneli">
   <div class="veil-dock-card">
@@ -100,17 +167,39 @@
 
       <!-- 2. Hızlı aksiyonlar -->
       <div class="veil-dock-actions">
-        <button
-          type="button"
-          class="veil-dock-action"
-          class:on={media.isCameraOn}
-          title={media.isCameraOn ? 'Kamerayı kapat' : 'Kamerayı aç'}
-          aria-pressed={media.isCameraOn}
-          onclick={() => mediaStore.toggleCamera()}
-        >
-          <Icon name={media.isCameraOn ? 'video-off' : 'video'} size={19} />
-          <span>Kamera</span>
-        </button>
+        <div class="split-capsule">
+          <button
+            type="button"
+            class="veil-dock-action"
+            class:on={media.isCameraOn}
+            title={media.isCameraOn ? 'Kamerayı kapat' : 'Kamerayı aç'}
+            aria-pressed={media.isCameraOn}
+            onclick={() => mediaStore.toggleCamera()}
+          >
+            <Icon name={media.isCameraOn ? 'video-off' : 'video'} size={19} />
+            <span>Kamera</span>
+          </button>
+          <div class="split-anchor split-anchor-end">
+            <button
+              type="button"
+              class="split-arrow"
+              class:active={openMenu === 'camera'}
+              title="Kamera cihazı seç"
+              aria-label="Kamera cihazı seç"
+              onclick={() => toggleMenu('camera')}
+            >
+              <Icon name={openMenu === 'camera' ? 'chevron-down' : 'chevron-up'} size={14} />
+            </button>
+            <DevicePopover
+              open={openMenu === 'camera'}
+              kind="videoinput"
+              currentDeviceId={deviceIds.video}
+              onselect={(id) => void pickDevice('videoinput', id)}
+              onclose={() => (openMenu = null)}
+            />
+          </div>
+        </div>
+
         <button
           type="button"
           class="veil-dock-action"
@@ -122,15 +211,20 @@
           <Icon name="monitor" size={19} />
           <span>Ekran</span>
         </button>
-        <button
-          type="button"
-          class="veil-dock-action"
-          title="Gürültü engelleme ve ses ayarları"
-          onclick={() => uiStore.openModal('settings', { tab: 'audio-video' })}
-        >
-          <Icon name="mic" size={19} />
-          <span>Gürültü</span>
-        </button>
+
+        <div class="split-anchor sound-anchor">
+          <button
+            type="button"
+            class="veil-dock-action"
+            class:on={noiseOn}
+            title="Gürültü engelleme ve ses işleme"
+            onclick={() => toggleMenu('noise')}
+          >
+            <Icon name="mic" size={19} />
+            <span>Gürültü</span>
+          </button>
+          <AudioProcessingControls open={openMenu === 'noise'} />
+        </div>
       </div>
     {/if}
 
@@ -180,26 +274,70 @@
       />
 
       <div class="veil-dock-controls">
-        <button
-          class="veil-dock-icon-btn"
-          class:muted={media.isMuted}
-          title={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
-          aria-label={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
-          aria-pressed={!media.isMuted}
-          onclick={() => mediaStore.toggleMute()}
-        >
-          <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={19} />
-        </button>
-        <button
-          class="veil-dock-icon-btn"
-          class:muted={media.isDeafened}
-          title={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
-          aria-label={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
-          aria-pressed={!media.isDeafened}
-          onclick={() => mediaStore.toggleDeafen()}
-        >
-          <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={19} />
-        </button>
+        <div class="split-capsule compact">
+          <button
+            class="veil-dock-icon-btn"
+            class:muted={media.isMuted}
+            title={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            aria-label={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            aria-pressed={!media.isMuted}
+            onclick={() => mediaStore.toggleMute()}
+          >
+            <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={19} />
+          </button>
+          <div class="split-anchor">
+            <button
+              type="button"
+              class="split-arrow compact"
+              class:active={openMenu === 'mic'}
+              title="Mikrofon cihazı seç"
+              aria-label="Mikrofon cihazı seç"
+              onclick={() => toggleMenu('mic')}
+            >
+              <Icon name={openMenu === 'mic' ? 'chevron-down' : 'chevron-up'} size={12} />
+            </button>
+            <DevicePopover
+              open={openMenu === 'mic'}
+              kind="audioinput"
+              currentDeviceId={deviceIds.input}
+              onselect={(id) => void pickDevice('audioinput', id)}
+              onclose={() => (openMenu = null)}
+            />
+          </div>
+        </div>
+
+        <div class="split-capsule compact">
+          <button
+            class="veil-dock-icon-btn"
+            class:muted={media.isDeafened}
+            title={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
+            aria-label={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
+            aria-pressed={!media.isDeafened}
+            onclick={() => mediaStore.toggleDeafen()}
+          >
+            <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={19} />
+          </button>
+          <div class="split-anchor">
+            <button
+              type="button"
+              class="split-arrow compact"
+              class:active={openMenu === 'output'}
+              title="Çıkış cihazı seç"
+              aria-label="Çıkış cihazı seç"
+              onclick={() => toggleMenu('output')}
+            >
+              <Icon name={openMenu === 'output' ? 'chevron-down' : 'chevron-up'} size={12} />
+            </button>
+            <DevicePopover
+              open={openMenu === 'output'}
+              kind="audiooutput"
+              currentDeviceId={deviceIds.output}
+              onselect={(id) => void pickDevice('audiooutput', id)}
+              onclose={() => (openMenu = null)}
+            />
+          </div>
+        </div>
+
         <span class="veil-dock-divider" aria-hidden="true"></span>
         <button
           class="veil-dock-icon-btn"
@@ -215,6 +353,16 @@
 </div>
 
 <style>
+  .dock-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    cursor: default;
+  }
+
   .veil-bottom-bar {
     grid-area: bottom-user;
     display: flex;
@@ -230,11 +378,11 @@
 
   .veil-dock-card {
     width: 340px;
-    max-width: calc(100% - 0px);
+    max-width: calc(100%);
     background: #12161e;
     border: 1px solid #222834;
     border-radius: 12px;
-    overflow: hidden;
+    overflow: visible;
   }
 
   /* ── 1. Bağlantı durumu ─────────────────────────────────────── */
@@ -329,6 +477,66 @@
     color: #10b981;
   }
 
+  /* ── Split button ───────────────────────────────────────────── */
+  .split-capsule {
+    display: flex;
+    align-items: stretch;
+    background: #1c212b;
+    border-radius: 8px;
+    overflow: hidden;
+    min-width: 0;
+  }
+  .split-capsule > .veil-dock-action {
+    flex: 1;
+    border-radius: 0;
+    background: transparent;
+  }
+  .split-capsule > .veil-dock-action:hover {
+    background: #252b38;
+  }
+  .split-capsule.compact {
+    width: auto;
+  }
+  .split-anchor {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .split-anchor-end {
+    border-left: 1px solid #2a3040;
+  }
+  .split-capsule.compact .split-anchor {
+    border-left: 1px solid #2a3040;
+  }
+  .split-arrow {
+    width: 22px;
+    height: 100%;
+    min-height: 32px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    background: transparent;
+    color: #9ca3af;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .split-arrow:hover,
+  .split-arrow.active {
+    background: #252b38;
+    color: #10b981;
+  }
+  .split-arrow.compact {
+    width: 18px;
+  }
+  .sound-anchor {
+    display: flex;
+    align-items: stretch;
+  }
+  .sound-anchor > .veil-dock-action {
+    flex: 1;
+  }
+
   /* ── 3. Kullanıcı & ses kontrolleri ─────────────────────────── */
   .veil-dock-user {
     display: flex;
@@ -338,17 +546,18 @@
     padding: 10px 12px;
     background: #0e1117;
     border-top: 1px solid #1e232d;
+    border-radius: 0 0 12px 12px;
   }
   .veil-dock-controls {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
     flex-shrink: 0;
   }
   .veil-dock-divider {
     width: 1px;
     height: 18px;
-    margin: 0 4px;
+    margin: 0 2px;
     background: #232934;
   }
 
@@ -369,6 +578,7 @@
     background: #1e2430;
     color: #ffffff;
   }
+
   .veil-dock-icon-btn.danger:hover {
     background: rgba(220, 38, 38, 0.18);
     color: #fca5a5;

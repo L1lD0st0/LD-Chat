@@ -38,7 +38,7 @@ export interface UpdaterState {
 const SKIP_KEY = 'ldchat-update-skip-version';
 const SNOOZE_KEY = 'ldchat-update-snooze-until';
 const AUTO_CHECK_KEY = 'ldchat-auto-update-check';
-const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const CHECK_INTERVAL_MS = 45 * 60 * 1000;
 const SNOOZE_MS = 24 * 60 * 60 * 1000;
 
 const initialProgress: UpdateProgress = {

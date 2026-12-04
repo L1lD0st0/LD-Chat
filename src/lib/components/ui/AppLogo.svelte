@@ -24,7 +24,7 @@
 </script>
 
 <img
-  src="/brand/ld-chat-logo.svg"
+  src="/brand/ldchat-256.png"
   {alt}
   {title}
   class="veil-app-logo {className}"

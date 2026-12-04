@@ -1593,7 +1593,11 @@ function createMediaStore() {
      * live to the active microphone track without disconnecting the call.
      */
     async applyAudioProcessingSettings() {
+      // Re-read settings first so quick-dock toggles take effect immediately.
+      const fresh = await settingsApi.get().catch(() => currentMicSettings);
+      currentMicSettings = fresh;
       audioOpts = await loadAudioOpts();
+      update((st) => ({ ...st, activeNoiseSuppression: resolveNoiseSuppressionMode(fresh) }));
       await syncMicrophoneNoiseProcessor(room, currentMicSettings);
     },
 
