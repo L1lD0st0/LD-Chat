@@ -39,7 +39,6 @@ export const DEFAULT_APP_SETTINGS = {
   linkPreviews: false,
   notificationPreview: 'full',
   telemetryEnabled: false,
-  localAiEnabled: false,
   discordBridgeEnabled: false,
   showJoinDate: false,
   theme: 'dark',

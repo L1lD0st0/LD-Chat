@@ -5,7 +5,6 @@
   import Icon from '../ui/Icon.svelte';
   import {
     settingsApi,
-    localAiApi,
     privacyToolsApi,
     type AppSettings,
     type PresenceVisibility,
@@ -30,12 +29,6 @@
   let settings = $state<AppSettings | null>(null);
   let loading = $state(true);
 
-  // Yerel AI durumu (gerçek Ollama bağlantısı)
-  let aiAvailable = $state(false);
-  let aiModel = $state<string | null>(null);
-  let aiChecking = $state(false);
-  let aiTestResult = $state<string | null>(null);
-  let aiTesting = $state(false);
 
   // ── Network Privacy, Tor & VPN ─────────────────────────────────
   let proxyTestRunning = $state(false);
@@ -71,7 +64,6 @@
   onMount(async () => {
     try {
       settings = await settingsApi.get();
-      if (settings?.localAiEnabled) void checkAi();
       if (settings?.networkPrivacy?.wireguardProfile) {
         wireguardInput = settings.networkPrivacy.wireguardProfile;
         validateWireguard(wireguardInput);
@@ -188,38 +180,6 @@
     return Math.min(100, Math.round((ms / max) * 100));
   }
 
-  async function checkAi() {
-    aiChecking = true;
-    try {
-      const status = await localAiApi.status();
-      aiAvailable = status.available;
-      aiModel = status.model;
-    } catch {
-      aiAvailable = false;
-      aiModel = null;
-    } finally {
-      aiChecking = false;
-    }
-  }
-
-  async function testAi() {
-    aiTesting = true;
-    aiTestResult = null;
-    try {
-      const reply = await localAiApi.chat({
-        message: 'Tek cümleyle kendini tanıt.',
-        model: aiModel,
-      });
-      aiTestResult = reply;
-      toastStore.success('Yerel yapay zekâ çalışıyor.');
-    } catch (err) {
-      aiTestResult = null;
-      toastStore.error(String(err).replace(/^Error:\s*/, ''));
-    } finally {
-      aiTesting = false;
-    }
-  }
-
   async function testProxy() {
     proxyTestRunning = true;
     proxyTestResult = null;
@@ -311,7 +271,6 @@
     settings = next;
     try {
       settings = await settingsApi.update(next);
-      if (patch.localAiEnabled !== undefined) void checkAi();
       toastStore.success('Ayarlar kaydedildi.');
     } catch {
       settings = previous;
@@ -1137,57 +1096,8 @@
       </div>
     </div>
 
-    <!-- ── YEREL YAPAY ZEKÂ (OLLAMA) ────────────────────────────────────── -->
     <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Yerel Yapay Zekâ (Ollama)</div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Yerel AI etkin</div>
-          <div class="veil-settings-row-desc">
-            Mesajları özetleme, otomatik yanıt önerisi vb. için cihazındaki Ollama'yı kullan.
-            Verilerin hiçbir harici sunucuya iletilmez, tamamen yerel makinede çalışır.
-          </div>
-        </div>
-        <Toggle
-          checked={settings.localAiEnabled}
-          onChange={(v) => save({ localAiEnabled: v })}
-          label="Yerel AI etkin"
-        />
-      </div>
-      {#if settings.localAiEnabled}
-        <div class="veil-settings-row">
-          <div class="veil-settings-row-info">
-            <div class="veil-settings-row-label">Ollama durumu</div>
-            <div class="veil-settings-row-desc">
-              {#if aiChecking}
-                Kontrol ediliyor…
-              {:else if aiAvailable}
-                <span class="veil-ai-ok">
-                  <span class="veil-ai-dot" aria-hidden="true"></span>
-                  Bağlandı ({aiModel ?? 'varsayılan model'})
-                </span>
-              {:else}
-                <span class="veil-ai-off">Ollama çalışmıyor (localhost:11434)</span>
-              {/if}
-            </div>
-            <div class="veil-settings-row-desc">
-              ollama.com'dan kur, sonra `ollama pull llama3.2` ile bir model indir.
-            </div>
-          </div>
-          {#if aiAvailable}
-            <button class="btn btn-secondary btn-sm" onclick={testAi} disabled={aiTesting}>
-              {aiTesting ? 'Test ediliyor…' : 'Test et'}
-            </button>
-          {:else}
-            <button class="btn btn-secondary btn-sm" onclick={checkAi} disabled={aiChecking}>
-              Yeniden kontrol et
-            </button>
-          {/if}
-        </div>
-        {#if aiTestResult}
-          <p class="veil-ai-reply">{aiTestResult}</p>
-        {/if}
-      {/if}
+      <div class="veil-settings-group-label">Entegrasyonlar</div>
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Discord köprüsü</div>
@@ -1923,26 +1833,5 @@
     align-items: center;
     gap: 4px;
     border-radius: var(--radius-md);
-  }
-
-  .veil-ai-ok { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--veil-success); }
-  .veil-ai-off { color: var(--veil-warning); }
-  .veil-ai-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-success);
-    display: inline-block;
-  }
-  .veil-ai-reply {
-    margin-top: var(--space-2);
-    padding: var(--space-3);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    font-size: var(--text-sm);
-    color: var(--veil-text-secondary);
-    line-height: var(--leading-relaxed);
-    user-select: text;
   }
 </style>

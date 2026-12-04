@@ -29,7 +29,6 @@ env:
   VEILANON_R2_BUCKET: ${{ secrets.VEILANON_R2_BUCKET }}
   VEILANON_UPSTASH_REDIS_REST_URL: ${{ secrets.VEILANON_UPSTASH_REDIS_REST_URL }}
   VEILANON_QDRANT_URL: ${{ secrets.VEILANON_QDRANT_URL }}
-  VEILANON_OLLAMA_URL: ${{ secrets.VEILANON_OLLAMA_URL }}
   VEILANON_TENOR_API_KEY: ${{ secrets.VEILANON_TENOR_API_KEY }}
   VEILANON_GIPHY_API_KEY: ${{ secrets.VEILANON_GIPHY_API_KEY }}
 
@@ -156,7 +155,6 @@ jobs:
           VEILANON_QDRANT_URL: ${{ secrets.VEILANON_QDRANT_URL }}
           VEILANON_TENOR_API_KEY: ${{ secrets.VEILANON_TENOR_API_KEY }}
           VEILANON_GIPHY_API_KEY: ${{ secrets.VEILANON_GIPHY_API_KEY }}
-          VEILANON_OLLAMA_URL: ${{ secrets.VEILANON_OLLAMA_URL }}
         with:
           tagName: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.0.1' }}
           releaseName: "veilanon ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.0.1' }}"

@@ -6,7 +6,6 @@ pub mod crypto;
 pub mod discord;
 pub mod files;
 pub mod gifs;
-pub mod local_ai;
 pub mod logging;
 pub mod media;
 pub mod messages;

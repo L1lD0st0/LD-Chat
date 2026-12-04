@@ -115,7 +115,6 @@ Bu belge, kısa vadede implemente edilen özelliklerin ötesinde kalan, mimari a
 - **Topluluk** — "Alan" terminolojisi "Topluluk" oldu; topluluk oluşturulunca otomatik `#genel` + `Genel` ses kanalı; ayarlar çark ikonu düzeltildi; davet linkleri `veilanon.com/invite/{kod}` formatında kopyalanıyor, URL yapıştırınca kabul ediliyor.
 - **Profil** — avatar yükleme/kaldırma (yerel, IPC ile), "Hakkımda" (şifreli saklanır), zengin profil modalı (durum, bio, DM/arkadaşlık/engelle, profil linki).
 - **Kullanıcı adı benzersizliği** — kayıtta sunucu kontrolü + Supabase `citext unique` indeksi.
-- **Local AI** — Ollama üzerinden gerçek bağlantı (durum kontrolü + test), sahte toggle yok.
 - **Discord köprüsü** — OAuth2 stub yerine resmî webhook tabanlı gerçek uygulama: kanal başına webhook, "[köprü]" etiketli yansıtma, gizlilik uyarısı.
 - **Türkçe** — varsayılan dil `tr`; eksik çeviriler tamamlandı; boş durum mesajları komik/dostane.
 
@@ -168,7 +167,6 @@ Bu işlerin hiçbiri bu dönem implemente edilmedi. Her biri için "tamamlanma" 
 - **`sign_message`** — ✅ çalışıyor (`device_identity.sign` — oturum açıkken Ed25519 imzası).
 - **`list_sessions`/`revoke_session`** — ✅ gerçek: `devices` tablosundan okur/siler (Supabase).
 - **Discord köprüsü** — ✅ webhook tabanlı gerçek uygulama (`discord_set/clear/get_webhook` + `mirror_message`); OAuth2 uygulama akışı için Discord uygulama kimlikleri gerektiğinde eklenir.
-- **Local AI** — ✅ Ollama (`/api/tags`, `/api/chat`) üzerinden çalışıyor; gizlilik ayarlarında durum + test.
 - **GIF arama** — ✅ Tenor/Giphy (anahtar `.env`'den); anahtar yoksa net hata.
 - **kullanıcı arama, kick/ban/timeout** — ürün katmanı işleri; komut imzaları PRD'de tanımlı, IPC yüzeyi hazır.
 

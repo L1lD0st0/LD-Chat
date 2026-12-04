@@ -240,7 +240,6 @@ export interface AppSettings {
   linkPreviews: boolean;
   notificationPreview: NotificationPreview;
   telemetryEnabled: boolean;
-  localAiEnabled: boolean;
   discordBridgeEnabled: boolean;
   /** Kayıt tarihi profilde görünsün mü? Açıkken herkes görür; kapalıyken yalnızca kendin. */
   showJoinDate: boolean;
@@ -852,17 +851,6 @@ export const gifApi = {
   },
   trending(limit = 24) {
     return invoke<GifResult[]>('gif_trending', { limit });
-  },
-};
-
-// ── Local AI (Ollama, opt-in) ────────────────────────────────────────────────
-
-export const localAiApi = {
-  chat(input: { message: string; model?: string | null }) {
-    return invoke<string>('local_ai_chat', { input });
-  },
-  status() {
-    return invoke<{ available: boolean; model: string | null }>('local_ai_status');
   },
 };
 

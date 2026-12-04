@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{auth, crypto as crypto_cmd, discord, files, gifs, local_ai, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
+use commands::{auth, crypto as crypto_cmd, discord, files, gifs, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -548,9 +548,6 @@ pub fn run() {
             // GIF search
             gifs::gif_search,
             gifs::gif_trending,
-            // Local AI (Ollama)
-            local_ai::local_ai_chat,
-            local_ai::local_ai_status,
             // MLS group E2EE
             mls::mls_init_channel,
             mls::mls_create_key_package,

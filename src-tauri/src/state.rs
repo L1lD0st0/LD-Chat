@@ -59,7 +59,6 @@ pub struct AppSettings {
     pub link_previews: bool,
     pub notification_preview: NotificationPreview,
     pub telemetry_enabled: bool,
-    pub local_ai_enabled: bool,
     pub discord_bridge_enabled: bool,
     /// Kayıt tarihi profilde görünsün mü? Açıkken herkes görür; kapalıyken
     /// yalnızca kullanıcının kendisi görür.
@@ -279,7 +278,6 @@ impl Default for AppSettings {
             link_previews: false,
             notification_preview: NotificationPreview::None,
             telemetry_enabled: false,
-            local_ai_enabled: false,
             discord_bridge_enabled: false,
             show_join_date: false,
             network_privacy: NetworkPrivacySettings::default(),
