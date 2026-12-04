@@ -478,7 +478,8 @@
     newRoles[index] = temp;
     roles = newRoles;
     try {
-      await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      const updated = await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      roles = updated;
       toastStore.success('Rol hiyerarşisi güncellendi.');
     } catch (err) {
       toastStore.error(`Hiyerarşi güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
@@ -494,7 +495,8 @@
     newRoles[index] = temp;
     roles = newRoles;
     try {
-      await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      const updated = await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      roles = updated;
       toastStore.success('Rol hiyerarşisi güncellendi.');
     } catch (err) {
       toastStore.error(`Hiyerarşi güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
@@ -1384,7 +1386,7 @@
                       <span class="veil-role-dot" style="background:{role.color};" aria-hidden="true"></span>
                     {/if}
                     <span class="role-name-text">{role.name}</span>
-                    <span class="role-rank-badge">#{roles.length - index}</span>
+                    <span class="role-rank-badge">#{index + 1}</span>
                     {#if role.permissions.includes('administrator')}
                       <span class="role-admin-badge" title="Tüm izinlere koşulsuz sahip">Yönetici</span>
                     {/if}

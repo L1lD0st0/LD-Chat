@@ -1870,7 +1870,73 @@ pub async fn roles_reorder(
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
 
+    // The client must send the complete role set for this space so a stale
+    // list can never silently half-apply a hierarchy change.
+    let before = db.list_roles(&space_id)?;
+    if role_uuids.len() != before.len()
+        || before.iter().any(|r| !role_uuids.contains(&r.id))
+        || role_uuids.iter().any(|id| !before.iter().any(|r| r.id == *id))
+    {
+        return Err(VeilError::InvalidInput(
+            "Rol sırası güncel değil; ayarları yenileyip tekrar dene.".into(),
+        ));
+    }
+    let old_order: Vec<Uuid> = before.iter().map(|r| r.id).collect();
+
     db.reorder_roles(&space_id, &role_uuids)?;
+
+    // Persist to Supabase as well: local-only reordering used to be reverted on
+    // the next settings reload (roles are re-read from the remote table).
+    if config::configured("VEILANON_SUPABASE_URL") {
+        let total = role_uuids.len() as i32;
+        let mut applied: Vec<(Uuid, i32)> = Vec::new();
+        let mut failure: Option<VeilError> = None;
+        {
+            let network = state.network.read().await;
+            for (idx, role_id) in role_uuids.iter().enumerate() {
+                let position = total - idx as i32;
+                let res = network
+                    .api
+                    .update(
+                        "roles",
+                        &format!("id=eq.{}&space_id=eq.{}", role_id, space_id),
+                        &serde_json::json!({ "position": position }),
+                    )
+                    .await;
+                match res {
+                    Ok(()) => applied.push((*role_id, position)),
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            if failure.is_some() {
+                // Best-effort remote rollback of the positions already written.
+                let old_positions: Vec<i32> = before.iter().map(|r| r.position).collect();
+                for (idx, (role_id, _)) in applied.iter().enumerate() {
+                    if let Some(old_pos) = old_positions.get(idx) {
+                        let _ = network
+                            .api
+                            .update(
+                                "roles",
+                                &format!("id=eq.{}&space_id=eq.{}", role_id, space_id),
+                                &serde_json::json!({ "position": old_pos }),
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        if let Some(err) = failure {
+            // Restore the local order immediately so the UI does not lie.
+            let _ = db.reorder_roles(&space_id, &old_order);
+            let _ = state.app.emit("roles:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
+            let _ = state.app.emit("members:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
+            return Err(err);
+        }
+    }
+
     let _ = state.app.emit("roles:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
     let _ = state.app.emit("members:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
     let updated_rows = db.list_roles(&space_id)?;
