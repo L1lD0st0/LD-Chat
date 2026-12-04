@@ -49,8 +49,24 @@
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') openMenu = null;
     };
+    const onPointerDown = (e: MouseEvent) => {
+      if (!openMenu) return;
+      const target = e.target as Element | null;
+      if (!target) return;
+      // Clicks inside a popover or on its split-button must never be swallowed.
+      if (target.closest('[data-popover-root]')) return;
+      if (target.closest('.split-anchor') || target.closest('.sound-anchor')) return;
+      openMenu = null;
+    };
+    const onSettingsUpdated = () => { void loadDevices(); };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
+    document.addEventListener('mousedown', onPointerDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
+      document.removeEventListener('mousedown', onPointerDown, true);
+    };
   });
 
   async function loadDevices() {
@@ -114,14 +130,6 @@
   }
 </script>
 
-{#if openMenu}
-  <button
-    type="button"
-    class="dock-backdrop"
-    aria-label="Menüyü kapat"
-    onclick={() => (openMenu = null)}
-  ></button>
-{/if}
 
 <div class="veil-bottom-bar" role="region" aria-label="Kullanıcı ve ses paneli">
   <div class="veil-dock-card">
@@ -353,15 +361,6 @@
 </div>
 
 <style>
-  .dock-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 100;
-    background: transparent;
-    border: 0;
-    padding: 0;
-    cursor: default;
-  }
 
   .veil-bottom-bar {
     grid-area: bottom-user;
@@ -370,7 +369,7 @@
     background: var(--veil-bg-void, #090b0e);
     border-top: 1px solid #1b1f27;
     border-right: 1px solid #1b1f27;
-    z-index: 50;
+    z-index: 60;
     width: 100%;
     box-sizing: border-box;
     padding: 8px;
@@ -483,7 +482,7 @@
     align-items: stretch;
     background: #1c212b;
     border-radius: 8px;
-    overflow: hidden;
+    overflow: visible;
     min-width: 0;
   }
   .split-capsule > .veil-dock-action {

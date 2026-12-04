@@ -78,6 +78,9 @@
   onMount(() => {
     void loadSettings();
     void loadDevices();
+    const onSettingsUpdated = () => { void loadSettings(); };
+    window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
+    return () => window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
   });
 
   async function save(patch: Partial<AppSettings>) {

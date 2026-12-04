@@ -1577,14 +1577,51 @@ function createMediaStore() {
 
     async switchActiveDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string) {
       if (!room) return;
+      // Selecting a camera while it is off must only persist the choice — never
+      // silently turn the camera light on.
+      if (kind === 'videoinput' && !get({ subscribe }).isCameraOn) return;
+      const applyOutputSink = async () => {
+        if (kind !== 'audiooutput' || typeof document === 'undefined') return;
+        const elements = document.querySelectorAll<HTMLAudioElement>('audio');
+        for (const el of Array.from(elements)) {
+          try {
+            if (typeof (el as any).setSinkId === 'function') {
+              await (el as any).setSinkId(deviceId);
+            }
+          } catch { /* element may not support sink selection */ }
+        }
+      };
+
       try {
         await room.switchActiveDevice(kind, deviceId);
         if (kind === 'audioinput') {
           audioOpts = await loadAudioOpts();
           await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+          startLocalVad();
         }
+        if (kind === 'videoinput') {
+          await new Promise(r => setTimeout(r, 100));
+          syncLocalState();
+        }
+        await applyOutputSink();
       } catch (err) {
         console.warn(`LiveKit switchActiveDevice failed (${kind}):`, err);
+        // Fallback: replace the published track ourselves so the device really changes.
+        try {
+          const lp = room.localParticipant;
+          if (kind === 'audioinput') {
+            await lp.setMicrophoneEnabled(true, { deviceId: { exact: deviceId } } as any);
+            await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+            startLocalVad();
+          } else if (kind === 'videoinput') {
+            await lp.setCameraEnabled(false).catch(() => {});
+            await lp.setCameraEnabled(true, { deviceId: { exact: deviceId } } as any);
+            syncLocalState();
+          }
+        } catch (fallbackErr) {
+          console.warn(`Device switch fallback failed (${kind}):`, fallbackErr);
+        }
+        await applyOutputSink();
       }
     },
 

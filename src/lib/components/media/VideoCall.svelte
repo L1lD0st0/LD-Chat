@@ -271,13 +271,27 @@
       }
     };
 
+    const onPointerDown = (e: MouseEvent) => {
+      if (!deviceMenu) return;
+      const target = e.target as Element | null;
+      if (!target) return;
+      if (target.closest('[data-popover-root]')) return;
+      if (target.closest('.ld-dock-anchor')) return;
+      deviceMenu = null;
+    };
+
+    const onSettingsUpdated = () => { void loadDeviceIds(); };
     document.addEventListener('fullscreenchange', onFullscreenChange);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
+    document.addEventListener('mousedown', onPointerDown, true);
 
     return () => {
       clearFsIdleTimer();
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
+      document.removeEventListener('mousedown', onPointerDown, true);
     };
   });
 
@@ -410,14 +424,6 @@
     />
   </main>
 
-  {#if deviceMenu}
-    <button
-      type="button"
-      class="ld-dock-backdrop"
-      aria-label="Menüyü kapat"
-      onclick={() => (deviceMenu = null)}
-    ></button>
-  {/if}
 
   <!-- Floating Matte Controls Dock -->
   <div class="veil-vc-dock-wrap">
@@ -683,15 +689,7 @@
     background: #252b38;
     color: #10b981;
   }
-  .ld-dock-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 95;
-    border: 0;
-    padding: 0;
-    background: transparent;
-    cursor: default;
-  }
+
   .veil-vc-dock-wrap {
     z-index: 100;
   }

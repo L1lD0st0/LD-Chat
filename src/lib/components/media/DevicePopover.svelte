@@ -50,7 +50,7 @@
 </script>
 
 {#if open}
-  <div class="device-pop" role="dialog" aria-label={title}>
+  <div class="device-pop" role="dialog" aria-label={title} tabindex="-1" data-popover-root onmousedown={(e) => e.stopPropagation()}>
     <div class="device-pop-title">{title}</div>
     {#if list.length === 0}
       <div class="device-pop-empty">{devices.loaded ? emptyText : 'Cihazlar aranıyor…'}</div>
@@ -87,7 +87,7 @@
     border: 1px solid #252b36;
     border-radius: 12px;
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-    z-index: 120;
+    z-index: 9999;
   }
   .device-pop-title {
     font-size: 11px;

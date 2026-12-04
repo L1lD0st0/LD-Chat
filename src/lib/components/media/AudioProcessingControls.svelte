@@ -14,16 +14,14 @@
   let settings = $state<AppSettings | null>(null);
   let busy = $state(false);
 
-  const NOISE_OPTIONS: Array<{ value: 'off' | 'standard' | 'ai'; label: string }> = [
-    { value: 'off', label: 'Kapalı' },
-    { value: 'standard', label: 'Standart' },
-    { value: 'ai', label: 'AI' },
+  const MODE_OPTIONS: Array<{ value: NoiseSuppressionMode; label: string; hint: string }> = [
+    { value: 'rnnoise', label: 'RNNoise AI', hint: 'Dengeli · düşük CPU' },
+    { value: 'deepfilternet3', label: 'DeepFilterNet3 AI', hint: 'En yüksek kalite' },
+    { value: 'webrtc', label: 'Standart', hint: 'WebRTC dahili filtre' },
+    { value: 'off', label: 'Kapalı', hint: 'Ham mikrofon' },
   ];
 
   const mode = $derived<NoiseSuppressionMode>(settings?.noiseSuppressionMode ?? 'rnnoise');
-  const selected = $derived<'off' | 'standard' | 'ai'>(
-    mode === 'off' ? 'off' : mode === 'deepfilternet3' ? 'ai' : 'standard'
-  );
 
   $effect(() => {
     if (!open) return;
@@ -36,7 +34,7 @@
     } catch { /* keep previous */ }
   }
 
-  async function save(patch: Partial<AppSettings>) {
+  async function save(patch: Partial<AppSettings>, toast?: string) {
     if (!settings || busy) return;
     const previous = settings;
     const next = { ...settings, ...patch } as AppSettings;
@@ -44,8 +42,10 @@
     busy = true;
     try {
       settings = await settingsApi.update(next);
+      // Keep every other surface (Settings tab, dock, floating bar) in sync.
       window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
       await mediaStore.applyAudioProcessingSettings();
+      if (toast) toastStore.success(toast);
     } catch {
       settings = previous;
       toastStore.error('Ses işleme ayarı uygulanamadı.');
@@ -54,47 +54,53 @@
     }
   }
 
-  function pickMode(value: 'off' | 'standard' | 'ai') {
-    if (value === 'off') {
-      void save({ noiseSuppressionMode: 'off', noiseSuppression: false });
-    } else if (value === 'standard') {
-      void save({ noiseSuppressionMode: 'rnnoise', noiseSuppression: true });
-    } else {
-      void save({ noiseSuppressionMode: 'deepfilternet3', noiseSuppression: true });
-    }
+  function pickMode(value: NoiseSuppressionMode) {
+    const label = MODE_OPTIONS.find((o) => o.value === value)?.label ?? value;
+    void save({ noiseSuppressionMode: value, noiseSuppression: value !== 'off' }, `Gürültü bastırma: ${label}`);
   }
 </script>
 
 {#if open}
-  <div class="proc-pop" class:inline role="dialog" aria-label="Ses işleme">
+  <div class="proc-pop" class:inline role="dialog" aria-label="Ses işleme" data-popover-root>
     <div class="proc-title">SES İŞLEME</div>
 
-    <div class="proc-section-label">Gürültü Engelleme</div>
-    <div class="proc-seg" role="radiogroup" aria-label="Gürültü engelleme modu">
-      {#each NOISE_OPTIONS as opt (opt.value)}
+    <div class="proc-section-label">Gürültü bastırma</div>
+    <div class="proc-list" role="radiogroup" aria-label="Gürültü bastırma motoru">
+      {#each MODE_OPTIONS as opt (opt.value)}
         <button
           type="button"
-          class="proc-seg-btn"
-          class:active={selected === opt.value}
-          aria-pressed={selected === opt.value}
+          class="proc-option"
+          class:active={mode === opt.value}
+          aria-checked={mode === opt.value}
+          role="radio"
           disabled={busy}
           onclick={() => pickMode(opt.value)}
         >
-          {opt.label}
+          <span class="proc-option-text">
+            <span class="proc-option-label">{opt.label}</span>
+            <span class="proc-option-hint">{opt.hint}</span>
+          </span>
+          {#if mode === opt.value}
+            <span class="proc-option-check">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 12.5 5 5 10-11" /></svg>
+            </span>
+          {/if}
         </button>
       {/each}
     </div>
+
+    <div class="proc-divider"></div>
 
     <button
       type="button"
       class="proc-toggle-row"
       role="switch"
       aria-checked={settings?.echoCancellation ?? true}
-      aria-label="Yankı engelleme"
+      aria-label="Yankı iptali"
       disabled={busy || !settings}
       onclick={() => void save({ echoCancellation: !(settings?.echoCancellation ?? true) })}
     >
-      <span>Yankı Engelleme</span>
+      <span>Yankı iptali (AEC)</span>
       <span class="proc-switch" class:on={settings?.echoCancellation ?? true}>
         <span class="proc-knob"></span>
       </span>
@@ -105,11 +111,11 @@
       class="proc-toggle-row"
       role="switch"
       aria-checked={settings?.autoGainControl ?? true}
-      aria-label="Otomatik kazanç"
+      aria-label="Otomatik ses seviyesi"
       disabled={busy || !settings}
       onclick={() => void save({ autoGainControl: !(settings?.autoGainControl ?? true) })}
     >
-      <span>Otomatik Kazanç</span>
+      <span>Otomatik ses seviyesi (AGC)</span>
       <span class="proc-switch" class:on={settings?.autoGainControl ?? true}>
         <span class="proc-knob"></span>
       </span>
@@ -128,10 +134,10 @@
     border: 1px solid #252b36;
     border-radius: 12px;
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-    z-index: 120;
+    z-index: 9999;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
   }
   .proc-pop.inline {
     position: static;
@@ -155,34 +161,59 @@
     color: #9ca3af;
     padding: 0 4px;
   }
-  .proc-seg {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
-    padding: 3px;
-    background: #0b0d11;
-    border: 1px solid #1e232d;
-    border-radius: 8px;
+  .proc-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
-  .proc-seg-btn {
-    height: 28px;
+  .proc-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 8px;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 8px;
     background: transparent;
-    color: #9ca3af;
-    font-size: 12px;
-    font-weight: 600;
+    color: #d1d5db;
+    text-align: left;
     cursor: pointer;
     transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   }
-  .proc-seg-btn:hover {
-    background: #14181f;
-    color: #e5e7eb;
-  }
-  .proc-seg-btn.active {
-    background: rgba(16, 185, 129, 0.15);
-    border-color: rgba(16, 185, 129, 0.6);
+  .proc-option:hover {
+    background: #1c212b;
     color: #ffffff;
+  }
+  .proc-option.active {
+    background: rgba(16, 185, 129, 0.1);
+    border-color: rgba(16, 185, 129, 0.45);
+    color: #ffffff;
+  }
+  .proc-option-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .proc-option-label {
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .proc-option-hint {
+    font-size: 11px;
+    color: #9ca3af;
+  }
+  .proc-option-check {
+    color: #10b981;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+  .proc-divider {
+    height: 1px;
+    margin: 4px 2px;
+    background: #1e232d;
   }
   .proc-toggle-row {
     display: flex;
