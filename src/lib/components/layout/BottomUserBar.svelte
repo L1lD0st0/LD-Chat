@@ -495,24 +495,41 @@
   /* ── 2. Hızlı aksiyonlar ────────────────────────────────────── */
   .veil-dock-actions {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    /* 2x2 grid: at 240-280px sidebar width each split capsule keeps a full
+       label plus a reserved 24px arrow slot, so nothing can overlap. */
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
     padding: 0 12px 12px;
   }
   .veil-dock-action {
-    height: 36px;
+    height: 34px;
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 4px;
+    padding: 0 6px;
     border: 1px solid transparent;
     border-radius: 8px;
     background: #1c212b;
     color: #d1d5db;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     cursor: pointer;
     transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .veil-dock-action > :global(svg) {
+    flex-shrink: 0;
+  }
+  .veil-dock-action > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .veil-dock-action:hover {
     background: #252b38;
@@ -538,9 +555,11 @@
     min-width: 0;
   }
   .split-capsule > .veil-dock-action {
-    flex: 1;
+    flex: 1 1 auto;
+    min-width: 0;
     border-radius: 0;
     background: transparent;
+    padding-right: 4px;
   }
   .split-capsule > .veil-dock-action:hover {
     background: #252b38;
@@ -552,6 +571,7 @@
     position: relative;
     display: flex;
     align-items: center;
+    flex: 0 0 auto;
   }
   .split-anchor-end {
     border-left: 1px solid #2a3040;
@@ -560,9 +580,12 @@
     border-left: 1px solid #2a3040;
   }
   .split-arrow {
-    width: 22px;
+    flex: 0 0 24px;
+    width: 24px;
+    min-width: 24px;
     height: 100%;
     min-height: 32px;
+    padding: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -586,7 +609,8 @@
     position: relative;
   }
   .sound-anchor > .veil-dock-action {
-    flex: 1;
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   /* ── 3. Kullanıcı & ses kontrolleri ─────────────────────────── */
