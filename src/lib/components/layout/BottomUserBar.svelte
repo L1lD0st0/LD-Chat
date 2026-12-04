@@ -9,8 +9,10 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import DevicePopover from '$lib/components/media/DevicePopover.svelte';
   import AudioProcessingControls from '$lib/components/media/AudioProcessingControls.svelte';
+  import ScreenShareQualityPopover from '$lib/components/media/ScreenShareQualityPopover.svelte';
+  import { loadScreenShareQuality, type ScreenShareQuality } from '$lib/utils/screenShareQuality';
 
-  type MenuKind = 'mic' | 'output' | 'camera' | 'noise' | null;
+  type MenuKind = 'mic' | 'output' | 'camera' | 'noise' | 'screen' | null;
 
   const auth = $derived($authStore);
   const ui = $derived($uiStore);
@@ -18,6 +20,7 @@
   const spaces = $derived($spaceStore);
 
   let openMenu = $state<MenuKind>(null);
+  let screenQuality = $state<ScreenShareQuality>(loadScreenShareQuality());
   let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
     input: null,
     output: null,
@@ -122,6 +125,11 @@
     }
   }
 
+  async function updateScreenQuality(next: ScreenShareQuality) {
+    screenQuality = next;
+    await mediaStore.applyScreenShareQuality(next);
+  }
+
   async function toggleScreenShare() {
     try {
       if (media.isScreenSharing) await mediaStore.stopScreenShare();
@@ -208,17 +216,36 @@
           </div>
         </div>
 
-        <button
-          type="button"
-          class="veil-dock-action"
-          class:on={media.isScreenSharing}
-          title={media.isScreenSharing ? 'Yayını durdur' : 'Ekran paylaş'}
-          aria-pressed={media.isScreenSharing}
-          onclick={toggleScreenShare}
-        >
-          <Icon name="monitor" size={19} />
-          <span>Ekran</span>
-        </button>
+        <div class="split-capsule">
+          <button
+            type="button"
+            class="veil-dock-action"
+            class:on={media.isScreenSharing}
+            title={media.isScreenSharing ? 'Yayını durdur' : 'Ekran paylaş'}
+            aria-pressed={media.isScreenSharing}
+            onclick={toggleScreenShare}
+          >
+            <Icon name="monitor" size={19} />
+            <span>Ekran</span>
+          </button>
+          <div class="split-anchor split-anchor-end">
+            <button
+              type="button"
+              class="split-arrow"
+              class:active={openMenu === 'screen'}
+              title="Yayın kalitesi"
+              aria-label="Yayın kalitesi seçenekleri"
+              onclick={() => toggleMenu('screen')}
+            >
+              <Icon name={openMenu === 'screen' ? 'chevron-down' : 'chevron-up'} size={14} />
+            </button>
+            <ScreenShareQualityPopover
+              open={openMenu === 'screen'}
+              quality={screenQuality}
+              onchange={(q) => void updateScreenQuality(q)}
+            />
+          </div>
+        </div>
 
         <div class="split-anchor sound-anchor">
           <button

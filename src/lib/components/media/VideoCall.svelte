@@ -9,9 +9,13 @@
   import Icon from '../ui/Icon.svelte';
   import ParticipantGrid, { type ScreenShareEntry } from './ParticipantGrid.svelte';
   import E2eeCallBadge from './E2eeCallBadge.svelte';
-  import ScreenShareModal from './ScreenShareModal.svelte';
   import DevicePopover from './DevicePopover.svelte';
   import AudioProcessingControls from './AudioProcessingControls.svelte';
+  import ScreenShareQualityPopover from './ScreenShareQualityPopover.svelte';
+  import {
+    loadScreenShareQuality,
+    type ScreenShareQuality,
+  } from '$lib/utils/screenShareQuality';
   import { settingsApi } from '$lib/api/tauri';
 
   let { hideTopbar = false }: { hideTopbar?: boolean } = $props();
@@ -31,10 +35,10 @@
   let containerEl = $state<HTMLDivElement | null>(null);
   let room = $state<Room | null>(null);
   let remotes = $state<RemoteParticipant[]>([]);
-  let screenShareModalOpen = $state(false);
+  let screenQuality = $state<ScreenShareQuality>(loadScreenShareQuality());
   let audioPopOpen = $state(false);
   let masterVolume = $state(100);
-  let deviceMenu = $state<'mic' | 'output' | 'camera' | null>(null);
+  let deviceMenu = $state<'mic' | 'output' | 'camera' | 'screen' | null>(null);
   let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
     input: null,
     output: null,
@@ -189,7 +193,7 @@
     fsChromeVisible = true;
     clearFsIdleTimer();
     fsIdleTimer = setTimeout(() => {
-      if (isFullscreen && !audioPopOpen && !screenShareModalOpen) {
+      if (isFullscreen && !audioPopOpen && deviceMenu !== 'screen') {
         fsChromeVisible = false;
       }
     }, 2600);
@@ -328,7 +332,20 @@
     } catch { /* persistence best effort */ }
   }
 
-  function toggleDeviceMenu(menu: 'mic' | 'output' | 'camera') {
+  async function updateScreenQuality(next: ScreenShareQuality) {
+    screenQuality = next;
+    if (media.isScreenSharing) await mediaStore.applyScreenShareQuality(next);
+  }
+
+  async function toggleScreenShareDirect() {
+    if (media.isScreenSharing) {
+      await mediaStore.stopScreenShare();
+    } else {
+      await mediaStore.startScreenShare();
+    }
+  }
+
+  function toggleDeviceMenu(menu: 'mic' | 'output' | 'camera' | 'screen') {
     deviceMenu = deviceMenu === menu ? null : menu;
   }
 
@@ -532,24 +549,37 @@
         </div>
       </div>
 
-      <!-- Screen Share Toggle -->
-      <button
-        type="button"
-        class="ld-dock-btn"
-        class:feature-on={media.isScreenSharing}
-        onclick={() => {
-          if (media.isScreenSharing) {
-            mediaStore.stopScreenShare();
-          } else {
-            screenShareModalOpen = true;
-          }
-        }}
-        title={media.isScreenSharing ? 'Ekran Paylaşımını Durdur' : 'Ekran Paylaş'}
-        aria-label="Ekran paylaşımını aç/kapat"
-        aria-pressed={media.isScreenSharing}
-      >
-        <Icon name="monitor" size={18} />
-      </button>
+      <!-- Screen split (one-click share + quality popover) -->
+      <div class="ld-dock-split">
+        <button
+          type="button"
+          class="ld-dock-btn"
+          class:feature-on={media.isScreenSharing}
+          onclick={() => void toggleScreenShareDirect()}
+          title={media.isScreenSharing ? 'Ekran Paylaşımını Durdur' : 'Ekran Paylaş'}
+          aria-label="Ekran paylaşımını aç/kapat"
+          aria-pressed={media.isScreenSharing}
+        >
+          <Icon name="monitor" size={18} />
+        </button>
+        <div class="ld-dock-anchor">
+          <button
+            type="button"
+            class="ld-dock-arrow"
+            class:active={deviceMenu === 'screen'}
+            title="Yayın kalitesi"
+            aria-label="Yayın kalitesi seçenekleri"
+            onclick={() => toggleDeviceMenu('screen')}
+          >
+            <Icon name={deviceMenu === 'screen' ? 'chevron-down' : 'chevron-up'} size={12} />
+          </button>
+          <ScreenShareQualityPopover
+            open={deviceMenu === 'screen'}
+            quality={screenQuality}
+            onchange={(q) => void updateScreenQuality(q)}
+          />
+        </div>
+      </div>
 
       <!-- Master Volume Popover -->
       <div class="veil-vc-popover-wrap">
@@ -642,10 +672,6 @@
     </div>
   </div>
 
-  <ScreenShareModal
-    open={screenShareModalOpen}
-    onClose={() => (screenShareModalOpen = false)}
-  />
 </div>
 
 <style>

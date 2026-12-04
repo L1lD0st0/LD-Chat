@@ -29,6 +29,14 @@ import { settingsApi, mlsApi } from '$lib/api/tauri';
 import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
 import {
+  loadScreenShareQuality,
+  resolutionToCapture,
+  saveScreenShareQuality,
+  screenShareMaxBitrate,
+  type ScreenShareContentHint,
+  type ScreenShareQuality as ScreenSharePreset,
+} from '$lib/utils/screenShareQuality';
+import {
   AiNoiseSuppressionProcessor,
   buildMicrophoneCaptureOptions,
   isAiNoiseSuppressionMode,
@@ -136,6 +144,26 @@ const SCREEN_SHARE_AUDIO_PUBLISH_OPTS: TrackPublishOptions = {
   red: false,
   forceStereo: true,
 };
+
+/** Force Opus music parameters (stereo, 160 kbps, no DTX) on the screen-share audio sender. */
+async function forceScreenAudioSenderParams(activeRoom: Room): Promise<void> {
+  try {
+    const pub = activeRoom.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
+    const track = pub?.track as { sender?: RTCRtpSender } | undefined;
+    const sender = track?.sender ?? (pub as { audioTrack?: { sender?: RTCRtpSender } } | undefined)?.audioTrack?.sender;
+    if (!sender || typeof sender.getParameters !== 'function') return;
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{} as RTCRtpEncodingParameters];
+    }
+    for (const encoding of params.encodings) {
+      encoding.maxBitrate = 160_000;
+    }
+    await sender.setParameters(params);
+  } catch {
+    /* sender tuning is best effort */
+  }
+}
 
 function createMediaStore() {
   const { subscribe, update, set } = writable<VoiceState>({
@@ -1482,14 +1510,15 @@ function createMediaStore() {
           await this.stopScreenShare();
         }
 
-        const width = options?.resolution?.width ?? 1920;
-        const height = options?.resolution?.height ?? 1080;
-        const frameRate = options?.frameRate ?? 60;
-        const includeAudio = options?.audio ?? true;
+        const savedQuality = loadScreenShareQuality();
+        const preset = savedQuality.resolution;
+        const explicitResolution = options?.resolution;
+        const captureResolution = explicitResolution ?? resolutionToCapture(preset);
+        const frameRate = options?.frameRate ?? savedQuality.fps;
+        const includeAudio = options?.audio ?? savedQuality.audio;
+        const contentHint: ScreenShareContentHint = savedQuality.contentHint;
 
-        const maxBitrate = frameRate >= 60
-          ? (width >= 1920 ? 6_000_000 : 3_500_000)
-          : (width >= 1920 ? 4_000_000 : 2_500_000);
+        const maxBitrate = screenShareMaxBitrate(preset, frameRate >= 60 ? 60 : 30);
 
         const captureOpts: ScreenShareCaptureOptions = {
           audio: includeAudio ? SCREEN_SHARE_AUDIO_CAPTURE_OPTS : false,
@@ -1497,7 +1526,9 @@ function createMediaStore() {
           surfaceSwitching: 'include',
           systemAudio: includeAudio ? 'include' : 'exclude',
           suppressLocalAudioPlayback: false,
-          resolution: { width, height, frameRate },
+          ...(captureResolution
+            ? { resolution: { ...captureResolution, frameRate } }
+            : {}),
         };
 
         try {
@@ -1517,7 +1548,9 @@ function createMediaStore() {
               selfBrowserSurface: 'exclude',
               surfaceSwitching: 'include',
               systemAudio: 'include',
-              resolution: { width, height, frameRate },
+              ...(captureResolution
+                ? { resolution: { ...captureResolution, frameRate } }
+                : {}),
             });
           } else {
             throw constraintErr;
@@ -1560,6 +1593,11 @@ function createMediaStore() {
             publishPromises.push(lp.publishTrack(localTrack, SCREEN_SHARE_AUDIO_PUBLISH_OPTS));
           } else {
             localTrack.source = Track.Source.ScreenShare;
+            if ('contentHint' in localTrack.mediaStreamTrack) {
+              try {
+                localTrack.mediaStreamTrack.contentHint = contentHint;
+              } catch { /* unsupported */ }
+            }
             localTrack.mediaStreamTrack.onended = () => {
               void mediaStore.stopScreenShare();
             };
@@ -1568,6 +1606,9 @@ function createMediaStore() {
         }
 
         await Promise.all(publishPromises);
+        if (includeAudio) {
+          await forceScreenAudioSenderParams(room);
+        }
         syncLocalState();
         playSfx('streamStart');
       } catch (err) {
@@ -1576,6 +1617,45 @@ function createMediaStore() {
         }
         toastStore.error(`Ekran paylaşımı başlatılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
         syncLocalState();
+      }
+    },
+
+    /** Live-apply a new quality preset while sharing (no reconnect, no publisher rebuild). */
+    async applyScreenShareQuality(quality: ScreenSharePreset) {
+      saveScreenShareQuality(quality);
+      if (!room) return;
+      const pub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+      const ms = pub?.videoTrack?.mediaStreamTrack;
+      if (ms) {
+        const res = resolutionToCapture(quality.resolution);
+        try {
+          await ms.applyConstraints({
+            ...(res ? { width: res.width, height: res.height } : {}),
+            frameRate: quality.fps,
+          });
+        } catch { /* keep the current capture if the browser refuses */ }
+        if ('contentHint' in ms) {
+          try {
+            ms.contentHint = quality.contentHint;
+          } catch { /* unsupported */ }
+        }
+        const sender = (pub?.videoTrack as { sender?: RTCRtpSender } | undefined)?.sender;
+        if (sender && typeof sender.getParameters === 'function') {
+          try {
+            const params = sender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) {
+              params.encodings = [{} as RTCRtpEncodingParameters];
+            }
+            for (const encoding of params.encodings) {
+              encoding.maxBitrate = screenShareMaxBitrate(quality.resolution, quality.fps);
+            }
+            await sender.setParameters(params);
+          } catch { /* best effort */ }
+        }
+        syncLocalState();
+      }
+      if (quality.audio) {
+        await forceScreenAudioSenderParams(room);
       }
     },
 
