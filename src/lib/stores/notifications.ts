@@ -2,20 +2,14 @@
  * veilanon — Comprehensive Notification & Toast Store
  *
  * Manages in-app toasts, notification inbox/center history, desktop notifications,
- * and crystal-clear Web Audio cues with strict respect to user privacy & DND settings.
+ * and soft Web Audio cues with strict respect to user privacy & DND settings.
  */
 import { writable, derived, get } from 'svelte/store';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import { settingsApi, type NotificationPreview, type AppSettings } from '$lib/api/tauri';
 import { uiStore } from '$lib/stores/ui';
 import { streamerMode } from '$lib/stores/streamerMode';
-import {
-  playMessageSound,
-  playMentionSound,
-  playFriendRequestSound,
-  playCallJoinSound,
-  playCallLeaveSound,
-} from '$lib/utils/sound';
+import { playSound } from '$lib/utils/soundEngine';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -303,11 +297,7 @@ export const toastStore = {
 
     // 1. Audio cue (if not DND and sound enabled)
     if (soundMasterEnabled && soundAllowed && !isDnd) {
-      if (isMention || isDm) {
-        playMentionSound(computeVolume(settings, 0.5));
-      } else {
-        playMessageSound(computeVolume(settings, 0.4));
-      }
+      playSound('message', { volume: computeVolume(settings, isMention || isDm ? 1.2 : 1) });
     }
 
     // 2. Add to Notification Center history
@@ -377,7 +367,7 @@ export const toastStore = {
     const isDnd = isDndActive(settings);
 
     if (soundMasterEnabled && friendSoundEnabled && !isDnd) {
-      playFriendRequestSound(computeVolume(settings, 0.45));
+      playSound('streamStart', { volume: computeVolume(settings, 1) });
     }
 
     const name = params.displayName || params.username;
@@ -416,7 +406,7 @@ export const toastStore = {
     const isDnd = isDndActive(settings);
 
     if (soundMasterEnabled && !isDnd) {
-      playMentionSound(computeVolume(settings, 0.4));
+      playSound('message', { volume: computeVolume(settings, 1) });
     }
 
     const title = params.inviterName
@@ -443,7 +433,7 @@ export const toastStore = {
     const soundMasterEnabled = settings?.notificationSound ?? true;
     const callSoundEnabled = settings?.soundCalls ?? true;
     if (soundMasterEnabled && callSoundEnabled) {
-      playCallJoinSound(computeVolume(settings, 0.35));
+      playSound('join', { volume: computeVolume(settings, 1) });
     }
   },
 
@@ -452,7 +442,7 @@ export const toastStore = {
     const soundMasterEnabled = settings?.notificationSound ?? true;
     const callSoundEnabled = settings?.soundCalls ?? true;
     if (soundMasterEnabled && callSoundEnabled) {
-      playCallLeaveSound(computeVolume(settings, 0.3));
+      playSound('leave', { volume: computeVolume(settings, 1) });
     }
   },
 

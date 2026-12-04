@@ -31,6 +31,11 @@ export interface Message {
   senderName?: string;
   senderAvatarHash?: string | null;
   senderRoleColor?: string | null;
+  // Bot platform payloads (optional; opaque, normalized in `$lib/bots/api`)
+  embed?: unknown;
+  components?: unknown;
+  authorIsBot?: boolean;
+  isBot?: boolean;
 }
 
 export interface TypingUser {

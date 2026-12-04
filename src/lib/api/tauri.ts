@@ -88,6 +88,8 @@ export interface MemberInfo {
   avatarHash: string | null;
   roleIds: string[];
   onlineStatus: PresenceStatus;
+  /** Bot platform accounts carry a BOT badge. */
+  isBot?: boolean;
 }
 
 export interface BanInfo {
@@ -152,6 +154,10 @@ export interface MessageInfo {
   editedAt: number | null;
   createdAt: number;
   disappearsAt: number | null;
+  /** Bot platform payloads — optional, opaque here; normalized in `$lib/bots/api`. */
+  embed?: unknown;
+  components?: unknown;
+  authorIsBot?: boolean;
 }
 
 export interface VoiceJoinResponse {

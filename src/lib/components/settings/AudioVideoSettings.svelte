@@ -7,6 +7,15 @@
   import { toastStore } from '$lib/stores/notifications';
   import { mediaStore } from '$lib/stores/media';
   import {
+    getSoundEnabled,
+    getSoundVolume,
+    playSound,
+    setSoundEnabled,
+    setSoundSink,
+    setSoundVolume,
+    type SoundEvent,
+  } from '$lib/utils/soundEngine';
+  import {
     NOISE_SUPPRESSION_MODE_OPTIONS,
     createMicTestPipeline,
     isAiNoiseSuppressionMode,
@@ -34,6 +43,17 @@
   let micTestPipeline: MicTestPipeline | null = null;
   let testRaf: number | null = null;
 
+  let sfxEnabled = $state(true);
+  let sfxVolume = $state(30);
+
+  const SFX_TEST_CUES: Array<{ event: SoundEvent; label: string; title: string }> = [
+    { event: 'join', label: 'Katıl', title: 'Ses kanalına katılma efekti' },
+    { event: 'leave', label: 'Ayrıl', title: 'Ses kanalından ayrılma efekti' },
+    { event: 'message', label: 'Mesaj', title: 'Yeni mesaj efekti' },
+    { event: 'mute', label: 'Sustur', title: 'Mikrofon kapatma efekti' },
+    { event: 'unmute', label: 'Aç', title: 'Mikrofon açma efekti' },
+  ];
+
   const currentNsMode = $derived<NoiseSuppressionMode>(resolveNoiseSuppressionMode(settings));
   const currentNsOption = $derived(
     NOISE_SUPPRESSION_MODE_OPTIONS.find((o) => o.value === currentNsMode) ??
@@ -54,6 +74,7 @@
   async function loadSettings() {
     try {
       settings = await settingsApi.get();
+      setSoundSink(settings.outputDeviceId ?? null);
       preloadNoiseSuppressionAssets(resolveNoiseSuppressionMode(settings));
     } catch {
       toastStore.error('Ses & görüntü ayarları yüklenemedi.');
@@ -76,6 +97,8 @@
   }
 
   onMount(() => {
+    sfxEnabled = getSoundEnabled();
+    sfxVolume = Math.round(getSoundVolume() * 100);
     void loadSettings();
     void loadDevices();
     const onSettingsUpdated = () => { void loadSettings(); };
@@ -117,6 +140,8 @@
     const nextId = deviceId || null;
     const ok = await save({ outputDeviceId: nextId });
     if (ok) {
+      // Sound effects follow the chosen output device.
+      setSoundSink(nextId);
       try {
         await voiceApi.setAudioDevice({ deviceId: nextId, deviceType: 'output' });
         if (nextId) void mediaStore.switchActiveDevice('audiooutput', nextId);
@@ -139,6 +164,17 @@
       }
       toastStore.success('Kamera seçildi.');
     }
+  }
+
+  function applySfxEnabled(value: boolean) {
+    sfxEnabled = value;
+    setSoundEnabled(value);
+  }
+
+  function applySfxVolume(percent: number) {
+    const clamped = Math.min(100, Math.max(0, Math.round(percent)));
+    sfxVolume = clamped;
+    setSoundVolume(clamped / 100);
   }
 
   async function setNoiseSuppressionMode(value: string) {
@@ -491,6 +527,45 @@
           label="Ses kanalı bağlantı sesleri"
         />
       </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ses efektleri</div>
+          <div class="veil-settings-row-desc">Yumuşak arayüz ve kanal tonları. Kapatınca hiçbir efekt çalmaz.</div>
+        </div>
+        <Toggle checked={sfxEnabled} onChange={applySfxEnabled} label="Ses efektleri" />
+      </div>
+      <div class="veil-settings-row veil-settings-row-stack">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ses Efektlerini Test Et</div>
+          <div class="veil-settings-row-desc">Her düğme ilgili efekti hemen çalar ve ana ses seviyesini kullanır.</div>
+        </div>
+        <div class="veil-sfx-test">
+          {#each SFX_TEST_CUES as cue (cue.event)}
+            <button
+              type="button"
+              class="veil-sfx-btn"
+              title={cue.title}
+              onclick={() => playSound(cue.event)}
+              disabled={!sfxEnabled}
+            >
+              {cue.label}
+            </button>
+          {/each}
+          <label class="veil-sfx-volume">
+            <Icon name="volume" size={13} />
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={sfxVolume}
+              aria-label="Ses efekti seviyesi"
+              oninput={(e) => applySfxVolume(Number(e.currentTarget.value))}
+            />
+            <span class="veil-sfx-pct">{sfxVolume}%</span>
+          </label>
+        </div>
+      </div>
     </div>
 
     <div class="veil-settings-group">
@@ -768,6 +843,63 @@
   .veil-btn-warn {
     border-color: var(--veil-warning);
     color: var(--veil-warning);
+  }
+  .veil-sfx-test {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+  .veil-sfx-btn {
+    background: #14181f;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: var(--radius-lg);
+    color: var(--veil-text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    padding: 5px 12px;
+    cursor: pointer;
+    transition: border-color var(--t-fast), color var(--t-fast), background var(--t-fast);
+  }
+  .veil-sfx-btn:hover:not(:disabled) {
+    border-color: #10b981;
+    color: #e7fff5;
+    background: #161c23;
+  }
+  .veil-sfx-btn:focus-visible {
+    outline: 2px solid #10b981;
+    outline-offset: 2px;
+  }
+  .veil-sfx-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .veil-sfx-volume {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-left: var(--space-1);
+    padding: 3px 10px;
+    border-radius: var(--radius-lg);
+    background: #14181f;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--veil-text-secondary);
+    font-size: 12px;
+  }
+  .veil-sfx-volume:hover {
+    border-color: #10b981;
+  }
+  .veil-sfx-volume input[type='range'] {
+    width: 108px;
+    accent-color: #10b981;
+    cursor: pointer;
+  }
+  .veil-sfx-pct {
+    font-family: var(--font-mono);
+    min-width: 4ch;
+    text-align: right;
   }
   .veil-ns-telemetry {
     display: flex;

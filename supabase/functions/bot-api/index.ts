@@ -1,0 +1,1782 @@
+// LD Chat :: bot-api — Deno Edge Function (control plane)
+//
+// One function, many routes. The router is the request path *after* `/bot-api`:
+//   https://<project>.supabase.co/functions/v1/bot-api/bot/me  ->  /bot/me
+//
+// AUTH (two kinds, per request):
+//   * `Authorization: Bot <raw token>` — bot credential. The raw token is
+//     SHA-256 hashed here and matched against `bot_tokens.token_hash`. Only the
+//     hash is ever stored; a plaintext token never touches the database.
+//   * `Authorization: Bearer <jwt>`  — a human, verified with Supabase Auth via
+//     an anon-key client (RLS stays the enforcement point for human reads).
+//
+// Bots always run through this function with the service role, so every bot
+// permission check lives HERE and is derived from `server_bots.permissions`.
+//
+// SECURITY RULES:
+//   * Tokens, token hashes and JWTs are never logged or echoed in errors.
+//   * Bot replies are plaintext by design (no human key to encrypt to): they are
+//     written into `messages.content` with `author_is_bot = true` and the
+//     ciphertext/iv sentinels the NOT NULL E2EE checks require.
+//   * Every mutation is a best-effort `bot_events` insert; a failed event insert
+//     never fails the mutation itself.
+//
+// Routes: see ROUTES.md of the bots migration / the table in the task report.
+
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.1";
+
+type Db = ReturnType<typeof createClient>;
+
+// ---------------------------------------------------------------------------
+// Env
+// ---------------------------------------------------------------------------
+const SUPABASE_URL = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/+$/, "");
+const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+
+// ---------------------------------------------------------------------------
+// Permission bitmask — mirrors the SQL comment in
+// supabase/migrations/20260901000000_bots_platform.sql. Keep both in sync.
+// ---------------------------------------------------------------------------
+const BOT_PERMISSIONS = {
+  READ_MESSAGES: 1 << 0, // 1
+  SEND_MESSAGES: 1 << 1, // 2
+  MANAGE_MESSAGES: 1 << 2, // 4
+  KICK_MEMBERS: 1 << 3, // 8
+  BAN_MEMBERS: 1 << 4, // 16
+  TIMEOUT_MEMBERS: 1 << 5, // 32
+  MANAGE_ROLES: 1 << 6, // 64
+  CONNECT_VOICE: 1 << 7, // 128
+  SPEAK_VOICE: 1 << 8, // 256
+  USE_SLASH_COMMANDS: 1 << 9, // 512
+} as const;
+
+const ALL_PERMISSIONS = Object.values(BOT_PERMISSIONS).reduce((a, b) => a | b, 0);
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+const MAX_CONTENT_CHARS = 4000; // same cap the desktop client enforces
+const MAX_JSON_CHARS = 32_768; // embed / components / payload blobs
+const RATE_LIMIT_MAX = 5;
+const RATE_LIMIT_WINDOW_MS = 5_000;
+const STREAM_POLL_MS = 1_500;
+const STREAM_PING_MS = 25_000;
+const STREAM_MAX_MS = 240_000; // stay well inside the edge runtime wall clock
+const EVENTS_PAGE_MAX = 200;
+const EVENTS_PAGE_DEFAULT = 50;
+const COMMAND_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// messages.ciphertext / messages.iv are `text not null check (<> '')`.
+// Bot rows are plaintext, so they carry this sentinel instead of real
+// ciphertext and keep crypto_meta NULL — nothing can mistake them for E2EE.
+const BOT_CRYPTO_SENTINEL = "bot-plaintext";
+
+// ---------------------------------------------------------------------------
+// CORS (same origin allow-list style as deliver-message / livekit-token)
+// ---------------------------------------------------------------------------
+const ALLOWED_ORIGINS = [
+  "https://veilanon.com",
+  "http://localhost:1420",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+  "tauri://localhost",
+];
+
+function getAllowedOrigin(req: Request): string {
+  const origin = req.headers.get("origin") ?? "";
+  return ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
+}
+
+function corsHeaders(req?: Request): Record<string, string> {
+  return {
+    "Access-Control-Allow-Origin": req ? getAllowedOrigin(req) : ALLOWED_ORIGINS[0],
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+    "Access-Control-Max-Age": "86400",
+  };
+}
+
+function json(body: unknown, status = 200, req?: Request): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...corsHeaders(req) },
+  });
+}
+
+function fail(status: number, error: string, req?: Request, extra?: Record<string, unknown>): Response {
+  return json({ error, ...(extra ?? {}) }, status, req);
+}
+
+function log(message: string): void {
+  console.log(`[bot-api] ${message}`);
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value);
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function randomToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let hex = "";
+  for (const b of bytes) hex += b.toString(16).padStart(2, "0");
+  return `ldb_${hex}`; // 64 hex chars, prefix only for readability in logs
+}
+
+function randomSuffix(length: number): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = "";
+  for (const b of bytes) out += alphabet[b % alphabet.length];
+  return out;
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  let hex = "";
+  for (const b of new Uint8Array(digest)) hex += b.toString(16).padStart(2, "0");
+  return hex;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+// JSON blob guard: must be an object/array, serializable, under the size cap.
+function parseJsonBlob(value: unknown): { ok: true; value: unknown } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== "object") return { ok: false };
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    return { ok: false };
+  }
+  if (serialized.length > MAX_JSON_CHARS) return { ok: false };
+  return { ok: true, value };
+}
+
+async function readJson(req: Request): Promise<Record<string, unknown> | null> {
+  let raw: unknown;
+  try {
+    raw = await req.json();
+  } catch {
+    return null;
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+// Some endpoints accept a bare JSON array (PUT /bot/commands), so they cannot
+// use the object-only reader above.
+async function readJsonAny(req: Request): Promise<unknown> {
+  try {
+    return await req.json();
+  } catch {
+    return undefined;
+  }
+}
+
+async function serviceDb(): Promise<Db> {
+  return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Auth contexts
+// ---------------------------------------------------------------------------
+interface BotServer {
+  server_id: string;
+  permissions: number;
+}
+
+interface BotContext {
+  id: string;
+  username: string;
+  display_name: string;
+  bot_description: string | null;
+  owner_id: string | null;
+  token_id: string;
+  servers: BotServer[];
+}
+
+interface UserContext {
+  id: string;
+  client: Db; // anon-key client carrying the caller's JWT (RLS applies)
+}
+
+type BotAuth = { ok: true; bot: BotContext } | { ok: false; response: Response };
+type UserAuth = { ok: true; user: UserContext } | { ok: false; response: Response };
+
+function bearerOf(req: Request): string | null {
+  const header = (req.headers.get("Authorization") ?? "").trim();
+  const match = /^Bearer\s+(.+)$/i.exec(header);
+  return match ? match[1].trim() : null;
+}
+
+function botTokenOf(req: Request): string | null {
+  const header = (req.headers.get("Authorization") ?? "").trim();
+  const match = /^Bot\s+(.+)$/i.exec(header);
+  return match ? match[1].trim() : null;
+}
+
+async function authenticateBot(db: Db, req: Request): Promise<BotAuth> {
+  const raw = botTokenOf(req);
+  if (!raw) return { ok: false, response: fail(401, "unauthorized", req) };
+
+  const tokenHash = await sha256Hex(raw);
+  const { data: tokenRow, error: tokenError } = await db
+    .from("bot_tokens")
+    .select("id, bot_user_id, revoked_at")
+    .eq("token_hash", tokenHash)
+    .is("revoked_at", null)
+    .maybeSingle();
+
+  if (tokenError) {
+    console.error(`[bot-api] token lookup failed: ${tokenError.code ?? "unknown"}`);
+    return { ok: false, response: fail(500, "token_lookup_failed", req) };
+  }
+  if (!tokenRow) return { ok: false, response: fail(401, "invalid_token", req) };
+
+  const { data: userRow, error: userError } = await db
+    .from("users")
+    .select("id, username, display_name, bot_description, bot_owner_id, is_bot")
+    .eq("id", tokenRow.bot_user_id)
+    .maybeSingle();
+
+  if (userError) {
+    console.error(`[bot-api] bot user lookup failed: ${userError.code ?? "unknown"}`);
+    return { ok: false, response: fail(500, "bot_lookup_failed", req) };
+  }
+  if (!userRow || !userRow.is_bot) {
+    return { ok: false, response: fail(401, "invalid_token", req) };
+  }
+
+  const { data: installs, error: installError } = await db
+    .from("server_bots")
+    .select("server_id, permissions")
+    .eq("bot_user_id", userRow.id);
+
+  if (installError) {
+    console.error(`[bot-api] install lookup failed: ${installError.code ?? "unknown"}`);
+    return { ok: false, response: fail(500, "install_lookup_failed", req) };
+  }
+
+  // Touch last_used_at, best effort (a read-only replica or a transient write
+  // error must not break authentication).
+  const { error: touchError } = await db
+    .from("bot_tokens")
+    .update({ last_used_at: nowIso() })
+    .eq("id", tokenRow.id);
+  if (touchError) log(`last_used_at update skipped code=${touchError.code ?? "unknown"}`);
+
+  return {
+    ok: true,
+    bot: {
+      id: userRow.id,
+      username: userRow.username,
+      display_name: userRow.display_name,
+      bot_description: userRow.bot_description ?? null,
+      owner_id: userRow.bot_owner_id ?? null,
+      token_id: tokenRow.id,
+      servers: (installs ?? []).map((row) => ({
+        server_id: row.server_id,
+        permissions: Number(row.permissions ?? 0),
+      })),
+    },
+  };
+}
+
+async function authenticateUser(req: Request): Promise<UserAuth> {
+  const jwt = bearerOf(req);
+  if (!jwt) return { ok: false, response: fail(401, "unauthorized", req) };
+
+  const client = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: { headers: { Authorization: `Bearer ${jwt}` } },
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+
+  // Pass the JWT explicitly: with persistSession disabled there is no stored
+  // session, so getUser() without an argument would never see the caller.
+  const { data: { user }, error } = await client.auth.getUser(jwt);
+  if (error || !user) return { ok: false, response: fail(401, "unauthorized", req) };
+
+  return { ok: true, user: { id: user.id, client } };
+}
+
+// ---------------------------------------------------------------------------
+// Permission checks
+// ---------------------------------------------------------------------------
+function hasPermission(bot: BotContext, serverId: string, bit: number): boolean {
+  const install = bot.servers.find((row) => row.server_id === serverId);
+  if (!install) return false;
+  return (install.permissions & bit) !== 0;
+}
+
+function serverIds(bot: BotContext): string[] {
+  return bot.servers.map((row) => row.server_id);
+}
+
+async function isServerAdmin(db: Db, serverId: string, userId: string): Promise<boolean> {
+  const { data: space } = await db
+    .from("spaces")
+    .select("id, owner_id")
+    .eq("id", serverId)
+    .maybeSingle();
+  if (!space) return false;
+  if (space.owner_id === userId) return true;
+
+  const { data: memberRoles } = await db
+    .from("role_members")
+    .select("role_id")
+    .eq("space_id", serverId)
+    .eq("user_id", userId);
+
+  const roleIds = (memberRoles ?? []).map((row) => row.role_id);
+  if (roleIds.length === 0) return false;
+
+  const { data: roles } = await db
+    .from("roles")
+    .select("id, name, permissions")
+    .in("id", roleIds);
+
+  for (const role of roles ?? []) {
+    const name = String(role.name ?? "").toLowerCase();
+    if (name.startsWith("admin") || name.startsWith("owner") || name.startsWith("moderator")) {
+      return true;
+    }
+    const permissions = role.permissions as unknown;
+    if (permissions && typeof permissions === "object" && !Array.isArray(permissions)) {
+      if ((permissions as Record<string, unknown>).administrator === true) return true;
+    }
+    if (typeof permissions === "number" && (permissions & BOT_PERMISSIONS.MANAGE_ROLES) !== 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function isServerMember(db: Db, serverId: string, userId: string): Promise<boolean> {
+  const { data } = await db
+    .from("memberships")
+    .select("space_id")
+    .eq("space_id", serverId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  return Boolean(data);
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting — 5 requests / 5 s per bot+channel, in-memory per isolate.
+// `bot_rate_limits` in SQL is the durable/multi-isolate alternative; this keeps
+// the hot path allocation-free and is enough for a single gateway worker.
+// ---------------------------------------------------------------------------
+const rateBuckets = new Map<string, number[]>();
+
+function rateLimit(botId: string, scope: string): { retryAfter: number } | null {
+  const key = `${botId}:${scope}`;
+  const now = Date.now();
+  const hits = (rateBuckets.get(key) ?? []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+
+  if (hits.length >= RATE_LIMIT_MAX) {
+    const retryAfterMs = RATE_LIMIT_WINDOW_MS - (now - hits[0]);
+    rateBuckets.set(key, hits);
+    return { retryAfter: Math.max(1, Math.ceil(retryAfterMs / 1000)) };
+  }
+
+  hits.push(now);
+  rateBuckets.set(key, hits);
+
+  // Bounded map: drop stale keys instead of growing forever.
+  if (rateBuckets.size > 2000) {
+    for (const [candidate, timestamps] of rateBuckets) {
+      if (!timestamps.some((t) => now - t < RATE_LIMIT_WINDOW_MS)) rateBuckets.delete(candidate);
+    }
+  }
+  return null;
+}
+
+function rateLimited(req: Request, retryAfter: number): Response {
+  return json({ error: "rate_limited", retry_after: retryAfter }, 429, req);
+}
+
+// ---------------------------------------------------------------------------
+// Events (bot_events) — append + read
+// ---------------------------------------------------------------------------
+interface BotEventRow {
+  id: number;
+  server_id: string | null;
+  bot_user_id: string | null;
+  event_type: string;
+  payload: unknown;
+  created_at: string;
+}
+
+async function emitEvent(
+  db: Db,
+  event: {
+    server_id?: string | null;
+    bot_user_id?: string | null;
+    event_type: string;
+    payload?: Record<string, unknown>;
+  },
+): Promise<void> {
+  const { error } = await db.from("bot_events").insert({
+    server_id: event.server_id ?? null,
+    bot_user_id: event.bot_user_id ?? null,
+    event_type: event.event_type,
+    payload: event.payload ?? {},
+  });
+  if (error) log(`event insert skipped type=${event.event_type} code=${error.code ?? "unknown"}`);
+}
+
+function eventsFilter(bot: BotContext): string {
+  const ids = serverIds(bot);
+  if (ids.length === 0) return `bot_user_id.eq.${bot.id}`;
+  return `bot_user_id.eq.${bot.id},and(bot_user_id.is.null,server_id.in.(${ids.join(",")}))`;
+}
+
+async function fetchEvents(
+  db: Db,
+  bot: BotContext,
+  afterId: number,
+  limit: number,
+): Promise<BotEventRow[]> {
+  const { data, error } = await db
+    .from("bot_events")
+    .select("id, server_id, bot_user_id, event_type, payload, created_at")
+    .or(eventsFilter(bot))
+    .gt("id", afterId)
+    .order("id", { ascending: true })
+    .limit(limit);
+
+  if (error) {
+    log(`event read failed code=${error.code ?? "unknown"}`);
+    return [];
+  }
+  return (data ?? []) as BotEventRow[];
+}
+
+async function latestEventId(db: Db, bot: BotContext): Promise<number> {
+  const { data } = await db
+    .from("bot_events")
+    .select("id")
+    .or(eventsFilter(bot))
+    .order("id", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return data ? Number(data.id) : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Message rows — mirror exactly what the desktop client writes to `messages`
+// (src-tauri/src/commands/messages.rs) plus the bot-only plaintext columns.
+// ---------------------------------------------------------------------------
+interface MessageInput {
+  content: string | null;
+  embed: unknown;
+  components: unknown;
+}
+
+function validateMessageInput(body: Record<string, unknown>): { ok: true; input: MessageInput } | { ok: false; error: string } {
+  const rawContent = body.content;
+  if (rawContent !== undefined && rawContent !== null && typeof rawContent !== "string") {
+    return { ok: false, error: "invalid_content" };
+  }
+  const content = typeof rawContent === "string" ? rawContent : null;
+  if (content !== null && content.length > MAX_CONTENT_CHARS) {
+    return { ok: false, error: "content_too_long" };
+  }
+
+  const embed = parseJsonBlob(body.embed);
+  if (!embed.ok) return { ok: false, error: "invalid_embed" };
+  const components = parseJsonBlob(body.components);
+  if (!components.ok) return { ok: false, error: "invalid_components" };
+
+  const hasText = typeof content === "string" && content.trim().length > 0;
+  if (!hasText && embed.value === null && components.value === null) {
+    return { ok: false, error: "empty_message" };
+  }
+
+  return { ok: true, input: { content: hasText ? content : null, embed: embed.value, components: components.value } };
+}
+
+function botMessageRow(
+  botId: string,
+  channelId: string,
+  input: MessageInput,
+): Record<string, unknown> {
+  return {
+    id: crypto.randomUUID(),
+    channel_id: channelId,
+    sender_id: botId, // human senders use their own user id
+    sender_device_id: `bot:${botId}`, // text NOT NULL in the base schema
+    // NOT NULL + check(<> '') E2EE columns: filled with a non-empty sentinel,
+    // never real content. Plaintext lives in `content`.
+    ciphertext: BOT_CRYPTO_SENTINEL,
+    iv: BOT_CRYPTO_SENTINEL,
+    crypto_meta: null, // bots have no E2EE metadata
+    schema_version: 1,
+    message_type: "text",
+    status: "sent",
+    content: input.content,
+    embed: input.embed,
+    components: input.components,
+    author_is_bot: true,
+    pinned: false,
+    client_created_at: nowIso(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Route handlers
+// ---------------------------------------------------------------------------
+
+async function createBot(db: Db, user: UserContext, req: Request): Promise<Response> {
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (name.length < 2 || name.length > 32) return fail(400, "invalid_name", req);
+  const description = typeof body.description === "string" ? body.description.trim() : "";
+  if (description.length > 512) return fail(400, "invalid_description", req);
+
+  // Random unique username: bot-xxxx (citext column, so retry past collisions).
+  let username = `bot-${randomSuffix(4)}`;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const candidate = `bot-${randomSuffix(4)}`;
+    const { data: taken } = await db.from("users").select("id").eq("username", candidate).maybeSingle();
+    if (!taken) {
+      username = candidate;
+      break;
+    }
+  }
+
+  const botId = crypto.randomUUID();
+  const { data: botRow, error: botError } = await db
+    .from("users")
+    .insert({
+      id: botId,
+      username,
+      display_name: name,
+      avatar_hash: "",
+      is_bot: true,
+      bot_owner_id: user.id,
+      bot_description: description.length > 0 ? description : null,
+    })
+    .select("id, username, display_name, bot_description, created_at")
+    .single();
+
+  if (botError || !botRow) {
+    console.error(`[bot-api] bot create failed code=${botError?.code ?? "unknown"}`);
+    return fail(500, "bot_create_failed", req);
+  }
+
+  const rawToken = randomToken();
+  const { error: tokenError } = await db
+    .from("bot_tokens")
+    .insert({ bot_user_id: botId, token_hash: await sha256Hex(rawToken) });
+
+  if (tokenError) {
+    console.error(`[bot-api] token create failed code=${tokenError.code ?? "unknown"}`);
+    // Roll the orphan bot user back so a retry starts clean.
+    await db.from("users").delete().eq("id", botId);
+    return fail(500, "token_create_failed", req);
+  }
+
+  await emitEvent(db, {
+    bot_user_id: botId,
+    event_type: "BOT_CREATE",
+    payload: { bot_id: botId, owner_id: user.id },
+  });
+
+  log(`bot created id=${botId} owner=${user.id}`);
+  // Raw token is returned exactly once and never stored. `description` mirrors
+  // bot_description for the desktop client's normalizer.
+  return json(
+    {
+      bot: {
+        id: botRow.id,
+        username: botRow.username,
+        display_name: botRow.display_name,
+        description: botRow.bot_description ?? null,
+        bot_description: botRow.bot_description ?? null,
+        created_at: botRow.created_at,
+      },
+      token: rawToken,
+    },
+    201,
+    req,
+  );
+}
+
+async function listMyBots(db: Db, user: UserContext, req: Request): Promise<Response> {
+  const { data: bots, error } = await db
+    .from("users")
+    .select("id, username, display_name, bot_description, created_at")
+    .eq("bot_owner_id", user.id)
+    .eq("is_bot", true)
+    .order("created_at", { ascending: false });
+
+  if (error) return fail(500, "bot_list_failed", req);
+  if (!bots || bots.length === 0) return json({ bots: [] }, 200, req);
+
+  const { data: installs } = await db
+    .from("server_bots")
+    .select("server_id, bot_user_id, permissions, created_at")
+    .in("bot_user_id", bots.map((row) => row.id));
+
+  const byBot = new Map<string, Array<Record<string, unknown>>>();
+  for (const install of installs ?? []) {
+    const list = byBot.get(install.bot_user_id) ?? [];
+    list.push({
+      server_id: install.server_id,
+      permissions: Number(install.permissions ?? 0),
+      created_at: install.created_at,
+    });
+    byBot.set(install.bot_user_id, list);
+  }
+
+  return json(
+    {
+      bots: bots.map((bot) => ({
+        ...bot,
+        description: bot.bot_description ?? null,
+        servers: byBot.get(bot.id) ?? [],
+      })),
+    },
+    200,
+    req,
+  );
+}
+
+async function resetBotToken(db: Db, user: UserContext, botId: string, req: Request): Promise<Response> {
+  if (!isUuid(botId)) return fail(400, "invalid_bot_id", req);
+
+  const { data: botRow } = await db
+    .from("users")
+    .select("id")
+    .eq("id", botId)
+    .eq("bot_owner_id", user.id)
+    .eq("is_bot", true)
+    .maybeSingle();
+  if (!botRow) return fail(404, "bot_not_found", req);
+
+  const { error: revokeError } = await db
+    .from("bot_tokens")
+    .update({ revoked_at: nowIso() })
+    .eq("bot_user_id", botId)
+    .is("revoked_at", null);
+  if (revokeError) return fail(500, "token_revoke_failed", req);
+
+  const rawToken = randomToken();
+  const { error: tokenError } = await db
+    .from("bot_tokens")
+    .insert({ bot_user_id: botId, token_hash: await sha256Hex(rawToken) });
+  if (tokenError) return fail(500, "token_create_failed", req);
+
+  await emitEvent(db, {
+    bot_user_id: botId,
+    event_type: "BOT_TOKEN_RESET",
+    payload: { bot_id: botId, owner_id: user.id },
+  });
+
+  log(`bot token reset id=${botId} owner=${user.id}`);
+  return json({ bot_id: botId, token: rawToken }, 200, req);
+}
+
+async function inviteBot(db: Db, user: UserContext, serverId: string, req: Request): Promise<Response> {
+  if (!isUuid(serverId)) return fail(400, "invalid_server_id", req);
+  if (!(await isServerAdmin(db, serverId, user.id))) {
+    return fail(403, "not_server_admin", req);
+  }
+
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+
+  const botId = body.botId ?? body.bot_id;
+  if (!isUuid(botId)) return fail(400, "invalid_bot_id", req);
+
+  const permissionsRaw = body.permissions === undefined ? 0 : Number(body.permissions);
+  if (!Number.isInteger(permissionsRaw) || permissionsRaw < 0 || permissionsRaw > ALL_PERMISSIONS) {
+    return fail(400, "invalid_permissions", req);
+  }
+
+  const { data: botRow } = await db
+    .from("users")
+    .select("id, username, display_name, is_bot")
+    .eq("id", botId)
+    .eq("is_bot", true)
+    .maybeSingle();
+  if (!botRow) return fail(404, "bot_not_found", req);
+
+  const { data: install, error } = await db
+    .from("server_bots")
+    .upsert(
+      {
+        server_id: serverId,
+        bot_user_id: botId,
+        permissions: permissionsRaw,
+        added_by: user.id,
+      },
+      { onConflict: "server_id,bot_user_id" },
+    )
+    .select("server_id, bot_user_id, permissions, added_by, created_at")
+    .single();
+
+  if (error || !install) {
+    console.error(`[bot-api] invite failed code=${error?.code ?? "unknown"}`);
+    return fail(500, "invite_failed", req);
+  }
+
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: botId,
+    event_type: "BOT_ADD",
+    payload: { server_id: serverId, bot_id: botId, added_by: user.id, permissions: permissionsRaw },
+  });
+
+  log(`bot invited server=${serverId} bot=${botId} by=${user.id}`);
+  return json({ server_bot: install, bot: botRow }, 200, req);
+}
+
+async function removeBot(db: Db, user: UserContext, serverId: string, botId: string, req: Request): Promise<Response> {
+  if (!isUuid(serverId)) return fail(400, "invalid_server_id", req);
+  if (!isUuid(botId)) return fail(400, "invalid_bot_id", req);
+  if (!(await isServerAdmin(db, serverId, user.id))) {
+    return fail(403, "not_server_admin", req);
+  }
+
+  const { data: removed, error } = await db
+    .from("server_bots")
+    .delete()
+    .eq("server_id", serverId)
+    .eq("bot_user_id", botId)
+    .select("server_id, bot_user_id")
+    .maybeSingle();
+
+  if (error) return fail(500, "remove_failed", req);
+  if (!removed) return fail(404, "bot_not_installed", req);
+
+  // Server-scoped commands die with the install; global ones stay.
+  await db.from("bot_commands").delete().eq("bot_user_id", botId).eq("server_id", serverId);
+
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: botId,
+    event_type: "BOT_REMOVE",
+    payload: { server_id: serverId, bot_id: botId, removed_by: user.id },
+  });
+
+  log(`bot removed server=${serverId} bot=${botId} by=${user.id}`);
+  return json({ ok: true }, 200, req);
+}
+
+async function listServerCommands(db: Db, user: UserContext, serverId: string, req: Request): Promise<Response> {
+  if (!isUuid(serverId)) return fail(400, "invalid_server_id", req);
+
+  const member = await isServerMember(db, serverId, user.id);
+  if (!member && !(await isServerAdmin(db, serverId, user.id))) {
+    return fail(403, "not_a_member", req);
+  }
+
+  const { data: installs, error: installError } = await db
+    .from("server_bots")
+    .select("bot_user_id")
+    .eq("server_id", serverId);
+  if (installError) return fail(500, "install_lookup_failed", req);
+
+  const botIds = (installs ?? []).map((row) => row.bot_user_id);
+  if (botIds.length === 0) return json({ commands: [] }, 200, req);
+
+  const { data: botUsers } = await db
+    .from("users")
+    .select("id, username, display_name")
+    .in("id", botIds);
+
+  const botNames = new Map<string, string>();
+  for (const bot of botUsers ?? []) {
+    botNames.set(bot.id, bot.display_name || bot.username || "Bot");
+  }
+
+  const { data: commands, error } = await db
+    .from("bot_commands")
+    .select("id, bot_user_id, server_id, name, description, options_json, created_at")
+    .in("bot_user_id", botIds);
+  if (error) return fail(500, "command_lookup_failed", req);
+
+  // Global rows apply everywhere; a server-scoped row with the same name wins.
+  const merged = new Map<string, Record<string, unknown>>();
+  for (const row of commands ?? []) {
+    if (row.server_id !== null && row.server_id !== serverId) continue;
+    const key = `${row.bot_user_id}:${row.name}`;
+    const existing = merged.get(key);
+    if (!existing || row.server_id === serverId) merged.set(key, row);
+  }
+
+  return json(
+    {
+      commands: Array.from(merged.values()).map((row) => ({
+        ...row,
+        bot_name: botNames.get(String(row.bot_user_id)) ?? "Bot",
+      })),
+    },
+    200,
+    req,
+  );
+}
+
+async function createInteraction(db: Db, user: UserContext, req: Request): Promise<Response> {
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+
+  // The desktop client sends camelCase and usually only the message it clicked,
+  // so bot/channel/server are derived from that message when they are omitted.
+  const pick = (...keys: string[]): unknown => {
+    for (const key of keys) {
+      const value = body[key];
+      if (value !== undefined && value !== null) return value;
+    }
+    return null;
+  };
+
+  let botId: string | null = asString(pick("bot_id", "botId"));
+  let serverId: string | null = asString(pick("server_id", "serverId"));
+  let channelId: string | null = asString(pick("channel_id", "channelId"));
+  const messageId: string | null = asString(pick("message_id", "messageId"));
+
+  if (botId !== null && !isUuid(botId)) return fail(400, "invalid_bot_id", req);
+  if (serverId !== null && !isUuid(serverId)) return fail(400, "invalid_server_id", req);
+  if (channelId !== null && !isUuid(channelId)) return fail(400, "invalid_channel_id", req);
+  if (messageId !== null && !isUuid(messageId)) return fail(400, "invalid_message_id", req);
+
+  const customIdRaw = pick("custom_id", "customId");
+  const customId = typeof customIdRaw === "string" ? customIdRaw : null;
+  if (customId !== null && customId.length > 100) return fail(400, "invalid_custom_id", req);
+
+  const payload = parseJsonBlob(body.payload);
+  if (!payload.ok) return fail(400, "invalid_payload", req);
+
+  if (messageId !== null && (botId === null || channelId === null || serverId === null)) {
+    const { data: message } = await db
+      .from("messages")
+      .select("id, channel_id, sender_id")
+      .eq("id", messageId)
+      .maybeSingle();
+    if (!message) return fail(404, "message_not_found", req);
+    if (channelId === null) channelId = message.channel_id;
+    if (botId === null) botId = message.sender_id;
+  }
+  if (botId === null || !isUuid(botId)) return fail(400, "invalid_bot_id", req);
+  if (channelId !== null && serverId === null) serverId = await channelServerId(db, channelId);
+
+  // The bot must be installed in the server, and the caller must be a member.
+  const { data: botRow } = await db
+    .from("users")
+    .select("id")
+    .eq("id", botId)
+    .eq("is_bot", true)
+    .maybeSingle();
+  if (!botRow) return fail(404, "bot_not_found", req);
+
+  if (serverId !== null) {
+    const { data: install } = await db
+      .from("server_bots")
+      .select("bot_user_id")
+      .eq("server_id", serverId)
+      .eq("bot_user_id", botId)
+      .maybeSingle();
+    if (!install) return fail(404, "bot_not_installed", req);
+
+    const member = await isServerMember(db, serverId, user.id);
+    if (!member && !(await isServerAdmin(db, serverId, user.id))) {
+      return fail(403, "not_a_member", req);
+    }
+  }
+
+  const { data: row, error } = await db
+    .from("bot_interactions")
+    .insert({
+      bot_user_id: botId,
+      server_id: serverId,
+      channel_id: channelId,
+      message_id: messageId,
+      custom_id: customId,
+      user_id: user.id,
+      payload: payload.value ?? {},
+    })
+    .select("id, bot_user_id, server_id, channel_id, message_id, custom_id, user_id, created_at")
+    .single();
+
+  if (error || !row) {
+    console.error(`[bot-api] interaction create failed code=${error?.code ?? "unknown"}`);
+    return fail(500, "interaction_create_failed", req);
+  }
+
+  // Delivered to the bot through GET /bot/events and the SSE gateway.
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: botId,
+    event_type: "INTERACTION_CREATE",
+    payload: {
+      interaction_id: row.id,
+      message_id: messageId,
+      channel_id: channelId,
+      custom_id: customId,
+      user_id: user.id,
+    },
+  });
+
+  return json({ id: row.id, interaction: row }, 201, req);
+}
+
+async function botMe(bot: BotContext, req: Request): Promise<Response> {
+  return json(
+    {
+      bot: {
+        id: bot.id,
+        username: bot.username,
+        display_name: bot.display_name,
+        description: bot.bot_description,
+        owner_id: bot.owner_id,
+      },
+      servers: bot.servers,
+    },
+    200,
+    req,
+  );
+}
+
+async function sendChannelMessage(db: Db, bot: BotContext, channelId: string, req: Request): Promise<Response> {
+  if (!isUuid(channelId)) return fail(400, "invalid_channel_id", req);
+
+  const limited = rateLimit(bot.id, channelId);
+  if (limited) return rateLimited(req, limited.retryAfter);
+
+  const { data: channel } = await db
+    .from("channels")
+    .select("id, space_id, channel_type")
+    .eq("id", channelId)
+    .maybeSingle();
+  if (!channel) return fail(404, "channel_not_found", req);
+  if (!channel.space_id) return fail(400, "not_a_server_channel", req);
+
+  if (!hasPermission(bot, channel.space_id, BOT_PERMISSIONS.SEND_MESSAGES)) {
+    return fail(403, "missing_send_messages", req);
+  }
+
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+  const validated = validateMessageInput(body);
+  if (!validated.ok) return fail(400, validated.error, req);
+
+  const row = botMessageRow(bot.id, channelId, validated.input);
+  const { data: message, error } = await db
+    .from("messages")
+    .insert(row)
+    .select("id, channel_id, sender_id, content, embed, components, author_is_bot, client_created_at")
+    .single();
+
+  if (error || !message) {
+    console.error(`[bot-api] message insert failed ch=${channelId} code=${error?.code ?? "unknown"}`);
+    return fail(500, "message_insert_failed", req);
+  }
+
+  // MESSAGE_CREATE reaches bots through the SQL trigger; no explicit event here.
+  log(`message sent ch=${channelId} bot=${bot.id} chars=${(validated.input.content ?? "").length}`);
+  return json({ message }, 201, req);
+}
+
+async function findBotMessage(
+  db: Db,
+  channelId: string,
+  messageId: string,
+): Promise<Record<string, unknown> | null> {
+  const { data } = await db
+    .from("messages")
+    .select("id, channel_id, sender_id, author_is_bot, content, embed, components, deleted_at")
+    .eq("id", messageId)
+    .eq("channel_id", channelId)
+    .maybeSingle();
+  return (data as Record<string, unknown> | null) ?? null;
+}
+
+async function editChannelMessage(
+  db: Db,
+  bot: BotContext,
+  channelId: string,
+  messageId: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(channelId) || !isUuid(messageId)) return fail(400, "invalid_id", req);
+
+  const limited = rateLimit(bot.id, channelId);
+  if (limited) return rateLimited(req, limited.retryAfter);
+
+  const existing = await findBotMessage(db, channelId, messageId);
+  if (!existing) return fail(404, "message_not_found", req);
+  if (existing.deleted_at) return fail(409, "message_deleted", req);
+  if (existing.sender_id !== bot.id) return fail(403, "not_own_message", req);
+
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+  const validated = validateMessageInput(body);
+  if (!validated.ok) return fail(400, validated.error, req);
+
+  const { data: updated, error } = await db
+    .from("messages")
+    .update({
+      content: validated.input.content,
+      embed: validated.input.embed,
+      components: validated.input.components,
+      edited_at: nowIso(),
+    })
+    .eq("id", messageId)
+    .select("id, channel_id, content, embed, components, edited_at")
+    .single();
+
+  if (error || !updated) return fail(500, "message_update_failed", req);
+
+  await emitEvent(db, {
+    server_id: (await channelServerId(db, channelId)),
+    bot_user_id: bot.id,
+    event_type: "MESSAGE_UPDATE",
+    payload: { message_id: messageId, channel_id: channelId, edited: true },
+  });
+
+  return json({ message: updated }, 200, req);
+}
+
+async function deleteChannelMessage(
+  db: Db,
+  bot: BotContext,
+  channelId: string,
+  messageId: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(channelId) || !isUuid(messageId)) return fail(400, "invalid_id", req);
+
+  const limited = rateLimit(bot.id, channelId);
+  if (limited) return rateLimited(req, limited.retryAfter);
+
+  const existing = await findBotMessage(db, channelId, messageId);
+  if (!existing) return fail(404, "message_not_found", req);
+  if (existing.deleted_at) return json({ ok: true, already_deleted: true }, 200, req);
+
+  const ownsMessage = existing.sender_id === bot.id;
+  const serverId = await channelServerId(db, channelId);
+  const canManage = serverId !== null && hasPermission(bot, serverId, BOT_PERMISSIONS.MANAGE_MESSAGES);
+  if (!ownsMessage && !canManage) return fail(403, "missing_manage_messages", req);
+
+  // The app deletes messages as tombstones (messages.deleted_at), so this is a
+  // soft delete. The AFTER DELETE trigger is still there for hard deletes.
+  const { error } = await db
+    .from("messages")
+    .update({ deleted_at: nowIso(), content: null, embed: null, components: null })
+    .eq("id", messageId);
+  if (error) return fail(500, "message_delete_failed", req);
+
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: bot.id,
+    event_type: "MESSAGE_DELETE",
+    payload: { message_id: messageId, channel_id: channelId, author_id: existing.sender_id },
+  });
+
+  return json({ ok: true }, 200, req);
+}
+
+async function channelServerId(db: Db, channelId: string): Promise<string | null> {
+  const { data } = await db.from("channels").select("space_id").eq("id", channelId).maybeSingle();
+  return data?.space_id ?? null;
+}
+
+async function moderateMember(
+  db: Db,
+  bot: BotContext,
+  serverId: string,
+  userId: string,
+  action: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(serverId) || !isUuid(userId)) return fail(400, "invalid_id", req);
+
+  const permByAction: Record<string, number> = {
+    kick: BOT_PERMISSIONS.KICK_MEMBERS,
+    ban: BOT_PERMISSIONS.BAN_MEMBERS,
+    timeout: BOT_PERMISSIONS.TIMEOUT_MEMBERS,
+  };
+  const required = permByAction[action];
+  if (required === undefined) return fail(404, "not_found", req);
+  if (!hasPermission(bot, serverId, required)) {
+    return fail(403, `missing_${action}_members`, req);
+  }
+
+  const body = (await readJson(req)) ?? {};
+  const reason = typeof body.reason === "string" ? body.reason.slice(0, 512) : null;
+
+  const { data: space } = await db.from("spaces").select("id, owner_id").eq("id", serverId).maybeSingle();
+  if (!space) return fail(404, "server_not_found", req);
+
+  const member = await isServerMember(db, serverId, userId);
+  if (!member) return fail(404, "member_not_found", req);
+
+  if ((action === "kick" || action === "ban") && space.owner_id === userId) {
+    return fail(403, "cannot_moderate_owner", req);
+  }
+
+  if (action === "kick") {
+    const { error } = await db.from("memberships").delete().eq("space_id", serverId).eq("user_id", userId);
+    if (error) return fail(500, "kick_failed", req);
+    await db.from("role_members").delete().eq("space_id", serverId).eq("user_id", userId);
+
+    await emitEvent(db, {
+      server_id: serverId,
+      bot_user_id: bot.id,
+      event_type: "MEMBER_LEAVE",
+      payload: { server_id: serverId, user_id: userId, reason, action: "kick" },
+    });
+    return json({ ok: true, action: "kick", user_id: userId }, 200, req);
+  }
+
+  if (action === "ban") {
+    const { error } = await db
+      .from("bans")
+      .upsert(
+        { space_id: serverId, user_id: userId, banned_by: bot.id, reason },
+        { onConflict: "space_id,user_id" },
+      );
+    if (error) return fail(500, "ban_failed", req);
+
+    await db.from("memberships").delete().eq("space_id", serverId).eq("user_id", userId);
+    await db.from("role_members").delete().eq("space_id", serverId).eq("user_id", userId);
+
+    await emitEvent(db, {
+      server_id: serverId,
+      bot_user_id: bot.id,
+      event_type: "MEMBER_LEAVE",
+      payload: { server_id: serverId, user_id: userId, reason, action: "ban" },
+    });
+    return json({ ok: true, action: "ban", user_id: userId }, 200, req);
+  }
+
+  // timeout: memberships.timeout_until is timestamptz in this schema.
+  const seconds = clampInt(body.seconds, 600, 1, 2_419_200); // max 28 days
+  const until = new Date(Date.now() + seconds * 1000).toISOString();
+  const { error } = await db
+    .from("memberships")
+    .update({ timeout_until: until })
+    .eq("space_id", serverId)
+    .eq("user_id", userId);
+  if (error) return fail(500, "timeout_failed", req);
+
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: bot.id,
+    event_type: "MEMBER_TIMEOUT",
+    payload: { server_id: serverId, user_id: userId, until, seconds, reason },
+  });
+  return json({ ok: true, action: "timeout", user_id: userId, timeout_until: until }, 200, req);
+}
+
+async function assignRole(
+  db: Db,
+  bot: BotContext,
+  serverId: string,
+  userId: string,
+  roleId: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(serverId) || !isUuid(userId) || !isUuid(roleId)) return fail(400, "invalid_id", req);
+  if (!hasPermission(bot, serverId, BOT_PERMISSIONS.MANAGE_ROLES)) {
+    return fail(403, "missing_manage_roles", req);
+  }
+
+  const { data: role } = await db
+    .from("roles")
+    .select("id, space_id")
+    .eq("id", roleId)
+    .eq("space_id", serverId)
+    .maybeSingle();
+  if (!role) return fail(404, "role_not_found", req);
+
+  if (!(await isServerMember(db, serverId, userId))) return fail(404, "member_not_found", req);
+
+  const { error } = await db
+    .from("role_members")
+    .upsert(
+      { role_id: roleId, user_id: userId, space_id: serverId },
+      { onConflict: "role_id,user_id" },
+    );
+  if (error) {
+    console.error(`[bot-api] role assign failed code=${error.code ?? "unknown"}`);
+    return fail(500, "role_assign_failed", req);
+  }
+
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: bot.id,
+    event_type: "MEMBER_ROLE_UPDATE",
+    payload: { server_id: serverId, user_id: userId, role_id: roleId, added: true },
+  });
+
+  return json({ ok: true, server_id: serverId, user_id: userId, role_id: roleId }, 200, req);
+}
+
+interface CommandInput {
+  name: string;
+  description: string;
+  options_json: unknown;
+}
+
+function validateCommands(raw: unknown): { ok: true; commands: CommandInput[] } | { ok: false; error: string } {
+  const list = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === "object" && Array.isArray((raw as Record<string, unknown>).commands))
+      ? ((raw as Record<string, unknown>).commands as unknown[])
+      : null;
+  if (!list) return { ok: false, error: "invalid_commands" };
+  if (list.length > 100) return { ok: false, error: "too_many_commands" };
+
+  const commands: CommandInput[] = [];
+  for (const entry of list) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      return { ok: false, error: "invalid_command" };
+    }
+    const row = entry as Record<string, unknown>;
+    const name = typeof row.name === "string" ? row.name.trim().toLowerCase() : "";
+    if (!COMMAND_NAME_RE.test(name)) return { ok: false, error: "invalid_command_name" };
+    const description = typeof row.description === "string" ? row.description.slice(0, 200) : "";
+    const options = parseJsonBlob(row.options_json ?? row.options ?? []);
+    if (!options.ok) return { ok: false, error: "invalid_command_options" };
+    const optionsValue = options.value ?? [];
+    if (!Array.isArray(optionsValue)) return { ok: false, error: "invalid_command_options" };
+    commands.push({ name, description, options_json: optionsValue });
+  }
+
+  // Duplicate names inside one payload would violate the unique index.
+  const seen = new Set<string>();
+  for (const command of commands) {
+    if (seen.has(command.name)) return { ok: false, error: "duplicate_command_name" };
+    seen.add(command.name);
+  }
+
+  return { ok: true, commands };
+}
+
+async function putCommands(db: Db, bot: BotContext, req: Request): Promise<Response> {
+  const body = await readJsonAny(req);
+  if (body === undefined || body === null) return fail(400, "invalid_body", req);
+
+  const isObjectBody = typeof body === "object" && !Array.isArray(body);
+  const serverId = isObjectBody && (body as Record<string, unknown>).server_id !== undefined
+    ? (body as Record<string, unknown>).server_id
+    : null;
+  if (serverId !== null && !isUuid(serverId)) return fail(400, "invalid_server_id", req);
+
+  const rawCommands = isObjectBody
+    ? ((body as Record<string, unknown>).commands ?? body)
+    : body;
+  const validated = validateCommands(rawCommands);
+  if (!validated.ok) return fail(400, validated.error, req);
+
+  if (serverId !== null && !hasPermission(bot, serverId, BOT_PERMISSIONS.USE_SLASH_COMMANDS)) {
+    return fail(403, "missing_use_slash_commands", req);
+  }
+
+  // Replace-set: the payload is the bot's full command schema for that scope.
+  // (A PostgREST upsert cannot target the partial unique index that enforces
+  // one global row per name, so delete-then-insert is the honest upsert.)
+  let deleteQuery = db.from("bot_commands").delete().eq("bot_user_id", bot.id);
+  deleteQuery = serverId === null ? deleteQuery.is("server_id", null) : deleteQuery.eq("server_id", serverId);
+  const { error: deleteError } = await deleteQuery;
+  if (deleteError) return fail(500, "command_clear_failed", req);
+
+  if (validated.commands.length > 0) {
+    const { error: insertError } = await db.from("bot_commands").insert(
+      validated.commands.map((command) => ({
+        bot_user_id: bot.id,
+        server_id: serverId,
+        name: command.name,
+        description: command.description,
+        options_json: command.options_json,
+      })),
+    );
+    if (insertError) {
+      console.error(`[bot-api] command insert failed code=${insertError.code ?? "unknown"}`);
+      return fail(500, "command_insert_failed", req);
+    }
+  }
+
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: bot.id,
+    event_type: "COMMANDS_UPDATE",
+    payload: { server_id: serverId, count: validated.commands.length },
+  });
+
+  return json({ ok: true, count: validated.commands.length, server_id: serverId }, 200, req);
+}
+
+async function replyToInteraction(
+  db: Db,
+  bot: BotContext,
+  interactionId: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(interactionId)) return fail(400, "invalid_interaction_id", req);
+
+  const { data: interaction } = await db
+    .from("bot_interactions")
+    .select("id, bot_user_id, server_id, channel_id, message_id, custom_id, user_id, responded_at")
+    .eq("id", interactionId)
+    .maybeSingle();
+  if (!interaction || interaction.bot_user_id !== bot.id) {
+    return fail(404, "interaction_not_found", req);
+  }
+  if (interaction.responded_at) return fail(409, "already_responded", req);
+
+  const limited = rateLimit(bot.id, interaction.channel_id ?? interactionId);
+  if (limited) return rateLimited(req, limited.retryAfter);
+
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+
+  const ephemeral = body.ephemeral === true;
+  if (ephemeral) {
+    const { error } = await db
+      .from("bot_interactions")
+      .update({ responded_at: nowIso() })
+      .eq("id", interactionId);
+    if (error) return fail(500, "interaction_update_failed", req);
+
+    // Ephemeral replies are returned to the caller only; nothing is stored in
+    // the channel. The desktop client renders them locally.
+    return json(
+      { ok: true, ephemeral: true, interaction_id: interactionId, content: body.content ?? null, embed: body.embed ?? null, components: body.components ?? null },
+      200,
+      req,
+    );
+  }
+
+  if (!interaction.channel_id) return fail(400, "interaction_has_no_channel", req);
+  if (!interaction.server_id) return fail(400, "interaction_has_no_server", req);
+  if (!hasPermission(bot, interaction.server_id, BOT_PERMISSIONS.SEND_MESSAGES)) {
+    return fail(403, "missing_send_messages", req);
+  }
+
+  const validated = validateMessageInput(body);
+  if (!validated.ok) return fail(400, validated.error, req);
+
+  const row = botMessageRow(bot.id, interaction.channel_id, validated.input);
+  const { data: message, error: insertError } = await db
+    .from("messages")
+    .insert(row)
+    .select("id, channel_id, sender_id, content, embed, components, author_is_bot, client_created_at")
+    .single();
+  if (insertError || !message) return fail(500, "message_insert_failed", req);
+
+  const { error: updateError } = await db
+    .from("bot_interactions")
+    .update({ responded_at: nowIso() })
+    .eq("id", interactionId);
+  if (updateError) log(`interaction responded_at update skipped code=${updateError.code ?? "unknown"}`);
+
+  await emitEvent(db, {
+    server_id: interaction.server_id,
+    bot_user_id: bot.id,
+    event_type: "INTERACTION_RESPONSE",
+    payload: { interaction_id: interactionId, message_id: message.id, channel_id: interaction.channel_id },
+  });
+
+  return json({ message, interaction_id: interactionId }, 201, req);
+}
+
+async function listInteractions(db: Db, bot: BotContext, url: URL, req: Request): Promise<Response> {
+  const limit = clampInt(url.searchParams.get("limit"), EVENTS_PAGE_DEFAULT, 1, EVENTS_PAGE_MAX);
+  const after = url.searchParams.get("after");
+
+  let query = db
+    .from("bot_interactions")
+    .select("id, message_id, channel_id, custom_id, user_id, payload, created_at, responded_at")
+    .eq("bot_user_id", bot.id);
+
+  if (after) {
+    if (!isUuid(after)) return fail(400, "invalid_after", req);
+    const { data: cursorRow } = await db
+      .from("bot_interactions")
+      .select("created_at")
+      .eq("id", after)
+      .maybeSingle();
+    if (cursorRow?.created_at) query = query.gt("created_at", cursorRow.created_at);
+  }
+
+  const { data, error } = await query
+    .order("created_at", { ascending: true })
+    .limit(limit);
+  if (error) return fail(500, "interaction_lookup_failed", req);
+  return json(data ?? [], 200, req);
+}
+
+async function listEvents(db: Db, bot: BotContext, url: URL, req: Request): Promise<Response> {
+  const limit = clampInt(url.searchParams.get("limit"), EVENTS_PAGE_DEFAULT, 1, EVENTS_PAGE_MAX);
+  const afterRaw = url.searchParams.get("after");
+  const after = afterRaw === null || afterRaw === "" ? 0 : clampInt(afterRaw, 0, 0, Number.MAX_SAFE_INTEGER);
+  if (afterRaw !== null && afterRaw !== "" && !/^\d+$/.test(afterRaw)) {
+    return fail(400, "invalid_after", req);
+  }
+
+  const rows = await fetchEvents(db, bot, after, limit);
+  return json(rows, 200, req);
+}
+
+// ---------------------------------------------------------------------------
+// SSE gateway: GET /bot/events/stream?after=<id>
+//
+// One long-lived text/event-stream per bot connection:
+//   * `event: READY`  — { bot, servers } handshake
+//   * `event: <TYPE>` — one per bot_events row (MESSAGE_CREATE, ...), `id:` set
+//   * `: ping`        — every ~25 s so proxies keep the connection open
+// Polls bot_events every 1.5 s, so delivery is ~2 s worst case without a
+// websocket server. `?after=` resumes from a cursor.
+// ---------------------------------------------------------------------------
+async function streamEvents(db: Db, bot: BotContext, url: URL, req: Request): Promise<Response> {
+  const afterRaw = url.searchParams.get("after");
+  if (afterRaw !== null && afterRaw !== "" && !/^\d+$/.test(afterRaw)) {
+    return fail(400, "invalid_after", req);
+  }
+
+  // No cursor: start at "now" so a fresh connection is not flooded with history.
+  let cursor = afterRaw === null || afterRaw === ""
+    ? await latestEventId(db, bot)
+    : clampInt(afterRaw, 0, 0, Number.MAX_SAFE_INTEGER);
+
+  const encoder = new TextEncoder();
+  let stopped = false;
+
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (chunk: string): boolean => {
+        if (stopped) return false;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+          return true;
+        } catch {
+          stopped = true;
+          return false;
+        }
+      };
+
+      if (!send(`retry: 3000\n\n`)) {
+        try {
+          controller.close();
+        } catch {
+          // client already gone
+        }
+        return;
+      }
+      send(
+        `event: READY\ndata: ${JSON.stringify({
+          bot: {
+            id: bot.id,
+            username: bot.username,
+            display_name: bot.display_name,
+            description: bot.bot_description,
+            owner_id: bot.owner_id,
+          },
+          servers: bot.servers,
+        })}\n\n`,
+      );
+
+      const startedAt = Date.now();
+      let lastPingAt = Date.now();
+
+      while (!stopped && !req.signal.aborted && Date.now() - startedAt < STREAM_MAX_MS) {
+        const rows = await fetchEvents(db, bot, cursor, EVENTS_PAGE_MAX);
+        for (const row of rows) {
+          cursor = Math.max(cursor, Number(row.id));
+          const ok = send(
+            `id: ${row.id}\nevent: ${row.event_type}\ndata: ${JSON.stringify({
+              id: row.id,
+              event_type: row.event_type,
+              server_id: row.server_id,
+              payload: row.payload,
+              created_at: row.created_at,
+            })}\n\n`,
+          );
+          if (!ok) break;
+        }
+
+        if (stopped) break;
+
+        if (Date.now() - lastPingAt >= STREAM_PING_MS) {
+          if (!send(`: ping\n\n`)) break;
+          lastPingAt = Date.now();
+        }
+
+        await sleep(STREAM_POLL_MS);
+      }
+
+      stopped = true;
+      try {
+        controller.close();
+      } catch {
+        // client already gone
+      }
+    },
+    cancel() {
+      stopped = true;
+    },
+  });
+
+  return new Response(body, {
+    status: 200,
+    headers: {
+      ...corsHeaders(req),
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------
+function routePath(url: URL): string {
+  let path = url.pathname;
+  const marker = path.indexOf("/bot-api");
+  if (marker >= 0) path = path.slice(marker + "/bot-api".length);
+  if (!path.startsWith("/")) path = `/${path}`;
+  if (path.length > 1) path = path.replace(/\/+$/, "") || "/";
+  return path;
+}
+
+async function handle(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const path = routePath(url);
+  const method = req.method.toUpperCase();
+
+  if (method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders(req) });
+  }
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !SUPABASE_ANON_KEY) {
+    console.error("[bot-api] missing SUPABASE_URL / SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY");
+    return fail(500, "server_misconfigured", req);
+  }
+
+  const db = await serviceDb();
+
+  // =========================================================================
+  // Bot routes (Authorization: Bot <token>)
+  // =========================================================================
+
+  // GET /bot/me
+  if (method === "GET" && path === "/bot/me") {
+    const auth = await authenticateBot(db, req);
+    if (!auth.ok) return auth.response;
+    return botMe(auth.bot, req);
+  }
+
+  // GET /bot/events/stream?after=<id>
+  if (method === "GET" && path === "/bot/events/stream") {
+    const auth = await authenticateBot(db, req);
+    if (!auth.ok) return auth.response;
+    return streamEvents(db, auth.bot, url, req);
+  }
+
+  // GET /bot/events?after=<id>&limit=50
+  if (method === "GET" && path === "/bot/events") {
+    const auth = await authenticateBot(db, req);
+    if (!auth.ok) return auth.response;
+    return listEvents(db, auth.bot, url, req);
+  }
+
+  // GET /bot/interactions?after=<id>&limit=50
+  if (method === "GET" && path === "/bot/interactions") {
+    const auth = await authenticateBot(db, req);
+    if (!auth.ok) return auth.response;
+    return listInteractions(db, auth.bot, url, req);
+  }
+
+  // PUT /bot/commands
+  if (method === "PUT" && path === "/bot/commands") {
+    const auth = await authenticateBot(db, req);
+    if (!auth.ok) return auth.response;
+    return putCommands(db, auth.bot, req);
+  }
+
+  // POST /bot/interactions/:id/reply
+  {
+    const match = /^\/bot\/interactions\/([^/]+)\/reply$/.exec(path);
+    if (method === "POST" && match) {
+      const auth = await authenticateBot(db, req);
+      if (!auth.ok) return auth.response;
+      return replyToInteraction(db, auth.bot, match[1], req);
+    }
+  }
+
+  // POST /bot/channels/:channelId/messages
+  {
+    const match = /^\/bot\/channels\/([^/]+)\/messages$/.exec(path);
+    if (method === "POST" && match) {
+      const auth = await authenticateBot(db, req);
+      if (!auth.ok) return auth.response;
+      return sendChannelMessage(db, auth.bot, match[1], req);
+    }
+  }
+
+  // PATCH | DELETE /bot/channels/:channelId/messages/:messageId
+  {
+    const match = /^\/bot\/channels\/([^/]+)\/messages\/([^/]+)$/.exec(path);
+    if (match && (method === "PATCH" || method === "DELETE")) {
+      const auth = await authenticateBot(db, req);
+      if (!auth.ok) return auth.response;
+      if (method === "PATCH") {
+        return editChannelMessage(db, auth.bot, match[1], match[2], req);
+      }
+      return deleteChannelMessage(db, auth.bot, match[1], match[2], req);
+    }
+  }
+
+  // POST /bot/servers/:serverId/members/:userId/(kick|ban|timeout)
+  {
+    const match = /^\/bot\/servers\/([^/]+)\/members\/([^/]+)\/(kick|ban|timeout)$/.exec(path);
+    if (method === "POST" && match) {
+      const auth = await authenticateBot(db, req);
+      if (!auth.ok) return auth.response;
+      return moderateMember(db, auth.bot, match[1], match[2], match[3], req);
+    }
+  }
+
+  // PUT /bot/servers/:serverId/members/:userId/roles/:roleId
+  {
+    const match = /^\/bot\/servers\/([^/]+)\/members\/([^/]+)\/roles\/([^/]+)$/.exec(path);
+    if (method === "PUT" && match) {
+      const auth = await authenticateBot(db, req);
+      if (!auth.ok) return auth.response;
+      return assignRole(db, auth.bot, match[1], match[2], match[3], req);
+    }
+  }
+
+  // =========================================================================
+  // Human routes (Authorization: Bearer <jwt>)
+  // =========================================================================
+
+  // POST /bots
+  if (method === "POST" && path === "/bots") {
+    const auth = await authenticateUser(req);
+    if (!auth.ok) return auth.response;
+    return createBot(db, auth.user, req);
+  }
+
+  // GET /bots/mine
+  if (method === "GET" && path === "/bots/mine") {
+    const auth = await authenticateUser(req);
+    if (!auth.ok) return auth.response;
+    return listMyBots(db, auth.user, req);
+  }
+
+  // POST /bots/:id/reset-token
+  {
+    const match = /^\/bots\/([^/]+)\/reset-token$/.exec(path);
+    if (method === "POST" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      return resetBotToken(db, auth.user, match[1], req);
+    }
+  }
+
+  // POST /servers/:serverId/bots/invite
+  {
+    const match = /^\/servers\/([^/]+)\/bots\/invite$/.exec(path);
+    if (method === "POST" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      return inviteBot(db, auth.user, match[1], req);
+    }
+  }
+
+  // DELETE /servers/:serverId/bots/:botId
+  {
+    const match = /^\/servers\/([^/]+)\/bots\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      return removeBot(db, auth.user, match[1], match[2], req);
+    }
+  }
+
+  // GET /servers/:serverId/commands
+  {
+    const match = /^\/servers\/([^/]+)\/commands$/.exec(path);
+    if (method === "GET" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      return listServerCommands(db, auth.user, match[1], req);
+    }
+  }
+
+  // POST /interactions
+  if (method === "POST" && path === "/interactions") {
+    const auth = await authenticateUser(req);
+    if (!auth.ok) return auth.response;
+    return createInteraction(db, auth.user, req);
+  }
+
+  // GET /interactions/:id  (the invoking client polls its own interaction)
+  {
+    const match = /^\/interactions\/([^/]+)$/.exec(path);
+    if (method === "GET" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      if (!isUuid(match[1])) return fail(400, "invalid_interaction_id", req);
+      const { data, error } = await auth.user.client
+        .from("bot_interactions")
+        .select("id, bot_user_id, server_id, channel_id, message_id, custom_id, user_id, payload, created_at, responded_at")
+        .eq("id", match[1])
+        .maybeSingle();
+      if (error) return fail(500, "interaction_lookup_failed", req);
+      if (!data) return fail(404, "interaction_not_found", req);
+      return json({ interaction: data }, 200, req);
+    }
+  }
+
+  return fail(404, "not_found", req);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+Deno.serve(async (req: Request): Promise<Response> => {
+  try {
+    return await handle(req);
+  } catch (error) {
+    // Never echo the token or request body into logs.
+    console.error(`[bot-api] unhandled error: ${error instanceof Error ? error.message : "unknown"}`);
+    return fail(500, "internal_error", req);
+  }
+});

@@ -513,6 +513,58 @@ impl ApiClient {
         Ok(result)
     }
 
+    /// Generic authenticated Edge Function call with an arbitrary method/path
+    /// (used by the bot platform UI: `/bots`, `/servers/:id/commands`, …).
+    pub async fn invoke_function_request(
+        &self,
+        function_name: &str,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> VeilResult<serde_json::Value> {
+        let token = self
+            .access_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or(VeilError::Unauthenticated)?;
+        if self.base_url.is_empty() || self.anon_key.is_empty() {
+            return Err(VeilError::NotConfigured(
+                "Sunucu bağlantısı yapılandırılmamış.".into(),
+            ));
+        }
+
+        let normalized_path = if path.starts_with('/') { path.to_string() } else { format!("/{}", path) };
+        let url = format!(
+            "{}/functions/v1/{}{}",
+            self.base_url.trim_end_matches('/'),
+            function_name.trim_start_matches('/'),
+            normalized_path
+        );
+        let http_method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
+            .map_err(|_| VeilError::InvalidInput("Geçersiz HTTP metodu".into()))?;
+
+        let mut request = self
+            .client
+            .request(http_method, &url)
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "application/json");
+        if let Some(payload) = body {
+            request = request.json(payload);
+        }
+
+        let resp = request.send().await?;
+        self.check_status(resp.status())?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(serde_json::Value::Null);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|_| VeilError::SerializationError)
+    }
+
     /// Delete rows matching a filter (device revocation, account cleanup).
     pub async fn delete(&self, table: &str, filter: &str) -> VeilResult<()> {
         let url = format!("{}/rest/v1/{}?{}", self.base_url, table, filter);

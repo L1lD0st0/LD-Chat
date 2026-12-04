@@ -531,6 +531,9 @@
             <div class="veil-member-info">
               <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
                 {myDisplayName(m)}
+                {#if m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot}
+                  <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
+                {/if}
               </span>
               {#if m.roleIds.length > 0}
                 <div class="veil-member-roles">
@@ -638,6 +641,22 @@
     gap: 2px;
   }
   .veil-member-row.offline { opacity: 0.55; }
+
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    margin-left: 6px;
+    vertical-align: middle;
+  }
   .veil-member-roles { display: inline-flex; flex-wrap: wrap; gap: 4px; }
   .veil-member-role-badge {
     display: inline-flex;

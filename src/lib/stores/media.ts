@@ -37,6 +37,7 @@ import {
   type MicSettingsLike,
   type NoiseSuppressionMode,
 } from '$lib/audio';
+import type { SoundEvent } from '$lib/utils/soundEngine';
 
 export interface ScreenShareOptions {
   resolution?: { width: number; height: number };
@@ -177,6 +178,21 @@ function createMediaStore() {
   const participantVolumeMap: Record<string, number> = {};
   const screenShareVolumeMap: Record<string, number> = {};
   let masterVolume = 1;
+
+  /**
+   * Soft UI cue. Lazy import keeps the audio engine out of this store's import
+   * cycle, and a broken/blocked audio stack must never break a voice action.
+   */
+  function playSfx(event: SoundEvent) {
+    void import('$lib/utils/soundEngine')
+      .then((m) => m.playSound(event))
+      .catch(() => {});
+  }
+
+  /** The `soundCalls` app setting, as last read by this store. */
+  function callSoundsEnabled(): boolean {
+    return (currentMicSettings as { soundCalls?: boolean }).soundCalls !== false;
+  }
 
   function getParticipantVolumeInternal(participantId: string): number {
     if (!participantId) return 1;
@@ -1169,7 +1185,7 @@ function createMediaStore() {
         syncLocalState();
         updateParticipants();
         startLatencyProbe();
-        toastStore.notifyCallJoin();
+        if (callSoundsEnabled()) playSfx('join');
       } catch (err) {
         console.error('Voice join failed:', err);
         if (targetRoom) {
@@ -1190,7 +1206,7 @@ function createMediaStore() {
       const r = room;
       room = null;
       resetState();
-      toastStore.notifyCallLeave();
+      if (callSoundsEnabled()) playSfx('leave');
       if (r) {
         try {
           await r.disconnect();
@@ -1231,6 +1247,7 @@ function createMediaStore() {
 
       if (!room) {
         update(s => ({ ...s, isMuted: nextMuted }));
+        playSfx(nextMuted ? 'mute' : 'unmute');
         return;
       }
 
@@ -1247,6 +1264,7 @@ function createMediaStore() {
       try {
         await room.localParticipant.setMicrophoneEnabled(!nextMuted, audioOpts);
         update(s => ({ ...s, isMuted: nextMuted }));
+        playSfx(nextMuted ? 'mute' : 'unmute');
         if (!nextMuted) {
           await syncMicrophoneNoiseProcessor(room, currentMicSettings);
         }
@@ -1277,6 +1295,7 @@ function createMediaStore() {
       const current = get({ subscribe });
       const newDeafened = !current.isDeafened;
       update(s => ({ ...s, isDeafened: newDeafened, isMuted: newDeafened ? true : s.isMuted }));
+      playSfx(newDeafened ? 'deafen' : 'undeafen');
       if (room) {
         if (newDeafened) {
           await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
@@ -1550,6 +1569,7 @@ function createMediaStore() {
 
         await Promise.all(publishPromises);
         syncLocalState();
+        playSfx('streamStart');
       } catch (err) {
         for (const tr of createdTracks) {
           try { tr.stop(); } catch { /* best effort */ }
@@ -1569,6 +1589,7 @@ function createMediaStore() {
           await room.localParticipant.unpublishTrack(audioPub.track).catch(() => {});
         }
         syncLocalState();
+        playSfx('streamStop');
       } catch (err) {
         toastStore.error(`Ekran paylaşımı durdurulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
         syncLocalState();

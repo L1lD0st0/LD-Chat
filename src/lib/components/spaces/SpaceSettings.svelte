@@ -20,6 +20,19 @@
   import { permissionsStore } from '$lib/stores/permissions';
   import { authStore } from '$lib/stores/auth';
   import { copyText } from '$lib/utils/clipboard';
+  import {
+    BOT_PERMISSIONS,
+    botErrorMessage,
+    createBot,
+    inviteBot,
+    listMyBots,
+    listServerBots,
+    permissionLabels,
+    removeBot,
+    resetBotToken,
+    type InstalledBot,
+    type MyBot,
+  } from '$lib/bots/api';
 
   let cropSrc = $state<string | null>(null);
   let iconCropSrc = $state<string | null>(null);
@@ -41,8 +54,8 @@
   const canBan = $derived(isOwner || perms.has('ban_members'));
   const canModerate = $derived(isOwner || perms.has('moderate_members'));
 
-  // Discord tarzı sekmeler: genel / kanallar / e2ee / roller / üyeler / davet
-  type SettingsTab = 'general' | 'channels' | 'e2ee' | 'roles' | 'members' | 'invites';
+  // Discord tarzı sekmeler: genel / kanallar / e2ee / roller / üyeler / davet / botlar
+  type SettingsTab = 'general' | 'channels' | 'e2ee' | 'roles' | 'members' | 'invites' | 'bots';
   let tab = $state<SettingsTab>('general');
 
   const visibleTabs = $derived.by(() => {
@@ -50,6 +63,7 @@
     if (canManageChannels) list.push('channels', 'e2ee');
     if (canManageRoles) list.push('roles');
     list.push('members', 'invites');
+    if (canManageSpace) list.push('bots');
     return list;
   });
 
@@ -57,6 +71,7 @@
     { label: 'TOPLULUK', ids: ['general', 'channels', 'e2ee'] },
     { label: 'KULLANICILAR & YETKİLER', ids: ['roles', 'members'] },
     { label: 'BAĞLANTILAR', ids: ['invites'] },
+    { label: 'ENTEGRASYONLAR', ids: ['bots'] },
   ];
 
   const visibleGroups = $derived.by(() => {
@@ -84,6 +99,7 @@
     { id: 'roles', label: 'Roller', icon: 'shield' },
     { id: 'members', label: 'Üyeler', icon: 'users' },
     { id: 'invites', label: 'Davetler', icon: 'link' },
+    { id: 'bots', label: 'Botlar & Entegrasyonlar', icon: 'cpu' },
   ];
 
   // Özel topluluk bağlantısı (bir kez alınabilir)
@@ -762,7 +778,200 @@
       }
     }
   }
+
+  // ── Botlar & Entegrasyonlar ─────────────────────────────────────────────
+  let installedBots = $state<InstalledBot[]>([]);
+  let botsLoading = $state(false);
+  let botsError = $state<string | null>(null);
+  let botBusyId = $state<string | null>(null);
+  let botPermEditId = $state<string | null>(null);
+  let botPermDraft = $state(0);
+
+  let botNameDraft = $state('');
+  let botDescDraft = $state('');
+  let botCreating = $state(false);
+  let botToken = $state<string | null>(null);
+  let botTokenVisible = $state(false);
+
+  let myBots = $state<MyBot[]>([]);
+  let myBotsLoading = $state(false);
+  let myBotsError = $state(false);
+  let inviteBotId = $state('');
+  let inviteMask = $state(0);
+  let botInviteBusy = $state(false);
+
+  async function loadInstalledBots(targetSpaceId: string) {
+    botsLoading = true;
+    botsError = null;
+    try {
+      installedBots = await listServerBots(targetSpaceId);
+    } catch (err) {
+      installedBots = [];
+      botsError = botErrorMessage(err);
+    } finally {
+      botsLoading = false;
+    }
+  }
+
+  async function loadOwnBots() {
+    myBotsLoading = true;
+    myBotsError = false;
+    try {
+      myBots = await listMyBots();
+      if (!inviteBotId && myBots.length > 0) inviteBotId = myBots[0].id;
+    } catch {
+      myBots = [];
+      myBotsError = true;
+    } finally {
+      myBotsLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (tab !== 'bots' || !spaceId) return;
+    void loadInstalledBots(spaceId);
+    void loadOwnBots();
+  });
+
+  function toggleMask(mask: number, bit: number): number {
+    return (mask ^ bit) >>> 0;
+  }
+
+  function openBotPermissions(bot: InstalledBot) {
+    if (botPermEditId === bot.id) {
+      botPermEditId = null;
+      return;
+    }
+    botPermEditId = bot.id;
+    botPermDraft = bot.permissions ?? 0;
+  }
+
+  async function saveBotPermissions(bot: InstalledBot) {
+    if (!spaceId) return;
+    botBusyId = bot.id;
+    try {
+      await inviteBot(spaceId, bot.id, botPermDraft, { name: bot.name, description: bot.description });
+      installedBots = installedBots.map((entry) =>
+        entry.id === bot.id ? { ...entry, permissions: botPermDraft } : entry,
+      );
+      botPermEditId = null;
+      toastStore.success('Bot izinleri kaydedildi.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botBusyId = null;
+    }
+  }
+
+  async function removeInstalledBot(bot: InstalledBot) {
+    if (!spaceId) return;
+    const ok = await uiStore.confirm(
+      `"${bot.name}" botunu sunucudan çıkarmak istediğine emin misin?`,
+      { title: 'Sunucudan Çıkar', confirmLabel: 'Çıkar', danger: true },
+    );
+    if (!ok) return;
+    botBusyId = bot.id;
+    try {
+      await removeBot(spaceId, bot.id);
+      installedBots = installedBots.filter((entry) => entry.id !== bot.id);
+      toastStore.success('Bot sunucudan çıkarıldı.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botBusyId = null;
+    }
+  }
+
+  async function createBotForUser() {
+    const name = botNameDraft.trim();
+    if (!name || botCreating) return;
+    botCreating = true;
+    botToken = null;
+    botTokenVisible = false;
+    try {
+      const created = await createBot({ name, description: botDescDraft });
+      botToken = created.token;
+      myBots = [created.bot, ...myBots.filter((entry) => entry.id !== created.bot.id)];
+      if (!inviteBotId && created.bot.id) inviteBotId = created.bot.id;
+      botNameDraft = '';
+      botDescDraft = '';
+      toastStore.success('Bot oluşturuldu.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botCreating = false;
+    }
+  }
+
+  async function copyBotToken() {
+    if (!botToken) return;
+    const ok = await copyText(botToken);
+    if (ok) toastStore.success('Token kopyalandı.');
+    else toastStore.error('Token kopyalanamadı.');
+  }
+
+  async function inviteSelectedBot() {
+    if (!spaceId || !inviteBotId || botInviteBusy) return;
+    botInviteBusy = true;
+    const known = myBots.find((entry) => entry.id === inviteBotId);
+    try {
+      await inviteBot(spaceId, inviteBotId, inviteMask, {
+        name: known?.displayName || known?.username,
+        description: known?.description,
+      });
+      installedBots = [
+        ...installedBots.filter((entry) => entry.id !== inviteBotId),
+        {
+          id: inviteBotId,
+          name: known?.displayName || known?.username || 'Bot',
+          description: known?.description ?? null,
+          permissions: inviteMask,
+          isLocal: true,
+        },
+      ];
+      toastStore.success('Bot sunucuya eklendi.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botInviteBusy = false;
+    }
+  }
+
+  async function resetSelectedBotToken() {
+    if (!inviteBotId || botBusyId) return;
+    const ok = await uiStore.confirm(
+      'Token yenilenince botun mevcut tokenı geçersiz olur. Devam et?',
+      { title: 'Token Yenile', confirmLabel: 'Yenile', danger: true },
+    );
+    if (!ok) return;
+    botBusyId = inviteBotId;
+    try {
+      const result = await resetBotToken(inviteBotId);
+      botToken = result.token;
+      botTokenVisible = false;
+      toastStore.success('Yeni token oluşturuldu.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botBusyId = null;
+    }
+  }
 </script>
+
+{#snippet permissionPicker(mask: number, onToggle: (bit: number) => void)}
+  <div class="veil-bot-perms">
+    {#each BOT_PERMISSIONS as permission (permission.key)}
+      <label class="veil-bot-perm">
+        <input
+          type="checkbox"
+          checked={(mask & permission.bit) !== 0}
+          onchange={() => onToggle(permission.bit)}
+        />
+        <span>{permission.label}</span>
+      </label>
+    {/each}
+  </div>
+{/snippet}
 
 {#if !space}
   <p class="veil-empty-inline">Topluluk bulunamadı.</p>
@@ -1372,6 +1581,170 @@
           </div>
         </div>
       {/if}
+
+      <!-- ── BOTLAR & ENTEGRASYONLAR ───────────────────────────── -->
+      {#if tab === 'bots'}
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Kurulu Botlar</div>
+          {#if botsLoading && installedBots.length === 0}
+            <div class="veil-bot-loading">
+              <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+              Botlar yükleniyor…
+            </div>
+          {:else if installedBots.length === 0}
+            <p class="veil-settings-row-desc">
+              {botsError ?? 'Bu sunucuda kurulu bot yok. Aşağıdan bir bot oluşturup ekleyebilirsin.'}
+            </p>
+          {:else}
+            <div class="veil-bot-list">
+              {#each installedBots as bot (bot.id)}
+                <div class="veil-bot-card">
+                  <div class="veil-bot-card-head">
+                    <div class="veil-bot-avatar" aria-hidden="true">{bot.name.slice(0, 1).toUpperCase() || 'B'}</div>
+                    <div class="veil-bot-card-info">
+                      <div class="veil-bot-card-name">
+                        {bot.name}
+                        <span class="veil-bot-badge">BOT</span>
+                      </div>
+                      {#if bot.description}
+                        <p class="veil-bot-card-desc">{bot.description}</p>
+                      {/if}
+                      <div class="veil-bot-chips">
+                        {#if bot.permissions === null}
+                          <span class="veil-bot-chip unknown">İzinler bilinmiyor</span>
+                        {:else if permissionLabels(bot.permissions).length === 0}
+                          <span class="veil-bot-chip unknown">İzin yok</span>
+                        {:else}
+                          {#each permissionLabels(bot.permissions) as label (label)}
+                            <span class="veil-bot-chip">{label}</span>
+                          {/each}
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="veil-bot-card-actions">
+                      <button
+                        class="btn btn-secondary btn-sm"
+                        onclick={() => openBotPermissions(bot)}
+                        disabled={botBusyId === bot.id}
+                      >İzinleri Düzenle</button>
+                      <button
+                        class="btn btn-danger btn-sm"
+                        onclick={() => removeInstalledBot(bot)}
+                        disabled={botBusyId === bot.id}
+                      >Sunucudan Çıkar</button>
+                    </div>
+                  </div>
+                  {#if botPermEditId === bot.id}
+                    <div class="veil-bot-perm-panel">
+                      {@render permissionPicker(botPermDraft, (bit) => (botPermDraft = toggleMask(botPermDraft, bit)))}
+                      <div class="veil-bot-perm-actions">
+                        <button class="btn btn-ghost btn-sm" onclick={() => (botPermEditId = null)}>Vazgeç</button>
+                        <button
+                          class="btn btn-primary btn-sm"
+                          onclick={() => saveBotPermissions(bot)}
+                          disabled={botBusyId === bot.id}
+                        >İzinleri Kaydet</button>
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if botsError && installedBots.length > 0}
+            <p class="veil-form-error" role="alert">{botsError}</p>
+          {/if}
+        </div>
+
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Yeni Bot Oluştur</div>
+          <p class="veil-settings-row-desc">
+            Bot için bir ad ve açıklama gir. Oluşturduğunda token yalnızca bir kez gösterilir.
+          </p>
+          <div class="veil-bot-form">
+            <input
+              class="veil-input"
+              bind:value={botNameDraft}
+              maxlength={64}
+              placeholder="Bot adı"
+              aria-label="Bot adı"
+              autocomplete="off"
+            />
+            <input
+              class="veil-input"
+              bind:value={botDescDraft}
+              maxlength={200}
+              placeholder="Açıklama (isteğe bağlı)"
+              aria-label="Bot açıklaması"
+              autocomplete="off"
+            />
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={createBotForUser}
+              disabled={botCreating || !botNameDraft.trim()}
+            >{botCreating ? 'Oluşturuluyor…' : 'Bot Oluştur'}</button>
+          </div>
+        </div>
+
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Sunucuya Bot Ekle</div>
+          {#if myBotsLoading && myBots.length === 0}
+            <div class="veil-bot-loading">
+              <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+              Botların yükleniyor…
+            </div>
+          {:else if myBotsError}
+            <p class="veil-settings-row-desc">Botların alınamadı. Bot servisi şu an kullanılamıyor olabilir.</p>
+          {:else if myBots.length === 0}
+            <p class="veil-settings-row-desc">Henüz botun yok. Yukarıdan bir bot oluştur.</p>
+          {:else}
+            <div class="veil-bot-form">
+              <select class="veil-input" bind:value={inviteBotId} aria-label="Eklenecek bot">
+                {#each myBots as bot (bot.id)}
+                  <option value={bot.id}>{bot.displayName || bot.username || 'Bot'}</option>
+                {/each}
+              </select>
+              <button
+                class="btn btn-primary btn-sm"
+                onclick={inviteSelectedBot}
+                disabled={botInviteBusy || !inviteBotId}
+              >{botInviteBusy ? 'Ekleniyor…' : 'Sunucuya Ekle'}</button>
+              <button
+                class="btn btn-ghost btn-sm"
+                onclick={resetSelectedBotToken}
+                disabled={!inviteBotId || Boolean(botBusyId)}
+                title="Yeni token üret (eski token geçersiz olur)"
+              >Token Yenile</button>
+            </div>
+            {@render permissionPicker(inviteMask, (bit) => (inviteMask = toggleMask(inviteMask, bit)))}
+          {/if}
+        </div>
+
+        {#if botToken}
+          <div class="veil-settings-group">
+            <div class="veil-settings-group-label">Bot Tokenı</div>
+            <div class="veil-bot-token">
+              <div class="veil-bot-token-warn">
+                <Icon name="shield" size={13} />
+                Bu token bir daha gösterilmeyecek
+              </div>
+              <div class="veil-bot-token-row">
+                <input
+                  class="veil-input veil-mono-input"
+                  readonly
+                  value={botTokenVisible ? botToken : '•'.repeat(32)}
+                  aria-label="Bot token"
+                  spellcheck={false}
+                />
+                <button class="btn btn-secondary btn-sm" onclick={() => (botTokenVisible = !botTokenVisible)}>
+                  {botTokenVisible ? 'Gizle' : 'Göster'}
+                </button>
+                <button class="btn btn-secondary btn-sm" onclick={copyBotToken}>Kopyala</button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      {/if}
     {/if}
     </div>
 
@@ -1845,5 +2218,172 @@
     color: #ffffff;
     text-transform: uppercase;
     margin-left: var(--space-1);
+  }
+
+  /* ── Botlar & Entegrasyonlar ─────────────────────────────────── */
+  .veil-bot-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+  .veil-bot-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-radius: 10px;
+  }
+  .veil-bot-card-head {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+  }
+  .veil-bot-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 15px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .veil-bot-card-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .veil-bot-card-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--veil-text-primary);
+  }
+  .veil-bot-card-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--veil-text-muted);
+    line-height: 1.4;
+  }
+  .veil-bot-card-actions {
+    display: flex;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .veil-bot-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .veil-bot-chip {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #1C212B;
+    border: 1px solid #252B36;
+    font-size: 11px;
+    color: #D1D5DB;
+  }
+  .veil-bot-chip.unknown {
+    color: #9CA3AF;
+    font-style: italic;
+  }
+  .veil-bot-perm-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding-top: var(--space-3);
+    border-top: 1px solid #252B36;
+  }
+  .veil-bot-perms {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 12px;
+  }
+  .veil-bot-perm {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--veil-text-secondary);
+    cursor: pointer;
+  }
+  .veil-bot-perm input { accent-color: #10B981; }
+  .veil-bot-perm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-2);
+  }
+  .veil-bot-form {
+    display: flex;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: var(--space-2);
+  }
+  .veil-bot-form .veil-input {
+    flex: 1;
+    min-width: 160px;
+  }
+  .veil-bot-form select.veil-input { max-width: 280px; }
+  .veil-bot-token {
+    margin-top: var(--space-3);
+    padding: var(--space-3);
+    background: var(--veil-bg-void);
+    border: 1px solid #10B981;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .veil-bot-token-warn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #10B981;
+  }
+  .veil-bot-token-row {
+    display: flex;
+    gap: var(--space-2);
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .veil-bot-token-row .veil-input {
+    flex: 1;
+    min-width: 180px;
+  }
+  .veil-bot-loading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: var(--space-3) 0;
+    font-size: 12.5px;
+    color: var(--veil-text-muted);
   }
 </style>

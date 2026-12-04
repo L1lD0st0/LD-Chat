@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{auth, crypto as crypto_cmd, files, gifs, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
+use commands::{auth, bots, crypto as crypto_cmd, files, gifs, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -483,6 +483,7 @@ pub fn run() {
             settings::get_settings,
             settings::update_settings,
             settings::network_reconnect,
+            bots::bot_api_request,
             settings::get_about_info,
             settings::set_startup_behavior,
             settings::export_data,

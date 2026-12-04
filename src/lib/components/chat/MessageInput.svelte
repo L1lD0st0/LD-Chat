@@ -16,6 +16,7 @@
   import { extractImageFromClipboard } from '$lib/utils/clipboard';
   import type { Message } from '$lib/stores/messages';
   import { detectDomains, containsUnsuppressedLink } from '$lib/utils/domainDetector';
+  import { listCommands, type BotCommand } from '$lib/bots/api';
 
   let { channelId, placeholder = 'Mesaj yaz...' } = $props<{
     channelId: string;
@@ -34,6 +35,69 @@
   let uploadMenuOpen = $state(false);
   let pendingFiles = $state<Array<{ name: string; fileId: string; r2Key: string; sizeBytes: number; mimeTypeHint: string | null; contentKeyCiphertext?: string | null }>>([]);
   let uploading = $state(false);
+
+  // ── Eğik çizgi komut menüsü ──────────────────────────────────────────────
+  let slashCommands = $state<BotCommand[]>([]);
+  let slashLoading = $state(false);
+  let slashError = $state(false);
+  let slashIndex = $state(0);
+  let slashDismissed = $state(false);
+
+  const slashQuery = $derived.by<string | null>(() => {
+    const match = /^\/([^\s]*)$/.exec(content);
+    return match ? match[1].toLowerCase() : null;
+  });
+
+  const slashMatches = $derived.by(() => {
+    if (slashQuery === null) return [] as BotCommand[];
+    return slashCommands
+      .filter((command) => !slashQuery || command.name.toLowerCase().startsWith(slashQuery))
+      .slice(0, 8);
+  });
+
+  const slashOpen = $derived(slashQuery !== null && !slashDismissed && Boolean(ui.activeSpaceId));
+  const slashActiveIndex = $derived(Math.min(slashIndex, Math.max(slashMatches.length - 1, 0)));
+
+  $effect(() => {
+    if (slashQuery === null) return;
+    const spaceId = ui.activeSpaceId;
+    if (!spaceId) return;
+    let cancelled = false;
+    slashLoading = true;
+    slashError = false;
+    listCommands(spaceId)
+      .then((commands) => {
+        if (!cancelled) slashCommands = commands;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        slashCommands = [];
+        slashError = true;
+      })
+      .finally(() => {
+        if (!cancelled) slashLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Menü her açıldığında / sorgu değiştiğinde seçimi başa al.
+  $effect(() => {
+    void slashQuery;
+    slashIndex = 0;
+    slashDismissed = false;
+  });
+
+  function completeCommand(command: BotCommand) {
+    content = `/${command.name} `;
+    slashDismissed = true;
+    syncDraft();
+    void tick().then(() => {
+      textareaEl?.focus();
+      resizeTextarea();
+    });
+  }
 
   // Link preview detection and sender toggle
   let linkPreview = $state<LinkPreviewResult | null>(null);
@@ -296,6 +360,29 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
+    if (slashOpen) {
+      if (e.key === 'ArrowDown' && slashMatches.length > 0) {
+        e.preventDefault();
+        slashIndex = (slashActiveIndex + 1) % slashMatches.length;
+        return;
+      }
+      if (e.key === 'ArrowUp' && slashMatches.length > 0) {
+        e.preventDefault();
+        slashIndex = (slashActiveIndex - 1 + slashMatches.length) % slashMatches.length;
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && slashMatches.length > 0) {
+        e.preventDefault();
+        completeCommand(slashMatches[slashActiveIndex]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        slashDismissed = true;
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       send();
@@ -703,6 +790,47 @@
     </div>
   {/if}
 
+  {#if slashOpen}
+    <div class="veil-slash-menu" role="listbox" aria-label="Eğik çizgi komutları">
+      {#if slashLoading && slashMatches.length === 0}
+        <div class="veil-slash-state">
+          <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+          Komutlar yükleniyor…
+        </div>
+      {:else if slashError && slashCommands.length === 0}
+        <div class="veil-slash-state">Bot komutları alınamadı.</div>
+      {:else if slashMatches.length === 0}
+        <div class="veil-slash-state">
+          {slashQuery ? `"/${slashQuery}" ile eşleşen komut yok.` : 'Bu sunucuda kayıtlı bot komutu yok.'}
+        </div>
+      {:else}
+        {#each slashMatches as command, i (command.id)}
+          <button
+            type="button"
+            role="option"
+            aria-selected={i === slashActiveIndex}
+            class="veil-slash-item"
+            class:active={i === slashActiveIndex}
+            onmouseenter={() => (slashIndex = i)}
+            onclick={() => completeCommand(command)}
+          >
+            <span class="veil-slash-row">
+              <span class="veil-slash-name">/{command.name}</span>
+              {#if command.optionsHint}
+                <span class="veil-slash-options">{command.optionsHint}</span>
+              {/if}
+            </span>
+            <span class="veil-slash-desc">{command.description || 'Açıklama yok'}</span>
+            <span class="veil-slash-bot">
+              <span class="veil-bot-badge">BOT</span>
+              {command.botName}
+            </span>
+          </button>
+        {/each}
+      {/if}
+    </div>
+  {/if}
+
   {#if pendingFiles.length > 0}
     <div class="veil-pending-files" aria-label="Bekleyen dosyalar">
       {#each pendingFiles as file, i (file.fileId)}
@@ -967,6 +1095,96 @@
   .veil-pending-size { color: var(--veil-text-muted); flex-shrink: 0; }
   .veil-pending-remove { padding: 1px; }
   .veil-message-box { position: relative; }
+
+  /* ── Eğik çizgi komut menüsü ─────────────────────────────────── */
+  .veil-slash-menu {
+    position: absolute;
+    bottom: 100%;
+    left: 0;
+    margin-bottom: 8px;
+    width: 420px;
+    max-width: calc(100vw - 40px);
+    max-height: 320px;
+    overflow-y: auto;
+    padding: 6px;
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    z-index: 50;
+  }
+  .veil-slash-state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    color: #9CA3AF;
+  }
+  .veil-slash-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 100%;
+    padding: 8px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .veil-slash-item.active,
+  .veil-slash-item:hover { background: #1C212B; }
+  .veil-slash-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .veil-slash-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #E5E7EB;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-slash-options {
+    font-size: 11px;
+    color: #9CA3AF;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-slash-desc {
+    font-size: 12px;
+    color: #9CA3AF;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-slash-bot {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: #9CA3AF;
+  }
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
 
   .veil-reply-target {
     position: absolute;

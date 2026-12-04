@@ -2,6 +2,8 @@
 //! Only these commands are accessible from the WebView.
 
 pub mod auth;
+pub mod bots;
+
 pub mod crypto;
 pub mod files;
 pub mod gifs;

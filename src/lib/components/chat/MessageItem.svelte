@@ -106,6 +106,7 @@
     gifFavorites,
     toggleGifFavorite,
   } from '$lib/stores/gifFavorites';
+  import { asActionRows, asEmbed, clickInteraction } from '$lib/bots/api';
 
   interface Attachment {
     fileId: string;
@@ -418,6 +419,35 @@
   const isDeleted = $derived(Boolean(message.deletedAt));
   const displayContent = $derived(isDeleted ? '[Mesaj silindi]' : (message.content ?? ''));
 
+  // ── Bot mesajı: yazar rozeti, embed kartı ve etkileşim butonları ────────
+  const isBotAuthor = $derived.by(() => {
+    // The edge function sends `author_is_bot`; Rust's MessageInfo uses camelCase.
+    const raw = message as Message & { author_is_bot?: boolean; senderIsBot?: boolean };
+    return raw.authorIsBot === true || raw.author_is_bot === true || raw.isBot === true || raw.senderIsBot === true;
+  });
+  const botEmbed = $derived(isDeleted ? null : asEmbed(message.embed));
+  const botRows = $derived(isDeleted ? [] : asActionRows(message.components));
+  let interactionBusy = $state<string | null>(null);
+
+  async function handleComponentClick(customId: string) {
+    if (interactionBusy) return;
+    interactionBusy = customId;
+    try {
+      await clickInteraction({
+        messageId: message.id,
+        channelId: message.channelId,
+        customId,
+      });
+      toastStore.success('Etkileşim gönderildi.');
+    } catch {
+      toastStore.error('Bot yanıt vermedi');
+    } finally {
+      setTimeout(() => {
+        if (interactionBusy === customId) interactionBusy = null;
+      }, 1500);
+    }
+  }
+
   // ── GIF mesajı (kart olarak çizilir) ────────────────────────────────────
   const gifMessage = $derived(isDeleted ? null : extractGifMessage(message.content ?? ''));
   const gifFavorite = $derived.by(() => {
@@ -595,6 +625,9 @@
           oncontextmenu={openUserMenu}
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openUserProfile(e); } }}
         >{resolvedAuthor.name}</span>
+        {#if isBotAuthor}
+          <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
+        {/if}
         <time class="veil-message-time" datetime={isoTime}>
           {formattedTime}
         </time>
@@ -710,6 +743,73 @@
         <Markdown content={displayContent} />
       {/if}
     </div>
+
+    <!-- Bot embed kartı + butonlar -->
+    {#if botEmbed}
+      <div class="veil-embed" style="border-left-color: {botEmbed.color};">
+        <div class="veil-embed-body">
+          {#if botEmbed.title}
+            <div class="veil-embed-title">{botEmbed.title}</div>
+          {/if}
+          {#if botEmbed.description}
+            <div class="veil-embed-desc">{botEmbed.description}</div>
+          {/if}
+          {#if botEmbed.fields.length > 0}
+            <div class="veil-embed-fields">
+              {#each botEmbed.fields as field, i (`${i}:${field.name}`)}
+                <div class="veil-embed-field" class:full={!field.inline}>
+                  <div class="veil-embed-field-name">{field.name}</div>
+                  <div class="veil-embed-field-value">{field.value}</div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if botEmbed.footer}
+            <div class="veil-embed-footer">{botEmbed.footer}</div>
+          {/if}
+        </div>
+        {#if botEmbed.thumbnail}
+          <img
+            class="veil-embed-thumb"
+            src={botEmbed.thumbnail}
+            alt=""
+            loading="lazy"
+            onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+          />
+        {/if}
+      </div>
+      {#if botEmbed.image}
+        <img
+          class="veil-embed-image"
+          src={botEmbed.image}
+          alt={botEmbed.title ?? 'Bot görseli'}
+          loading="lazy"
+          onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+        />
+      {/if}
+    {/if}
+
+    {#if botRows.length > 0}
+      <div class="veil-components" role="group" aria-label="Bot butonları">
+        {#each botRows as row, rowIndex (`row-${rowIndex}`)}
+          <div class="veil-component-row">
+            {#each row.buttons as button (button.customId)}
+              <button
+                type="button"
+                class="veil-component-btn {button.style}"
+                disabled={button.disabled || interactionBusy === button.customId}
+                onclick={() => handleComponentClick(button.customId)}
+              >
+                {#if interactionBusy === button.customId}
+                  <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+                {/if}
+                {button.label}
+              </button>
+            {/each}
+          </div>
+        {/each}
+      </div>
+    {/if}
 
     <!-- Link Preview Card -->
     {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt && !gifMessage}
@@ -876,6 +976,125 @@
   .veil-status-delivered { display: inline-flex; }
   .veil-reply-flip { display: inline-flex; transform: scaleX(-1); }
   .veil-message-pinned { color: var(--veil-warning); display: inline-flex; }
+
+  /* ── BOT rozeti ──────────────────────────────────────────────── */
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  /* ── Bot embed kartı ─────────────────────────────────────────── */
+  .veil-embed {
+    display: flex;
+    gap: 12px;
+    margin-top: var(--space-2);
+    max-width: 520px;
+    padding: 11px 12px;
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-left: 2px solid #10B981;
+    border-radius: 10px;
+  }
+  .veil-embed-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .veil-embed-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: #FFFFFF;
+    line-height: 1.35;
+  }
+  .veil-embed-desc {
+    font-size: 13px;
+    color: #D1D5DB;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .veil-embed-fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+  }
+  .veil-embed-field.full { grid-column: 1 / -1; }
+  .veil-embed-field-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #E5E7EB;
+  }
+  .veil-embed-field-value {
+    font-size: 12.5px;
+    color: #D1D5DB;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .veil-embed-footer {
+    font-size: 11px;
+    color: #9CA3AF;
+    line-height: 1.4;
+  }
+  .veil-embed-thumb {
+    width: 72px;
+    max-width: 72px;
+    max-height: 72px;
+    border-radius: 6px;
+    object-fit: cover;
+    flex-shrink: 0;
+    align-self: flex-start;
+  }
+  .veil-embed-image {
+    display: block;
+    width: 100%;
+    max-width: 520px;
+    margin-top: 6px;
+    border-radius: 8px;
+    object-fit: cover;
+  }
+
+  /* ── Bot etkileşim butonları ─────────────────────────────────── */
+  .veil-components {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: var(--space-2);
+  }
+  .veil-component-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .veil-component-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: filter var(--t-fast), opacity var(--t-fast);
+  }
+  .veil-component-btn.primary { background: #10B981; color: #050807; }
+  .veil-component-btn.secondary { background: #1C212B; color: #E5E7EB; }
+  .veil-component-btn.danger { background: #DC2626; color: #FFFFFF; }
+  .veil-component-btn:hover:not(:disabled) { filter: brightness(1.08); }
+  .veil-component-btn:disabled { opacity: 0.6; cursor: default; }
 
   .veil-message-attachments {
     display: flex;

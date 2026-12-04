@@ -145,6 +145,7 @@
     isVideoOn?: boolean;
     isScreenSharing?: boolean;
     isSpeaking?: boolean;
+    isBot?: boolean;
   }
   let remoteVoiceUsers = $state<Record<string, VoiceUserEntry[]>>({});
 
@@ -185,6 +186,7 @@
             isVideoOn: p.is_camera_on ?? false,
             isScreenSharing: p.is_screen_sharing ?? false,
             isSpeaking: p.is_speaking ?? false,
+            isBot: p.is_bot === true || p.isBot === true,
           };
           if (existingIdx !== -1) {
             const copy = [...list];
@@ -904,6 +906,9 @@
                     >
                       <Avatar name={user.name} hash={user.avatarHash} size="sm" speaking={user.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={user.isSpeaking}>{user.name}</span>
+                      {#if user.isBot}
+                        <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
+                      {/if}
                       <div class="veil-voice-badges">
                         {#if user.isMuted}
                           <span class="veil-voice-status-icon muted" title="Mikrofon Kapalı"><Icon name="mic-off" size={12} /></span>
@@ -1258,6 +1263,20 @@
     text-overflow: ellipsis;
   }
   .veil-voice-member-name.speaking { color: var(--veil-text-primary); }
+
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
   .veil-voice-badges {
     display: flex;
     align-items: center;
