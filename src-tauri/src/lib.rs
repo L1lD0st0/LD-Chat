@@ -340,6 +340,19 @@ pub fn run() {
                 .item(&quit_item)
                 .build()?;
 
+            // Kapatma (X) uygulamayı sonlandırmaz: pencere tepsiye küçülür.
+            // Gerçek çıkış yalnızca tepsi menüsündeki "Çıkış" ile olur.
+            if let Some(main_window) = app.get_webview_window("main") {
+                let window_for_close = main_window.clone();
+                main_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = window_for_close.hide();
+                        let _ = window_for_close.app_handle().emit("window:hidden-to-tray", ());
+                    }
+                });
+            }
+
             let app_icon = app.default_window_icon().cloned().unwrap();
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app_icon)
@@ -470,6 +483,7 @@ pub fn run() {
             media::toggle_mute,
             media::toggle_camera,
             media::broadcast_voice_state,
+            media::broadcast_call_signal,
             media::read_image_as_base64,
             // Files
             files::upload_file,

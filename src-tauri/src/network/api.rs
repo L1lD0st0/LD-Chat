@@ -243,6 +243,34 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Insert a row and require proof that it was written.
+    ///
+    /// Unlike [`insert`], this asks PostgREST for `return=representation`, so a
+    /// 2xx response with zero rows (row filtered by an RLS `WITH CHECK`, or
+    /// swallowed by a trigger) is distinguishable from a real write. Callers
+    /// get the number of rows the server actually wrote.
+    pub async fn insert_checked<T: Serialize>(
+        &self,
+        table: &str,
+        row: &T,
+    ) -> VeilResult<usize> {
+        let url = format!("{}/rest/v1/{}", self.base_url, table);
+        let resp = self.client
+            .post(&url)
+            .header("apikey", &self.anon_key)
+            .header("Authorization", self.auth_header())
+            .header("Content-Type", "application/json")
+            .header("Prefer", "return=representation")
+            .json(row)
+            .send()
+            .await?;
+
+        self.check_status(resp.status())?;
+        let body = resp.text().await?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
+        Ok(rows.len())
+    }
+
     /// Upsert a row (merge-duplicates on conflict) — used for profiles,
     /// presence and memberships where the id is the natural key.
     pub async fn upsert<T: Serialize>(&self, table: &str, row: &T, on_conflict: &str) -> VeilResult<()> {

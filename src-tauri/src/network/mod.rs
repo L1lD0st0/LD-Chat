@@ -73,7 +73,8 @@ impl NetworkManager {
                 other => other,
             };
 
-            if self.api.insert("messages", &payload).await.is_ok() {
+            // Row-count proof: a 2xx with zero rows means the write did not land.
+            if self.api.insert_checked("messages", &payload).await.is_ok_and(|n| n > 0) {
                 if db.update_message_status(&msg.id, &MessageStatus::Sent).is_ok() {
                     let _ = db.dequeue_message(&queued.id);
                 }

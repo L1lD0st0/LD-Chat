@@ -29,7 +29,7 @@ impl Database {
                 msg.ciphertext,
                 msg.iv,
                 format!("{:?}", msg.message_type).to_lowercase(),
-                format!("{:?}", msg.status).to_lowercase(),
+                status_db_string(&msg.status),
                 msg.reply_to_id.map(|id| id.to_string()),
                 msg.pinned as i32,
                 reactions_json,
@@ -191,10 +191,7 @@ impl Database {
     pub fn update_message_status(&self, message_id: &Uuid, status: &MessageStatus) -> VeilResult<()> {
         self.execute(
             "UPDATE messages SET status = ?1 WHERE id = ?2",
-            params![
-                format!("{:?}", status).to_lowercase(),
-                message_id.to_string()
-            ],
+            params![status_db_string(status), message_id.to_string()],
         )?;
         Ok(())
     }
@@ -359,6 +356,21 @@ fn parse_message_type(s: &str) -> MessageType {
 fn parse_message_status(s: &str) -> MessageStatus {
     serde_json::from_str::<MessageStatus>(&format!("\"{s}\""))
         .unwrap_or(MessageStatus::Sent)
+}
+
+/// Stable DB text for a status. Serde's snake_case names, so `WaitingKey`
+/// round-trips as `waiting_key` (Debug-lowercase would produce `waitingkey`).
+fn status_db_string(status: &MessageStatus) -> &'static str {
+    match status {
+        MessageStatus::Sending => "sending",
+        MessageStatus::Sent => "sent",
+        MessageStatus::Delivered => "delivered",
+        MessageStatus::Read => "read",
+        MessageStatus::Failed => "failed",
+        MessageStatus::Queued => "queued",
+        MessageStatus::Locked => "locked",
+        MessageStatus::WaitingKey => "waiting_key",
+    }
 }
 
 // ── Ratchet at-rest envelope ─────────────────────────────────────────────────

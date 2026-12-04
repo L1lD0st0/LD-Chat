@@ -17,6 +17,8 @@
   import UpdateModal from '$lib/components/ui/UpdateModal.svelte';
   import { updaterStore } from '$lib/stores/updater';
   import { startActivityWatcher, stopActivityWatcher } from '$lib/stores/activity';
+  import { callStore } from '$lib/stores/call';
+  import IncomingCall from '$lib/components/media/IncomingCall.svelte';
 
   let { children } = $props();
   let mounted = $state(false);
@@ -404,6 +406,7 @@
     // değiştiğinde realtime `presence_activity` yayını ile eşlere iletilir.
     if ('__TAURI_INTERNALS__' in window) {
       void startActivityWatcher();
+      void callStore.init();
     }
 
     const onBeforeUnload = () => {
@@ -475,6 +478,7 @@
     cleanupWebviewGuard?.();
     cleanupPtt?.();
     cleanupNetwork?.();
+    callStore.dispose();
     for (const u of unlistenHandles) {
       try { u(); } catch { /* ignore */ }
     }
@@ -506,6 +510,7 @@
 </div>
 
 <UpdateModal />
+<IncomingCall />
 <ToastContainer />
 
 <style>

@@ -186,11 +186,16 @@
     const camPub = typeof p.getTrackPublication === 'function'
       ? p.getTrackPublication(Track.Source.Camera)
       : undefined;
+    // Camera must keep flowing while someone screen-shares: adaptive-stream can
+    // report the publication as not "enabled" until its element is visible, and
+    // an unsubscribed publication never delivers the track. Request it directly.
+    if (camPub && !camPub.isSubscribed) {
+      (camPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+    }
     const isSubbed = Boolean(
-      camPub?.isEnabled &&
-      camPub?.isSubscribed &&
       camPub?.track &&
-      camPub.track.kind === Track.Kind.Video
+      camPub.track.kind === Track.Kind.Video &&
+      !camPub.isMuted
     );
     remoteVideoActive = isSubbed;
     remoteMicActive = p.isMicrophoneEnabled;

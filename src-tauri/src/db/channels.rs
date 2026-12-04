@@ -1,7 +1,7 @@
 //! Channel, space, role, invite, member and friend database operations
 
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
 use crate::db::{cipher, Database};
@@ -10,6 +10,21 @@ use crate::models::channel::{Channel, ChannelType};
 use crate::models::space::Permissions;
 
 type ProfileRow = (Uuid, String, String, Option<String>);
+
+/// Column list shared by every `ChannelRow` query (order matters: `row_to_channel_row`).
+const CHANNEL_ROW_COLS: &str =
+    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id";
+
+/// A locally stored 1:1 DM: outside any space, strictly `dm` (never `group_dm`).
+const DM_CHANNEL_FILTER: &str = "c.space_id IS NULL AND c.channel_type IN ('dm', 'direct_message')";
+
+/// Deterministic, order-independent identity of a 1:1 DM pair:
+/// `"<min(uuid)>:<max(uuid)>"`. Both participants derive the same key, so the
+/// same two users can never own two conversations.
+pub fn dm_pair_key(a: &Uuid, b: &Uuid) -> String {
+    let (lo, hi) = if a.as_u128() <= b.as_u128() { (a, b) } else { (b, a) };
+    format!("{lo}:{hi}")
+}
 
 // ── Lightweight row views (IPC-shaped, built by the command layer) ──────────
 
@@ -89,6 +104,49 @@ pub struct FriendRow {
     pub online_status: String,
 }
 
+// ── Join bundle (one atomic local write per join) ──────────────────────────
+
+/// Space columns fetched from the control plane (or the local row) for a join.
+pub struct JoinSpace {
+    pub id: Uuid,
+    pub name: String,
+    pub icon_hash: Option<String>,
+    pub owner_id: Uuid,
+    pub banner_hash: Option<String>,
+    pub description: Option<String>,
+    pub custom_link: Option<String>,
+    pub is_public: bool,
+}
+
+/// Remote channel row; `channel_type` is already the DB string form.
+pub struct JoinChannel {
+    pub id: Uuid,
+    pub name: String,
+    pub channel_type: String,
+    pub position: i32,
+    pub is_nsfw: bool,
+    pub is_e2ee: bool,
+}
+
+/// Remote role row.
+pub struct JoinRole {
+    pub id: Uuid,
+    pub name: String,
+    pub color: Option<String>,
+    pub permissions: Permissions,
+    pub position: i32,
+}
+
+/// Everything a join writes locally. Upserted in dependency order inside a
+/// single transaction: space -> roles -> channels -> membership -> member roles.
+pub struct JoinBundle {
+    pub space: JoinSpace,
+    pub channels: Vec<JoinChannel>,
+    pub roles: Vec<JoinRole>,
+    pub member_id: Uuid,
+    pub member_role_ids: Vec<Uuid>,
+}
+
 fn parse_uuids(json: &str) -> Vec<Uuid> {
     serde_json::from_str::<Vec<String>>(json)
         .unwrap_or_default()
@@ -113,11 +171,28 @@ impl Database {
         };
 
         self.execute(
-            r#"INSERT OR REPLACE INTO channels
+            // ON CONFLICT DO UPDATE, not INSERT OR REPLACE: REPLACE deletes the
+            // old row first, and `ON DELETE CASCADE` would then wipe the
+            // channel's messages and channel_members on every resync.
+            r#"INSERT INTO channels
                (id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
                 slow_mode_seconds, permission_overrides, last_message_id,
                 unread_count, mentioned, topic_ciphertext, created_at, updated_at)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,unixepoch())"#,
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,unixepoch())
+               ON CONFLICT (id) DO UPDATE SET
+                   space_id = excluded.space_id,
+                   name = excluded.name,
+                   channel_type = excluded.channel_type,
+                   position = excluded.position,
+                   is_nsfw = excluded.is_nsfw,
+                   is_e2ee = excluded.is_e2ee,
+                   slow_mode_seconds = excluded.slow_mode_seconds,
+                   permission_overrides = excluded.permission_overrides,
+                   last_message_id = excluded.last_message_id,
+                   unread_count = excluded.unread_count,
+                   mentioned = excluded.mentioned,
+                   topic_ciphertext = excluded.topic_ciphertext,
+                   updated_at = unixepoch()"#,
             params![
                 channel.id.to_string(),
                 channel.space_id.map(|id| id.to_string()),
@@ -459,6 +534,137 @@ impl Database {
             params![space_id.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Idempotent join write: space, roles, channels, membership and the
+    /// member's role ids land in ONE transaction, in foreign-key order.
+    /// Safe to call twice (duplicate join / retry): every statement upserts,
+    /// so a failed join leaves nothing behind and a repeated join changes nothing.
+    pub fn upsert_join_bundle(&self, bundle: &JoinBundle) -> VeilResult<()> {
+        let space = &bundle.space;
+        let space_id = space.id.to_string();
+        let is_owner = space.owner_id == bundle.member_id;
+
+        self.transaction(|tx| {
+            // A custom link already owned by another local space is left alone:
+            // the unique index would otherwise abort the whole join.
+            let link: Option<&str> = space.custom_link.as_deref().filter(|l| !l.is_empty());
+            let link_taken = match link {
+                Some(l) => {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM spaces WHERE custom_link = ?1 AND id != ?2)",
+                        params![l, space_id],
+                        |row| row.get::<_, i64>(0),
+                    )? > 0
+                }
+                None => false,
+            };
+            let link = if link_taken { None } else { link };
+
+            tx.execute(
+                r#"INSERT INTO spaces
+                     (id, name, icon_hash, owner_id, member_count, is_owner, banner_hash, description, custom_link, is_public)
+                   VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9)
+                   ON CONFLICT(id) DO UPDATE SET
+                     name = excluded.name,
+                     icon_hash = coalesce(nullif(excluded.icon_hash, ''), spaces.icon_hash),
+                     owner_id = excluded.owner_id,
+                     is_owner = excluded.is_owner,
+                     banner_hash = coalesce(nullif(excluded.banner_hash, ''), spaces.banner_hash),
+                     description = coalesce(nullif(excluded.description, ''), spaces.description),
+                     custom_link = coalesce(nullif(excluded.custom_link, ''), spaces.custom_link),
+                     is_public = excluded.is_public,
+                     updated_at = unixepoch()"#,
+                params![
+                    space_id,
+                    space.name,
+                    space.icon_hash.as_deref().filter(|s| !s.is_empty()),
+                    space.owner_id.to_string(),
+                    is_owner as i32,
+                    space.banner_hash.as_deref().filter(|s| !s.is_empty()),
+                    space.description.as_deref().filter(|s| !s.is_empty()),
+                    link,
+                    space.is_public as i32,
+                ],
+            )?;
+
+            // The remote owner usually has no local profile row; space_members.user_id has no FK.
+            tx.execute(
+                "INSERT OR IGNORE INTO space_members (space_id, user_id) VALUES (?1, ?2)",
+                params![space_id, space.owner_id.to_string()],
+            )?;
+
+            for role in &bundle.roles {
+                let perms_json = serde_json::to_string(&role.permissions)
+                    .map_err(|_| VeilError::SerializationError)?;
+                tx.execute(
+                    r#"INSERT INTO roles (id, space_id, name, color, permissions, position, is_default)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                       ON CONFLICT(id) DO UPDATE SET
+                         name = excluded.name,
+                         color = excluded.color,
+                         permissions = excluded.permissions,
+                         position = excluded.position"#,
+                    params![
+                        role.id.to_string(),
+                        space_id,
+                        role.name,
+                        role.color,
+                        perms_json,
+                        role.position,
+                    ],
+                )?;
+            }
+
+            for ch in &bundle.channels {
+                // ON CONFLICT (not INSERT OR REPLACE): a re-join must not delete
+                // local messages, unread state or the channel topic.
+                tx.execute(
+                    r#"INSERT INTO channels (id, space_id, name, channel_type, position, is_nsfw, is_e2ee)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                       ON CONFLICT(id) DO UPDATE SET
+                         space_id = excluded.space_id,
+                         name = excluded.name,
+                         channel_type = excluded.channel_type,
+                         position = excluded.position,
+                         is_nsfw = excluded.is_nsfw,
+                         is_e2ee = excluded.is_e2ee,
+                         updated_at = unixepoch()"#,
+                    params![
+                        ch.id.to_string(),
+                        space_id,
+                        ch.name,
+                        ch.channel_type,
+                        ch.position,
+                        ch.is_nsfw as i32,
+                        ch.is_e2ee as i32,
+                    ],
+                )?;
+            }
+
+            tx.execute(
+                "INSERT OR IGNORE INTO space_members (space_id, user_id) VALUES (?1, ?2)",
+                params![space_id, bundle.member_id.to_string()],
+            )?;
+
+            if !bundle.member_role_ids.is_empty() {
+                let ids: Vec<String> =
+                    bundle.member_role_ids.iter().map(|id| id.to_string()).collect();
+                let json = serde_json::to_string(&ids).map_err(|_| VeilError::SerializationError)?;
+                tx.execute(
+                    "UPDATE space_members SET role_ids = ?1 WHERE space_id = ?2 AND user_id = ?3",
+                    params![json, space_id, bundle.member_id.to_string()],
+                )?;
+            }
+
+            tx.execute(
+                r#"UPDATE spaces SET member_count = (
+                       SELECT COUNT(*) FROM space_members WHERE space_id = ?1
+                   ), updated_at = unixepoch() WHERE id = ?1"#,
+                params![space_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn remove_space_member(&self, space_id: &Uuid, user_id: &Uuid) -> VeilResult<()> {
@@ -911,24 +1117,202 @@ impl Database {
         )
     }
 
-    /// Find an existing 1:1 DM channel shared by `me` and `peer` — a channel
-    /// with exactly two members, both present.
-    pub fn find_dm_with(&self, me: &Uuid, peer: &Uuid) -> VeilResult<Option<Uuid>> {
-        let rows = self.query_map(
-            r#"SELECT cm.channel_id
-               FROM channel_members cm
-               WHERE cm.user_id IN (?1, ?2)
-                 AND cm.channel_id IN (
-                     SELECT channel_id FROM channel_members
-                     GROUP BY channel_id HAVING COUNT(*) = 2
-                 )
-               GROUP BY cm.channel_id
-               HAVING COUNT(*) = 2
-               LIMIT 1"#,
-            params![me.to_string(), peer.to_string()],
-            |row| row.get::<_, String>(0),
+    /// Canonical local lookup for the single 1:1 DM between `me` and `peer`.
+    ///
+    /// Trust order (first hit wins, each hit also repairs incomplete membership):
+    /// 1. the deterministic `dm_pairs` key (written on every create/adopt),
+    /// 2. a DM channel whose member rows contain both users (cheapest set match;
+    ///    stale extra rows in a `dm` channel never cause a duplicate),
+    /// 3. a DM channel already bound to `peer` by its ratchet session row.
+    ///
+    /// This is the ONLY lookup DM callers should use: it makes repeated "open
+    /// DM" idempotent even when member rows were lost.
+    pub fn find_direct_dm(&self, me: &Uuid, peer: &Uuid) -> VeilResult<Option<ChannelRow>> {
+        let key = dm_pair_key(me, peer);
+        let row = self
+            .query_map(
+                &format!(
+                    "SELECT {CHANNEL_ROW_COLS} FROM dm_pairs p JOIN channels c ON c.id = p.channel_id
+                     WHERE p.pair_key = ?1 AND {DM_CHANNEL_FILTER} LIMIT 1"
+                ),
+                params![key],
+                row_to_channel_row,
+            )?
+            .into_iter()
+            .next()
+            .or_else(|| {
+                // Both users in the member rows; a `dm` channel cannot be a real
+                // group, so extra/stale rows are tolerated (fewest rows wins).
+                self.query_map(
+                    &format!(
+                        "SELECT {CHANNEL_ROW_COLS} FROM channels c
+                         WHERE {DM_CHANNEL_FILTER}
+                           AND c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?1)
+                           AND c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?2)
+                         ORDER BY (SELECT COUNT(*) FROM channel_members n WHERE n.channel_id = c.id), c.created_at ASC
+                         LIMIT 1"
+                    ),
+                    params![me.to_string(), peer.to_string()],
+                    row_to_channel_row,
+                )
+                .ok()?
+                .into_iter()
+                .next()
+            })
+            .or_else(|| {
+                // Member rows fully lost: the ratchet session still names the peer.
+                self.query_map(
+                    &format!(
+                        "SELECT {CHANNEL_ROW_COLS} FROM dm_sessions s JOIN channels c ON c.id = s.id
+                         WHERE s.peer_id = ?1 AND {DM_CHANNEL_FILTER} LIMIT 1"
+                    ),
+                    params![peer.to_string()],
+                    row_to_channel_row,
+                )
+                .ok()?
+                .into_iter()
+                .next()
+            });
+
+        if let Some(found) = &row {
+            let _ = self.bind_dm_pair(&found.id, me, peer);
+        }
+        Ok(row)
+    }
+
+    /// Record `(me, peer) -> channel_id` and guarantee both member rows exist.
+    /// Self-healing: safe to call on every lookup.
+    pub fn bind_dm_pair(&self, channel_id: &Uuid, me: &Uuid, peer: &Uuid) -> VeilResult<()> {
+        let key = dm_pair_key(me, peer);
+        self.execute(
+            "INSERT INTO dm_pairs (pair_key, channel_id) VALUES (?1, ?2)
+             ON CONFLICT (pair_key) DO NOTHING",
+            params![key, channel_id.to_string()],
         )?;
-        Ok(rows.into_iter().next().and_then(|s| Uuid::parse_str(&s).ok()))
+        self.add_channel_member(channel_id, me)?;
+        self.add_channel_member(channel_id, peer)?;
+        Ok(())
+    }
+
+    /// Create the canonical 1:1 DM for `(me, peer)` and its pair key in ONE
+    /// transaction. If the pair already has a channel (concurrent open), that
+    /// channel is returned instead — a second row can never be created.
+    pub fn create_direct_dm(
+        &self,
+        me: &Uuid,
+        peer: &Uuid,
+        name: &str,
+        _db_key: Option<&[u8; 32]>,
+    ) -> VeilResult<ChannelRow> {
+        let key = dm_pair_key(me, peer);
+        let new_id = Uuid::new_v4();
+        let position = self.next_channel_position(None)?;
+        self.transaction(|tx| {
+            if let Some(existing) = tx
+                .query_row(
+                    &format!(
+                        "SELECT {CHANNEL_ROW_COLS} FROM dm_pairs p JOIN channels c ON c.id = p.channel_id
+                         WHERE p.pair_key = ?1 AND {DM_CHANNEL_FILTER} LIMIT 1"
+                    ),
+                    params![key],
+                    row_to_channel_row,
+                )
+                .optional()?
+            {
+                return Ok(existing);
+            }
+            tx.execute(
+                r#"INSERT INTO channels
+                   (id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
+                    slow_mode_seconds, permission_overrides, last_message_id,
+                    unread_count, mentioned, created_at, updated_at)
+                   VALUES (?1, NULL, ?2, 'dm', ?3, 0, 1, 0, '[]', NULL, 0, 0, unixepoch(), unixepoch())"#,
+                params![new_id.to_string(), name, position],
+            )?;
+            for uid in [me, peer] {
+                tx.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?1, ?2)",
+                    params![new_id.to_string(), uid.to_string()],
+                )?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO dm_pairs (pair_key, channel_id) VALUES (?1, ?2)",
+                params![key, new_id.to_string()],
+            )?;
+            Ok(ChannelRow {
+                id: new_id,
+                space_id: None,
+                name: name.to_string(),
+                channel_type: "dm".to_string(),
+                position,
+                is_nsfw: false,
+                is_e2ee: true,
+                unread_count: 0,
+                mentioned: false,
+                last_message_id: None,
+            })
+        })
+    }
+
+    /// Adopt a DM channel that already exists on the control plane: mirror the
+    /// row locally under its REAL id (never a fresh UUID) and bind the pair.
+    pub fn adopt_remote_direct_dm(
+        &self,
+        channel_id: &Uuid,
+        me: &Uuid,
+        peer: &Uuid,
+        name: &str,
+    ) -> VeilResult<ChannelRow> {
+        let key = dm_pair_key(me, peer);
+        let position = self.next_channel_position(None)?;
+        let row = ChannelRow {
+            id: *channel_id,
+            space_id: None,
+            name: name.to_string(),
+            channel_type: "dm".to_string(),
+            position,
+            is_nsfw: false,
+            is_e2ee: true,
+            unread_count: 0,
+            mentioned: false,
+            last_message_id: None,
+        };
+        self.transaction(|tx| {
+            tx.execute(
+                r#"INSERT INTO channels
+                   (id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
+                    slow_mode_seconds, permission_overrides, last_message_id,
+                    unread_count, mentioned, created_at, updated_at)
+                   VALUES (?1, NULL, ?2, 'dm', ?3, 0, 1, 0, '[]', NULL, 0, 0, unixepoch(), unixepoch())
+                   ON CONFLICT (id) DO UPDATE SET
+                       space_id = NULL,
+                       channel_type = 'dm',
+                       is_e2ee = 1,
+                       name = excluded.name,
+                       updated_at = unixepoch()"#,
+                params![channel_id.to_string(), name, position],
+            )?;
+            for uid in [me, peer] {
+                tx.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_id, user_id) VALUES (?1, ?2)",
+                    params![channel_id.to_string(), uid.to_string()],
+                )?;
+            }
+            // A different local channel may already own this pair: re-point it so
+            // exactly one local channel answers for the pair from now on. Any
+            // other pair row naming this channel is stale and is dropped first
+            // (channel_id is UNIQUE, so it would collide otherwise).
+            tx.execute(
+                "DELETE FROM dm_pairs WHERE channel_id = ?1 AND pair_key <> ?2",
+                params![channel_id.to_string(), &key],
+            )?;
+            tx.execute(
+                "INSERT INTO dm_pairs (pair_key, channel_id) VALUES (?1, ?2)
+                 ON CONFLICT (pair_key) DO UPDATE SET channel_id = excluded.channel_id",
+                params![&key, channel_id.to_string()],
+            )?;
+            Ok(row)
+        })
     }
 
     pub fn channel_type_of(&self, channel_id: &Uuid) -> VeilResult<Option<String>> {
@@ -1230,4 +1614,170 @@ fn row_to_friend_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FriendRow> {
         status: row.get(4)?,
         online_status: row.get(5)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn test_db() -> Database {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let db = Database { conn: Mutex::new(conn) };
+        db.run_migrations().unwrap();
+        db
+    }
+
+    fn me() -> Uuid {
+        Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap()
+    }
+
+    fn peer() -> Uuid {
+        Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap()
+    }
+
+    fn insert_message(db: &Database, channel_id: &Uuid) {
+        db.execute(
+            r#"INSERT INTO messages (id, channel_id, sender_id, sender_device_id, ciphertext, iv, created_at)
+               VALUES (?1, ?2, ?3, ?4, 'ct', 'iv', unixepoch())"#,
+            params![
+                Uuid::new_v4().to_string(),
+                channel_id.to_string(),
+                me().to_string(),
+                Uuid::new_v4().to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn dm_pair_key_is_order_independent() {
+        assert_eq!(dm_pair_key(&me(), &peer()), dm_pair_key(&peer(), &me()));
+        assert_eq!(dm_pair_key(&me(), &peer()), format!("{}:{}", me(), peer()));
+    }
+
+    #[test]
+    fn double_open_reuses_the_same_channel() {
+        let db = test_db();
+        let first = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        let second = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        assert_eq!(first.id, second.id, "second open must reuse the first channel");
+        assert_eq!(db.list_dm_channels().unwrap().len(), 1);
+        assert_eq!(db.list_channel_members(&first.id).unwrap().len(), 2);
+        let pairs: i64 = db
+            .query_row("SELECT COUNT(*) FROM dm_pairs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pairs, 1);
+    }
+
+    #[test]
+    fn missing_member_row_does_not_create_a_duplicate() {
+        let db = test_db();
+        let created = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        // Simulate the stale-membership case: the peer's row vanished.
+        db.execute(
+            "DELETE FROM channel_members WHERE channel_id = ?1 AND user_id = ?2",
+            params![created.id.to_string(), peer().to_string()],
+        )
+        .unwrap();
+
+        let found = db
+            .find_direct_dm(&me(), &peer())
+            .unwrap()
+            .expect("pair key must recover the channel");
+        assert_eq!(found.id, created.id);
+        assert_eq!(
+            db.list_channel_members(&found.id).unwrap().len(),
+            2,
+            "lookup repairs the missing member row"
+        );
+
+        let again = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        assert_eq!(again.id, created.id);
+        assert_eq!(db.list_dm_channels().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn missing_pair_row_falls_back_to_the_member_set() {
+        let db = test_db();
+        let created = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        db.execute("DELETE FROM dm_pairs", []).unwrap();
+
+        let found = db.find_direct_dm(&me(), &peer()).unwrap().unwrap();
+        assert_eq!(found.id, created.id);
+        // …and the key is written back.
+        let pairs: i64 = db
+            .query_row("SELECT COUNT(*) FROM dm_pairs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pairs, 1);
+    }
+
+    #[test]
+    fn extra_stale_member_row_is_tolerated() {
+        let db = test_db();
+        let created = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        db.add_channel_member(&created.id, &Uuid::new_v4()).unwrap();
+        let found = db.find_direct_dm(&me(), &peer()).unwrap().unwrap();
+        assert_eq!(found.id, created.id);
+        assert_eq!(db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap().id, created.id);
+    }
+
+    #[test]
+    fn adopted_remote_id_wins_over_a_local_row() {
+        let db = test_db();
+        let local = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        let remote = Uuid::new_v4();
+        let adopted = db
+            .adopt_remote_direct_dm(&remote, &me(), &peer(), "Peer")
+            .unwrap();
+        assert_eq!(adopted.id, remote);
+        // The pair now resolves to the real remote channel, not the local stub.
+        assert_eq!(db.find_direct_dm(&me(), &peer()).unwrap().unwrap().id, remote);
+        let key: String = db
+            .query_row(
+                "SELECT channel_id FROM dm_pairs WHERE pair_key = ?1",
+                params![dm_pair_key(&me(), &peer())],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(key, remote.to_string());
+        assert_ne!(local.id, remote);
+    }
+
+    #[test]
+    fn upsert_channel_keeps_members_and_messages() {
+        let db = test_db();
+        let created = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        insert_message(&db, &created.id);
+
+        let updated = Channel {
+            id: created.id,
+            space_id: None,
+            name: "Renamed".into(),
+            channel_type: ChannelType::DirectMessage,
+            position: created.position,
+            topic: None,
+            is_nsfw: false,
+            is_e2ee: true,
+            slow_mode_seconds: 0,
+            permission_overrides: Vec::new(),
+            created_at: Utc::now(),
+            last_message_id: None,
+            unread_count: 0,
+            mentioned: false,
+        };
+        // Regression: INSERT OR REPLACE used to cascade-delete both children.
+        db.upsert_channel(&updated, None).unwrap();
+
+        assert_eq!(db.list_channel_members(&created.id).unwrap().len(), 2);
+        let messages: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+                params![created.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, 1);
+    }
 }

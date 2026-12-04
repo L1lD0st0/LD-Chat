@@ -242,6 +242,12 @@ impl RealtimeManager {
 
         let mut join_payload = json!({
             "config": {
+                // One unfiltered subscription covers BOTH channel kinds: space
+                // channels (channels.space_id NOT NULL) and DMs / group DMs
+                // (channels.space_id IS NULL) all insert into `messages`, and
+                // Postgres changes cannot filter on a joined membership. Do not
+                // add a `space_id`/`channel_id` filter here — that is what makes
+                // DM rows silently invisible to the other client.
                 "postgres_changes": [
                     {"event": "*", "schema": "public", "table": "messages"},
                     {"event": "*", "schema": "public", "table": "friendships"},

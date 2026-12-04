@@ -141,6 +141,10 @@ function createSpaceStore() {
     /**
      * Open (or create) a strictly 1:1 DM with `userId`, immediately insert/update
      * it in `dmChannels` (and un-hide if previously closed), then sync in background.
+     *
+     * Dedupe by channel id AND by peer id: a conversation is identified by the
+     * peer, so a stale entry with another channel id for the same person is
+     * dropped instead of showing a second chat.
      */
     async openDirectMessage(userId: string): Promise<Channel> {
       const channel = await dmApi.open(userId);
@@ -151,10 +155,16 @@ function createSpaceStore() {
         peerId: channel.peerId ?? userId,
       };
       update(s => {
-        const exists = s.dmChannels.some(c => c.id === normalized.id);
-        const dmChannels = exists
-          ? s.dmChannels.map(c => (c.id === normalized.id ? { ...c, ...normalized } : c))
-          : [normalized, ...s.dmChannels];
+        const peerId = normalized.peerId ?? userId;
+        const existing = s.dmChannels.find(c => c.id === normalized.id);
+        const dmChannels = existing
+          ? s.dmChannels
+              .filter(c => c.id === normalized.id || (c.peerId ?? c.id) !== peerId)
+              .map(c => (c.id === normalized.id ? { ...c, ...normalized } : c))
+          : [
+              normalized,
+              ...s.dmChannels.filter(c => c.id !== normalized.id && (c.peerId ?? c.id) !== peerId),
+            ];
         const hiddenDmIds = s.hiddenDmIds.filter(id => id !== normalized.id);
         if (hiddenDmIds.length !== s.hiddenDmIds.length) {
           saveHiddenDmIds(hiddenDmIds);
@@ -270,7 +280,29 @@ function createSpaceStore() {
     },
 
     setDmChannels(channels: Channel[]) {
-      update(s => ({ ...s, dmChannels: channels }));
+      update(s => {
+        // One conversation per channel id AND per peer. When the backend list
+        // still carries a stale duplicate for a peer, keep the id the UI already
+        // knows about so `ui.activeDmId` stays resolvable.
+        const knownIds = new Set(s.dmChannels.map(c => c.id));
+        const keeperByPeer = new Map<string, string>();
+        for (const ch of channels) {
+          if (ch.peerId && knownIds.has(ch.id)) keeperByPeer.set(ch.peerId, ch.id);
+        }
+        const seenIds = new Set<string>();
+        const seenPeers = new Set<string>();
+        const dmChannels = channels.filter(ch => {
+          if (seenIds.has(ch.id)) return false;
+          seenIds.add(ch.id);
+          if (!ch.peerId) return true;
+          const keeper = keeperByPeer.get(ch.peerId);
+          if (keeper && keeper !== ch.id) return false;
+          if (!keeper && seenPeers.has(ch.peerId)) return false;
+          seenPeers.add(ch.peerId);
+          return true;
+        });
+        return { ...s, dmChannels };
+      });
     },
 
     markRead(channelId: string) {

@@ -11,6 +11,7 @@
   import TypingIndicator from './TypingIndicator.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { mediaStore } from '$lib/stores/media';
+  import { callStore } from '$lib/stores/call';
   import { friendsStore } from '$lib/stores/friends';
   import { socialApi, type UserProfileInfo } from '$lib/api/tauri';
   import Avatar from '../ui/Avatar.svelte';
@@ -250,7 +251,13 @@
     joiningVoice = true;
     callStageMode = 'split';
     try {
-      if (media.isInCall) {
+      if (isDm && !isGroupDm) {
+        if (!peerUserId) {
+          toastStore.error('Arama yapılacak kullanıcı bulunamadı.');
+          return;
+        }
+        await mediaStore.startDirectCall(peerUserId, channelId, { video: withCamera });
+      } else if (media.isInCall) {
         await mediaStore.switchVoiceChannel(channelId, withCamera);
       } else {
         await mediaStore.joinVoice(channelId, withCamera);
@@ -267,7 +274,7 @@
   }
 
   async function handleLeaveDmCall() {
-    await mediaStore.leaveVoice();
+    callStore.end();
     callStageMode = 'split';
   }
 

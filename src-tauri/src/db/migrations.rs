@@ -27,6 +27,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0015_fix_channel_type_strings", MIGRATION_0015),
     ("0016_encrypt_pending_dm", MIGRATION_0016),
     ("0017_spaces_is_public", MIGRATION_0017),
+    ("0018_dm_pairs", MIGRATION_0018),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -445,5 +446,46 @@ ALTER TABLE pending_dm_messages ADD COLUMN content_nonce TEXT;
 // ── Migration 0017: Server public discovery visibility toggle ──────────────
 const MIGRATION_0017: &str = r#"
 ALTER TABLE spaces ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1;
+"#;
+
+// ── Migration 0018: Deterministic 1:1 DM identity ───────────────────────────
+// `pair_key` = "<min(userA,userB)>:<max(userA,userB)>" — order independent, so
+// both participants derive the SAME key. One channel per pair, enforced by the
+// UNIQUE channel_id and the PRIMARY KEY on pair_key. Fixes repeated "open DM"
+// creating a second conversation whenever member rows were incomplete.
+const MIGRATION_0018: &str = r#"
+CREATE TABLE IF NOT EXISTS dm_pairs (
+    pair_key   TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL UNIQUE REFERENCES channels(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- Backfill: the OLDEST 1:1 DM channel per pair wins; stale duplicates are left
+-- unkeyed (they are merged lazily by `Database::find_direct_dm`).
+INSERT OR IGNORE INTO dm_pairs (pair_key, channel_id)
+SELECT MIN(m.user_id) || ':' || MAX(m.user_id), c.id
+FROM channels c
+JOIN channel_members m ON m.channel_id = c.id
+WHERE c.space_id IS NULL
+  AND c.channel_type IN ('dm', 'direct_message')
+  AND (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) = 2
+  -- no older channel holds exactly the same member set
+  AND NOT EXISTS (
+      SELECT 1 FROM channels c2
+      JOIN channel_members m2 ON m2.channel_id = c2.id
+      WHERE c2.space_id IS NULL
+        AND c2.channel_type IN ('dm', 'direct_message')
+        AND (SELECT COUNT(*) FROM channel_members x2 WHERE x2.channel_id = c2.id) = 2
+        AND NOT EXISTS (
+            SELECT 1 FROM channel_members a
+            WHERE a.channel_id = c.id
+              AND NOT EXISTS (
+                  SELECT 1 FROM channel_members b
+                  WHERE b.channel_id = c2.id AND b.user_id = a.user_id
+              )
+        )
+        AND (c2.created_at < c.created_at OR (c2.created_at = c.created_at AND c2.id < c.id))
+  )
+GROUP BY c.id;
 "#;
 

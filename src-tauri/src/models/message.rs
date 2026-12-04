@@ -59,6 +59,12 @@ pub enum MessageStatus {
     Read,
     Failed,
     Queued, // offline queue
+    /// Received but not decryptable yet (missing DM session / MLS epoch).
+    /// Persisted locally so a later sync retries the row instead of skipping it.
+    Locked,
+    /// DM peer key not registered yet; the plaintext is queued in
+    /// `pending_dm_messages` and flushes automatically when the key arrives.
+    WaitingKey,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

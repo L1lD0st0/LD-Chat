@@ -8,7 +8,10 @@ use uuid::Uuid;
 use std::time::Instant;
 use tracing::{info, warn};
 
-use crate::db::channels::{BanRow, ChannelRow, InviteRow, MemberRow, RoleRow, SpaceRow};
+use crate::db::channels::{
+    BanRow, ChannelRow, InviteRow, JoinBundle, JoinChannel, JoinRole, JoinSpace, MemberRow,
+    RoleRow, SpaceRow,
+};
 use crate::error::{VeilError, VeilResult};
 use crate::models::channel::ChannelType;
 use crate::models::space::Permissions;
@@ -2151,82 +2154,66 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
 
     let space_id = space_id_opt.ok_or_else(|| VeilError::InvalidInput("Geçersiz veya süresi dolmuş davet kodu".into()))?;
 
-    // 3. Uzak sunucudan topluluk ve kanal bilgilerini indir
+    // 3. Uzak sunucudan topluluk, kanal ve rol bilgilerini indir.
+    // Eksik tek bir satır katılmayı engellemez; o satır atlanır.
+    let mut join_space: Option<JoinSpace> = None;
+    let mut join_channels: Vec<JoinChannel> = Vec::new();
+    let mut join_roles: Vec<JoinRole> = Vec::new();
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
-        let sp_filter = format!("id=eq.{}&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description", space_id);
+        let sp_filter = format!("id=eq.{}&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description,is_public", space_id);
         if let Ok(rows) = network.api.select::<serde_json::Value>("spaces", &sp_filter, None, Some(1)).await {
             if let Some(s) = rows.first() {
-                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("Topluluk");
-                let icon = s.get("icon_hash").and_then(|v| v.as_str());
-                let owner_str = s.get("owner_id").and_then(|v| v.as_str()).unwrap_or("");
-                let owner_id = Uuid::parse_str(owner_str).unwrap_or(identity.id);
-                let db = state.db.read().await;
-                let _ = db.insert_space(&space_id, name, icon, &owner_id);
-                let _ = db.set_space_public(&space_id, s.get("is_public").and_then(|v| v.as_bool()).unwrap_or(true));
-                let _ = db.set_space_owner(&space_id, &identity.id, owner_id == identity.id);
-                if let Some(link) = s.get("custom_link").and_then(|v| v.as_str()) {
-                    let _ = db.set_custom_link(&space_id, link);
-                }
-                if let Some(banner) = s.get("banner_hash").and_then(|v| v.as_str()) {
-                    let _ = db.update_space(&space_id, None, None, Some(Some(banner)), None);
-                }
-                if let Some(desc) = s.get("description").and_then(|v| v.as_str()) {
-                    let _ = db.update_space(&space_id, None, None, None, Some(Some(desc)));
-                }
+                join_space = Some(join_space_from_remote(space_id, s, &identity.id));
             }
         }
 
         let ch_filter = format!("space_id=eq.{}&select=id,name,channel_type,position,is_nsfw,is_e2ee", space_id);
         if let Ok(ch_rows) = network.api.select::<serde_json::Value>("channels", &ch_filter, Some("position.asc"), Some(100)).await {
-            let db = state.db.read().await;
-            let db_key = state.get_db_key().await;
-            for ch in ch_rows {
-                if let (Some(cid_str), Some(cname), Some(ctype_str)) = (
-                    ch.get("id").and_then(|v| v.as_str()),
-                    ch.get("name").and_then(|v| v.as_str()),
-                    ch.get("channel_type").and_then(|v| v.as_str()),
-                ) {
-                    if let Ok(cid) = Uuid::parse_str(cid_str) {
-                        let pos = ch.get("position").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                        let is_nsfw = ch.get("is_nsfw").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let is_e2ee = ch.get("is_e2ee").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let ctype = match ctype_str {
-                            "voice" => ChannelType::Voice,
-                            "announcement" => ChannelType::Announcement,
-                            "forum" => ChannelType::Forum,
-                            _ => ChannelType::Text,
-                        };
-                        let channel = crate::models::channel::Channel {
-                            id: cid,
-                            space_id: Some(space_id),
-                            name: cname.to_string(),
-                            channel_type: ctype,
-                            position: pos,
-                            topic: None,
-                            is_nsfw,
-                            is_e2ee,
-                            slow_mode_seconds: 0,
-                            permission_overrides: Vec::new(),
-                            created_at: chrono::Utc::now(),
-                            last_message_id: None,
-                            unread_count: 0,
-                            mentioned: false,
-                        };
-                        let _ = db.upsert_channel(&channel, db_key.as_ref());
-                    }
-                }
-            }
+            join_channels.extend(ch_rows.iter().filter_map(join_channel_from_remote));
+        }
+
+        let r_filter = format!("space_id=eq.{}&select=id,name,color,permissions,position", space_id);
+        if let Ok(r_rows) = network.api.select::<serde_json::Value>("roles", &r_filter, Some("position.asc"), Some(100)).await {
+            join_roles.extend(r_rows.iter().filter_map(join_role_from_remote));
         }
     }
 
-    // 4. Yerel üyeliği ekle
+    // Yerel satır (çevrimdışı davet ya da uzak satır okunamadıysa) tek başına yeterli.
+    if join_space.is_none() {
+        let db = state.db.read().await;
+        if let Some(sp) = db.get_space(&space_id)? {
+            join_space = Some(join_space_from_row(&sp));
+        }
+    }
+    let join_space = join_space.ok_or_else(|| {
+        VeilError::Network("Topluluk bilgileri alınamadı, lütfen tekrar dene.".into())
+    })?;
+
+    // 4. Yerel yazma: uzay + roller + kanallar + üyelik TEK transaction'da.
     {
         let db = state.db.read().await;
         if db.is_banned(&space_id, &identity.id)? {
             return Err(VeilError::InvalidInput("Bu topluluktan yasaklandınız".into()));
         }
-        db.add_space_member(&space_id, &identity.id)?;
+        let bundle = JoinBundle {
+            space: join_space,
+            channels: join_channels,
+            roles: join_roles,
+            member_id: identity.id,
+            member_role_ids: Vec::new(),
+        };
+        db.upsert_join_bundle(&bundle).map_err(|e| {
+            tracing::error!(
+                error = ?e,
+                space_id = %space_id,
+                command = "invites_redeem",
+                "local join write failed"
+            );
+            VeilError::Network(
+                "Sunucuya katılırken yerel veritabanı hatası oluştu, lütfen tekrar dene.".into(),
+            )
+        })?;
     }
 
     // 5. Supabase membership kaydını ekle ve davet kullanım sayacını artır
@@ -2797,6 +2784,78 @@ pub async fn spaces_search_public(
     Ok(result)
 }
 
+/// Yerel `spaces` satırını katılma paketinin uzay parçasına çevir.
+fn join_space_from_row(sp: &SpaceRow) -> JoinSpace {
+    JoinSpace {
+        id: sp.id,
+        name: sp.name.clone(),
+        icon_hash: sp.icon_hash.clone(),
+        owner_id: sp.owner_id,
+        banner_hash: sp.banner_hash.clone(),
+        description: sp.description.clone(),
+        custom_link: sp.custom_link.clone(),
+        is_public: sp.is_public,
+    }
+}
+
+/// Supabase `spaces` satırından katılma paketinin uzay parçası. Eksik alan
+/// varsayılana düşer — tek eksik kolon katılmayı engellemez.
+fn join_space_from_remote(id: Uuid, s: &serde_json::Value, fallback_owner: &Uuid) -> JoinSpace {
+    let owner_id = s
+        .get("owner_id")
+        .and_then(|v| v.as_str())
+        .and_then(|v| Uuid::parse_str(v).ok())
+        .unwrap_or(*fallback_owner);
+    JoinSpace {
+        id,
+        name: s
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or("Topluluk")
+            .to_string(),
+        icon_hash: s.get("icon_hash").and_then(|v| v.as_str()).map(str::to_string),
+        owner_id,
+        banner_hash: s.get("banner_hash").and_then(|v| v.as_str()).map(str::to_string),
+        description: s.get("description").and_then(|v| v.as_str()).map(str::to_string),
+        custom_link: s.get("custom_link").and_then(|v| v.as_str()).map(str::to_string),
+        is_public: s.get("is_public").and_then(|v| v.as_bool()).unwrap_or(true),
+    }
+}
+
+/// Uzak kanal satırı; eksik `id`/`name` satırı atlar, diğer alanlar varsayılana düşer.
+fn join_channel_from_remote(ch: &serde_json::Value) -> Option<JoinChannel> {
+    let id = Uuid::parse_str(ch.get("id")?.as_str()?).ok()?;
+    let name = ch.get("name")?.as_str()?.to_string();
+    let ctype = ChannelType::from_db_string(
+        ch.get("channel_type").and_then(|v| v.as_str()).unwrap_or("text"),
+    );
+    Some(JoinChannel {
+        id,
+        name,
+        channel_type: ctype.to_db_string(),
+        position: ch.get("position").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+        is_nsfw: ch.get("is_nsfw").and_then(|v| v.as_bool()).unwrap_or(false),
+        is_e2ee: ch.get("is_e2ee").and_then(|v| v.as_bool()).unwrap_or(true),
+    })
+}
+
+/// Uzak rol satırı; eksik `id`/`name` satırı atlar.
+fn join_role_from_remote(r: &serde_json::Value) -> Option<JoinRole> {
+    let id = Uuid::parse_str(r.get("id")?.as_str()?).ok()?;
+    let name = r.get("name")?.as_str()?.to_string();
+    Some(JoinRole {
+        id,
+        name,
+        color: r.get("color").and_then(|v| v.as_str()).map(str::to_string),
+        permissions: r
+            .get("permissions")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+        position: r.get("position").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+    })
+}
+
 /// Açık / Özel bağlantı ile topluluğa katıl
 #[tauri::command]
 pub async fn spaces_join_public(
@@ -2817,6 +2876,7 @@ pub async fn spaces_join_public(
     };
 
     let mut space_id_opt: Option<Uuid> = None;
+    let mut join_space: Option<JoinSpace> = None;
 
     // 1. Önce yerel veritabanında ara
     {
@@ -2831,6 +2891,7 @@ pub async fn spaces_join_public(
                 return Err(VeilError::PermissionDenied);
             }
             space_id_opt = Some(sp.id);
+            join_space = Some(join_space_from_row(&sp));
         }
     }
 
@@ -2852,22 +2913,7 @@ pub async fn spaces_join_public(
                 if let Some(sid_str) = s.get("id").and_then(|v| v.as_str()) {
                     if let Ok(sid) = Uuid::parse_str(sid_str) {
                         space_id_opt = Some(sid);
-                        let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("Topluluk");
-                        let icon = s.get("icon_hash").and_then(|v| v.as_str());
-                        let owner_id = Uuid::parse_str(owner_str).unwrap_or(identity.id);
-                        let db = state.db.read().await;
-                        let _ = db.insert_space(&sid, name, icon, &owner_id);
-                        let _ = db.set_space_public(&sid, is_pub);
-                        let _ = db.set_space_owner(&sid, &identity.id, owner_id == identity.id);
-                        if let Some(link) = s.get("custom_link").and_then(|v| v.as_str()) {
-                            let _ = db.set_custom_link(&sid, link);
-                        }
-                        if let Some(banner) = s.get("banner_hash").and_then(|v| v.as_str()) {
-                            let _ = db.update_space(&sid, None, None, Some(Some(banner)), None);
-                        }
-                        if let Some(desc) = s.get("description").and_then(|v| v.as_str()) {
-                            let _ = db.update_space(&sid, None, None, None, Some(Some(desc)));
-                        }
+                        join_space = Some(join_space_from_remote(sid, s, &identity.id));
                     }
                 }
             }
@@ -2875,81 +2921,51 @@ pub async fn spaces_join_public(
     }
 
     let space_id = space_id_opt.ok_or_else(|| VeilError::InvalidInput("Topluluk bulunamadı veya bağlantı geçersiz".into()))?;
+    let join_space = join_space.ok_or_else(|| {
+        VeilError::Network("Topluluk bilgileri alınamadı, lütfen tekrar dene.".into())
+    })?;
 
-    // 3. Kanalları Supabase'den indir
+    // 3. Kanalları ve rolleri Supabase'den indir (eksik satır katılmayı engellemez)
+    let mut join_channels: Vec<JoinChannel> = Vec::new();
+    let mut join_roles: Vec<JoinRole> = Vec::new();
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
         let ch_filter = format!("space_id=eq.{}&select=id,name,channel_type,position,is_nsfw,is_e2ee", space_id);
         if let Ok(ch_rows) = network.api.select::<serde_json::Value>("channels", &ch_filter, Some("position.asc"), Some(100)).await {
-            let db = state.db.read().await;
-            let db_key = state.get_db_key().await;
-            for ch in ch_rows {
-                if let (Some(cid_str), Some(cname), Some(ctype_str)) = (
-                    ch.get("id").and_then(|v| v.as_str()),
-                    ch.get("name").and_then(|v| v.as_str()),
-                    ch.get("channel_type").and_then(|v| v.as_str()),
-                ) {
-                    if let Ok(cid) = Uuid::parse_str(cid_str) {
-                        let pos = ch.get("position").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                        let is_nsfw = ch.get("is_nsfw").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let is_e2ee = ch.get("is_e2ee").and_then(|v| v.as_bool()).unwrap_or(true);
-                        let ctype = match ctype_str {
-                            "voice" => ChannelType::Voice,
-                            "announcement" => ChannelType::Announcement,
-                            "forum" => ChannelType::Forum,
-                            _ => ChannelType::Text,
-                        };
-                        let channel = crate::models::channel::Channel {
-                            id: cid,
-                            space_id: Some(space_id),
-                            name: cname.to_string(),
-                            channel_type: ctype,
-                            position: pos,
-                            topic: None,
-                            is_nsfw,
-                            is_e2ee,
-                            slow_mode_seconds: 0,
-                            permission_overrides: Vec::new(),
-                            created_at: chrono::Utc::now(),
-                            last_message_id: None,
-                            unread_count: 0,
-                            mentioned: false,
-                        };
-                        let _ = db.upsert_channel(&channel, db_key.as_ref());
-                    }
-                }
-            }
+            join_channels.extend(ch_rows.iter().filter_map(join_channel_from_remote));
         }
 
-            // 3b. Rolleri Supabase'den indir
-            let r_filter = format!("space_id=eq.{}&select=id,name,color,permissions,position", space_id);
-            if let Ok(r_rows) = network.api.select::<serde_json::Value>("roles", &r_filter, Some("position.asc"), Some(100)).await {
-                let db = state.db.read().await;
-                for r in r_rows {
-                    if let (Some(rid_str), Some(rname)) = (
-                        r.get("id").and_then(|v| v.as_str()),
-                        r.get("name").and_then(|v| v.as_str()),
-                    ) {
-                        if let Ok(rid) = Uuid::parse_str(rid_str) {
-                            let color = r.get("color").and_then(|v| v.as_str());
-                            let pos = r.get("position").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                            let perms: Permissions = r.get("permissions")
-                                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                .unwrap_or_default();
-                            let _ = db.upsert_role(&rid, &space_id, rname, color, &perms, pos);
-                        }
-                    }
-                }
-            }
+        let r_filter = format!("space_id=eq.{}&select=id,name,color,permissions,position", space_id);
+        if let Ok(r_rows) = network.api.select::<serde_json::Value>("roles", &r_filter, Some("position.asc"), Some(100)).await {
+            join_roles.extend(r_rows.iter().filter_map(join_role_from_remote));
         }
+    }
 
-    // 4. Yerel üyelik ve yasak kontrolü
+    // 4. Yerel yazma: topluluk + roller + kanallar + üyelik TEK transaction'da.
+    // Yasak kontrolü ayrı bir okumadır; üyelik ve uzay yazımı burada bölünemez.
     {
         let db = state.db.read().await;
         if db.is_banned(&space_id, &identity.id)? {
             return Err(VeilError::PermissionDenied);
         }
-        db.add_space_member(&space_id, &identity.id)?;
+        let bundle = JoinBundle {
+            space: join_space,
+            channels: join_channels,
+            roles: join_roles,
+            member_id: identity.id,
+            member_role_ids: Vec::new(),
+        };
+        db.upsert_join_bundle(&bundle).map_err(|e| {
+            tracing::error!(
+                error = ?e,
+                space_id = %space_id,
+                command = "spaces_join_public",
+                "local join write failed"
+            );
+            VeilError::Network(
+                "Sunucuya katılırken yerel veritabanı hatası oluştu, lütfen tekrar dene.".into(),
+            )
+        })?;
     }
 
     // 5. Supabase membership kaydı

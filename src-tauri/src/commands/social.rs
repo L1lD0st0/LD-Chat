@@ -1110,23 +1110,16 @@ async fn resolve_peer_name(state: &AppState, peer_id: &Uuid) -> String {
 }
 
 /// Find an existing strictly 1:1 DM channel (never a `group_dm`) in local SQLite.
+///
+/// Delegates to the canonical pair lookup, which also matches channels whose
+/// membership rows are incomplete (deterministic `dm_pairs` key / stored peer
+/// id) so stale rows can never produce a duplicate conversation.
 fn find_direct_dm_local(
     db: &crate::db::Database,
     me: &Uuid,
     peer: &Uuid,
 ) -> VeilResult<Option<crate::db::channels::ChannelRow>> {
-    let rows = db.list_dm_channels()?;
-    for row in rows {
-        let ct = row.channel_type.as_str();
-        if ct != "dm" && ct != "direct_message" {
-            continue;
-        }
-        let members = db.list_channel_members(&row.id)?;
-        if members.len() == 2 && members.contains(me) && members.contains(peer) {
-            return Ok(Some(row));
-        }
-    }
-    Ok(None)
+    db.find_direct_dm(me, peer)
 }
 
 /// Core 1:1 DM open/create helper shared by `dm_open` and single-peer `group_dm_create`.
@@ -1257,27 +1250,10 @@ async fn dm_open_inner(
         };
 
         if let Some(matched_cid) = matched_remote_cid {
-            let db_key = state.get_db_key().await;
             let db = state.db.read().await;
-            let channel = Channel {
-                id: matched_cid,
-                space_id: None,
-                name: peer_name.clone(),
-                channel_type: ChannelType::DirectMessage,
-                position: db.next_channel_position(None)?,
-                topic: None,
-                is_nsfw: false,
-                is_e2ee: true,
-                slow_mode_seconds: 0,
-                permission_overrides: Vec::new(),
-                created_at: chrono::Utc::now(),
-                last_message_id: None,
-                unread_count: 0,
-                mentioned: false,
-            };
-            let _ = db.upsert_channel(&channel, db_key.as_ref());
-            let _ = db.add_channel_member(&matched_cid, &identity.id);
-            let _ = db.add_channel_member(&matched_cid, &peer_id);
+            // Mirror the REAL remote channel id locally and bind the pair key —
+            // never a fresh UUID, so both clients converge on one channel.
+            let row = db.adopt_remote_direct_dm(&matched_cid, &identity.id, &peer_id, &peer_name)?;
             let profile = db.get_profile_by_id(&peer_id).ok().flatten();
             let avatar_hash = profile.as_ref().and_then(|p| p.2.clone());
             let online_status = profile.map(|p| p.4);
@@ -1289,7 +1265,7 @@ async fn dm_open_inner(
                 space_id: None,
                 name: peer_name,
                 channel_type: "dm".into(),
-                position: channel.position,
+                position: row.position,
                 is_nsfw: false,
                 is_e2ee: true,
                 unread_count: 0,
@@ -1302,33 +1278,22 @@ async fn dm_open_inner(
         }
     }
 
-    // 3. Create a brand new strictly 1:1 DM channel (always is_e2ee = true, channel_type = 'dm').
+    // 3. Create ONE canonical 1:1 DM channel for the pair (channel + both member
+    //    rows + `dm_pairs` key in a single local transaction, idempotent).
     let db_key = state.get_db_key().await;
-    let db = state.db.read().await;
-    let channel_id = Uuid::new_v4();
-    let channel = Channel {
-        id: channel_id,
-        space_id: None,
-        name: peer_name.clone(),
-        channel_type: ChannelType::DirectMessage,
-        position: db.next_channel_position(None)?,
-        topic: None,
-        is_nsfw: false,
-        is_e2ee: true,
-        slow_mode_seconds: 0,
-        permission_overrides: Vec::new(),
-        created_at: chrono::Utc::now(),
-        last_message_id: None,
-        unread_count: 0,
-        mentioned: false,
+    let (channel_id, channel_position) = {
+        let db = state.db.read().await;
+        let row = db.create_direct_dm(&identity.id, &peer_id, &peer_name, db_key.as_ref())?;
+        (row.id, row.position)
     };
-    db.upsert_channel(&channel, db_key.as_ref())?;
-    db.add_channel_member(&channel_id, &identity.id)?;
-    db.add_channel_member(&channel_id, &peer_id)?;
-    let profile = db.get_profile_by_id(&peer_id).ok().flatten();
-    let avatar_hash = profile.as_ref().and_then(|p| p.2.clone());
-    let online_status = profile.map(|p| p.4);
-    drop(db);
+    let (avatar_hash, online_status) = {
+        let db = state.db.read().await;
+        let profile = db.get_profile_by_id(&peer_id).ok().flatten();
+        (
+            profile.as_ref().and_then(|p| p.2.clone()),
+            profile.map(|p| p.4),
+        )
+    };
 
     if config::configured("VEILANON_SUPABASE_URL") {
         super::auth::ensure_supabase_session(state).await;
@@ -1339,9 +1304,9 @@ async fn dm_open_inner(
                 "channels",
                 &serde_json::json!({
                     "id": channel_id.to_string(),
-                    "name": channel.name,
+                    "name": peer_name,
                     "channel_type": "dm",
-                    "position": channel.position,
+                    "position": channel_position,
                     "is_e2ee": true,
                 }),
                 "id",
@@ -1387,9 +1352,9 @@ async fn dm_open_inner(
     Ok(ChannelInfo {
         id: channel_id.to_string(),
         space_id: None,
-        name: channel.name,
+        name: peer_name,
         channel_type: "dm".into(),
-        position: channel.position,
+        position: channel_position,
         is_nsfw: false,
         is_e2ee: true,
         unread_count: 0,

@@ -36,6 +36,10 @@ impl Database {
     pub fn open(path: &Path) -> VeilResult<Self> {
         let conn = Connection::open(path)?;
 
+        // Wait instead of failing with SQLITE_BUSY when another connection
+        // (checkpoint, external reader, second app instance) holds the lock.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+
         // Enable WAL mode for better concurrent performance
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -200,14 +204,16 @@ impl Database {
         Ok(out)
     }
 
-    /// Run a closure inside a single transaction (committed on Ok, rolled back on Err)
-    #[allow(dead_code)] // multi-statement flows land with sync work
+    /// Run a closure inside a single immediate transaction (committed on Ok,
+    /// rolled back on Err). Takes `&self` (the connection sits behind its own
+    /// Mutex), so callers may hold a `state.db.read()` guard while using it.
+    /// Multi-row writes belong here so no caller can observe half a write.
     pub fn transaction<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> VeilResult<T>,
     ) -> VeilResult<T> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let result = f(&tx)?;
         tx.commit()?;
         Ok(result)
@@ -469,6 +475,87 @@ mod tests {
         insert_identity(&db, &id);
 
         assert!(db.update_local_identity(&id, "   ", None).is_err());
+    }
+
+    #[test]
+    fn upsert_join_bundle_is_idempotent() {
+        use crate::db::channels::{JoinBundle, JoinChannel, JoinRole, JoinSpace};
+
+        let db = test_db();
+        // FK enforcement is what makes the write order (space -> role/channel
+        // -> membership) matter, so this test turns it on explicitly.
+        db.execute("PRAGMA foreign_keys = ON", []).unwrap();
+
+        let space_id = Uuid::new_v4();
+        let owner_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let channel_id = Uuid::new_v4();
+        let role_id = Uuid::new_v4();
+
+        let bundle = |name: &str, role_ids: Vec<Uuid>| JoinBundle {
+            space: JoinSpace {
+                id: space_id,
+                name: name.to_string(),
+                icon_hash: None,
+                owner_id,
+                banner_hash: None,
+                description: None,
+                custom_link: Some("join-link".into()),
+                is_public: true,
+            },
+            channels: vec![JoinChannel {
+                id: channel_id,
+                name: "genel".into(),
+                channel_type: "text".into(),
+                position: 0,
+                is_nsfw: false,
+                is_e2ee: true,
+            }],
+            roles: vec![JoinRole {
+                id: role_id,
+                name: "Üye".into(),
+                color: None,
+                permissions: crate::models::space::Permissions::default(),
+                position: 1,
+            }],
+            member_id,
+            member_role_ids: role_ids,
+        };
+
+        db.upsert_join_bundle(&bundle("Topluluk", Vec::new())).unwrap();
+        // A second join (retry / duplicate click) must change nothing and must
+        // not fail on the rows the first one already wrote.
+        db.upsert_join_bundle(&bundle("Topluluk", vec![role_id])).unwrap();
+
+        let counts: (i64, i64, i64) = db
+            .query_row(
+                r#"SELECT (SELECT COUNT(*) FROM space_members WHERE space_id = ?1),
+                          (SELECT COUNT(*) FROM channels WHERE space_id = ?1),
+                          (SELECT COUNT(*) FROM roles WHERE space_id = ?1)"#,
+                rusqlite::params![space_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        // owner + joining member, one channel, one role.
+        assert_eq!(counts, (2, 1, 1));
+
+        let role_ids: String = db
+            .query_row(
+                "SELECT role_ids FROM space_members WHERE space_id = ?1 AND user_id = ?2",
+                rusqlite::params![space_id.to_string(), member_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(role_ids, format!("[\"{role_id}\"]"));
+
+        let is_owner: i32 = db
+            .query_row(
+                "SELECT is_owner FROM spaces WHERE id = ?1",
+                rusqlite::params![space_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_owner, 0);
     }
 
     fn seed_archive_rows(db: &Database) {

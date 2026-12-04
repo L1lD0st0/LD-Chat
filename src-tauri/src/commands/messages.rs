@@ -6,7 +6,7 @@ use tauri::{Emitter, State};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use chrono::Utc;
-use tracing::{info, debug};
+use tracing::{info, debug, warn, error};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
@@ -160,28 +160,69 @@ async fn load_or_create_ratchet(
         &peer_dh,
         root,
     )?;
+    // Persist immediately: a concurrent read (the key-ready reload) must load
+    // this session instead of creating a second one and re-emitting the event.
+    {
+        let ratchet_json =
+            serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
+        if let Err(e) = db.save_dm_session(channel_id, &peer, &ratchet_json, Some(&db_key)) {
+            warn!("Could not persist new DM session for {}: {}", channel_id, e);
+        }
+    }
+    // A brand-new session means the peer key just became usable: pending DMs can
+    // be flushed and any "locked" messages can be retried by the UI.
+    let _ = state.app.emit(
+        "veilanon:dm-key-ready",
+        serde_json::json!({
+            "channelId": channel_id.to_string(),
+            "peerId": peer.to_string(),
+        }),
+    );
     Ok((ratchet, peer))
 }
 
 /// Encrypt a message with the DM ratchet; returns (ciphertext_b64, iv_b64, header_json).
+/// The send-chain message key is cached for `message_id` so this client can
+/// re-read its own message without pushing it through the receiving chain.
 async fn ratchet_encrypt(
     state: &AppState,
     channel_id: &uuid::Uuid,
+    message_id: &uuid::Uuid,
     plaintext: &[u8],
 ) -> VeilResult<(String, String, String)> {
     let (mut ratchet, peer) = load_or_create_ratchet(state, channel_id).await?;
-    let (header, ciphertext, nonce) = ratchet.encrypt(plaintext)?;
+    let (header, ciphertext, nonce, msg_key) = ratchet.encrypt(plaintext)?;
     let header_json =
         serde_json::to_string(&header).map_err(|_| VeilError::SerializationError)?;
+    let db_key = state.get_db_key().await;
     let db = state.db.read().await;
+    if let Some(ref key) = db_key {
+        if let Err(e) = db.save_message_key(message_id, &msg_key, Some(key)) {
+            // Non-fatal: the message is still sent; only local history re-read
+            // of this message degrades to a "locked" placeholder.
+            warn!("Could not cache DM message key for {}: {}", message_id, e);
+        }
+    }
     let ratchet_json = serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
-    db.save_dm_session(
-        channel_id,
-        &peer,
-        &ratchet_json,
-        state.get_db_key().await.as_ref(),
-    )?;
+    db.save_dm_session(channel_id, &peer, &ratchet_json, db_key.as_ref())?;
     Ok((B64.encode(&ciphertext), B64.encode(&nonce), header_json))
+}
+
+/// Decrypt a message from the locally cached per-message key only.
+/// Used for our OWN messages: the send chain key was cached at send time, and
+/// running them through `RatchetState::decrypt` would advance the RECEIVING
+/// chain (`chain_key_recv`/`recv_count`), desyncing every later incoming
+/// message from the peer.
+fn decrypt_with_cached_key(
+    db: &crate::db::Database,
+    db_key: &[u8; 32],
+    msg: &Message,
+) -> Option<String> {
+    let key = db.get_message_key(&msg.id, Some(db_key)).ok().flatten()?;
+    let ct = B64.decode(&msg.ciphertext).ok()?;
+    let nonce = B64.decode(&msg.iv).ok()?;
+    let plaintext = decrypt_aes_gcm(&key, &ct, &nonce).ok()?;
+    String::from_utf8(plaintext).ok()
 }
 
 /// Decrypt one message through a loaded ratchet session (may advance chains).
@@ -208,8 +249,26 @@ fn ratchet_decrypt(
     String::from_utf8(plaintext).ok()
 }
 
-fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> MessageResponse {
-    MessageResponse {
+/// True when a message's ratchet counter is behind the live session's receive
+/// counter — the live chain has already moved past it, so feeding it to
+/// `RatchetState::decrypt` would only advance the chain further without
+/// decrypting. Such messages go through the isolated retry pass instead.
+fn ratchet_header_behind(
+    msg: &Message,
+    ratchet: Option<&(RatchetState, uuid::Uuid)>,
+) -> bool {
+    let Some((state, _)) = ratchet else { return false };
+    let Some(header) = msg
+        .crypto_meta
+        .as_deref()
+        .and_then(|meta| serde_json::from_str::<MessageHeader>(meta).ok())
+    else {
+        return false;
+    };
+    header.message_count < state.recv_count
+}
+
+fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> MessageResponse {    MessageResponse {
         id: msg.id.to_string(),
         channel_id: msg.channel_id.to_string(),
         sender_id: msg.sender_id.to_string(),
@@ -293,57 +352,158 @@ fn resolve_sender_info(
 }
 
 /// Decrypt a message batch, advancing/persisting the DM ratchet when the
-/// channel is a 1:1 DM. Messages that cannot be decrypted are skipped.
+/// channel is a 1:1 DM. Messages that cannot be decrypted are NEVER skipped
+/// silently: each one is retried once behind a key refresh and, if it still
+/// fails, returned as a `locked` placeholder — persisted with `status = locked`
+/// so a later sync retries it once the key/session arrives.
 async fn decrypt_batch(
     state: &AppState,
     channel_id: &uuid::Uuid,
     messages: Vec<Message>,
 ) -> VeilResult<Vec<MessageResponse>> {
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
-    let db = state.db.read().await;
-    let mut is_dm = channel_is_dm(&db, channel_id)?;
-    if !is_dm && messages.iter().any(|m| m.crypto_meta.as_deref().map(|s| s.contains("dh_public")).unwrap_or(false)) {
-        is_dm = true;
+    let identity = state.get_or_restore_identity().await.clone();
+    let self_id = identity.as_ref().map(|i| i.id);
+
+    let (is_dm, is_e2ee) = {
+        let db = state.db.read().await;
+        let mut is_dm = channel_is_dm(&db, channel_id)?;
+        if !is_dm && messages.iter().any(|m| m.crypto_meta.as_deref().map(|s| s.contains("dh_public")).unwrap_or(false)) {
+            is_dm = true;
+        }
+        let is_e2ee = !is_dm && channel_is_e2ee(&db, channel_id)?;
+        (is_dm, is_e2ee)
+    };
+
+    // Key readiness before decryption: without a live Supabase session the peer
+    // device key / MLS welcome lookups 401 and look like "no key yet".
+    if (is_dm || is_e2ee) && config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(state).await;
     }
-    let is_e2ee = !is_dm && channel_is_e2ee(&db, channel_id)?;
-    drop(db);
 
     let mut ratchet: Option<(RatchetState, uuid::Uuid)> = None;
     let mut mls_decrypted: Option<std::collections::HashMap<Uuid, String>> = None;
     if is_dm {
-        ratchet = Some(load_or_create_ratchet(state, channel_id).await?);
+        match load_or_create_ratchet(state, channel_id).await {
+            Ok(pair) => ratchet = Some(pair),
+            Err(e) => warn!(
+                "DM key unavailable while reading channel {}: {} (messages stay locked)",
+                channel_id, e
+            ),
+        }
     } else if is_e2ee {
-        mls_decrypted = Some(super::mls::decrypt_channel_messages(state, channel_id, &messages).await?);
+        match super::mls::decrypt_channel_messages(state, channel_id, &messages).await {
+            Ok(map) => mls_decrypted = Some(map),
+            Err(e) => error!("MLS decryption failed for channel {}: {}", channel_id, e),
+        }
+    }
+
+    let mut decrypted: Vec<Option<String>> = Vec::with_capacity(messages.len());
+    {
+        let db_guard = state.db.read().await;
+        for msg in &messages {
+            // Own DM messages are read from the cached send key only — pushing
+            // them through the ratchet would advance the receiving chain.
+            let own = Some(msg.sender_id) == self_id;
+            // A message behind the current receive counter cannot be decrypted by
+            // the live session (its keys were skipped long ago). Route it to the
+            // isolated retry below instead of advancing/desyncing the session.
+            let behind = is_dm && !own && ratchet_header_behind(msg, ratchet.as_ref());
+            let content = if is_dm {
+                if own {
+                    decrypt_with_cached_key(&db_guard, &db_key, msg)
+                } else if behind {
+                    None
+                } else {
+                    ratchet
+                        .as_mut()
+                        .and_then(|(r, _)| ratchet_decrypt(&db_guard, &db_key, r, msg))
+                }
+            } else if is_e2ee {
+                mls_decrypted.as_mut().and_then(|map| map.remove(&msg.id))
+            } else {
+                decrypt_message_content(&db_key, msg)
+            };
+            decrypted.push(content);
+        }
+    }
+
+    // Retry once after refreshing keys: reloading the DM session re-fetches the
+    // peer's device key; for MLS a fresh handshake sync may consume a Welcome or
+    // apply pending Commits that arrived after the first attempt.
+    let failed_idx: Vec<usize> = decrypted
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if !failed_idx.is_empty() {
+        if is_dm {
+            if let Ok((mut fresh, _)) = load_or_create_ratchet(state, channel_id).await {
+                let db_guard = state.db.read().await;
+                for idx in &failed_idx {
+                    let msg = &messages[*idx];
+                    if Some(msg.sender_id) == self_id {
+                        continue;
+                    }
+                    if let Some(content) = ratchet_decrypt(&db_guard, &db_key, &mut fresh, msg) {
+                        decrypted[*idx] = Some(content);
+                    }
+                }
+                // `fresh` is deliberately not persisted: a bad header must not
+                // desync the live session. Only the per-message key is cached.
+            }
+        } else if is_e2ee {
+            if let Err(e) = super::mls::sync_channel_inner(state, channel_id).await {
+                warn!("MLS retry sync failed for channel {}: {}", channel_id, e);
+            }
+            if let Ok(map) = super::mls::decrypt_channel_messages(state, channel_id, &messages).await {
+                for idx in &failed_idx {
+                    if let Some(content) = map.get(&messages[*idx].id) {
+                        decrypted[*idx] = Some(content.clone());
+                    }
+                }
+            }
+        }
     }
 
     let mut responses = Vec::with_capacity(messages.len());
     let db_guard = state.db.read().await;
     let mut sender_cache: std::collections::HashMap<Uuid, SenderInfo> = std::collections::HashMap::new();
-    let identity = state.get_or_restore_identity().await.clone();
-    for msg in messages {
-        let content_str = if is_dm {
-            ratchet
-                .as_mut()
-                .and_then(|(r, _)| ratchet_decrypt(&db_guard, &db_key, r, &msg))
-        } else if is_e2ee {
-            mls_decrypted.as_mut().and_then(|map| map.remove(&msg.id))
-        } else {
-            decrypt_message_content(&db_key, &msg)
-        };
-        let content = if let Some(c) = content_str {
-            c
-        } else if !msg.attachments.is_empty() {
-            String::new()
-        } else {
-            continue;
-        };
+    for (i, msg) in messages.iter().enumerate() {
+        let content_str = decrypted[i].take();
+        let locked = content_str.is_none() && msg.attachments.is_empty();
+        // A DM message we could not even encrypt yet keeps its "waiting for the
+        // peer key" state instead of being relabelled as a decrypt failure.
+        let waiting_key = locked && msg.status == MessageStatus::WaitingKey;
+        if locked {
+            error!(
+                "Message {} in channel {} could not be decrypted ({}); showing locked placeholder",
+                msg.id,
+                channel_id,
+                if is_dm { "dm-ratchet" } else if is_e2ee { "mls" } else { "channel-key" }
+            );
+            // Persist the marker so `sync_messages` retries this row once the
+            // key/session becomes available instead of skipping it as "already
+            // present".
+            if !waiting_key {
+                let _ = db_guard.update_message_status(&msg.id, &MessageStatus::Locked);
+            }
+        } else if msg.status == MessageStatus::Locked {
+            let _ = db_guard.update_message_status(&msg.id, &MessageStatus::Sent);
+        }
         let sender = sender_cache
             .entry(msg.sender_id)
             .or_insert_with(|| {
                 resolve_sender_info(&db_guard, channel_id, &msg.sender_id, identity.as_ref())
             })
             .clone();
-        responses.push(response_from_message(&msg, content, sender));
+        let mut response = response_from_message(msg, content_str.unwrap_or_default(), sender);
+        if locked {
+            response.status = if waiting_key { "waiting_key" } else { "locked" }.into();
+            response.content = None;
+        }
+        responses.push(response);
     }
     drop(db_guard);
 
@@ -402,6 +562,189 @@ pub struct MessageResponse {
     pub disappears_at: Option<i64>,
 }
 
+/// True when a send failure is a transport outage (retry later from the offline
+/// queue) rather than a server verdict (RLS/401/403/validation — never retried
+/// silently).
+fn is_offline_error(e: &VeilError) -> bool {
+    match e {
+        VeilError::NetworkError(_)
+        | VeilError::Network(_)
+        | VeilError::WebSocketError
+        | VeilError::RateLimitError => true,
+        VeilError::ServerError { code } => *code >= 500,
+        // No control plane configured: keep it in the offline queue like a
+        // transport outage.
+        VeilError::NotConfigured(_) => true,
+        _ => false,
+    }
+}
+
+/// Remember the sender as a channel member so Supabase Realtime keeps delivering
+/// this channel's rows to them.
+async fn remember_sender_membership(
+    state: &AppState,
+    channel_id: &uuid::Uuid,
+    identity_id: &uuid::Uuid,
+) {
+    let network = state.network.read().await;
+    if let Err(e) = network
+        .api
+        .upsert(
+            "channel_members",
+            &serde_json::json!({
+                "channel_id": channel_id.to_string(),
+                "user_id": identity_id.to_string(),
+            }),
+            "channel_id,user_id",
+        )
+        .await
+    {
+        warn!("Could not ensure sender channel_members row for {}: {}", channel_id, e);
+    }
+}
+
+/// Insert one already-encrypted message row and prove it landed.
+///
+/// Returns `Ok(())` only when the server wrote a row. A transport failure comes
+/// back as an offline error (caller keeps the offline queue); everything else is
+/// a real rejection (expired session, RLS, missing channel → FK) and must reach
+/// the UI instead of being downgraded to a silent "queued".
+async fn insert_message_remote(
+    state: &AppState,
+    channel_id: &uuid::Uuid,
+    identity_id: &uuid::Uuid,
+    payload: &serde_json::Value,
+) -> VeilResult<()> {
+    super::auth::ensure_supabase_session(state).await;
+
+    // 1. Direct insert, checking the status AND the returned row count.
+    let direct = {
+        let network = state.network.read().await;
+        network.api.insert_checked("messages", payload).await
+    };
+    match direct {
+        Ok(n) if n > 0 => {
+            remember_sender_membership(state, channel_id, identity_id).await;
+            return Ok(());
+        }
+        Ok(_) => {} // 0 rows: PostgREST accepted the request but wrote nothing
+        Err(e) if is_offline_error(&e) => return Err(e),
+        Err(VeilError::Unauthenticated) | Err(VeilError::PermissionDenied) => {
+            // Token expired mid-session: refresh once, then retry.
+            if !super::auth::force_refresh_supabase_session(state).await {
+                return Err(VeilError::Unauthenticated);
+            }
+            let retry = {
+                let network = state.network.read().await;
+                network.api.insert_checked("messages", payload).await
+            };
+            match retry {
+                Ok(n) if n > 0 => {
+                    remember_sender_membership(state, channel_id, identity_id).await;
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) if is_offline_error(&e) => return Err(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+
+    // 2. The row was refused or filtered: the channel / membership rows may not
+    //    exist remotely yet (new DM, first message in a fresh channel). Repair
+    //    them, then retry once.
+    let (channel, members) = {
+        let db_key = state.get_db_key().await;
+        let db = state.db.read().await;
+        (
+            db.get_channel(channel_id, db_key.as_ref()).ok().flatten(),
+            db.list_channel_members(channel_id).unwrap_or_default(),
+        )
+    };
+
+    {
+        let network = state.network.read().await;
+        if let Some(ch) = &channel {
+            if let Err(e) = network
+                .api
+                .upsert(
+                    "channels",
+                    &serde_json::json!({
+                        "id": channel_id.to_string(),
+                        "space_id": ch.space_id.map(|s| s.to_string()),
+                        "name": ch.name,
+                        "channel_type": match ch.channel_type {
+                            ChannelType::Voice => "voice",
+                            ChannelType::DirectMessage => "dm",
+                            ChannelType::GroupDirectMessage => "group_dm",
+                            ChannelType::Announcement => "announcement",
+                            ChannelType::Forum => "forum",
+                            _ => "text",
+                        },
+                        "position": ch.position,
+                        "is_e2ee": ch.is_e2ee,
+                    }),
+                    "id",
+                )
+                .await
+            {
+                warn!("Channel upsert before message retry failed for {}: {}", channel_id, e);
+            }
+
+            if matches!(ch.channel_type, ChannelType::DirectMessage) {
+                if let Some(peer) = members.iter().find(|m| **m != *identity_id) {
+                    // create_dm_channel also inserts both channel_members rows,
+                    // which the realtime RLS read path depends on.
+                    if let Err(e) = network
+                        .api
+                        .rpc_void(
+                            "create_dm_channel",
+                            &serde_json::json!({
+                                "p_channel_id": channel_id.to_string(),
+                                "p_peer_user_id": peer.to_string(),
+                            }),
+                        )
+                        .await
+                    {
+                        warn!("create_dm_channel failed for {}: {}", channel_id, e);
+                    }
+                }
+            }
+        }
+        for m in &members {
+            let _ = network
+                .api
+                .upsert(
+                    "channel_members",
+                    &serde_json::json!({
+                        "channel_id": channel_id.to_string(),
+                        "user_id": m.to_string(),
+                    }),
+                    "channel_id,user_id",
+                )
+                .await;
+        }
+    }
+
+    let retry = {
+        let network = state.network.read().await;
+        network.api.insert_checked("messages", payload).await
+    };
+    match retry {
+        Ok(n) if n > 0 => Ok(()),
+        Ok(_) => {
+            error!(
+                "Message insert for channel {} wrote 0 rows even after channel repair",
+                channel_id
+            );
+            Err(VeilError::PermissionDenied)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+
 /// Send an encrypted message
 /// Content is encrypted in Rust before leaving this command
 #[tauri::command]
@@ -449,10 +792,27 @@ pub async fn send_message(
     }
     drop(db);
 
+    // Key readiness: without an authenticated Supabase session the peer-device /
+    // MLS key lookups below return 401 and get misread as "no key yet". Refresh
+    // the session first so a real exchange can happen before encrypting.
+    if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(&state).await;
+    }
+
     let (ciphertext_b64, iv_b64, crypto_meta) = if is_dm {
-        match ratchet_encrypt(&state, &channel_id, input.content.as_bytes()).await {
+        match ratchet_encrypt(&state, &channel_id, &message_id, input.content.as_bytes()).await {
             Ok((ct, nonce, meta)) => (ct, nonce, Some(meta)),
             Err(VeilError::PeerKeyMissing) => {
+                let peer_id = match peer_id_from_dm_channel(&state, &channel_id).await {
+                    Ok(peer) => peer,
+                    Err(e) => {
+                        error!(
+                            "DM send failed: cannot resolve peer for channel {}: {}",
+                            channel_id, e
+                        );
+                        return Err(e);
+                    }
+                };
                 let db = state.db.read().await;
                 let reply_uuid = input.reply_to_id.as_ref().and_then(|id| Uuid::parse_str(id).ok());
                 let disappears_ts = input.disappear_seconds.map(|secs| {
@@ -462,7 +822,7 @@ pub async fn send_message(
                 (*db).insert_pending_dm_encrypted(
                     &message_id,
                     &channel_id,
-                    &peer_id_from_dm_channel(&state, &channel_id).await.unwrap_or_default(),
+                    &peer_id,
                     &input.content,
                     "text",
                     reply_uuid.as_ref(),
@@ -481,7 +841,7 @@ pub async fn send_message(
                     iv: String::new(),
                     crypto_meta: None,
                     message_type: MessageType::Text,
-                    status: MessageStatus::Queued,
+                    status: MessageStatus::WaitingKey,
                     reply_to_id: reply_uuid,
                     pinned: false,
                     reactions: Vec::new(),
@@ -493,8 +853,22 @@ pub async fn send_message(
                     schema_version: 1,
                 };
                 let db = state.db.read().await;
-                let _ = db.insert_message(&temp_msg);
+                if let Err(e) = db.insert_message(&temp_msg) {
+                    warn!("Could not store queued DM message {} locally: {}", message_id, e);
+                }
                 drop(db);
+                warn!(
+                    "DM message {} for channel {} queued: peer {} key not registered yet",
+                    message_id, channel_id, peer_id
+                );
+                let _ = state.app.emit(
+                    "veilanon:message-key-waiting",
+                    serde_json::json!({
+                        "channelId": channel_id.to_string(),
+                        "messageId": message_id.to_string(),
+                        "peerId": peer_id.to_string(),
+                    }),
+                );
                 let sender = {
                     let db = state.db.read().await;
                     resolve_sender_info(&db, &channel_id, &identity.id, Some(&identity))
@@ -508,7 +882,7 @@ pub async fn send_message(
                     sender_role_color: sender.role_color,
                     content: Some(input.content),
                     message_type: "text".into(),
-                    status: "queued".into(),
+                    status: "waiting_key".into(),
                     reply_to_id: input.reply_to_id,
                     pinned: false,
                     reactions: Vec::new(),
@@ -581,127 +955,55 @@ pub async fn send_message(
         db.insert_message(&message)?;
     }
 
-    // Attempt network delivery (best-effort) — queue offline if unavailable.
-    let network_ok = {
-        let network = state.network.read().await;
-        let url_set = config::configured("VEILANON_SUPABASE_URL");
-
-        if url_set {
-            let payload = serde_json::json!({
-                "id": message_id.to_string(),
-                "channel_id": channel_id.to_string(),
-                "sender_id": identity.id.to_string(),
-                "sender_device_id": identity.device_id.to_string(),
-                "ciphertext": message.ciphertext,
-                "iv": message.iv,
-                "crypto_meta": message.crypto_meta,
-                "message_type": match message.message_type {
-                    MessageType::File => "file",
-                    MessageType::Image => "image",
-                    MessageType::Video => "video",
-                    MessageType::Audio => "audio",
-                    MessageType::System => "system",
-                    MessageType::Call => "call",
-                    MessageType::Text => "text",
-                },
-                "reply_to_id": message.reply_to_id.map(|r| r.to_string()),
-                "pinned": message.pinned,
-                "attachments": message.attachments,
-                "schema_version": 1,
-                "client_created_at": message.created_at.to_rfc3339(),
-                "disappears_at": message.disappears_at.map(|dt| dt.to_rfc3339()),
-            });
-
-            let payload = match payload {
-                serde_json::Value::Object(map) => serde_json::Value::Object(
-                    map.into_iter().filter(|(_, v)| !v.is_null()).collect(),
-                ),
-                other => other,
-            };
-
-            let res = network.api.insert("messages", &payload).await;
-            if res.is_ok() {
-                // Ensure sender has channel_members row in Supabase (for realtime delivery).
-                // This is critical: without this row, the sender won't receive realtime
-                // notifications for messages in this channel.
-                let _ = network.api.upsert(
-                    "channel_members",
-                    &serde_json::json!({
-                        "channel_id": channel_id.to_string(),
-                        "user_id": identity.id.to_string(),
-                    }),
-                    "channel_id,user_id",
-                ).await;
-                true
-            } else {
-                // Recover: channel or membership might not be in Supabase yet
-                let db_key = state.get_db_key().await;
-                let db = state.db.read().await;
-                if let Ok(Some(ch)) = db.get_channel(&channel_id, db_key.as_ref()) {
-                    let _ = network.api.upsert(
-                        "channels",
-                        &serde_json::json!({
-                            "id": channel_id.to_string(),
-                            "space_id": ch.space_id.map(|s| s.to_string()),
-                            "name": ch.name,
-                            "channel_type": match ch.channel_type {
-                                ChannelType::Voice => "voice",
-                                ChannelType::DirectMessage => "dm",
-                                ChannelType::GroupDirectMessage => "group_dm",
-                                ChannelType::Announcement => "announcement",
-                                ChannelType::Forum => "forum",
-                                _ => "text",
-                            },
-                            "position": ch.position,
-                            "is_e2ee": ch.is_e2ee,
-                        }),
-                        "id",
-                    ).await;
-
-                    // For DM channels, use the create_dm_channel RPC to ensure
-                    // both members are registered (required by RLS policies).
-                    if matches!(ch.channel_type, ChannelType::DirectMessage) {
-                        if let Ok(members) = db.list_channel_members(&channel_id) {
-                            if let Some(peer) = members.iter().find(|m| **m != identity.id) {
-                                let _ = network.api.rpc_void(
-                                    "create_dm_channel",
-                                    &serde_json::json!({
-                                        "p_channel_id": channel_id.to_string(),
-                                        "p_peer_user_id": peer.to_string(),
-                                    }),
-                                ).await;
-                            }
-                        }
-                    } else if let Ok(members) = db.list_channel_members(&channel_id) {
-                        for m in members {
-                            let _ = network.api.upsert(
-                                "channel_members",
-                                &serde_json::json!({
-                                    "channel_id": channel_id.to_string(),
-                                    "user_id": m.to_string(),
-                                }),
-                                "channel_id,user_id",
-                            ).await;
-                        }
-                    }
-                }
-                drop(db);
-                // Retry message insert after channel upsert
-                network.api.insert("messages", &payload).await.is_ok()
-            }
-        } else {
-            false
-        }
+    let payload = serde_json::json!({
+        "id": message_id.to_string(),
+        "channel_id": channel_id.to_string(),
+        "sender_id": identity.id.to_string(),
+        "sender_device_id": identity.device_id.to_string(),
+        "ciphertext": message.ciphertext,
+        "iv": message.iv,
+        "crypto_meta": message.crypto_meta,
+        "message_type": match message.message_type {
+            MessageType::File => "file",
+            MessageType::Image => "image",
+            MessageType::Video => "video",
+            MessageType::Audio => "audio",
+            MessageType::System => "system",
+            MessageType::Call => "call",
+            MessageType::Text => "text",
+        },
+        "reply_to_id": message.reply_to_id.map(|r| r.to_string()),
+        "pinned": message.pinned,
+        "attachments": message.attachments,
+        "schema_version": 1,
+        "client_created_at": message.created_at.to_rfc3339(),
+        "disappears_at": message.disappears_at.map(|dt| dt.to_rfc3339()),
+    });
+    // Supabase columns are NOT NULL with defaults; JSON null is rejected with
+    // 400, so drop nulls and let the DB default apply.
+    let payload = match payload {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter().filter(|(_, v)| !v.is_null()).collect(),
+        ),
+        other => other,
     };
 
-    let status = if network_ok {
-        {
+    // Only a transport outage is queued for retry. A server rejection (auth,
+    // RLS, FK, validation, 0 rows written) fails the message loudly: local
+    // status, an event for MessageItem, and a typed error for the UI.
+    let delivery = if config::configured("VEILANON_SUPABASE_URL") {
+        insert_message_remote(&state, &channel_id, &identity.id, &payload).await
+    } else {
+        Err(VeilError::NotConfigured("Sunucu bağlantısı yapılandırılmamış.".into()))
+    };
+
+    let (status, send_error) = match delivery {
+        Ok(()) => {
             let db = state.db.read().await;
             db.update_message_status(&message_id, &MessageStatus::Sent)?;
+            ("sent", None)
         }
-        "sent"
-    } else {
-        {
+        Err(e) if is_offline_error(&e) => {
             let db = state.db.read().await;
             let queued = QueuedMessage {
                 id: message_id,
@@ -712,12 +1014,35 @@ pub async fn send_message(
             };
             db.enqueue_message(&queued)?;
             db.update_message_status(&message_id, &MessageStatus::Queued)?;
+            ("queued", None)
         }
-        "queued"
+        Err(e) => {
+            error!(
+                "Message {} rejected for channel {}: {}",
+                message_id, channel_id, e
+            );
+            let db = state.db.read().await;
+            if let Err(update_err) = db.update_message_status(&message_id, &MessageStatus::Failed) {
+                warn!("Could not mark message {} failed locally: {}", message_id, update_err);
+            }
+            drop(db);
+            let _ = state.app.emit(
+                "veilanon:message-failed",
+                serde_json::json!({
+                    "channelId": channel_id.to_string(),
+                    "messageId": message_id.to_string(),
+                    "error": e.to_string(),
+                }),
+            );
+            ("failed", Some(e))
+        }
     };
 
     debug!("Message delivery status: {}", status); // No content or IDs in log
 
+    if let Some(e) = send_error {
+        return Err(e);
+    }
 
     let sender = {
         let db = state.db.read().await;
@@ -843,8 +1168,15 @@ pub async fn edit_message(
     let is_dm = channel_is_dm(&db, &msg.channel_id)?;
     let is_e2ee = !is_dm && channel_is_e2ee(&db, &msg.channel_id)?;
     drop(db);
+    // Drop the stale cached message key BEFORE re-encrypting: ratchet_encrypt
+    // caches the new send-chain key under this id, and deleting afterwards would
+    // throw that fresh key away.
+    {
+        let db = state.db.read().await;
+        let _ = db.delete_message_key(&msg_uuid);
+    }
     let (ciphertext_b64, iv_b64, crypto_meta) = if is_dm {
-        let (ct, nonce, meta) = ratchet_encrypt(&state, &msg.channel_id, new_content.as_bytes()).await?;
+        let (ct, nonce, meta) = ratchet_encrypt(&state, &msg.channel_id, &msg_uuid, new_content.as_bytes()).await?;
         (ct, nonce, Some(meta))
     } else if is_e2ee {
         let ct = super::mls::encrypt_channel_message(&state, &msg.channel_id, &msg_uuid, &new_content).await?;
@@ -859,7 +1191,6 @@ pub async fn edit_message(
     {
         let db = state.db.read().await;
         db.update_message_ciphertext(&msg_uuid, &ciphertext_b64, &iv_b64, now.timestamp())?;
-        db.delete_message_key(&msg_uuid)?;
         if let Some(ref meta) = crypto_meta {
             db.execute(
                 "UPDATE messages SET crypto_meta = ?1 WHERE id = ?2",
@@ -1328,7 +1659,13 @@ pub async fn sync_messages(
     let rows: Vec<RemoteRow> = {
         let network = state.network.read().await;
         let filter = format!("channel_id=eq.{}&deleted_at=is.null&select=id,channel_id,sender_id,sender_device_id,ciphertext,iv,crypto_meta,message_type,attachments,reactions,schema_version,client_created_at,disappears_at,reply_to_id,pinned,deleted_at", channel_uuid);
-        network.api.select("messages", &filter, Some("client_created_at.asc"), Some(200)).await?
+        match network.api.select("messages", &filter, Some("client_created_at.asc"), Some(200)).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                error!("Message sync pull failed for channel {}: {}", channel_uuid, e);
+                return Err(e);
+            }
+        }
     };
 
     // Resolve device → owning user once, as fallback for older rows
@@ -1464,9 +1801,29 @@ pub async fn sync_messages(
         fresh.push(message);
     }
 
-    let responses = decrypt_batch(&state, &channel_uuid, fresh).await?;
+    // Retry local rows that arrived before their key/session did: they were
+    // written as ciphertext with status `locked` and would otherwise be skipped
+    // forever by the "idempotent merge" above.
+    let mut retry_rows: Vec<Message> = {
+        let db = state.db.read().await;
+        db.get_messages(&channel_uuid, None, 100)?
+            .into_iter()
+            .filter(|m| m.status == MessageStatus::Locked)
+            .filter(|m| !fresh.iter().any(|f| f.id == m.id))
+            .collect()
+    };
+    let retried = retry_rows.len();
 
-    info!("Synced {} new message(s) for channel", responses.len());
+    let mut to_decrypt = fresh;
+    to_decrypt.append(&mut retry_rows);
+
+    let responses = decrypt_batch(&state, &channel_uuid, to_decrypt).await?;
+
+    info!(
+        "Synced {} new message(s) for channel ({} locked retried)",
+        responses.len(),
+        retried
+    );
     Ok(responses)
 }
 
@@ -1517,12 +1874,21 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
             continue;
         }
 
-        for (msg_id, channel_id, content, _msg_type, reply_to_id, attachments, disappears_at) in pending {
-            match ratchet_encrypt(state, &channel_id, content.as_bytes()).await {
+        for (msg_id, channel_id, content, msg_type_str, reply_to_id, attachments, disappears_at) in pending {
+            match ratchet_encrypt(state, &channel_id, &msg_id, content.as_bytes()).await {
                 Ok((ciphertext_b64, iv_b64, crypto_meta)) => {
                     let reply_uuid = reply_to_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
                     let disappears_dt = disappears_at.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
                     let now = Utc::now();
+                    let msg_type = match msg_type_str.as_str() {
+                        "image" => MessageType::Image,
+                        "video" => MessageType::Video,
+                        "audio" => MessageType::Audio,
+                        "file" => MessageType::File,
+                        "system" => MessageType::System,
+                        "call" => MessageType::Call,
+                        _ => MessageType::Text,
+                    };
 
                     let message = Message {
                         id: msg_id,
@@ -1533,7 +1899,7 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                         ciphertext: ciphertext_b64.clone(),
                         iv: iv_b64.clone(),
                         crypto_meta: Some(crypto_meta.clone()),
-                        message_type: MessageType::Text,
+                        message_type: msg_type.clone(),
                         status: MessageStatus::Sending,
                         reply_to_id: reply_uuid,
                         pinned: false,
@@ -1551,52 +1917,86 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                         let _ = db.insert_message(&message);
                     }
 
-                    let network_ok = {
-                        let network = state.network.read().await;
-                        if config::configured("VEILANON_SUPABASE_URL") {
-                            let payload = serde_json::json!({
-                                "id": msg_id.to_string(),
-                                "channel_id": channel_id.to_string(),
-                                "sender_id": identity.id.to_string(),
-                                "sender_device_id": identity.device_id.to_string(),
-                                "ciphertext": ciphertext_b64,
-                                "iv": iv_b64,
-                                "crypto_meta": crypto_meta,
-                                "schema_version": 1,
-                                "client_created_at": now.to_rfc3339(),
-                                "disappears_at": disappears_dt.map(|dt| dt.to_rfc3339()),
-                            });
-                            let payload = match payload {
-                                serde_json::Value::Object(map) => serde_json::Value::Object(
-                                    map.into_iter().filter(|(_, v)| !v.is_null()).collect(),
-                                ),
-                                other => other,
-                            };
-                            network.api.insert("messages", &payload).await.is_ok()
-                        } else {
-                            false
-                        }
-                    };
-
-                    {
-                        let db = state.db.read().await;
-                        if network_ok {
-                            let _ = db.update_message_status(&msg_id, &MessageStatus::Sent);
-                        } else {
-                            let _ = db.update_message_status(&msg_id, &MessageStatus::Queued);
-                        }
-                        let _ = (*db).delete_pending_dm(&msg_id);
+                    if !config::configured("VEILANON_SUPABASE_URL") {
+                        debug!("Pending DM {} kept: no control plane configured", msg_id);
+                        continue;
                     }
 
-                    let _ = state.app.emit("veilanon:realtime-message", serde_json::json!({
-                        "channel_id": channel_id.to_string(),
+                    let payload = serde_json::json!({
                         "id": msg_id.to_string(),
-                    }));
+                        "channel_id": channel_id.to_string(),
+                        "sender_id": identity.id.to_string(),
+                        "sender_device_id": identity.device_id.to_string(),
+                        "ciphertext": ciphertext_b64,
+                        "iv": iv_b64,
+                        "crypto_meta": crypto_meta,
+                        "message_type": match msg_type {
+                            MessageType::File => "file",
+                            MessageType::Image => "image",
+                            MessageType::Video => "video",
+                            MessageType::Audio => "audio",
+                            MessageType::System => "system",
+                            MessageType::Call => "call",
+                            MessageType::Text => "text",
+                        },
+                        "reply_to_id": reply_uuid.map(|r| r.to_string()),
+                        "attachments": attachments,
+                        "schema_version": 1,
+                        "client_created_at": now.to_rfc3339(),
+                        "disappears_at": disappears_dt.map(|dt| dt.to_rfc3339()),
+                    });
+                    let payload = match payload {
+                        serde_json::Value::Object(map) => serde_json::Value::Object(
+                            map.into_iter().filter(|(_, v)| !v.is_null()).collect(),
+                        ),
+                        other => other,
+                    };
 
-                    info!("Flushed pending DM message for peer {}", peer_id);
+                    match insert_message_remote(state, &channel_id, &identity.id, &payload).await {
+                        Ok(()) => {
+                            {
+                                let db = state.db.read().await;
+                                let _ = db.update_message_status(&msg_id, &MessageStatus::Sent);
+                                let _ = (*db).delete_pending_dm(&msg_id);
+                            }
+                            let _ = state.app.emit("veilanon:realtime-message", serde_json::json!({
+                                "channel_id": channel_id.to_string(),
+                                "id": msg_id.to_string(),
+                            }));
+                            info!("Flushed pending DM message for peer {}", peer_id);
+                        }
+                        Err(e) if is_offline_error(&e) => {
+                            // Keep the pending row so the next flush retries it.
+                            let db = state.db.read().await;
+                            let _ = db.update_message_status(&msg_id, &MessageStatus::Queued);
+                            debug!("Pending DM {} still offline: {}", msg_id, e);
+                        }
+                        Err(e) => {
+                            error!(
+                                "Pending DM {} for channel {} rejected by server: {}",
+                                msg_id, channel_id, e
+                            );
+                            {
+                                let db = state.db.read().await;
+                                let _ = db.update_message_status(&msg_id, &MessageStatus::Failed);
+                                let _ = (*db).delete_pending_dm(&msg_id);
+                            }
+                            let _ = state.app.emit(
+                                "veilanon:message-failed",
+                                serde_json::json!({
+                                    "channelId": channel_id.to_string(),
+                                    "messageId": msg_id.to_string(),
+                                    "error": e.to_string(),
+                                }),
+                            );
+                        }
+                    }
                 }
-                Err(_) => {
-                    debug!("Still cannot encrypt for peer {}; will retry later", peer_id);
+                Err(VeilError::PeerKeyMissing) => {
+                    debug!("Still waiting for peer {} key; message {} stays queued", peer_id, msg_id);
+                }
+                Err(e) => {
+                    warn!("Could not encrypt pending DM {} for peer {}: {}", msg_id, peer_id, e);
                 }
             }
         }
@@ -1623,8 +2023,8 @@ mod tests {
         let actor = Uuid::new_v4();
         let mut reactions: Vec<Reaction> = Vec::new();
 
-        mutate_reactions(&mut reactions, "👍", actor, true);
-        mutate_reactions(&mut reactions, "👍", actor, true);
+        mutate_reactions(&mut reactions, "g���", actor, true);
+        mutate_reactions(&mut reactions, "g���", actor, true);
 
         assert_eq!(reactions.len(), 1);
         assert_eq!(reactions[0].user_ids, vec![actor]);
@@ -1635,12 +2035,12 @@ mod tests {
     fn remove_reaction_drops_empty_entries() {
         let actor = Uuid::new_v4();
         let mut reactions = vec![Reaction {
-            emoji: "👍".to_string(),
+            emoji: "g���".to_string(),
             user_ids: vec![actor],
             count: 1,
         }];
 
-        mutate_reactions(&mut reactions, "👍", actor, false);
+        mutate_reactions(&mut reactions, "g���", actor, false);
 
         assert!(reactions.is_empty());
     }
@@ -1650,12 +2050,12 @@ mod tests {
         let actor_a = Uuid::new_v4();
         let actor_b = Uuid::new_v4();
         let mut reactions = vec![Reaction {
-            emoji: "🔥".to_string(),
+            emoji: "g���".to_string(),
             user_ids: vec![actor_a, actor_b],
             count: 2,
         }];
 
-        mutate_reactions(&mut reactions, "🔥", actor_a, false);
+        mutate_reactions(&mut reactions, "g���", actor_a, false);
 
         assert_eq!(reactions.len(), 1);
         assert_eq!(reactions[0].user_ids, vec![actor_b]);

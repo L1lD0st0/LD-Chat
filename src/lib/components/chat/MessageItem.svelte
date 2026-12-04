@@ -215,6 +215,16 @@
     await messageStore.deleteMessage(message.channelId, message.id);
   }
 
+  /** "Gönderilemedi • Tekrar dene" — resend the same content/attachments. */
+  async function retryFailed() {
+    if (!isOwn) return;
+    try {
+      await messageStore.retrySend(message.channelId, message);
+    } catch {
+      toastStore.error('Mesaj gönderilemedi. Tekrar deneyin.');
+    }
+  }
+
   async function handleCopy() {
     if (message.content) {
       await copyText(message.content);
@@ -760,8 +770,18 @@
           <span class="veil-message-status" aria-label="Status: {message.status}">
             {#if message.status === 'sending'}
               <span class="veil-status-spinner" aria-hidden="true"></span>
+            {:else if message.status === 'waiting_key'}
+              <span class="veil-status-waiting" title="Anahtar bekleniyor">
+                <Icon name="key" size={11} /> Anahtar bekleniyor
+              </span>
+            {:else if message.status === 'queued'}
+              <span class="veil-status-waiting" title="Bağlantı bekleniyor">
+                <Icon name="clock" size={11} /> Sırada
+              </span>
             {:else if message.status === 'failed'}
-              <span class="veil-status-failed"><Icon name="x" size={12} /></span>
+              <button type="button" class="veil-status-retry" onclick={retryFailed} title="Tekrar dene">
+                Gönderilemedi • Tekrar dene
+              </button>
             {:else if message.status === 'read'}
               <span class="veil-status-read"><Icon name="check-double" size={13} /></span>
             {:else if message.status === 'delivered'}
@@ -850,8 +870,26 @@
         </div>
       {:else if message.content}
         <Markdown content={displayContent} />
+      {:else if message.status === 'locked'}
+        <span class="veil-message-locked">
+          <Icon name="lock" size={12} /> Şifreli mesaj — anahtar bekleniyor
+        </span>
       {/if}
     </div>
+
+    <!-- Delivery state for grouped messages (the header above shows it too). -->
+    {#if grouped && !isDeleted}
+      {#if message.status === 'failed'}
+        <div class="veil-message-delivery veil-delivery-failed">
+          <span>Gönderilemedi</span>
+          <button type="button" onclick={retryFailed}>Tekrar dene</button>
+        </div>
+      {:else if message.status === 'waiting_key'}
+        <div class="veil-message-delivery veil-delivery-waiting">
+          <Icon name="key" size={11} /> Anahtar bekleniyor
+        </div>
+      {/if}
+    {/if}
 
     <!-- Türkçe çeviri (orijinal mesaj dokunulmadan) -->
     {#if translated}
@@ -1143,6 +1181,53 @@
     display: inline-block;
   }
   .veil-status-failed { color: var(--veil-danger); display: inline-flex; }
+  .veil-status-waiting {
+    color: var(--veil-warning);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .veil-status-retry {
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    color: var(--veil-danger);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    text-decoration: underline dotted;
+  }
+  .veil-status-retry:hover { text-decoration: underline; }
+  .veil-message-locked {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--veil-text-muted);
+    font-style: italic;
+    font-size: 13px;
+  }
+  .veil-message-delivery {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .veil-delivery-failed { color: var(--veil-danger); }
+  .veil-delivery-failed button {
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline dotted;
+  }
+  .veil-delivery-waiting { color: var(--veil-warning); }
   .veil-status-read { color: var(--veil-info); display: inline-flex; }
   .veil-status-delivered { display: inline-flex; }
   .veil-reply-flip { display: inline-flex; transform: scaleX(-1); }

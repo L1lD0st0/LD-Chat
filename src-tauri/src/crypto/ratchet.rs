@@ -142,8 +142,15 @@ impl RatchetState {
         })
     }
 
-    /// Encrypt a message — advances send ratchet
-    pub fn encrypt(&mut self, plaintext: &[u8]) -> VeilResult<(MessageHeader, Vec<u8>, Vec<u8>)> {
+    /// Encrypt a message — advances the send ratchet.
+    /// Returns the message key too: callers cache it so the sender can decrypt
+    /// its own message later without running it through the RECEIVING chain
+    /// (doing that would advance `chain_key_recv` and desync every later
+    /// incoming message).
+    pub fn encrypt(
+        &mut self,
+        plaintext: &[u8],
+    ) -> VeilResult<(MessageHeader, Vec<u8>, Vec<u8>, [u8; 32])> {
         let (msg_key, new_ck) = kdf_ck(&self.chain_key_send)?;
         self.chain_key_send = new_ck.to_vec();
         
@@ -155,7 +162,7 @@ impl RatchetState {
         self.send_count += 1;
         
         let (ciphertext, nonce) = encrypt_aes_gcm(&msg_key, plaintext)?;
-        Ok((header, ciphertext, nonce))
+        Ok((header, ciphertext, nonce, msg_key))
     }
 
     /// Decrypt a message — may perform DH ratchet step.
@@ -286,18 +293,46 @@ mod tests {
         )
         .unwrap();
 
-        let (header, ciphertext, nonce) = a.encrypt(b"hello ratchet").unwrap();
+        let (header, ciphertext, nonce, _key) = a.encrypt(b"hello ratchet").unwrap();
         let (plaintext, _key) = b.decrypt(&header, &ciphertext, &nonce).unwrap();
         assert_eq!(plaintext, b"hello ratchet");
 
-        let (header2, ciphertext2, nonce2) = b.encrypt(b"reply").unwrap();
+        let (header2, ciphertext2, nonce2, _key2) = b.encrypt(b"reply").unwrap();
         let (plaintext2, _key2) = a.decrypt(&header2, &ciphertext2, &nonce2).unwrap();
         assert_eq!(plaintext2, b"reply");
     }
 
+    /// Regression: a sender re-reading its OWN message must use the cached send
+    /// key, never the receiving chain. Feeding own messages through `decrypt`
+    /// advances `chain_key_recv`, after which the peer's next reply (same
+    /// `message_count`) no longer decrypts and the chat silently dies.
     #[test]
-    fn kdf_ck_is_deterministic() {
-        let chain = [0xAB; 32];
+    fn cached_send_key_reads_own_message_without_desyncing_recv_chain() {
+        let priv_a = [7u8; 32];
+        let priv_b = [9u8; 32];
+        let pub_a = X25519PublicKey::from(&StaticSecret::from(priv_a));
+        let pub_b = X25519PublicKey::from(&StaticSecret::from(priv_b));
+        let root = [3u8; 32];
+
+        let mut a = RatchetState::new(priv_a, &hex::encode(pub_a.as_bytes()), &hex::encode(pub_b.as_bytes()), root).unwrap();
+        let mut b = RatchetState::new(priv_b, &hex::encode(pub_b.as_bytes()), &hex::encode(pub_a.as_bytes()), root).unwrap();
+
+        let (h1, ct1, n1, k1) = a.encrypt(b"one").unwrap();
+        let (h2, ct2, n2, k2) = a.encrypt(b"two").unwrap();
+        assert_eq!(b.decrypt(&h1, &ct1, &n1).unwrap().0, b"one");
+        assert_eq!(b.decrypt(&h2, &ct2, &n2).unwrap().0, b"two");
+
+        // Sender re-reads through the cached keys only.
+        assert_eq!(decrypt_aes_gcm(&k1, &ct1, &n1).unwrap(), b"one");
+        assert_eq!(decrypt_aes_gcm(&k2, &ct2, &n2).unwrap(), b"two");
+
+        // The receiving chain must still be at zero for the peer's first reply.
+        let (h3, ct3, n3, _k3) = b.encrypt(b"reply").unwrap();
+        assert_eq!(a.decrypt(&h3, &ct3, &n3).unwrap().0, b"reply");
+    }
+
+    #[test]
+    fn kdf_ck_is_deterministic() {        let chain = [0xAB; 32];
         let (msg_key_a, next_a) = kdf_ck(&chain).unwrap();
         let (msg_key_b, next_b) = kdf_ck(&chain).unwrap();
         assert_eq!(msg_key_a, msg_key_b);

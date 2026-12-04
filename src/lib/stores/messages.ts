@@ -17,7 +17,7 @@ export interface Message {
   senderId: string;
   content: string | null;
   messageType: string;
-  status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed' | 'queued';
+  status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed' | 'queued' | 'waiting_key' | 'locked';
   replyToId: string | null;
   pinned: boolean;
   reactions: Array<{ emoji: string; userIds: string[]; count: number }>;
@@ -87,6 +87,9 @@ function createMessageStore() {
   let broadcastUnlisten: (() => void) | null = null;
   let mlsSessionUnlisten: (() => void) | null = null;
   let mlsPendingUnlisten: (() => void) | null = null;
+  let dmKeyReadyUnlisten: (() => void) | null = null;
+  let keyWaitingUnlisten: (() => void) | null = null;
+  let messageFailedUnlisten: (() => void) | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let dmSyncTimer: ReturnType<typeof setInterval> | null = null;
   const typingTimers: Record<string, ReturnType<typeof setTimeout>> = {};
@@ -253,6 +256,44 @@ function createMessageStore() {
           }
         );
       } catch { /* ignored */ }
+      try {
+        // The backend just established a DM ratchet session (peer key arrived):
+        // pending messages flush on their own, and "locked"/waiting rows here can
+        // be retried immediately.
+        dmKeyReadyUnlisten = await listen<{ channelId?: string }>(
+          'veilanon:dm-key-ready',
+          (event) => {
+            const channelId = event.payload?.channelId;
+            if (!channelId) return;
+            const ui = get(uiStore);
+            const isActive = ui.activeChannelId === channelId || ui.activeDmId === channelId;
+            void this.syncChannel(channelId);
+            if (isActive) void this.loadMessages(channelId);
+          }
+        );
+      } catch { /* ignored */ }
+      try {
+        keyWaitingUnlisten = await listen<{ channelId?: string; messageId?: string }>(
+          'veilanon:message-key-waiting',
+          (event) => {
+            const { channelId, messageId } = event.payload ?? {};
+            if (channelId && messageId) {
+              this.patchMessage(channelId, messageId, { status: 'waiting_key' });
+            }
+          }
+        );
+      } catch { /* ignored */ }
+      try {
+        messageFailedUnlisten = await listen<{ channelId?: string; messageId?: string }>(
+          'veilanon:message-failed',
+          (event) => {
+            const { channelId, messageId } = event.payload ?? {};
+            if (channelId && messageId) {
+              this.patchMessage(channelId, messageId, { status: 'failed' });
+            }
+          }
+        );
+      } catch { /* ignored */ }
       if (!pollTimer) {
         pollTimer = setInterval(() => {
           try {
@@ -301,7 +342,7 @@ function createMessageStore() {
             // Check if there is an optimistic sending message with the same content and sender from the last 15 seconds
             const optIdx = merged.findIndex(
               (x) =>
-                x.status === 'sending' &&
+                (x.status === 'sending' || x.status === 'waiting_key') &&
                 x.senderId === (currentUserId || 'self') &&
                 x.content === m.content &&
                 Math.abs((x.createdAt || 0) - (m.createdAt || 0)) < 15
@@ -407,8 +448,10 @@ function createMessageStore() {
             channelId,
           });
         }
-      } catch {
-        // sync failed, next interval will retry
+      } catch (err) {
+        // Sync failed (offline, key not ready, server error). Never silent: the
+        // poll retries, but the failure must be visible in devtools/logs.
+        console.warn('[messages] sync failed for channel', channelId, err);
       }
     },
 
@@ -536,6 +579,30 @@ function createMessageStore() {
       }
     },
 
+    /** Retry a failed send: drop the failed bubble (and its local row) and send
+     *  the same content again. Used by "Gönderilemedi • Tekrar dene". */
+    async retrySend(channelId: string, message: Message) {
+      const content = message.content ?? '';
+      if (!content.trim() && (!message.attachments || message.attachments.length === 0)) return;
+      const replyToId = message.replyToId ?? undefined;
+      const attachments = message.attachments ?? [];
+
+      update(s => {
+        const nextList = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== message.id);
+        saveChannelCache(channelId, nextList);
+        return {
+          ...s,
+          byChannel: { ...s.byChannel, [channelId]: nextList },
+        };
+      });
+      // Remove the failed local row so it cannot come back as a locked duplicate
+      // after a reload (best effort: it may never have reached the server).
+      if (message.id && !message.id.startsWith('temp')) {
+        try { await invoke('delete_message', { messageId: message.id }); } catch { /* local row already gone */ }
+      }
+      await this.sendMessage(channelId, content, replyToId, attachments);
+    },
+
     async loadMessages(channelId: string, beforeId?: string) {
       // Optimistic cache load: if channel is empty in memory, immediately load from local cache
       const curr = get({ subscribe });
@@ -565,7 +632,7 @@ function createMessageStore() {
 
         update(s => {
           const currentList = s.byChannel[channelId] ?? [];
-          const sendingMsgs = currentList.filter(m => m.status === 'sending' || m.status === 'queued');
+          const sendingMsgs = currentList.filter(m => m.status === 'sending' || m.status === 'queued' || m.status === 'waiting_key');
           
           let finalMessages: Message[];
           if (beforeId) {
@@ -736,6 +803,12 @@ function createMessageStore() {
         try { mlsPendingUnlisten(); } catch { /* ignore */ }
         mlsPendingUnlisten = null;
       }
+      for (const unlisten of [dmKeyReadyUnlisten, keyWaitingUnlisten, messageFailedUnlisten]) {
+        try { unlisten?.(); } catch { /* ignore */ }
+      }
+      dmKeyReadyUnlisten = null;
+      keyWaitingUnlisten = null;
+      messageFailedUnlisten = null;
       if (typeof window !== 'undefined') {
         try {
           const keysToRemove: string[] = [];

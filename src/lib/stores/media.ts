@@ -211,6 +211,8 @@ function createMediaStore() {
   let localSpeakingSeenAt = 0;
   let isJoining = false;
   let previewStream: MediaStream | null = null;
+  /** Peer of the 1:1 call this client initiated (for decline/end filtering). */
+  let callPeerId: string | null = null;
 
   const participantVolumeMap: Record<string, number> = {};
   const screenShareVolumeMap: Record<string, number> = {};
@@ -786,6 +788,7 @@ function createMediaStore() {
 
   function resetState() {
     activeKeyProvider = null;
+    callPeerId = null;
     stopLatencyProbe();
     stopLocalVad();
     stopSpeakingWatchdog();
@@ -863,7 +866,7 @@ function createMediaStore() {
       }
     },
 
-    async joinVoice(channelId: string, withCamera = false, withScreen = false) {
+    async joinVoice(channelId: string, withCamera = false, withScreen = false, forceDirect = false) {
       const current = get({ subscribe });
       if (current.isInCall && current.channelId === channelId && room) {
         if (withCamera && !current.isCameraOn) {
@@ -908,7 +911,7 @@ function createMediaStore() {
         // Determine whether this is a 1:1 DM or a server/group E2EE voice channel.
         const spacesSnapshot = get(spaceStore);
         const dmChannel = spacesSnapshot.dmChannels.find(d => d.id === channelId);
-        const isDirectDm = Boolean(dmChannel && dmChannel.channelType === 'dm');
+        const isDirectDm = forceDirect || Boolean(dmChannel && dmChannel.channelType === 'dm');
 
         // For every server / group E2EE voice channel, sync OpenMLS (Welcome + Commits + member adds)
         // BEFORE requesting the LiveKit token & call key so voice calls NEVER fall back to non-MLS DTLS-SRTP.
@@ -1120,8 +1123,18 @@ function createMediaStore() {
           }
         };
 
-        r.on(RoomEvent.LocalTrackPublished, refresh);
-        r.on(RoomEvent.LocalTrackUnpublished, refresh);
+        r.on(RoomEvent.LocalTrackPublished, (publication) => {
+          if (publication.source === Track.Source.Camera) {
+            console.debug('[camera] published', publication.trackSid, publication.source, Boolean(publication.track));
+          }
+          refresh();
+        });
+        r.on(RoomEvent.LocalTrackUnpublished, (publication) => {
+          if (publication.source === Track.Source.Camera) {
+            console.debug('[camera] unpublished', publication.trackSid, publication.source);
+          }
+          refresh();
+        });
         r.on(RoomEvent.TrackMuted, refresh);
         r.on(RoomEvent.TrackUnmuted, refresh);
         r.on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakersChanged);
@@ -1131,6 +1144,9 @@ function createMediaStore() {
           dispatchRoomData(payload, participant, topic);
         });
         r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+          if (track.source === Track.Source.Camera) {
+            console.debug('[camera] published remote', track.sid, track.source);
+          }
           attachAudioTrack(track, participant?.sid ?? '');
           refresh();
         });
@@ -1257,7 +1273,11 @@ function createMediaStore() {
         }
 
         if (withCamera && r.localParticipant) {
-          await r.localParticipant.setCameraEnabled(true).catch(() => {});
+          // Camera is independent of ScreenShare: toggleCamera publishes its own
+          // Track.Source.Camera publication and surfaces real failures.
+          await this.toggleCamera().catch((err) => {
+            console.warn('[camera] auto-enable failed:', err);
+          });
         }
         if (withScreen && r.localParticipant) {
           await this.startScreenShare().catch(() => {});
@@ -1296,6 +1316,43 @@ function createMediaStore() {
       }
     },
 
+    /**
+     * Start a 1:1 DM call: join the deterministic DM channel's LiveKit room and
+     * ring the peer over the realtime broadcast. `channelId` must be supplied by
+     * the caller (DM ids are fixed elsewhere — this store never generates ids).
+     */
+    async startDirectCall(
+      peerId: string,
+      channelId: string,
+      opts: { video?: boolean } = {},
+    ) {
+      if (!peerId) throw new Error('Arama yapılacak kullanıcı bulunamadı.');
+      const video = Boolean(opts.video);
+      const current = get({ subscribe });
+      if (current.isInCall && current.channelId === channelId) {
+        if (video && !current.isCameraOn) await this.toggleCamera();
+      } else if (current.isInCall) {
+        await this.switchVoiceChannel(channelId, video, true);
+      } else {
+        await this.joinVoice(channelId, video, false, true);
+      }
+      callPeerId = peerId;
+      try {
+        await invoke('broadcast_call_signal', {
+          input: { kind: 'call_invite', channelId, peerId, video },
+        });
+      } catch (err) {
+        toastStore.warning(
+          `Aramaya katıldın ama davet gönderilemedi: ${String(err).replace(/^Error:\s*/, '')}`,
+        );
+      }
+    },
+
+    /** Peer of the 1:1 call this client initiated (null outside/before a call). */
+    getCallPeerId(): string | null {
+      return callPeerId;
+    },
+
     async leaveVoice() {
       isJoining = false;
       const r = room;
@@ -1312,7 +1369,7 @@ function createMediaStore() {
       } catch { /* idempotent */ }
     },
 
-    async switchVoiceChannel(channelId: string, withCamera = false) {
+    async switchVoiceChannel(channelId: string, withCamera = false, forceDirect = false) {
       isJoining = false;
       const oldRoom = room;
       room = null;
@@ -1333,7 +1390,7 @@ function createMediaStore() {
       try {
         await invoke('leave_voice_channel');
       } catch { /* idempotent */ }
-      await this.joinVoice(channelId, withCamera);
+      await this.joinVoice(channelId, withCamera, false, forceDirect);
     },
 
     async toggleMute() {
@@ -1555,7 +1612,15 @@ function createMediaStore() {
               videoOpts.deviceId = { exact: s.videoDeviceId };
             }
           } catch { /* defaults */ }
-          await room.localParticipant.setCameraEnabled(true, videoOpts);
+          // Publishes its own Track.Source.Camera publication on its own
+          // transceiver — the screen-share track is never muted or unpublished.
+          const published = await room.localParticipant.setCameraEnabled(true, videoOpts);
+          const cameraPub =
+            published ?? room.localParticipant.getTrackPublication(Track.Source.Camera);
+          if (!cameraPub?.track) {
+            throw new Error('Kamera yayını oluşmadı (track yok)');
+          }
+          console.debug('[camera] published', cameraPub.trackSid, cameraPub.source, Boolean(cameraPub.track));
           update(s => ({ ...s, isCameraOn: true }));
         }
       } catch (err) {

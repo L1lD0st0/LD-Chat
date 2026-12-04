@@ -360,6 +360,44 @@ pub async fn broadcast_voice_state(
     Ok(())
 }
 
+/// 1:1 çağrı sinyali (`call_invite` / `call_decline` / `call_end`).
+/// Ephemeral: realtime broadcast kanalından gider, veritabanına yazılmaz.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallSignalInput {
+    pub kind: String,
+    pub channel_id: String,
+    pub peer_id: String,
+    pub video: bool,
+}
+
+#[tauri::command]
+pub async fn broadcast_call_signal(
+    input: CallSignalInput,
+    state: State<'_, AppState>,
+) -> Result<(), VeilError> {
+    let kind = match input.kind.as_str() {
+        "call_invite" | "call_decline" | "call_end" => input.kind.as_str(),
+        _ => return Err(VeilError::InvalidInput("invalid call signal kind".into())),
+    };
+    let Some(identity) = state.get_or_restore_identity().await else {
+        return Ok(());
+    };
+    let realtime = state.network.read().await.realtime.clone();
+    realtime.broadcast(serde_json::json!({
+        "type": kind,
+        "channelId": input.channel_id,
+        "targetId": input.peer_id,
+        "fromUserId": identity.id.to_string(),
+        "fromUsername": identity.username,
+        "fromDisplayName": identity.display_name,
+        "fromAvatarHash": identity.avatar_hash,
+        "video": input.video,
+        "sentAt": chrono::Utc::now().timestamp_millis(),
+    }));
+    Ok(())
+}
+
 /// Read a local image file and return it as a base64 data URL for inline preview.
 #[tauri::command]
 pub async fn read_image_as_base64(path: String) -> Result<String, VeilError> {
