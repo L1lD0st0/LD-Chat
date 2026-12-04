@@ -12,6 +12,9 @@
   import DevicePopover from './DevicePopover.svelte';
   import AudioProcessingControls from './AudioProcessingControls.svelte';
   import ScreenShareQualityPopover from './ScreenShareQualityPopover.svelte';
+  import SoundboardPopover from './SoundboardPopover.svelte';
+  import WatchTogether from './WatchTogether.svelte';
+  import { initSoundboard } from '$lib/stores/soundboard';
   import {
     loadScreenShareQuality,
     type ScreenShareQuality,
@@ -38,7 +41,8 @@
   let screenQuality = $state<ScreenShareQuality>(loadScreenShareQuality());
   let audioPopOpen = $state(false);
   let masterVolume = $state(100);
-  let deviceMenu = $state<'mic' | 'output' | 'camera' | 'screen' | null>(null);
+  let deviceMenu = $state<'mic' | 'output' | 'camera' | 'screen' | 'soundboard' | null>(null);
+  let watchOpen = $state(false);
   let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
     input: null,
     output: null,
@@ -193,7 +197,7 @@
     fsChromeVisible = true;
     clearFsIdleTimer();
     fsIdleTimer = setTimeout(() => {
-      if (isFullscreen && !audioPopOpen && deviceMenu !== 'screen') {
+      if (isFullscreen && !audioPopOpen && deviceMenu !== 'screen' && deviceMenu !== 'soundboard') {
         fsChromeVisible = false;
       }
     }, 2600);
@@ -254,6 +258,8 @@
   onMount(() => {
     syncParticipantsAndTracks();
     void loadDeviceIds();
+    // Receiving soundboard sounds must work even if the popover was never opened.
+    initSoundboard();
 
     const onFullscreenChange = () => {
       isNativeFullscreen = !!containerEl && document.fullscreenElement === containerEl;
@@ -345,7 +351,7 @@
     }
   }
 
-  function toggleDeviceMenu(menu: 'mic' | 'output' | 'camera' | 'screen') {
+  function toggleDeviceMenu(menu: 'mic' | 'output' | 'camera' | 'screen' | 'soundboard') {
     deviceMenu = deviceMenu === menu ? null : menu;
   }
 
@@ -426,19 +432,24 @@
 
   <!-- Main Unified Discord Call & Stream Stage -->
   <main class="veil-vc-content">
-    <ParticipantGrid
-      participants={remotes}
-      localParticipant={room?.localParticipant ?? null}
-      screenShares={activeScreenShares}
-      {room}
-      focusedTileId={isFocused ? focusedTileId : null}
-      {hideOthers}
-      {isFullscreen}
-      onFocusTile={focusTile}
-      onExitFocus={exitFocus}
-      onToggleHideOthers={toggleHideOthers}
-      onToggleFullscreen={toggleFullscreen}
-    />
+    {#if watchOpen}
+      <WatchTogether onclose={() => (watchOpen = false)} />
+    {/if}
+    <div class="veil-vc-grid">
+      <ParticipantGrid
+        participants={remotes}
+        localParticipant={room?.localParticipant ?? null}
+        screenShares={activeScreenShares}
+        {room}
+        focusedTileId={isFocused ? focusedTileId : null}
+        {hideOthers}
+        {isFullscreen}
+        onFocusTile={focusTile}
+        onExitFocus={exitFocus}
+        onToggleHideOthers={toggleHideOthers}
+        onToggleFullscreen={toggleFullscreen}
+      />
+    </div>
   </main>
 
 
@@ -581,6 +592,41 @@
         </div>
       </div>
 
+      <!-- Soundboard -->
+      <div class="ld-dock-anchor ld-dock-anchor-bare">
+        <button
+          type="button"
+          class="ld-dock-btn"
+          class:feature-on={deviceMenu === 'soundboard'}
+          disabled={!media.isInCall}
+          onclick={() => toggleDeviceMenu('soundboard')}
+          title={media.isInCall ? 'Ses Tahtası' : 'Ses tahtası için aramaya katıl'}
+          aria-label="Ses tahtası"
+          aria-expanded={deviceMenu === 'soundboard'}
+        >
+          <Icon name="music" size={18} />
+        </button>
+        <SoundboardPopover
+          open={deviceMenu === 'soundboard'}
+          align="center"
+          onclose={() => (deviceMenu = null)}
+        />
+      </div>
+
+      <!-- Watch Together -->
+      <button
+        type="button"
+        class="ld-dock-btn"
+        class:feature-on={watchOpen}
+        disabled={!media.isInCall}
+        onclick={() => (watchOpen = !watchOpen)}
+        title="Birlikte İzle"
+        aria-label="Birlikte izle"
+        aria-pressed={watchOpen}
+      >
+        <Icon name="film" size={18} />
+      </button>
+
       <!-- Master Volume Popover -->
       <div class="veil-vc-popover-wrap">
         <button
@@ -696,6 +742,9 @@
     display: flex;
     align-items: stretch;
     border-left: 1px solid #2a3040;
+  }
+  .ld-dock-anchor-bare {
+    border-left: 0;
   }
   .ld-dock-arrow {
     width: 20px;
@@ -881,10 +930,19 @@
     min-height: 0;
     min-width: 0;
     display: flex;
+    flex-direction: column;
     width: 100%;
     height: 100%;
     position: relative;
     overflow: hidden;
+  }
+
+  .veil-vc-grid {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    width: 100%;
   }
 
   .veil-vc-dock-wrap {
@@ -941,6 +999,11 @@
     background: #262c38;
     border-color: #343d4e;
     color: #ffffff;
+  }
+
+  .ld-dock-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .ld-dock-btn.speaking {

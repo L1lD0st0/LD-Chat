@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{auth, bots, crypto as crypto_cmd, files, gifs, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
+use commands::{activity, auth, bots, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -538,6 +538,8 @@ pub fn run() {
             social::group_dm_create,
             social::presence_update,
             social::typing_set,
+            activity::get_local_activity,
+            activity::broadcast_activity,
             social::get_user_profile,
             social::refresh_profile,
             social::resolve_username,
@@ -584,6 +586,8 @@ pub fn run() {
             privacy_tools::get_privacy_endpoints_and_relays,
             // Media Scrape
             media_scrape::scrape_url,
+            translate::translate_text,
+            media_cards::fetch_media_card,
         ])
         .run(tauri::generate_context!())
         .expect("LD Chat: fatal error while running application");

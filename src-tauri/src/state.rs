@@ -62,6 +62,8 @@ pub struct AppSettings {
     /// Kayıt tarihi profilde görünsün mü? Açıkken herkes görür; kapalıyken
     /// yalnızca kullanıcının kendisi görür.
     pub show_join_date: bool,
+    /// "Şu An Dinliyor / Oynuyor" aktivitesi (yerel tespit + eşlere yayın).
+    pub show_activity: bool,
     /// Ağ & Bağlantı Gizliliği (Tor / Proxy / WireGuard)
     pub network_privacy: NetworkPrivacySettings,
 
@@ -312,6 +314,7 @@ impl Default for AppSettings {
             notification_preview: NotificationPreview::None,
             telemetry_enabled: false,
             show_join_date: false,
+            show_activity: true,
             network_privacy: NetworkPrivacySettings::default(),
             theme: Theme::Dark,
             font_size: 14,

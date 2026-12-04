@@ -16,6 +16,7 @@
   import UpdateBanner from '$lib/components/ui/UpdateBanner.svelte';
   import UpdateModal from '$lib/components/ui/UpdateModal.svelte';
   import { updaterStore } from '$lib/stores/updater';
+  import { startActivityWatcher, stopActivityWatcher } from '$lib/stores/activity';
 
   let { children } = $props();
   let mounted = $state(false);
@@ -399,6 +400,12 @@
       }
     }, 30000);
 
+    // "Şu An Dinliyor / Oynuyor": 10 sn'de bir yerel aktivite (SMTC + oyun taraması),
+    // değiştiğinde realtime `presence_activity` yayını ile eşlere iletilir.
+    if ('__TAURI_INTERNALS__' in window) {
+      void startActivityWatcher();
+    }
+
     const onBeforeUnload = () => {
       if ($authStore.isAuthenticated) {
         try {
@@ -446,6 +453,7 @@
 
     cleanupNetwork = () => {
       clearInterval(presenceHeartbeat);
+      stopActivityWatcher();
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);

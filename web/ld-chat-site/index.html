@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LD Chat — Hafif, Şifreli, Kendi Sunucunda</title>
+  <meta name="description" content="LD Chat: Tauri v2 + Rust ile geliştirilen, uçtan uca şifreli, kendi sunucunda barındırılan hafif masaüstü iletişim uygulaması. Windows 10/11 (x64).">
+  <meta name="theme-color" content="#0E1116">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="assets/logo-64.png" type="image/png" sizes="64x64">
+  <link rel="apple-touch-icon" href="assets/logo-180.png">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="LD Chat — Hafif, Şifreli, Kendi Sunucunda">
+  <meta property="og:description" content="Tauri v2 + Rust. Uçtan uca şifreli mesajlar, 60 FPS ekran paylaşımı, 48 kHz stereo ses. Kendi sunucun, kendi kuralların.">
+  <meta property="og:image" content="https://ldchat.ttmadethat.shop/assets/logo-180.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">İçeriğe geç</a>
+
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top" aria-label="LD Chat ana sayfa">
+        <img class="brand-mark" src="assets/logo-64.png" alt="" width="28" height="28">
+        <span class="brand-name">LD Chat</span>
+      </a>
+      <nav class="nav-links" aria-label="Ana menü">
+        <a href="#features">Özellikler</a>
+        <a href="#release">Sürüm Notları</a>
+        <a href="https://git.ttmadethat.shop/" target="_blank" rel="noopener noreferrer">Kaynak Kodu</a>
+      </nav>
+      <a class="btn btn-small btn-primary nav-cta" href="#release">İndir</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="wrap hero-inner">
+        <p class="eyebrow">LD Apps · Windows Masaüstü</p>
+        <h1>Hafif, Şifreli,<br>Kendi Sunucunda.</h1>
+        <p class="lede">
+          Tauri v2 ve Rust ile yazıldı. Uçtan uca şifreli mesajlar, düşük gecikmeli
+          ses ve ekran paylaşımı — kendi sunucunda, kendi kurallarınla.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary btn-lg" id="hero-download"
+             href="https://ttmadethat.shop/updates/ld-chat/LD-Chat-Setup-v0.1.7.exe" rel="noopener">
+            Windows için İndir (<span data-version>v0.1.7</span>)
+          </a>
+          <a class="btn btn-ghost btn-lg" href="https://git.ttmadethat.shop/" target="_blank" rel="noopener noreferrer">
+            Kaynak Kodunu İncele
+          </a>
+        </div>
+        <ul class="strip" aria-label="Teknik özet">
+          <li>Windows 10/11 (x64)</li>
+          <li>Açık Kaynak</li>
+          <li>Otomatik Güncelleme (OTA)</li>
+          <li>E2EE</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">01 / Özellikler</p>
+          <h2>Mühendislik, gösteriş değil.</h2>
+          <p class="section-sub">Gizliliği varsayılan, performansı ölçülebilir kılan altı temel.</p>
+        </div>
+
+        <div class="grid">
+          <article class="card feature">
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l7 3v5c0 4.4-3 8.4-7 9.5-4-1.1-7-5.1-7-9.5V6l7-3z"/>
+                <path d="M9.5 12l1.8 1.8L15 10.2"/>
+              </svg>
+            </span>
+            <h3>Uçtan Uca Şifreleme</h3>
+            <p>Mesajlar, dosyalar ve aramalar cihazda şifrelenir. Sunucu yalnızca opak zarfları taşır; içeriği göremez.</p>
+          </article>
+
+          <article class="card feature">
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2.5" y="4.5" width="19" height="12" rx="1.5"/>
+                <path d="M8 20h8M12 16.5V20"/>
+                <path d="M6.5 12.5v-2M9.5 14V9M12.5 13V8M15.5 14V9M18.5 12.5v-2"/>
+              </svg>
+            </span>
+            <h3>60 FPS · 48 kHz Stereo</h3>
+            <p>Ekran ve ses paylaşımı 60 FPS'e, ses 48 kHz stereo Opus'a kadar. Düşük gecikmeli LiveKit altyapısı.</p>
+          </article>
+
+          <article class="card feature">
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6.5" y="6.5" width="11" height="11" rx="2"/>
+                <path d="M10 3v3.5M14 3v3.5M10 17.5V21M14 17.5V21M3 10h3.5M3 14h3.5M17.5 10H21M17.5 14H21"/>
+              </svg>
+            </span>
+            <h3>Sıfır Şişkinlik: Tauri v2 + Rust</h3>
+            <p>Electron yok. Rust çekirdeği, küçük kurulum boyutu ve düşük RAM kullanımı; açılışta bekleme yok.</p>
+          </article>
+
+          <article class="card feature">
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="8" width="16" height="11" rx="2"/>
+                <path d="M12 8V5M9.5 5h5"/>
+                <circle cx="9" cy="12.5" r="1" fill="currentColor" stroke="none"/>
+                <circle cx="15" cy="12.5" r="1" fill="currentColor" stroke="none"/>
+                <path d="M9.5 16h5M1.5 11v4M22.5 11v4"/>
+              </svg>
+            </span>
+            <h3>Bot &amp; Entegrasyon API'si</h3>
+            <p>Slash komutları, embed'ler, butonlar ve SSE gateway ile kendi botlarını ve entegrasyonlarını çalıştır.</p>
+          </article>
+
+          <article class="card feature">
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="6" cy="7" r="2.5"/>
+                <circle cx="18" cy="7" r="2.5"/>
+                <circle cx="12" cy="18" r="2.5"/>
+                <path d="M7.5 9l3 6.5M16.5 9l-3 6.5M8.5 7h7"/>
+              </svg>
+            </span>
+            <h3>Gizlilik Tünelleme</h3>
+            <p>WARP, Shadowsocks, WireGuard ve Tor modları. DPI engellerini aş; tünel düşerse bağlantı otomatik geri döner.</p>
+          </article>
+
+          <article class="card feature">
+            <span class="icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="9" cy="8" r="3"/>
+                <path d="M3.5 19.5c0-3.3 2.5-5.5 5.5-5.5s5.5 2.2 5.5 5.5"/>
+                <path d="M15.5 5.6a3 3 0 0 1 0 5.6M17.5 14.6c1.9.6 3 2.3 3 4.9"/>
+              </svg>
+            </span>
+            <h3>Topluluk Araçları</h3>
+            <p>GIPHY, Soundboard, Watch Together ve Rich Presence. Sunucunu canlı tutan küçük ama yerinde detaylar.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="release">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">02 / Sürüm Notları</p>
+          <h2>En son sürüm</h2>
+        </div>
+
+        <div class="card release">
+          <div class="release-top">
+            <div class="release-meta">
+              <span class="badge" data-version>v0.1.7</span>
+              <p class="release-date" id="release-date">4 Aralık 2026</p>
+            </div>
+            <p class="hint" id="fallback-hint" hidden>Son bilinen sürüm gösteriliyor — canlı manifeste ulaşılamadı.</p>
+          </div>
+
+          <pre class="notes" id="release-notes" aria-label="Sürüm notları">Sürüm notları yükleniyor…</pre>
+
+          <div class="release-actions">
+            <a class="btn btn-primary"
+               id="download-exe"
+               href="https://ttmadethat.shop/updates/ld-chat/LD-Chat-Setup-v0.1.7.exe" rel="noopener">
+              Windows için İndir (.exe)
+            </a>
+            <a class="btn btn-ghost"
+               id="download-msi"
+               href="https://ttmadethat.shop/static/downloads/ld-apps/LD-Chat-0.1.7.msi" rel="noopener">
+              MSI İndir (.msi)
+            </a>
+          </div>
+
+          <div class="hash" id="hash-row" hidden>
+            <label class="hash-label" for="hash-value">SHA-256</label>
+            <div class="hash-field">
+              <input class="hash-input" id="hash-value" type="text" readonly value="">
+              <button class="btn btn-small btn-ghost copy" type="button" data-copy-target="hash-value">Kopyala</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="source">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="eyebrow">03 / Kaynak Kod</p>
+          <h2>Kendi sunucumuzda, kendi Forgejo'muzda.</h2>
+        </div>
+
+        <div class="card source">
+          <div class="source-copy">
+            <h3>Self-hosted Forgejo</h3>
+            <p>
+              LD Chat deposu <a href="https://git.ttmadethat.shop/" target="_blank" rel="noopener noreferrer">git.ttmadethat.shop</a>
+              üzerinde barındırılır. Depoya erişim için Forgejo hesabı gerekebilir.
+            </p>
+            <a class="link-arrow" href="https://git.ttmadethat.shop/" target="_blank" rel="noopener noreferrer">
+              git.ttmadethat.shop <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+          <div class="clone">
+            <div class="clone-field">
+              <code id="clone-cmd">git clone https://git.ttmadethat.shop/LilDosto/LD-Chat.git</code>
+              <button class="btn btn-small btn-ghost copy" type="button" data-copy-target="clone-cmd">Kopyala</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <p>© 2026 LD Apps · AGPL-3.0</p>
+      <div class="footer-links">
+        <a href="https://git.ttmadethat.shop/" target="_blank" rel="noopener noreferrer">Forgejo</a>
+        <a href="https://ttmadethat.shop" rel="noopener">ttmadethat.shop</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

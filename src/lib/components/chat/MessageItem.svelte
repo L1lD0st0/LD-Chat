@@ -1,5 +1,6 @@
 <script lang="ts" module>
   import type { LinkPreviewResult } from '$lib/api/tauri';
+  import type { MediaCard } from '$lib/api/cards';
 
   const timeFormatter = new Intl.DateTimeFormat('tr-TR', {
     hour: '2-digit',
@@ -16,6 +17,27 @@
     }
     linkPreviewCache.set(url, value);
   }
+
+  // ── Zengin medya kartı (Steam / AniList) ──────────────────────────────────
+  const MEDIA_CARD_URL_PATTERN =
+    /^https?:\/\/(?:store\.steampowered\.com\/(?:agecheck\/)?app\/\d+|anilist\.co\/(?:anime|manga)\/\d+)(?:[/?#]|$)/i;
+  const mediaCardCache = new Map<string, MediaCard | null>();
+  const MAX_MEDIA_CARD_CACHE = 80;
+
+  function isMediaCardUrl(url: string): boolean {
+    return MEDIA_CARD_URL_PATTERN.test(url);
+  }
+
+  function cacheMediaCard(url: string, card: MediaCard | null) {
+    if (mediaCardCache.size >= MAX_MEDIA_CARD_CACHE) {
+      const firstKey = mediaCardCache.keys().next().value;
+      if (firstKey !== undefined) mediaCardCache.delete(firstKey);
+    }
+    mediaCardCache.set(url, card);
+  }
+
+  /** Mesaj başına çeviri sonucu — bileşen yeniden bağlansa da korunur. */
+  const translationCache = new Map<string, string>();
 
   // ── GIF algılama ──────────────────────────────────────────────────────────
   const URL_PATTERN = /https?:\/\/[^\s<>"'()]+/gi;
@@ -86,6 +108,7 @@
   import { authStore } from '$lib/stores/auth';
   import { clockSeconds } from '$lib/stores/clock';
   import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi } from '$lib/api/tauri';
+  import { fetchMediaCard, translateText } from '$lib/api/cards';
   import { permissionsStore } from '$lib/stores/permissions';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
@@ -163,6 +186,10 @@
   let menuItems = $state<ContextMenuItem[]>([]);
   let reactOpen = $state(false);
 
+  // ── Çeviri durumu (bu mesaja özel) ─────────────────────────────────────
+  let translated = $state<string | null>(null);
+  let translating = $state(false);
+
   // ── Inline düzenleme durumu (Discord tarzı) ────────────────────────────
   let editing = $state(false);
   let editDraft = $state('');
@@ -192,6 +219,28 @@
     if (message.content) {
       await copyText(message.content);
       toastStore.success('Kopyalandı');
+    }
+  }
+
+  /** Türkçeye çevir — sonuç yalnızca bu mesajın altında gösterilir. */
+  async function translateMessage() {
+    if (translating) return;
+    const text = (message.content ?? '').trim();
+    if (!text) return;
+    const cached = translationCache.get(message.id);
+    if (cached) {
+      translated = cached;
+      return;
+    }
+    translating = true;
+    try {
+      const result = await translateText(text, 'tr');
+      translationCache.set(message.id, result.translatedText);
+      translated = result.translatedText;
+    } catch {
+      toastStore.error('Çeviri alınamadı.');
+    } finally {
+      translating = false;
     }
   }
 
@@ -312,6 +361,15 @@
       { label: 'Kopyala', icon: 'copy', onClick: handleCopy },
       { label: 'Mesaj bağlantısı', icon: 'link', onClick: copyMessageLink },
     ];
+
+    if (!isDeleted && !gifMessage && (message.content ?? '').trim()) {
+      items.push({
+        label: translating ? 'Çevriliyor…' : 'Türkçeye Çevir',
+        icon: 'globe',
+        disabled: translating,
+        onClick: () => void translateMessage(),
+      });
+    }
 
     if (canSend) {
       items.push({ label: '', separator: true });
@@ -482,6 +540,8 @@
 
   onMount(() => {
     ensureGifFavoritesLoaded();
+    // Bileşen yeniden bağlanırsa daha önce alınmış çeviri kaybolmasın.
+    translated = translationCache.get(message.id) ?? null;
   });
 
   // ── Kaybolan Mesaj Geri Sayım Sayacı (paylaşımlı tek saat deposu) ──────
@@ -561,8 +621,46 @@
     }
   }
 
+  // ── Zengin medya kartı: Steam / AniList ─────────────────────────────────
+  let mediaCard = $state<MediaCard | null>(null);
+
+  const mediaCardUrl = $derived.by<string | null>(() => {
+    if (isDeleted || message.disappearsAt || gifMessage || botEmbed || isBotAuthor) return null;
+    const url = detectedUrls[0];
+    return url && isMediaCardUrl(url) ? url : null;
+  });
+
   $effect(() => {
-    const url: string | undefined = gifMessage ? undefined : detectedUrls[0];
+    const url = mediaCardUrl;
+    mediaCard = null;
+    if (!url) return;
+    if (mediaCardCache.has(url)) {
+      mediaCard = mediaCardCache.get(url) ?? null;
+      return;
+    }
+    let cancelled = false;
+    fetchMediaCard(url)
+      .then((card) => {
+        if (cancelled) return;
+        cacheMediaCard(url, card);
+        mediaCard = card;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Başarısız sonuç da önbellekte: aynı bağlantı için tekrar denenmez.
+        cacheMediaCard(url, null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  function openMediaCard() {
+    if (mediaCard) openExternalLink(mediaCard.url);
+  }
+
+  $effect(() => {
+    const url: string | undefined = gifMessage || mediaCardUrl ? undefined : detectedUrls[0];
     linkPreview = null;
     linkPreviewError = false;
     if (!url || message.disappearsAt) {
@@ -755,6 +853,18 @@
       {/if}
     </div>
 
+    <!-- Türkçe çeviri (orijinal mesaj dokunulmadan) -->
+    {#if translated}
+      <div class="veil-translation">
+        <p class="veil-translation-text">{translated}</p>
+        <button type="button" class="veil-translation-hide" onclick={() => (translated = null)}>Gizle</button>
+      </div>
+    {:else if translating}
+      <div class="veil-translation">
+        <p class="veil-translation-text">Çevriliyor…</p>
+      </div>
+    {/if}
+
     <!-- Bot embed kartı + butonlar -->
     {#if botEmbed}
       <div class="veil-embed" style="border-left-color: {botEmbed.color};">
@@ -822,8 +932,58 @@
       </div>
     {/if}
 
+    <!-- Steam / AniList zengin kart -->
+    {#if mediaCard && mediaCardUrl}
+      <div
+        class="veil-media-card"
+        class:anilist={mediaCard.kind !== 'steam'}
+        role="link"
+        tabindex="0"
+        aria-label="{mediaCard.title} — {mediaCardUrl}"
+        onclick={openMediaCard}
+        onkeydown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openMediaCard();
+          }
+        }}
+      >
+        {#if mediaCard.coverUrl}
+          <img
+            class="veil-media-cover"
+            src={mediaCard.coverUrl}
+            alt=""
+            loading="lazy"
+            onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+          />
+        {/if}
+        <div class="veil-media-body">
+          <p class="veil-media-title">{mediaCard.title}</p>
+          {#if mediaCard.badge || mediaCard.score !== null}
+            <div class="veil-media-chips">
+              {#if mediaCard.badge}
+                <span class="veil-media-chip">{mediaCard.badge}</span>
+              {:else if mediaCard.score !== null}
+                <span class="veil-media-chip">{Math.round(mediaCard.score)} puan</span>
+              {/if}
+            </div>
+          {/if}
+          {#if mediaCard.genres.length > 0}
+            <div class="veil-media-genres">
+              {#each mediaCard.genres as genre (genre)}
+                <span class="veil-media-genre">{genre}</span>
+              {/each}
+            </div>
+          {/if}
+          {#if mediaCard.summary}
+            <p class="veil-media-summary">{mediaCard.summary}</p>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
     <!-- Link Preview Card -->
-    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt && !gifMessage}
+    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt && !gifMessage && !mediaCardUrl}
       {#if linkPreviewLoading}
         <div class="veil-link-preview-loading">
           <div class="veil-link-preview-skeleton"></div>
@@ -1367,6 +1527,119 @@
   .veil-message-edit-btns {
     display: flex;
     gap: var(--space-2);
+  }
+
+  /* ── Türkçe çeviri bloğu ──────────────────────────────────────── */
+  .veil-translation {
+    border-left: 2px solid rgba(16, 185, 129, 0.5);
+    padding-left: 10px;
+    margin-top: 6px;
+    font-size: 13px;
+    color: #94A3B8;
+  }
+  .veil-translation-text {
+    margin: 0;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .veil-translation-hide {
+    margin-top: 2px;
+    padding: 0;
+    border: none;
+    background: none;
+    color: #10B981;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .veil-translation-hide:hover { text-decoration: underline; }
+
+  /* ── Steam / AniList zengin kartı ──────────────────────────────── */
+  .veil-media-card {
+    display: flex;
+    flex-direction: column;
+    margin-top: var(--space-2);
+    max-width: 420px;
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-radius: 12px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color var(--t-fast);
+    animation: veil-pop-in 0.18s ease-out;
+  }
+  .veil-media-card:hover,
+  .veil-media-card:focus-visible { border-color: #10B981; }
+  .veil-media-card.anilist { flex-direction: row; }
+  .veil-media-cover {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    background: #0E1116;
+  }
+  .veil-media-card.anilist .veil-media-cover {
+    width: 80px;
+    max-width: 80px;
+    max-height: 120px;
+    aspect-ratio: 2 / 3;
+    flex-shrink: 0;
+  }
+  .veil-media-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    min-width: 0;
+  }
+  .veil-media-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: #FFFFFF;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .veil-media-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .veil-media-chip {
+    font-size: 11px;
+    font-weight: 600;
+    color: #10B981;
+    background: rgba(16, 185, 129, 0.12);
+    border-radius: 6px;
+    padding: 2px 8px;
+  }
+  .veil-media-genres {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .veil-media-genre {
+    font-size: 10px;
+    color: #94A3B8;
+    background: #1C212B;
+    border: 1px solid #252B36;
+    border-radius: 6px;
+    padding: 1px 6px;
+  }
+  .veil-media-summary {
+    margin: 0;
+    font-size: 12.5px;
+    color: #94A3B8;
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
 
 </style>

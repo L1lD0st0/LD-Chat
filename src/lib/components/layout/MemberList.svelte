@@ -12,6 +12,7 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
+  import { peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -125,6 +126,9 @@
   onMount(() => {
     const unlisteners: Array<Promise<() => void>> = [];
 
+    // Eşlerin "Şu An Dinliyor / Oynuyor" yayını (paylaşılan store'a yazar).
+    initPeerActivityListener();
+
     unlisteners.push(
       listen('roles:changed', (e: { payload?: { spaceId?: string } }) => {
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
@@ -230,6 +234,14 @@
   function myPresence(m: MemberInfo): 'online' | 'away' | 'dnd' | 'offline' | 'invisible' {
     if (m.userId === me?.id) return ui.presence;
     return m.onlineStatus === 'invisible' ? 'offline' : m.onlineStatus;
+  }
+
+  /** "Oynuyor: Valorant" / "Dinliyor: Şarkı — Sanatçı" */
+  function activityLabel(activity: LocalActivity): string {
+    if (activity.kind === 'listening') {
+      return activity.detail ? `Dinliyor: ${activity.name} — ${activity.detail}` : `Dinliyor: ${activity.name}`;
+    }
+    return `Oynuyor: ${activity.name}`;
   }
 
   function openProfile(m: MemberInfo) {
@@ -517,6 +529,7 @@
         </div>
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
+          {@const activity = $peerActivity.get(m.userId)}
           <button
             class="veil-member-row"
             class:offline={!isMemberActive(m)}
@@ -547,6 +560,11 @@
                     {/if}
                   {/each}
                 </div>
+              {/if}
+              {#if activity}
+                <span class="veil-member-activity" title={activityLabel(activity)}>
+                  {activityLabel(activity)}
+                </span>
               {/if}
             </div>
           </button>
@@ -635,6 +653,14 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .veil-member-activity {
+    font-size: 11px;
+    line-height: 1.3;
+    color: #9CA3AF;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .veil-member-row.offline { opacity: 0.55; }
 

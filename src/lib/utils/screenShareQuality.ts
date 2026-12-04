@@ -70,7 +70,7 @@ export function screenShareMaxBitrate(
   resolution: ScreenShareResolution,
   fps: ScreenShareFps
 ): number {
-  const base = resolution === 'source' ? 8_000_000 : resolution === '1080p' ? 6_000_000 : 3_500_000;
+  const base = resolution === 'source' ? 6_000_000 : resolution === '1080p' ? 4_500_000 : 3_500_000;
   return fps >= 60 ? base : Math.round(base * 0.65);
 }
 

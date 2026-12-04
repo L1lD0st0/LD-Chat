@@ -27,6 +27,9 @@
   let settings = $state<AppSettings | null>(null);
   let loading = $state(true);
 
+  /** `AppSettings` in `tauri.ts` gains `showActivity` when the lead wires it. */
+  type ActivityAwareSettings = AppSettings & { showActivity?: boolean };
+
 
   // ── Network Privacy, Tor & VPN ─────────────────────────────────
   let proxyTestRunning = $state(false);
@@ -371,6 +374,12 @@
       settings = previous;
       toastStore.error('Ayarlar kaydedilemedi.');
     }
+  }
+
+  function saveActivityVisibility(value: boolean) {
+    void save({ showActivity: value } as unknown as Partial<AppSettings>);
+    // Aktivite izleyicisi ayarı bu olayla tazeler.
+    window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
   }
 </script>
 
@@ -815,6 +824,17 @@
           <div class="veil-settings-row-desc">Yazarken karşı tarafa durumunu göster.</div>
         </div>
         <Toggle checked={settings.showTypingIndicator} onChange={(v) => save({ showTypingIndicator: v })} label="Yazıyor göstergesi" />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Oyun &amp; Müzik Aktivitemi Göster</div>
+          <div class="veil-settings-row-desc">Şu an dinlediğin şarkı veya oynadığın oyun; profilin ve üye listesinde görünsün.</div>
+        </div>
+        <Toggle
+          checked={(settings as ActivityAwareSettings).showActivity !== false}
+          onChange={saveActivityVisibility}
+          label="Oyun & Müzik Aktivitemi Göster"
+        />
       </div>
     </div>
 

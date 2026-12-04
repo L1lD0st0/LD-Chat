@@ -10,9 +10,10 @@
   import DevicePopover from '$lib/components/media/DevicePopover.svelte';
   import AudioProcessingControls from '$lib/components/media/AudioProcessingControls.svelte';
   import ScreenShareQualityPopover from '$lib/components/media/ScreenShareQualityPopover.svelte';
+  import SoundboardPopover from '$lib/components/media/SoundboardPopover.svelte';
   import { loadScreenShareQuality, type ScreenShareQuality } from '$lib/utils/screenShareQuality';
 
-  type MenuKind = 'mic' | 'output' | 'camera' | 'noise' | 'screen' | null;
+  type MenuKind = 'mic' | 'output' | 'camera' | 'noise' | 'screen' | 'soundboard' | null;
 
   const auth = $derived($authStore);
   const ui = $derived($uiStore);
@@ -260,6 +261,26 @@
           </button>
           <AudioProcessingControls open={openMenu === 'noise'} />
         </div>
+
+        <div class="split-anchor sound-anchor">
+          <button
+            type="button"
+            class="veil-dock-action"
+            class:on={openMenu === 'soundboard'}
+            disabled={!media.isInCall}
+            title={media.isInCall ? 'Ses tahtası' : 'Ses tahtası için aramaya katıl'}
+            aria-expanded={openMenu === 'soundboard'}
+            onclick={() => toggleMenu('soundboard')}
+          >
+            <Icon name="music" size={19} />
+            <span>Ses</span>
+          </button>
+          <SoundboardPopover
+            open={openMenu === 'soundboard'}
+            align="end"
+            onclose={() => (openMenu = null)}
+          />
+        </div>
       </div>
     {/if}
 
@@ -474,7 +495,7 @@
   /* ── 2. Hızlı aksiyonlar ────────────────────────────────────── */
   .veil-dock-actions {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
     padding: 0 12px 12px;
   }
@@ -501,6 +522,10 @@
     background: rgba(16, 185, 129, 0.16);
     border-color: rgba(16, 185, 129, 0.55);
     color: #10b981;
+  }
+  .veil-dock-action:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   /* ── Split button ───────────────────────────────────────────── */
@@ -558,6 +583,7 @@
   .sound-anchor {
     display: flex;
     align-items: stretch;
+    position: relative;
   }
   .sound-anchor > .veil-dock-action {
     flex: 1;

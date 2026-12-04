@@ -37,6 +37,10 @@
 
   let containerEl = $state<HTMLDivElement | null>(null);
   let videoEl = $state<HTMLVideoElement | null>(null);
+  // Track identity guard: attach only when the real track SID changes, so
+  // speaking/volume/participant updates never detach→re-attach (black frame).
+  let attachedSid: string | null = null;
+  let attachedTrackRef: TrackType | null = null;
   let isSharingActive = $state(false);
   let hasScreenAudio = $state(false);
   let streamVolume = $state(100);
@@ -103,14 +107,13 @@
       hasScreenAudio = false;
       return;
     }
-    let attached: TrackType | null = null;
-
     const tryAttach = () => {
       const pub = p.getTrackPublication(Track.Source.ScreenShare);
+      const track = pub?.track ?? null;
       const canAttach = Boolean(
-        pub?.track &&
-        (isLocal ? true : (pub.isSubscribed || !pub.isMuted)) &&
-        pub.track.kind === Track.Kind.Video
+        track &&
+        (isLocal ? true : (pub?.isSubscribed || !pub?.isMuted)) &&
+        track.kind === Track.Kind.Video
       );
       isSharingActive = canAttach;
 
@@ -119,17 +122,20 @@
       const audioPub = p.getTrackPublication(Track.Source.ScreenShareAudio);
       hasScreenAudio = Boolean(!isLocal && audioPub?.track && audioPub.isSubscribed && !audioPub.isMuted);
 
-      if (canAttach && pub?.track) {
-        if (attached !== pub.track) {
-          if (attached) {
-            try { attached.detach(el); } catch { /* best effort */ }
+      if (canAttach && track) {
+        const sid = track.sid ?? track.mediaStreamTrack?.id ?? null;
+        const alreadyAttached = attachedSid !== null && attachedSid === sid && attachedTrackRef === track;
+        if (!alreadyAttached) {
+          if (attachedTrackRef) {
+            try { attachedTrackRef.detach(el); } catch { /* best effort */ }
           }
-          attached = pub.track;
+          attachedSid = sid;
+          attachedTrackRef = track;
           try {
-            pub.track.attach(el);
+            track.attach(el);
           } catch {
-            if (pub.track.mediaStreamTrack) {
-              el.srcObject = new MediaStream([pub.track.mediaStreamTrack]);
+            if (track.mediaStreamTrack) {
+              el.srcObject = new MediaStream([track.mediaStreamTrack]);
             }
           }
         }
@@ -141,10 +147,11 @@
         if (el.paused) {
           void el.play().catch(() => {});
         }
-      } else if (attached) {
-        try { attached.detach(el); } catch { /* best effort */ }
+      } else if (attachedTrackRef) {
+        try { attachedTrackRef.detach(el); } catch { /* best effort */ }
         el.srcObject = null;
-        attached = null;
+        attachedTrackRef = null;
+        attachedSid = null;
       }
     };
 
@@ -193,13 +200,17 @@
       if (!onToggleFullscreen) {
         document.removeEventListener('fullscreenchange', onFullscreenChange);
       }
-      if (attached && el) {
-        try { attached.detach(el); } catch { /* best effort */ }
-      }
-      if (el) {
-        el.srcObject = null;
-      }
+      // Do NOT detach here: this effect re-runs on UI state changes and
+      // detaching would flash a black frame. Real teardown happens onDestroy.
     };
+  });
+
+  onDestroy(() => {
+    if (attachedTrackRef && videoEl) {
+      try { attachedTrackRef.detach(videoEl); } catch { /* best effort */ }
+    }
+    attachedTrackRef = null;
+    attachedSid = null;
   });
 
   async function handleToggleFullscreen() {

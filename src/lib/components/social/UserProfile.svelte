@@ -7,6 +7,8 @@
   import { spaceStore } from '$lib/stores/spaces';
   import { mediaStore } from '$lib/stores/media';
   import { toastStore } from '$lib/stores/notifications';
+  import { localActivity, peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
+  import { clockSeconds } from '$lib/stores/clock';
   import { socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
   import { open } from '@tauri-apps/plugin-dialog';
@@ -166,6 +168,7 @@
 
   onMount(async () => {
     friendsStore.load();
+    initPeerActivityListener();
     if (profile) {
       loading = true;
       try {
@@ -212,6 +215,23 @@
       ? ($authStore.identity?.bannerHash ?? null)
       : (full?.bannerHash ?? null)
   );
+
+  /** "Şu An Dinliyor / Oynuyor" — kendi aktivitem ya da eşin yayınladığı aktivite. */
+  const activity = $derived<LocalActivity | null>(
+    isSelf ? $localActivity : ($peerActivity.get(profile?.userId ?? '') ?? null)
+  );
+
+  /** mm:ss (1 saatten az) / hh:mm. */
+  function formatElapsed(startedAt: number, now: number): string {
+    const total = Math.max(0, Math.floor(now - startedAt));
+    const minutes = Math.floor(total / 60);
+    if (minutes < 60) return `${minutes}:${String(total % 60).padStart(2, '0')}`;
+    return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
+  }
+
+  function activityDetail(a: LocalActivity): string {
+    return a.detail ?? (a.kind === 'listening' ? 'Dinliyor' : 'Oynuyor');
+  }
 
   async function addFriend() {
     if (!profile || isSelf || profile.userId === $authStore.identity?.id) return;
@@ -557,6 +577,23 @@
           <div class="veil-up-join">
             <Icon name="calendar" size={13} />
             <span>Katılım: {formatJoinDate(full.createdAt)}</span>
+          </div>
+        {/if}
+
+        {#if activity}
+          <div class="veil-up-activity">
+            {#if activity.imageUrl}
+              <img class="veil-up-activity-art" src={activity.imageUrl} alt="" loading="lazy" />
+            {/if}
+            <div class="veil-up-activity-text">
+              <span class="veil-up-activity-name">{activity.name}</span>
+              <span class="veil-up-activity-detail">{activityDetail(activity)}</span>
+              {#if activity.startedAt}
+                <span class="veil-up-activity-elapsed">
+                  {formatElapsed(activity.startedAt, $clockSeconds)} önce başladı
+                </span>
+              {/if}
+            </div>
           </div>
         {/if}
       </div>
@@ -994,6 +1031,48 @@
     font-size: var(--text-xs);
     color: var(--veil-text-muted);
     margin-top: var(--space-2);
+  }
+
+  /* Matte "Şu An Dinliyor / Oynuyor" bloğu — glow yok. */
+  .veil-up-activity {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: var(--space-2);
+    padding: 6px 10px;
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-radius: var(--radius-md);
+    max-width: 100%;
+  }
+  .veil-up-activity-art {
+    width: 40px;
+    height: 40px;
+    border-radius: 8px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: #0E1116;
+  }
+  .veil-up-activity-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .veil-up-activity-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #FFFFFF;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-up-activity-detail,
+  .veil-up-activity-elapsed {
+    font-size: 11px;
+    color: #9CA3AF;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .veil-up-tabs {

@@ -132,6 +132,8 @@ sysinfo = "0.31"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-core = "0.62"
+# SMTC (Windows.Media.Control) for "Şu An Dinliyor" rich presence.
+windows = { version = "0.62", features = ["Foundation", "Media_Control"] }
 
 [features]
 default = ["custom-protocol"]

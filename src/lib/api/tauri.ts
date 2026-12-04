@@ -259,6 +259,7 @@ export interface AppSettings {
   telemetryEnabled: boolean;
   /** Kayıt tarihi profilde görünsün mü? Açıkken herkes görür; kapalıyken yalnızca kendin. */
   showJoinDate: boolean;
+  showActivity: boolean;
   /** Ağ & Bağlantı Gizliliği (Tor / SOCKS5 / WireGuard) */
   networkPrivacy?: NetworkPrivacySettings;
   // Appearance

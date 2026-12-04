@@ -1,6 +1,7 @@
 //! IPC Commands — narrow, schema-validated surface
 //! Only these commands are accessible from the WebView.
 
+pub mod activity;
 pub mod auth;
 pub mod bots;
 
@@ -17,3 +18,5 @@ pub mod social;
 pub mod spaces;
 pub mod updater;
 pub mod media_scrape;
+pub mod translate;
+pub mod media_cards;

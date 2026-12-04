@@ -88,6 +88,15 @@ export interface VoiceState {
   participants: ParticipantInfo[];
 }
 
+/** Meta passed to room-data subscribers alongside the parsed JSON payload. */
+export interface RoomDataMeta {
+  topic: string | null;
+  participantSid: string | null;
+}
+
+/** Handler registered through `mediaStore.onRoomData`. */
+export type RoomDataHandler = (payload: unknown, meta: RoomDataMeta) => void;
+
 export interface ParticipantInfo {
   id: string;
   name: string;
@@ -206,6 +215,32 @@ function createMediaStore() {
   const participantVolumeMap: Record<string, number> = {};
   const screenShareVolumeMap: Record<string, number> = {};
   let masterVolume = 1;
+
+  /** Live data-channel subscribers (soundboard, watch-together, …). */
+  const roomDataHandlers = new Set<RoomDataHandler>();
+
+  /** Parse a raw `RoomEvent.DataReceived` payload and fan it out; malformed data is dropped. */
+  function dispatchRoomData(payload: Uint8Array, participant?: RemoteParticipant, topic?: string) {
+    if (!payload || payload.byteLength === 0) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(payload));
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+    const meta: RoomDataMeta = {
+      topic: typeof topic === 'string' && topic ? topic : null,
+      participantSid: participant?.sid ?? null,
+    };
+    for (const handler of Array.from(roomDataHandlers)) {
+      try {
+        handler(parsed, meta);
+      } catch (err) {
+        console.warn('[media] room-data handler failed:', err);
+      }
+    }
+  }
 
   /**
    * Soft UI cue. Lazy import keeps the audio engine out of this store's import
@@ -801,6 +836,33 @@ function createMediaStore() {
       return room;
     },
 
+    /** Subscribe to JSON payloads from the LiveKit data channel. Returns an unsubscribe fn. */
+    onRoomData(handler: RoomDataHandler): () => void {
+      if (typeof handler !== 'function') return () => {};
+      roomDataHandlers.add(handler);
+      return () => {
+        roomDataHandlers.delete(handler);
+      };
+    },
+
+    /**
+     * Publish a JSON payload on the LiveKit data channel (reliable).
+     * Safe when not connected or when the data API is unavailable — returns false.
+     */
+    async sendRoomData(payload: unknown): Promise<boolean> {
+      const r = room;
+      const local = r?.localParticipant;
+      if (!r || !local || typeof local.publishData !== 'function') return false;
+      try {
+        const bytes = new TextEncoder().encode(JSON.stringify(payload));
+        await local.publishData(bytes, { reliable: true });
+        return true;
+      } catch (err) {
+        console.warn('[media] data-channel publish failed:', err);
+        return false;
+      }
+    },
+
     async joinVoice(channelId: string, withCamera = false, withScreen = false) {
       const current = get({ subscribe });
       if (current.isInCall && current.channelId === channelId && room) {
@@ -1063,6 +1125,11 @@ function createMediaStore() {
         r.on(RoomEvent.TrackMuted, refresh);
         r.on(RoomEvent.TrackUnmuted, refresh);
         r.on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakersChanged);
+        r.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant, _kind?: unknown, topic?: string) => {
+          // A stale room must never feed handlers after a channel switch.
+          if (room !== r) return;
+          dispatchRoomData(payload, participant, topic);
+        });
         r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: RemoteTrackPublication, participant: RemoteParticipant) => {
           attachAudioTrack(track, participant?.sid ?? '');
           refresh();
@@ -1559,12 +1626,15 @@ function createMediaStore() {
 
         const videoPublishOpts: TrackPublishOptions = {
           source: Track.Source.ScreenShare,
-          videoCodec: 'vp8',
+          // Hardware-accelerated H.264 is steadier than VP8 in WebView2; we retry
+          // with VP8 below when the WebView rejects it.
+          videoCodec: 'h264',
           videoEncoding: {
             maxBitrate,
             maxFramerate: frameRate,
           },
           simulcast: false,
+          degradationPreference: 'maintain-framerate',
         };
 
         const publishPromises: Promise<unknown>[] = [];
@@ -1601,7 +1671,14 @@ function createMediaStore() {
             localTrack.mediaStreamTrack.onended = () => {
               void mediaStore.stopScreenShare();
             };
-            publishPromises.push(lp.publishTrack(localTrack, videoPublishOpts));
+            publishPromises.push(
+              lp.publishTrack(localTrack, videoPublishOpts).catch((codecErr) => {
+                // Fallback to VP8 when the platform cannot publish H.264.
+                return lp.publishTrack(localTrack, { ...videoPublishOpts, videoCodec: 'vp8' }).catch(() => {
+                  throw codecErr;
+                });
+              })
+            );
           }
         }
 
