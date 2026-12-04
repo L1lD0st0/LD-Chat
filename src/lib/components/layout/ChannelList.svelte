@@ -545,8 +545,13 @@
   );
 
   // ── Kanal sıralama (Pointer Events — WebView2'de HTML5 drag çalışmıyor) ──
+  const activeSpaceForPerms = $derived(
+    $spaceStore.spaces.find(s => s.id === ui.activeSpaceId) ?? null
+  );
   const canReorderChannels = $derived(
-    $permissionsStore.isOwner || $permissionsStore.has('manage_channels')
+    $permissionsStore.isOwner ||
+    $permissionsStore.has('manage_channels') ||
+    activeSpaceForPerms?.isOwner === true
   );
   let channelScrollEl = $state<HTMLElement | null>(null);
   let dragChannelId = $state<string | null>(null);
@@ -770,7 +775,7 @@
   {/if}
 
   <!-- Channel scroll area -->
-  <div class="veil-channel-scroll">
+  <div class="veil-channel-scroll" bind:this={channelScrollEl}>
     {#if ui.activeSpaceId}
       <!-- Text channels (text, announcement, forum) -->
       <div
@@ -1079,7 +1084,7 @@
                       name={meta.name}
                       hash={meta.avatarHash}
                       presence={meta.presence}
-                      size="sm"
+                      size="md"
                     />
                   </div>
                 {/if}
@@ -1519,7 +1524,19 @@
   .veil-dm-item-btn {
     flex: 1;
     min-width: 0;
-    padding-right: 28px !important;
+    height: 40px;
+    min-height: 40px;
+    padding: 5px 28px 5px 8px !important;
+    gap: 10px;
+  }
+  .veil-dm-item-btn .veil-channel-name {
+    font-size: 15.5px;
+    font-weight: 500;
+  }
+  .veil-dm-avatar-wrap {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
   }
   .veil-dm-text-col {
     flex: 1;
