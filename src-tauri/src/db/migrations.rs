@@ -326,7 +326,7 @@ CREATE TABLE IF NOT EXISTS mls_welcomes (
     PRIMARY KEY (channel_id, user_id)
 );
 
--- Discord köprüsü: kanal başına webhook URL'si (yalnızca çıkış aynalama).
+-- Harici webhook: kanal başına webhook URL'si (çıkış aynalama; özellik kaldırıldı).
 CREATE TABLE IF NOT EXISTS discord_webhooks (
     channel_id  TEXT PRIMARY KEY,
     webhook_url TEXT NOT NULL,

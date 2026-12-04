@@ -464,7 +464,7 @@
             onclick={() => openProfile(m)}
             oncontextmenu={(e) => openMemberMenu(e, m)}
           >
-            <Avatar name={myDisplayName(m)} size="sm" hash={myAvatar(m)} presence={myPresence(m)} />
+            <Avatar name={myDisplayName(m)} size="md" hash={myAvatar(m)} presence={myPresence(m)} />
             <div class="veil-member-info">
               <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
                 {myDisplayName(m)}
@@ -555,7 +555,7 @@
   }
   .veil-member-row:hover { background: var(--veil-channel-hover); color: var(--veil-text-primary); }
   .veil-member-name {
-    font-size: var(--text-sm);
+    font-size: 14px;
     font-weight: 500;
     white-space: nowrap;
     overflow: hidden;

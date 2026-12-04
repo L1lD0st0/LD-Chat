@@ -53,7 +53,6 @@
     { tabId: 'privacy', tabLabel: 'Gizlilik & Ağ', tabIcon: 'globe-lock', title: 'Ekran Paylaşımı Kalkanı', description: 'Ekran paylaşımı sırasında hassas pencereleri ve uygulamaları otomatik olarak gizler.', keywords: ['ekran paylaşımı', 'kalkan', 'shield', 'gizleme', 'screen share'] },
     { tabId: 'privacy', tabLabel: 'Gizlilik & Ağ', tabIcon: 'globe-lock', title: 'Bağlantı Önizleme (Link Preview)', description: 'Mesajlardaki web bağlantıları için otomatik metadata önizlemesi oluşturur.', keywords: ['bağlantı', 'link preview', 'önizleme', 'url', 'metadata'] },
     { tabId: 'privacy', tabLabel: 'Gizlilik & Ağ', tabIcon: 'globe-lock', title: 'Bildirim Önizleme Gizliliği', description: 'Sistem bildirimlerinde mesaj içeriğinin görünüp görünmeyeceğini ayarlar.', keywords: ['bildirim', 'önizleme', 'notification preview', 'gizlilik', 'içerik'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Ağ', tabIcon: 'globe-lock', title: 'Discord Köprüsü (Bridge)', description: 'Discord sunucularınızla webhook tabanlı köprü bağlantısı kurar.', keywords: ['discord', 'köprü', 'bridge', 'webhook', 'entegrasyon'] },
 
     // Streamer Mode
     { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Yayıncı Modu (Streamer Mode)', description: 'Ekran paylaşımı ve yayın esnasında hassas kimlik, kullanıcı ID ve bildirimleri otomatik sansürler.', keywords: ['yayıncı modu', 'streamer', 'sansür', 'ekran gizleme', 'live', 'yayın'] },

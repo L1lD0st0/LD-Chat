@@ -47,8 +47,6 @@ fn embedded(key: &str) -> Option<String> {
         "VEILANON_UPSTASH_REDIS_REST_TOKEN" => option_env!("VEILANON_UPSTASH_REDIS_REST_TOKEN_OBF"),
         "VEILANON_QDRANT_URL" => option_env!("VEILANON_QDRANT_URL_OBF"),
         "VEILANON_QDRANT_API_KEY" => option_env!("VEILANON_QDRANT_API_KEY_OBF"),
-        "VEILANON_DISCORD_CLIENT_ID" => option_env!("VEILANON_DISCORD_CLIENT_ID_OBF"),
-        "VEILANON_DISCORD_CLIENT_SECRET" => option_env!("VEILANON_DISCORD_CLIENT_SECRET_OBF"),
         "VEILANON_TENOR_API_KEY" => option_env!("VEILANON_TENOR_API_KEY_OBF"),
         "VEILANON_GIPHY_API_KEY" => option_env!("VEILANON_GIPHY_API_KEY_OBF"),
         _ => None,

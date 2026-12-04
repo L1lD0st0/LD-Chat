@@ -364,18 +364,6 @@
 
           <div class="veil-settings-row">
             <div class="veil-settings-row-info">
-              <div class="veil-settings-row-label">Discord Webhook ve Entegrasyon Tokenlarını Koru</div>
-              <div class="veil-settings-row-desc">Harici bot köprü adreslerini ve API anahtarlarını maskeler.</div>
-            </div>
-            <Toggle
-              checked={$privacyShield.protectWebhooks}
-              onChange={(v) => privacyShield.updateConfig('protectWebhooks', v)}
-              label="Webhookları koru"
-            />
-          </div>
-
-          <div class="veil-settings-row">
-            <div class="veil-settings-row-info">
               <div class="veil-settings-row-label">Ekran Paylaşımında Medyaları Bulanıklaştır</div>
               <div class="veil-settings-row-desc">Kanallardaki resim ve video eklerini yayın esnasında fareyle üzerine gelinene kadar bulanık tutar.</div>
             </div>
@@ -1092,32 +1080,6 @@
           ]}
           value={settings.notificationPreview}
           onChange={(v) => save({ notificationPreview: v as NotificationPreview })}
-        />
-      </div>
-    </div>
-
-    <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Entegrasyonlar</div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Discord köprüsü</div>
-          <div class="veil-settings-row-desc">
-            Köprüden gelen mesajlar "bridged" olarak etiketlenir ve veilanon içinde uçtan uca şifreli DEĞİLDİR.
-          </div>
-        </div>
-        <Toggle
-          checked={settings.discordBridgeEnabled}
-          label="Discord köprüsü"
-          onChange={async (v) => {
-            if (v) {
-              const ok = await uiStore.confirm(
-                'Discord köprüsü, köprü üzerinden gelen mesajların veilanon E2EE korumasına SAHİP OLMAYACAĞI anlamına gelir. Devam etmek istiyor musun?',
-                { title: 'Discord Köprüsü', confirmLabel: 'Etkinleştir', danger: true }
-              );
-              if (!ok) return;
-            }
-            save({ discordBridgeEnabled: v });
-          }}
         />
       </div>
     </div>

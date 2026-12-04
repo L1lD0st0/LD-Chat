@@ -3,7 +3,6 @@
 
 pub mod auth;
 pub mod crypto;
-pub mod discord;
 pub mod files;
 pub mod gifs;
 pub mod logging;

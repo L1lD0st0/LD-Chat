@@ -718,14 +718,6 @@ pub async fn send_message(
 
     debug!("Message delivery status: {}", status); // No content or IDs in log
 
-    // Discord köprüsü: webhook yapılandırılmışsa mesajı yansıt (best-effort).
-    super::discord::mirror_message(
-        &state,
-        &input.channel_id,
-        &identity.display_name,
-        &input.content,
-    )
-    .await;
 
     let sender = {
         let db = state.db.read().await;

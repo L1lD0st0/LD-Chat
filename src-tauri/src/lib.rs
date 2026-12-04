@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{auth, crypto as crypto_cmd, discord, files, gifs, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
+use commands::{auth, crypto as crypto_cmd, files, gifs, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -559,10 +559,6 @@ pub fn run() {
             mls::mls_sync_space,
             mls::mls_sync_all,
             mls::mls_channel_status,
-            // Discord bridge (webhook)
-            discord::discord_set_webhook,
-            discord::discord_clear_webhook,
-            discord::discord_get_webhook,
             // In-app Updater
             updater::check_for_updates,
             updater::download_and_install_update,

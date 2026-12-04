@@ -240,7 +240,6 @@ export interface AppSettings {
   linkPreviews: boolean;
   notificationPreview: NotificationPreview;
   telemetryEnabled: boolean;
-  discordBridgeEnabled: boolean;
   /** Kayıt tarihi profilde görünsün mü? Açıkken herkes görür; kapalıyken yalnızca kendin. */
   showJoinDate: boolean;
   /** Ağ & Bağlantı Gizliliği (Tor / SOCKS5 / WireGuard) */
@@ -912,25 +911,6 @@ export const mlsApi = {
   },
   channelStatus(channelId: string) {
     return invoke<MlsChannelStatus>('mls_channel_status', { channelId });
-  },
-};
-
-// ── Discord bridge (webhook, policy-compliant) ───────────────────────────────
-
-export interface WebhookInfo {
-  channelId: string;
-  maskedUrl: string;
-}
-
-export const discordApi = {
-  setWebhook(input: { channelId: string; webhookUrl: string }) {
-    return invoke<WebhookInfo>('discord_set_webhook', { input });
-  },
-  clearWebhook(channelId: string) {
-    return invoke<void>('discord_clear_webhook', { channelId });
-  },
-  getWebhook(channelId: string) {
-    return invoke<WebhookInfo | null>('discord_get_webhook', { channelId });
   },
 };
 

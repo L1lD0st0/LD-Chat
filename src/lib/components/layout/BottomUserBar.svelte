@@ -39,7 +39,7 @@
 </script>
 
 <div class="veil-bottom-bar" role="region" aria-label="Kullanıcı ve ses paneli">
-  <!-- Compact Voice Connection Strip — shown only while connected -->
+  <!-- Signal strip — shown only while connected -->
   {#if media.isInCall && media.channelId}
     <div class="veil-voice-connection" role="status" aria-label="Ses bağlantısı">
       <button
@@ -48,17 +48,21 @@
         onclick={navigateToCallChannel}
         title="Görüşme Odasına Git"
       >
-        <span
-          class="veil-vc-signal"
-          class:good={media.connectionState === 'connected' && (media.latencyMs === null || media.latencyMs < 150)}
-          class:mid={media.connectionState === 'connected' && media.latencyMs !== null && media.latencyMs >= 150}
-          aria-hidden="true"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/></svg>
-        </span>
         <div class="veil-vc-meta">
           <div class="veil-vc-top-row">
+            <span
+              class="veil-vc-signal"
+              class:good={media.connectionState === 'connected' && (media.latencyMs === null || media.latencyMs < 150)}
+              class:mid={media.connectionState === 'connected' && media.latencyMs !== null && media.latencyMs >= 150}
+              aria-hidden="true"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20V8"/><path d="M22 4v16"/></svg>
+            </span>
+            <span class="veil-vc-status">Ses Bağlandı</span>
+          </div>
+          <span class="veil-vc-line">
             <span class="veil-vc-channel-name">{channelName}</span>
+            <span class="veil-vc-sep" aria-hidden="true">•</span>
             <span class="veil-vc-ping">
               {#if media.connectionState === 'reconnecting'}
                 yeniden bağlanıyor…
@@ -68,8 +72,7 @@
                 {media.latencyMs ?? 20} ms
               {/if}
             </span>
-          </div>
-          <span class="veil-vc-status">Ses Bağlandı</span>
+          </span>
         </div>
       </button>
 
@@ -81,7 +84,7 @@
         aria-label="Ses kanalından ayrıl"
         onclick={() => mediaStore.leaveVoice()}
       >
-        <Icon name="phone-off" size={14} />
+        <Icon name="phone-off" size={16} />
       </button>
     </div>
   {/if}
@@ -137,7 +140,7 @@
         aria-pressed={!media.isMuted}
         onclick={() => mediaStore.toggleMute()}
       >
-        <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={17} />
+        <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={18} />
       </button>
       <button
         class="btn-icon veil-panel-btn"
@@ -147,7 +150,7 @@
         aria-pressed={!media.isDeafened}
         onclick={() => mediaStore.toggleDeafen()}
       >
-        <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={17} />
+        <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={18} />
       </button>
       <button
         class="btn-icon veil-panel-btn"
@@ -155,22 +158,26 @@
         aria-label="Ayarlar"
         onclick={() => uiStore.openModal('settings')}
       >
-        <Icon name="settings" size={17} />
+        <Icon name="settings" size={18} />
       </button>
     </div>
   </div>
 </div>
 
 <style>
+  /* Floating dock spanning the rail + channel list columns */
   .veil-bottom-bar {
     grid-area: bottom-user;
+    width: 316px;
+    max-width: calc(100% - 16px);
+    margin: 0 8px 8px;
     display: flex;
     flex-direction: column;
-    background: var(--veil-bg-void, #090b0e);
-    border-top: 1px solid var(--veil-border-subtle, #191d26);
-    border-right: 1px solid var(--veil-border-subtle, #191d26);
+    background: #12161d;
+    border: 1px solid #222732;
+    border-radius: 12px;
+    overflow: hidden;
     z-index: 50;
-    width: 100%;
     box-sizing: border-box;
   }
 
@@ -178,11 +185,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 6px 8px;
-    background: var(--veil-channel-bg, #0e1116);
-    border-bottom: 1px solid var(--veil-border-subtle, #191d26);
+    padding: 10px 12px;
+    border-bottom: 1px solid #1e232d;
     flex-shrink: 0;
-    gap: 6px;
+    gap: 8px;
   }
 
   .veil-vc-left {
@@ -193,8 +199,9 @@
     flex: 1;
     background: transparent;
     border: none;
-    padding: 3px 5px;
-    border-radius: 6px;
+    padding: 4px 6px;
+    margin: -4px -6px;
+    border-radius: 8px;
     cursor: pointer;
     text-align: left;
     transition: background-color 0.15s ease;
@@ -202,43 +209,54 @@
   .veil-vc-left:hover {
     background: #151921;
   }
-  .veil-vc-signal { color: #6b7280; flex-shrink: 0; display: inline-flex; }
-  .veil-vc-signal.good { color: #10b981; }
-  .veil-vc-signal.mid { color: #d39c43; }
-  .veil-vc-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+  .veil-vc-meta {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
   .veil-vc-top-row {
     display: flex;
-    align-items: baseline;
-    justify-content: space-between;
+    align-items: center;
     gap: 6px;
     min-width: 0;
   }
-  .veil-vc-channel-name {
-    font-size: 12.5px;
+  .veil-vc-signal { color: #6b7280; flex-shrink: 0; display: inline-flex; }
+  .veil-vc-signal.good { color: #10b981; }
+  .veil-vc-signal.mid { color: #d39c43; }
+  .veil-vc-status {
+    font-size: 13px;
     font-weight: 600;
-    color: var(--veil-text-primary, #f3f4f6);
+    color: #10b981;
+    line-height: 1.2;
+  }
+  .veil-vc-line {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    min-width: 0;
+    font-size: 12px;
+    line-height: 1.2;
+    color: #9ca3af;
+  }
+  .veil-vc-channel-name {
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .veil-vc-sep { flex-shrink: 0; }
   .veil-vc-ping {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    font-weight: 500;
-    color: #9ca3af;
-    font-variant-numeric: tabular-nums;
     flex-shrink: 0;
-  }
-  .veil-vc-status {
-    font-size: 11px;
-    color: #10b981;
-    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+    color: #9ca3af;
   }
 
   .veil-vc-leave {
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
     background: #1a1f28;
     border: 1px solid #252b36;
     color: #d1d5db;
@@ -257,31 +275,53 @@
 
   .veil-user-panel {
     flex-shrink: 0;
-    min-height: 54px;
-    background: var(--veil-bg-void, #090b0e);
+    background: transparent;
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 4px;
-    padding: 6px 8px;
+    padding: 8px 12px;
     width: 100%;
     box-sizing: border-box;
     overflow: visible;
   }
-  .veil-user-panel-btns { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
-  .veil-panel-btn {
+  .veil-user-panel-btns { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .veil-user-panel .veil-panel-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
     color: #9ca3af;
     transition: background-color 0.15s ease, color 0.15s ease;
   }
-  .veil-panel-btn:hover {
-    background: #1a1f28;
+  .veil-user-panel .veil-panel-btn:hover {
+    background: #1e2430;
     color: #f3f4f6;
   }
-  .veil-panel-btn.is-muted {
+  .veil-user-panel .veil-panel-btn.is-muted {
     background: #2a1619;
     color: #f87171;
   }
-  .veil-panel-btn.is-muted:hover {
+  .veil-user-panel .veil-panel-btn.is-muted:hover {
     background: #351b1f;
     color: #fca5a5;
+  }
+
+  /* UserStatusMenu internals (owned by that component) */
+  .veil-user-panel :global(.veil-status-trigger) {
+    padding: 0;
+    gap: 8px;
+  }
+  .veil-user-panel :global(.veil-status-trigger .veil-avatar-md) {
+    width: 34px;
+    height: 34px;
+  }
+  .veil-user-panel :global(.veil-status-trigger-label .veil-user-name) {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.25;
+  }
+  .veil-user-panel :global(.veil-status-trigger-sub) {
+    font-size: 12px;
+    line-height: 1.25;
   }
 </style>

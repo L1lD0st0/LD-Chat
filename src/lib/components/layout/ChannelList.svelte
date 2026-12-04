@@ -577,7 +577,7 @@
               }
             }}
           >
-            <Icon name="cog" size={16} />
+            <Icon name="cog" size={18} />
           </button>
         {:else}
           {#if currentSpace.iconHash}
@@ -642,7 +642,7 @@
               uiStore.openModal('create-channel', { spaceId: currentSpace?.id, defaultType: 'text' });
             }}
           >
-            <Icon name="plus" size={14} />
+            <Icon name="plus" size={16} />
           </button>
         {/if}
       </div>
@@ -658,7 +658,7 @@
             onclick={() => uiStore.navigate(ui.activeSpaceId, ch.id)}
             oncontextmenu={(e) => openChannelMenu(e, ch)}
           >
-            <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={16} /></span>
+            <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={18} /></span>
             <span class="veil-channel-name">{ch.name}</span>
             <span class="veil-channel-badges">
               {#if ch.mentioned}
@@ -699,7 +699,7 @@
                 uiStore.openModal('create-channel', { spaceId: currentSpace?.id, defaultType: 'voice' });
               }}
             >
-              <Icon name="plus" size={14} />
+              <Icon name="plus" size={16} />
             </button>
           {/if}
         </div>
@@ -720,7 +720,7 @@
                   {#if joiningChannelId === ch.id}
                     <div class="veil-spinner veil-spinner-sm"></div>
                   {:else}
-                    <Icon name="volume" size={16} />
+                    <Icon name="volume" size={18} />
                   {/if}
                 </span>
                 <span class="veil-channel-name">{ch.name}</span>
@@ -985,34 +985,90 @@
     object-position: center;
     display: block;
   }
+  .veil-channels {
+    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--veil-channel-bg);
+  }
   .veil-channel-header {
     height: var(--header-height);
     min-height: var(--header-height);
     max-height: var(--header-height);
     display: flex;
     align-items: center;
-    padding: 0 var(--space-3);
-    font-weight: 700;
-    font-size: var(--text-md);
+    padding: 0 16px;
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.01em;
     flex-shrink: 0;
-    gap: var(--space-2);
+    gap: 8px;
     box-sizing: border-box;
     background: var(--veil-channel-bg);
   }
   .veil-space-header-btn {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: 8px;
     background: transparent;
     border: none;
-    font-size: var(--text-md);
-    font-weight: 700;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
     color: var(--veil-text-primary);
     cursor: pointer;
     flex: 1;
     min-width: 0;
     text-align: left;
     padding: 0;
+  }
+  .veil-space-header-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-category {
+    padding: 0 8px;
+    margin: 16px 8px 4px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.025em;
+    text-transform: uppercase;
+    color: #9ca3af;
+  }
+  .veil-category-left { gap: 4px; }
+  .veil-channel-item {
+    height: 34px;
+    min-height: 34px;
+    padding: 6px 10px;
+    margin: 0 8px;
+    border-radius: 6px;
+    gap: 8px;
+    color: #9ca3af;
+    font-size: 15px;
+    font-weight: 500;
+  }
+  .veil-channel-item:hover {
+    background: #14181f;
+    color: #e5e7eb;
+  }
+  .veil-channel-item.active {
+    background: #1b2029;
+    color: #ffffff;
+    font-weight: 500;
+  }
+  .veil-channel-name {
+    font-size: 15px;
+    font-weight: 500;
   }
   .veil-channel-scroll {
     flex: 1;
@@ -1045,13 +1101,13 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
-    padding: 2px var(--space-2) var(--space-2) 30px;
+    padding: 4px 8px 4px 28px;
   }
   .veil-voice-member {
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding: 2px var(--space-1);
+    padding: 4px 6px;
     border-radius: var(--radius-md);
     min-width: 0;
   }
@@ -1059,7 +1115,7 @@
   .veil-voice-member-name {
     flex: 1;
     min-width: 0;
-    font-size: var(--text-sm);
+    font-size: 14px;
     font-weight: 500;
     color: var(--veil-text-secondary);
     white-space: nowrap;

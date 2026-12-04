@@ -2,7 +2,7 @@
 //!
 //! SECURITY MODEL
 //! --------------
-//! Secrets (LiveKit API secret, R2 secret keys, Discord client secret, GIF
+//! Secrets (LiveKit API secret, R2 secret keys, GIF
 //! provider keys, control-plane tokens, …) are NEVER embedded into the
 //! binary. `build.rs` only embeds non-secret configuration (public URLs,
 //! Supabase anon key). At runtime secrets live in a single JSON envelope
@@ -59,8 +59,6 @@ pub const SECRET_KEYS: &[&str] = &[
     "VEILANON_SENTRY_DSN",
     "VEILANON_UPSTASH_REDIS_REST_TOKEN",
     "VEILANON_QDRANT_API_KEY",
-    "VEILANON_DISCORD_CLIENT_ID",
-    "VEILANON_DISCORD_CLIENT_SECRET",
 ];
 
 /// Process-global store handle — initialized once in `init` at startup.
@@ -321,7 +319,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("veilanon-test-{}.env", std::process::id()));
         std::fs::write(
             &tmp,
-            "VEILANON_LIVEKIT_API_SECRET=topsecret\nVEILANON_SUPABASE_URL=https://x.supabase.co\nVEILANON_DISCORD_CLIENT_SECRET=\"quoted-key\"\nVEILANON_TENOR_API_KEY=gifkey123\n",
+            "VEILANON_LIVEKIT_API_SECRET=topsecret\nVEILANON_SUPABASE_URL=https://x.supabase.co\nVEILANON_TENOR_API_KEY=gifkey123\n",
         )
         .unwrap();
         let contents = std::fs::read_to_string(&tmp).unwrap();
@@ -349,7 +347,6 @@ mod tests {
         }
         std::fs::remove_file(&tmp).ok();
         assert_eq!(map.get("VEILANON_LIVEKIT_API_SECRET").map(String::as_str), Some("topsecret"));
-        assert_eq!(map.get("VEILANON_DISCORD_CLIENT_SECRET").map(String::as_str), Some("quoted-key"));
         assert_eq!(map.get("VEILANON_SUPABASE_URL").map(String::as_str), Some("https://x.supabase.co"), "non-secret VEILANON_* keys must be imported as runtime fallback");
         assert_eq!(map.get("VEILANON_TENOR_API_KEY").map(String::as_str), Some("gifkey123"), "GIF API key must be imported");
     }

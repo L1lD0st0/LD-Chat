@@ -115,7 +115,6 @@ Bu belge, kısa vadede implemente edilen özelliklerin ötesinde kalan, mimari a
 - **Topluluk** — "Alan" terminolojisi "Topluluk" oldu; topluluk oluşturulunca otomatik `#genel` + `Genel` ses kanalı; ayarlar çark ikonu düzeltildi; davet linkleri `veilanon.com/invite/{kod}` formatında kopyalanıyor, URL yapıştırınca kabul ediliyor.
 - **Profil** — avatar yükleme/kaldırma (yerel, IPC ile), "Hakkımda" (şifreli saklanır), zengin profil modalı (durum, bio, DM/arkadaşlık/engelle, profil linki).
 - **Kullanıcı adı benzersizliği** — kayıtta sunucu kontrolü + Supabase `citext unique` indeksi.
-- **Discord köprüsü** — OAuth2 stub yerine resmî webhook tabanlı gerçek uygulama: kanal başına webhook, "[köprü]" etiketli yansıtma, gizlilik uyarısı.
 - **Türkçe** — varsayılan dil `tr`; eksik çeviriler tamamlandı; boş durum mesajları komik/dostane.
 
 ## Tamamlanan (bu tur — kamera efekt sistemi)
@@ -166,11 +165,10 @@ Bu işlerin hiçbiri bu dönem implemente edilmedi. Her biri için "tamamlanma" 
 
 - **`sign_message`** — ✅ çalışıyor (`device_identity.sign` — oturum açıkken Ed25519 imzası).
 - **`list_sessions`/`revoke_session`** — ✅ gerçek: `devices` tablosundan okur/siler (Supabase).
-- **Discord köprüsü** — ✅ webhook tabanlı gerçek uygulama (`discord_set/clear/get_webhook` + `mirror_message`); OAuth2 uygulama akışı için Discord uygulama kimlikleri gerektiğinde eklenir.
 - **GIF arama** — ✅ Tenor/Giphy (anahtar `.env`'den); anahtar yoksa net hata.
 - **kullanıcı arama, kick/ban/timeout** — ürün katmanı işleri; komut imzaları PRD'de tanımlı, IPC yüzeyi hazır.
 
 ### 6. Kontrol düzlemi senkronu (2026-08-16)
 
 - **Durum:** ✅ **Düzeltildi** — `best_effort_insert` ve mesaj yükleme artık JSON null taşımıyor (400 hatası) ve plain insert kullanıyor (PostgREST `on_conflict` + RLS 403 tuzağı); space → membership → channel → message zinciri Supabase'e kaydediliyor. Anonim oturum refresh token'ı kalıcılaştırıldı (0007 migration) — her kilit açmada yeni kullanıcı oluşmuyor (MAU şişmesi çözüldü).
-- **Kalan:** `R2/Upstash/Qdrant/Discord/Sentry` env anahtarları şu an kullanılmıyor (Supabase Storage + Realtime her şeyi karşılıyor); ilgili servisler eklendiğinde bağlanacak.
+- **Kalan:** `R2/Upstash/Qdrant/Sentry` env anahtarları şu an kullanılmıyor (Supabase Storage + Realtime her şeyi karşılıyor); ilgili servisler eklendiğinde bağlanacak.

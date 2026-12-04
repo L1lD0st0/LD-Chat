@@ -144,7 +144,6 @@ Teknik detaylar için belgeleri inceleyin:
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Tamamlanan aşamalar, sürüm geçmişi ve yol haritası |
 | [`docs/SUPABASE_SETUP.md`](docs/SUPABASE_SETUP.md) | Supabase veritabanı tabloları, RLS ve migrasyon rehberi |
 | [`docs/BOT_API.md`](docs/BOT_API.md) | Bot manifestoları ve webhook entegrasyon kuralları |
-| [`docs/DISCORD_BRIDGE.md`](docs/DISCORD_BRIDGE.md) | Discord webhook köprüleme kuralları ve gizlilik etiketleri |
 | [`TEST_INFRA.md`](TEST_INFRA.md) | Otomatik E2E, Rust birim ve TypeScript test altyapısı |
 
 ---
@@ -336,7 +335,6 @@ For complete technical specifications, review the documentation:
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Completed milestones, release history, and architectural backlog |
 | [`docs/SUPABASE_SETUP.md`](docs/SUPABASE_SETUP.md) | Production control-plane migrations and deployment guide |
 | [`docs/BOT_API.md`](docs/BOT_API.md) | Bot platform manifests and webhook integration standards |
-| [`docs/DISCORD_BRIDGE.md`](docs/DISCORD_BRIDGE.md) | Webhook-only Discord bridging rules and privacy labels |
 | [`TEST_INFRA.md`](TEST_INFRA.md) | Automated E2E, Rust unit, and TypeScript verification suites |
 
 ---

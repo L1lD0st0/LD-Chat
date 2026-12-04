@@ -27,7 +27,7 @@
     { id: 'manage_roles', label: 'Rolleri Yönet', desc: 'Kendi rolünden daha düşük seviyedeki rolleri oluşturabilir, düzenleyebilir ve üyelere atayabilir.', category: 'general' },
     { id: 'manage_channels', label: 'Kanalları Yönet', desc: 'Yeni kanallar oluşturabilir, kanal adlarını ve izin kısıtlamalarını düzenleyebilir.', category: 'general' },
     { id: 'manage_invites', label: 'Davetleri Yönet', desc: 'Topluluk için davet bağlantıları oluşturabilir ve aktif davetleri iptal edebilir.', category: 'general' },
-    { id: 'manage_webhooks', label: 'Webhook & Entegrasyonları Yönet', desc: 'Discord köprüsü ve harici bot webhook entegrasyonlarını yönetebilir.', category: 'general' },
+    { id: 'manage_webhooks', label: 'Webhook & Entegrasyonları Yönet', desc: 'Harici webhook ve bot entegrasyonlarını yönetebilir.', category: 'general' },
 
     // Moderasyon & Üyeler
     { id: 'kick_members', label: 'Üyeleri At (Kick)', desc: 'Kendinden alt seviyedeki üyeleri topluluktan çıkarabilir.', category: 'moderation' },

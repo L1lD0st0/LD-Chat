@@ -14,7 +14,7 @@
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore } from '$lib/stores/notifications';
   import { open } from '@tauri-apps/plugin-dialog';
-  import { channelApi, roleApi, memberApi, mlsApi, discordApi, spaceApi, type ChannelInfo, type RoleInfo, type MemberInfo, type InviteInfo, type BanInfo, type ChannelType } from '$lib/api/tauri';
+  import { channelApi, roleApi, memberApi, mlsApi, spaceApi, type ChannelInfo, type RoleInfo, type MemberInfo, type InviteInfo, type BanInfo, type ChannelType } from '$lib/api/tauri';
   import { streamerMode, maskInviteLink, maskUserId } from '$lib/stores/streamerMode';
   import { privacyShield, isShieldActive, isScreenShareActive } from '$lib/stores/privacyShield';
   import { permissionsStore } from '$lib/stores/permissions';
@@ -41,8 +41,8 @@
   const canBan = $derived(isOwner || perms.has('ban_members'));
   const canModerate = $derived(isOwner || perms.has('moderate_members'));
 
-  // Discord tarzı sekmeler: genel / kanallar / e2ee / roller / üyeler / davet / köprü
-  type SettingsTab = 'general' | 'channels' | 'e2ee' | 'roles' | 'members' | 'invites' | 'bridge';
+  // Discord tarzı sekmeler: genel / kanallar / e2ee / roller / üyeler / davet
+  type SettingsTab = 'general' | 'channels' | 'e2ee' | 'roles' | 'members' | 'invites';
   let tab = $state<SettingsTab>('general');
 
   const visibleTabs = $derived.by(() => {
@@ -50,14 +50,13 @@
     if (canManageChannels) list.push('channels', 'e2ee');
     if (canManageRoles) list.push('roles');
     list.push('members', 'invites');
-    if (isOwner) list.push('bridge');
     return list;
   });
 
   const GROUPS: Array<{ label: string; ids: SettingsTab[] }> = [
     { label: 'TOPLULUK', ids: ['general', 'channels', 'e2ee'] },
     { label: 'KULLANICILAR & YETKİLER', ids: ['roles', 'members'] },
-    { label: 'BAĞLANTILAR', ids: ['invites', 'bridge'] },
+    { label: 'BAĞLANTILAR', ids: ['invites'] },
   ];
 
   const visibleGroups = $derived.by(() => {
@@ -85,7 +84,6 @@
     { id: 'roles', label: 'Roller', icon: 'shield' },
     { id: 'members', label: 'Üyeler', icon: 'users' },
     { id: 'invites', label: 'Davetler', icon: 'link' },
-    { id: 'bridge', label: 'Discord Köprüsü', icon: 'megaphone' },
   ];
 
   // Özel topluluk bağlantısı (bir kez alınabilir)
@@ -218,12 +216,6 @@
   // Kendi E2EE anahtarı
   let myKeyPackage = $state<string | null>(null);
   let mySigner = $state<string | null>(null);
-
-  // Discord köprüsü
-  let bridgeChannelId = $state('');
-  let bridgeUrl = $state('');
-  let bridgeInfo = $state<{ channelId: string; maskedUrl: string } | null>(null);
-  let bridgeBusy = $state(false);
 
   const e2eeChannels = $derived(channels.filter(c => c.isE2ee));
 
@@ -636,42 +628,6 @@
       toastStore.error(String(err).replace(/^Error:\s*/, ''));
     } finally {
       inviteBusy = false;
-    }
-  }
-
-  async function loadBridge() {
-    if (!bridgeChannelId) return;
-    bridgeInfo = null;
-    try {
-      bridgeInfo = await discordApi.getWebhook(bridgeChannelId);
-      if (bridgeInfo) bridgeUrl = '';
-    } catch {
-      bridgeInfo = null;
-    }
-  }
-
-  async function saveBridge() {
-    if (!bridgeChannelId || !bridgeUrl.trim() || bridgeBusy) return;
-    bridgeBusy = true;
-    try {
-      bridgeInfo = await discordApi.setWebhook({ channelId: bridgeChannelId, webhookUrl: bridgeUrl.trim() });
-      bridgeUrl = '';
-      toastStore.success('Discord köprüsü ayarlandı.');
-    } catch (err) {
-      toastStore.error(String(err).replace(/^Error:\s*/, ''));
-    } finally {
-      bridgeBusy = false;
-    }
-  }
-
-  async function clearBridge() {
-    if (!bridgeChannelId) return;
-    try {
-      await discordApi.clearWebhook(bridgeChannelId);
-      bridgeInfo = null;
-      toastStore.success('Discord köprüsü kaldırıldı.');
-    } catch {
-      toastStore.error('Köprü kaldırılamadı.');
     }
   }
 
@@ -1416,51 +1372,6 @@
           </div>
         </div>
       {/if}
-
-      <!-- ── DISCORD KÖPRÜSÜ ───────────────────────────────────── -->
-      {#if tab === 'bridge'}
-        <div class="veil-settings-group">
-          <div class="veil-settings-group-label">Discord Köprüsü</div>
-          <p class="veil-settings-row-desc veil-note">
-            Köprü, Discord webhook'uyla mesajlarını dışarı yansıtır. Köprüden geçen mesajlar
-            Discord tarafında E2EE korumasına SAHİP DEĞİLDİR ve "[köprü]" etiketiyle gönderilir.
-          </p>
-          <div class="veil-bridge-row">
-            <VeilSelect
-              options={channels.filter(c => c.channelType === 'text' || c.channelType === 'announcement' || c.channelType === 'forum').map(c => ({ value: c.id, label: `# ${c.name}` }))}
-              value={bridgeChannelId}
-              label="Kanal"
-              onChange={(v) => { bridgeChannelId = v; void loadBridge(); }}
-            />
-          </div>
-          {#if bridgeChannelId}
-            {#if bridgeInfo}
-              <div class="veil-bridge-status">
-                <span class="veil-ai-ok">
-                  <span class="veil-ai-dot" aria-hidden="true"></span>
-                  Köprü aktif: {bridgeInfo.maskedUrl}
-                </span>
-                <button class="btn btn-secondary btn-sm" onclick={clearBridge}>Kaldır</button>
-              </div>
-            {:else}
-              <div class="veil-bridge-row">
-                <input
-                  class="veil-input"
-                  data-auto-protect="secret"
-                  bind:value={bridgeUrl}
-                  placeholder="https://discord.com/api/webhooks/…"
-                  aria-label="Discord webhook URL"
-                  autocomplete="off"
-                  spellcheck={false}
-                />
-                <button class="btn btn-primary btn-sm" onclick={saveBridge} disabled={!bridgeUrl.trim() || bridgeBusy}>
-                  {bridgeBusy ? 'Kaydediliyor…' : 'Bağla'}
-                </button>
-              </div>
-            {/if}
-          {/if}
-        </div>
-      {/if}
     {/if}
     </div>
 
@@ -1647,27 +1558,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .veil-bridge-row { display: flex; gap: var(--space-2); align-items: flex-end; margin-top: var(--space-2); }
-  .veil-bridge-row .veil-input { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: var(--text-xs); }
-  .veil-bridge-status {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    margin-top: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-  }
-  .veil-ai-ok { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--veil-success); font-size: var(--text-sm); }
-  .veil-ai-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-success);
-    display: inline-block;
   }
   .veil-member-row { flex-wrap: wrap; }
   .veil-member-actions { display: flex; gap: var(--space-1); flex-shrink: 0; }

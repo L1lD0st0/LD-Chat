@@ -63,7 +63,6 @@ Tauri 2 capabilities dosyası (dokunulmaz kural gereği sınırlı) yalnızca ş
 - `store_*`: yerel mağazaya okuma/yazma (şifreleme Rust tarafında saydam).
 - `queue_*`: çevrimdışı kuyruk yönetimi.
 - `sync_*`: zarf indirme/teslim (adaptör üzerinden).
-- `bridge_*`: Discord köprüsü (yalnızca OAuth2 oturumu).
 
 WebView içinde çalışan JS'in kriptografik anahtar erişimi yoktur; XSS riski "anahtar çalınamaz" seviyesine indirilir (içerik yine de okunabilir, bkz. THREAT_MODEL).
 
