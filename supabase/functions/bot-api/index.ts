@@ -68,6 +68,18 @@ const EVENTS_PAGE_DEFAULT = 50;
 const COMMAND_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Purge (POST /bot/channels/:channelId/purge). A single call is bounded so one
+// request can never walk a whole channel: batches of PURGE_BATCH_SIZE up to
+// PURGE_MAX_PER_CALL rows. `all` means "keep looping until empty or the cap".
+const PURGE_DEFAULT_COUNT = 20;
+const PURGE_MAX_PER_CALL = 500;
+const PURGE_BATCH_SIZE = 100;
+
+// Commands whose effect is destructive: the caller must be a server admin/owner
+// OR hold the role permission `manage_messages`. Everything else only needs
+// membership (sending a slash command is harmless by itself).
+const DESTRUCTIVE_COMMANDS = new Set(["clear", "purge", "nuke"]);
+
 // messages.ciphertext / messages.iv are `text not null check (<> '')`.
 // Bot rows are plaintext, so they carry this sentinel instead of real
 // ciphertext and keep crypto_meta NULL — nothing can mistake them for E2EE.
@@ -386,6 +398,84 @@ async function isServerMember(db: Db, serverId: string, userId: string): Promise
     .eq("user_id", userId)
     .maybeSingle();
   return Boolean(data);
+}
+
+// `roles.permissions` is stored in one of three shapes depending on who wrote
+// it: the canonical JSON object (`{ "manageMessages": true }`), the legacy array
+// of ids (`["manage_messages"]`), or a numeric bitmask on very old installs.
+// Normalize all of them to snake_case permission ids.
+function rolePermissionIds(value: unknown): string[] {
+  const key = (raw: string): string =>
+    raw.replace(/([a-z0-9])([A-Z])/g, "$1_$2").trim().toLowerCase();
+
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try {
+        return rolePermissionIds(JSON.parse(trimmed));
+      } catch {
+        return [];
+      }
+    }
+    return trimmed.split(",").map(key).filter(Boolean);
+  }
+  if (Array.isArray(value)) {
+    return value.filter((entry): entry is string => typeof entry === "string").map(key);
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>)
+      .filter(([, enabled]) => enabled === true)
+      .map(([name]) => key(name));
+  }
+  // Numeric bitmask roles have no stable mapping to permission ids here; role
+  // names (admin*/owner*/moderator*) and `isServerAdmin` still cover them.
+  return [];
+}
+
+/**
+ * Server-role permission check for a human: owner, an admin/owner/moderator
+ * role name, the `administrator` permission, or the exact permission id.
+ * Used to gate destructive slash commands (`/clear`) without requiring a
+ * server-admin role specifically.
+ */
+async function hasServerPermission(
+  db: Db,
+  serverId: string,
+  userId: string,
+  permission: string,
+): Promise<boolean> {
+  const { data: space } = await db
+    .from("spaces")
+    .select("id, owner_id")
+    .eq("id", serverId)
+    .maybeSingle();
+  if (!space) return false;
+  if (space.owner_id === userId) return true;
+
+  const { data: memberRoles } = await db
+    .from("role_members")
+    .select("role_id")
+    .eq("space_id", serverId)
+    .eq("user_id", userId);
+
+  const roleIds = (memberRoles ?? []).map((row) => row.role_id);
+  if (roleIds.length === 0) return false;
+
+  const { data: roles } = await db
+    .from("roles")
+    .select("id, name, permissions")
+    .in("id", roleIds);
+
+  for (const role of roles ?? []) {
+    const name = String(role.name ?? "").toLowerCase();
+    if (name.startsWith("admin") || name.startsWith("owner") || name.startsWith("moderator")) {
+      return true;
+    }
+    const ids = rolePermissionIds(role.permissions);
+    if (ids.includes("administrator") || ids.includes(permission)) return true;
+  }
+
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -953,6 +1043,150 @@ async function listServerCommands(db: Db, user: UserContext, serverId: string, r
   );
 }
 
+/**
+ * POST /bot-command — a member invokes a slash command by typing `/name args`.
+ *
+ * Server channels are MLS/E2EE, so neither this function nor the bot can read
+ * the message the user sent. The client sends the message normally and then
+ * calls this route with the *parsed* command; it fans out one best-effort
+ * `bot_events` row (`SLASH_COMMAND`) per installed bot that registered that
+ * command and holds USE_SLASH_COMMANDS.
+ *
+ * No Bot token: the caller's JWT is the authority. Membership is required for
+ * every command; destructive ones additionally need admin/owner or the
+ * `manage_messages` role permission.
+ */
+async function dispatchBotCommand(db: Db, user: UserContext, req: Request): Promise<Response> {
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+
+  const pick = (...keys: string[]): unknown => {
+    for (const name of keys) {
+      const value = body[name];
+      if (value !== undefined && value !== null) return value;
+    }
+    return null;
+  };
+
+  const serverId = asString(pick("server_id", "serverId"));
+  const channelId = asString(pick("channel_id", "channelId"));
+  const messageId = asString(pick("message_id", "messageId"));
+  const rawCommand = asString(pick("command", "name"));
+
+  if (!isUuid(serverId)) return fail(400, "invalid_server_id", req);
+  if (!isUuid(channelId)) return fail(400, "invalid_channel_id", req);
+  if (messageId !== null && !isUuid(messageId)) return fail(400, "invalid_message_id", req);
+
+  const command = (rawCommand ?? "").trim().replace(/^\//, "").toLowerCase();
+  if (!COMMAND_NAME_RE.test(command)) return fail(400, "invalid_command", req);
+
+  const args = parseJsonBlob(pick("args", "options"));
+  if (!args.ok) return fail(400, "invalid_args", req);
+
+  // The channel must belong to the named server, and the caller must be there.
+  const { data: channel } = await db
+    .from("channels")
+    .select("id, space_id")
+    .eq("id", channelId)
+    .maybeSingle();
+  if (!channel) return fail(404, "channel_not_found", req);
+  if (!channel.space_id) return fail(400, "not_a_server_channel", req);
+  if (channel.space_id !== serverId) return fail(400, "channel_not_in_server", req);
+
+  const admin = await isServerAdmin(db, serverId, user.id);
+  if (!admin && !(await isServerMember(db, serverId, user.id))) {
+    return fail(403, "not_a_member", req);
+  }
+
+  if (DESTRUCTIVE_COMMANDS.has(command)) {
+    const canManage = admin || (await hasServerPermission(db, serverId, user.id, "manage_messages"));
+    if (!canManage) return fail(403, "missing_manage_messages", req);
+  }
+
+  const noBotMessage = `Bu sunucuda /${command} komutunu kaydeden, "Slash Komutları" (512) izni olan kurulu bir bot yok.`;
+
+  const { data: installs, error: installError } = await db
+    .from("server_bots")
+    .select("bot_user_id, permissions")
+    .eq("server_id", serverId);
+  if (installError) {
+    console.error(`[bot-api] slash install lookup failed code=${installError.code ?? "unknown"}`);
+    return fail(500, "install_lookup_failed", req);
+  }
+
+  const eligibleBots = new Set<string>();
+  for (const install of installs ?? []) {
+    if ((Number(install.permissions ?? 0) & BOT_PERMISSIONS.USE_SLASH_COMMANDS) !== 0) {
+      eligibleBots.add(install.bot_user_id);
+    }
+  }
+  if (eligibleBots.size === 0) return fail(404, "no_bot_command", req, { message: noBotMessage });
+
+  const { data: commandRows, error: commandError } = await db
+    .from("bot_commands")
+    .select("id, bot_user_id, server_id, name")
+    .in("bot_user_id", [...eligibleBots])
+    .eq("name", command);
+  if (commandError) {
+    console.error(`[bot-api] slash command lookup failed code=${commandError.code ?? "unknown"}`);
+    return fail(500, "command_lookup_failed", req);
+  }
+
+  // Global rows apply everywhere; a server-scoped row with the same name wins.
+  const targets = new Map<string, Record<string, unknown>>();
+  for (const row of commandRows ?? []) {
+    if (row.server_id !== null && row.server_id !== serverId) continue;
+    const botId = String(row.bot_user_id);
+    if (!eligibleBots.has(botId)) continue;
+    const existing = targets.get(botId);
+    if (!existing || row.server_id === serverId) targets.set(botId, row);
+  }
+  if (targets.size === 0) return fail(404, "no_bot_command", req, { message: noBotMessage });
+
+  const { data: profile } = await db
+    .from("users")
+    .select("id, username, display_name")
+    .eq("id", user.id)
+    .maybeSingle();
+  const userName = profile?.display_name || profile?.username || "Kullanıcı";
+
+  const createdAt = nowIso();
+  const payload = {
+    command,
+    args: args.value ?? {},
+    channel_id: channelId,
+    message_id: messageId,
+    user_id: user.id,
+    user_name: userName,
+    server_id: serverId,
+    created_at: createdAt,
+  };
+
+  // Best effort per bot: one failing insert must not stop the others.
+  let delivered = 0;
+  for (const botId of targets.keys()) {
+    const { error } = await db.from("bot_events").insert({
+      server_id: serverId,
+      bot_user_id: botId,
+      event_type: "SLASH_COMMAND",
+      payload,
+    });
+    if (error) {
+      log(`slash event insert skipped bot=${botId} code=${error.code ?? "unknown"}`);
+      continue;
+    }
+    delivered++;
+  }
+
+  if (delivered === 0) {
+    console.error(`[bot-api] slash command not delivered server=${serverId} command=${command}`);
+    return fail(500, "event_insert_failed", req);
+  }
+
+  log(`slash command dispatched server=${serverId} channel=${channelId} command=${command} bots=${delivered}`);
+  return json({ delivered, command, channel_id: channelId }, 200, req);
+}
+
 async function createInteraction(db: Db, user: UserContext, req: Request): Promise<Response> {
   const body = await readJson(req);
   if (!body) return fail(400, "invalid_body", req);
@@ -1211,6 +1445,124 @@ async function deleteChannelMessage(
   });
 
   return json({ ok: true }, 200, req);
+}
+
+/**
+ * POST /bot/channels/:channelId/purge — bulk delete (Bot token).
+ *
+ * Body: { count?: number, before?: string, all?: boolean }
+ *   count   newest N messages, default 20, capped at PURGE_MAX_PER_CALL
+ *   before  only messages older than this message id or ISO timestamp
+ *   all     keep deleting until the channel is empty (still capped per call)
+ *
+ * Deletes are tombstones (`deleted_at = now()` + plaintext columns cleared),
+ * exactly like DELETE /bot/channels/:channelId/messages/:id, so realtime UPDATE
+ * tombstones propagate to every client. Rows already deleted are skipped, never
+ * an error. Requires the bot to be installed with MANAGE_MESSAGES.
+ */
+async function purgeChannelMessages(
+  db: Db,
+  bot: BotContext,
+  channelId: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(channelId)) return fail(400, "invalid_channel_id", req);
+
+  const limited = rateLimit(bot.id, channelId);
+  if (limited) return rateLimited(req, limited.retryAfter);
+
+  const { data: channel } = await db
+    .from("channels")
+    .select("id, space_id")
+    .eq("id", channelId)
+    .maybeSingle();
+  if (!channel) return fail(404, "channel_not_found", req);
+  if (!channel.space_id) return fail(400, "not_a_server_channel", req);
+
+  // Resolve the install explicitly: `hasPermission` alone cannot tell "not
+  // installed" (missing install and missing bit both read as false).
+  const { data: install, error: installError } = await db
+    .from("server_bots")
+    .select("bot_user_id, permissions")
+    .eq("server_id", channel.space_id)
+    .eq("bot_user_id", bot.id)
+    .maybeSingle();
+  if (installError) return fail(500, "install_lookup_failed", req);
+  if (!install) return fail(403, "bot_not_installed", req);
+  if ((Number(install.permissions ?? 0) & BOT_PERMISSIONS.MANAGE_MESSAGES) === 0) {
+    return fail(403, "missing_manage_messages", req);
+  }
+
+  const body = (await readJson(req)) ?? {};
+  const all = body.all === true;
+  const count = clampInt(body.count, PURGE_DEFAULT_COUNT, 1, PURGE_MAX_PER_CALL);
+
+  // `before` accepts the /clear command message id or an ISO timestamp.
+  let beforeIso: string | null = null;
+  const beforeRaw = typeof body.before === "string" ? body.before.trim() : "";
+  if (beforeRaw) {
+    if (isUuid(beforeRaw)) {
+      const { data: anchor } = await db
+        .from("messages")
+        .select("id, server_received_at")
+        .eq("id", beforeRaw)
+        .eq("channel_id", channelId)
+        .maybeSingle();
+      if (!anchor) return fail(404, "message_not_found", req);
+      const anchorAt = anchor.server_received_at;
+      if (typeof anchorAt === "string" && anchorAt.length > 0) beforeIso = anchorAt;
+    } else {
+      const parsed = Date.parse(beforeRaw);
+      if (Number.isNaN(parsed)) return fail(400, "invalid_before", req);
+      beforeIso = new Date(parsed).toISOString();
+    }
+  }
+
+  const target = all ? PURGE_MAX_PER_CALL : count;
+  let deleted = 0;
+
+  while (deleted < target) {
+    const batch = Math.min(PURGE_BATCH_SIZE, target - deleted);
+
+    let selectQuery = db
+      .from("messages")
+      .select("id")
+      .eq("channel_id", channelId)
+      .is("deleted_at", null)
+      .order("server_received_at", { ascending: false })
+      .limit(batch);
+    if (beforeIso !== null) selectQuery = selectQuery.lt("server_received_at", beforeIso);
+
+    const { data: rows, error: selectError } = await selectQuery;
+    if (selectError) {
+      console.error(`[bot-api] purge lookup failed ch=${channelId} code=${selectError.code ?? "unknown"}`);
+      return fail(500, "purge_lookup_failed", req);
+    }
+    const ids = (rows ?? [])
+      .map((row) => asString(row.id))
+      .filter((id): id is string => id !== null);
+    if (ids.length === 0) break;
+
+    // Same tombstone shape the single-message delete writes: clients filter on
+    // `deleted_at`, so a realtime UPDATE is enough (no hard DELETE needed).
+    const { data: updated, error: updateError } = await db
+      .from("messages")
+      .update({ deleted_at: nowIso(), content: null, embed: null, components: null })
+      .in("id", ids)
+      .is("deleted_at", null)
+      .select("id");
+    if (updateError) {
+      console.error(`[bot-api] purge update failed ch=${channelId} code=${updateError.code ?? "unknown"}`);
+      return fail(500, "purge_failed", req);
+    }
+
+    // A row deleted by a concurrent request simply does not come back.
+    deleted += (updated ?? []).length;
+    if (ids.length < batch) break;
+  }
+
+  log(`purge ch=${channelId} bot=${bot.id} deleted=${deleted} requested=${all ? "all" : count}`);
+  return json({ deleted, channelId }, 200, req);
 }
 
 async function channelServerId(db: Db, channelId: string): Promise<string | null> {
@@ -1744,6 +2096,16 @@ async function handle(req: Request): Promise<Response> {
     }
   }
 
+  // POST /bot/channels/:channelId/purge
+  {
+    const match = /^\/bot\/channels\/([^/]+)\/purge$/.exec(path);
+    if (method === "POST" && match) {
+      const auth = await authenticateBot(db, req);
+      if (!auth.ok) return auth.response;
+      return purgeChannelMessages(db, auth.bot, match[1], req);
+    }
+  }
+
   // POST /bot/channels/:channelId/messages
   {
     const match = /^\/bot\/channels\/([^/]+)\/messages$/.exec(path);
@@ -1863,6 +2225,13 @@ async function handle(req: Request): Promise<Response> {
       if (!auth.ok) return auth.response;
       return listServerCommands(db, auth.user, match[1], req);
     }
+  }
+
+  // POST /bot-command  (a member invokes an installed slash command; JWT only)
+  if (method === "POST" && path === "/bot-command") {
+    const auth = await authenticateUser(req);
+    if (!auth.ok) return auth.response;
+    return dispatchBotCommand(db, auth.user, req);
   }
 
   // POST /interactions

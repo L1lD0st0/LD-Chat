@@ -50,6 +50,7 @@
         x.displayName !== y.displayName ||
         (x.avatarHash ?? null) !== (y.avatarHash ?? null) ||
         x.onlineStatus !== y.onlineStatus ||
+        (x.isBot ?? false) !== (y.isBot ?? false) ||
         x.roleIds.length !== y.roleIds.length ||
         x.roleIds.some((id, idx) => id !== y.roleIds[idx])
       ) {
@@ -152,7 +153,8 @@
         const uid = p.user_id || p.userId;
         const status = p.status || 'online';
         if (uid) {
-          members = members.map((m) => (m.userId === uid ? { ...m, onlineStatus: status } : m));
+          // Bots never take presence updates.
+          members = members.map((m) => (m.userId === uid && !m.isBot ? { ...m, onlineStatus: status } : m));
         } else {
           reloadMembers();
         }
@@ -184,7 +186,7 @@
         const payload = e.payload;
         if (payload?.type === 'presence' && payload.user_id && payload.status) {
           members = members.map((m) =>
-            m.userId === payload.user_id ? { ...m, onlineStatus: payload.status } : m
+            m.userId === payload.user_id && !m.isBot ? { ...m, onlineStatus: payload.status } : m
           );
         }
       })
@@ -205,6 +207,9 @@
   const offlineMembers = $derived(members.filter(m => !isMemberActive(m)));
 
   function isMemberActive(m: MemberInfo): boolean {
+    // Bots have no presence heartbeat: an install is always "online" and must
+    // never drop into the collapsible offline group (or be dimmed by it).
+    if (m.isBot) return true;
     const p = myPresence(m);
     return p === 'online' || p === 'away' || p === 'dnd';
   }
@@ -232,6 +237,9 @@
   }
 
   function myPresence(m: MemberInfo): 'online' | 'away' | 'dnd' | 'offline' | 'invisible' {
+    // Bots are always online (the backend reports "online" too); a stale
+    // presence event must never make an installed bot look offline.
+    if (m.isBot) return 'online';
     if (m.userId === me?.id) return ui.presence;
     return m.onlineStatus === 'invisible' ? 'offline' : m.onlineStatus;
   }
@@ -250,7 +258,10 @@
       username: m.username,
       displayName: m.displayName,
       avatarHash: m.avatarHash,
-      onlineStatus: m.onlineStatus,
+      onlineStatus: m.isBot ? 'online' : m.onlineStatus,
+      // Bots have no friendship/mutual data; tell the modal so it skips those
+      // sections instead of querying (or rendering) them.
+      isBot: !!m.isBot,
     });
   }
 
@@ -331,10 +342,16 @@
         },
       );
     } else {
+      items.push({ label: 'Profili Gör', icon: 'user', onClick: () => openProfile(m) });
+      // Bots cannot receive DMs or friendships: an install is not a person.
+      // Their management lives in the bot settings, not in member moderation.
+      if (!m.isBot) {
+        items.push(
+          { label: 'Mesaj Gönder (DM)', icon: 'chat', onClick: () => void openDm(m) },
+          { label: 'Arkadaş Ekle', icon: 'plus', onClick: () => void addFriend(m) },
+        );
+      }
       items.push(
-        { label: 'Profili Gör', icon: 'user', onClick: () => openProfile(m) },
-        { label: 'Mesaj Gönder (DM)', icon: 'chat', onClick: () => void openDm(m) },
-        { label: 'Arkadaş Ekle', icon: 'plus', onClick: () => void addFriend(m) },
         { label: '', separator: true },
         {
           label: 'Profil Bağlantısını Kopyala',
@@ -356,7 +373,7 @@
       const effective = $permissionsStore;
       const canManageRank = canManageTarget(m);
 
-      if (effective.isOwner || (canManageRank && (effective.has('manage_roles') || effective.has('timeout_members') || effective.has('kick_members') || effective.has('ban_members')))) {
+      if (!m.isBot && (effective.isOwner || (canManageRank && (effective.has('manage_roles') || effective.has('timeout_members') || effective.has('kick_members') || effective.has('ban_members'))))) {
         items.push({ label: '', separator: true });
 
         if (effective.isOwner || (canManageRank && effective.has('manage_roles'))) {

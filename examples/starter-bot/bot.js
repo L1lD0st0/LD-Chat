@@ -47,7 +47,13 @@ const commands = [
   {
     name: 'clear',
     description: 'Son mesajları temizler (yönetici)',
-    options: [{ name: 'adet', description: 'Silinecek mesaj sayısı', type: 'integer', required: false }],
+    options: [{
+      name: 'adet',
+      description: 'Silinecek mesaj sayısı (varsayılan 20)',
+      type: 'integer',
+      required: false,
+      default: 20,
+    }],
   },
 ];
 
@@ -59,11 +65,122 @@ async function registerCommands() {
   console.log('[bot] komutlar kaydedildi:', commands.map((c) => `/${c.name}`).join(', '));
 }
 
-function sendMessage(channelId, payload) {
-  return api(`/bot/channels/${channelId}/messages`, {
+async function sendMessage(channelId, payload) {
+  const result = await api(`/bot/channels/${channelId}/messages`, {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  // bot-api answers `{ message: {...} }`; unwrap so callers get the row (id).
+  return result?.message ?? result;
+}
+
+/** Delete one of the bot's own messages after `delayMs` (best effort). */
+function deleteOwnMessageLater(channelId, messageId, delayMs = 3000) {
+  if (!messageId) return;
+  setTimeout(() => {
+    api(`/bot/channels/${channelId}/messages/${messageId}`, { method: 'DELETE' })
+      .catch((err) => console.warn('[bot] geçici mesaj silinemedi:', err.message));
+  }, delayMs);
+}
+
+/** Send a channel message that disappears on its own a few seconds later. */
+async function sendAutoDeleted(channelId, payload, delayMs = 3000) {
+  const note = await sendMessage(channelId, payload);
+  deleteOwnMessageLater(channelId, note?.id, delayMs);
+  return note;
+}
+
+const CLEAR_DEFAULT = 20;
+const CLEAR_MAX = 500; // matches PURGE_MAX_PER_CALL in bot-api
+
+function toInt(value, fallback) {
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : fallback;
+  const parsed = Number.parseInt(String(value ?? '').trim(), 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/**
+ * `/clear 20` arrives as SLASH_COMMAND args. The client sends named options
+ * (`{ adet: 20 }`); tolerate a bare number/string, an array, or a free-text
+ * object from older clients.
+ */
+function clearCount(args) {
+  if (args === null || args === undefined) return CLEAR_DEFAULT;
+  if (typeof args === 'number' || typeof args === 'string') return toInt(args, CLEAR_DEFAULT);
+  if (Array.isArray(args)) {
+    for (const entry of args) {
+      const parsed = toInt(entry, NaN);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return CLEAR_DEFAULT;
+  }
+  if (typeof args === 'object') {
+    for (const key of ['adet', 'count', 'amount', 'limit', 'number']) {
+      if (args[key] !== undefined && args[key] !== null) return toInt(args[key], CLEAR_DEFAULT);
+    }
+    for (const value of Object.values(args)) {
+      const parsed = toInt(value, NaN);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return CLEAR_DEFAULT;
+}
+
+function clampCount(value) {
+  if (!Number.isFinite(value)) return CLEAR_DEFAULT;
+  return Math.min(CLEAR_MAX, Math.max(1, Math.trunc(value)));
+}
+
+/** Turkish, actionable explanation for a failed purge. */
+function purgeErrorText(err) {
+  const message = String(err?.message ?? err ?? '');
+  if (/\b403\b/.test(message) || /missing_manage_messages/.test(message)) {
+    return '🧹 Mesajları silemiyorum: botun **Mesajları Yönet** izni yok. Sunucu yöneticisi bot izinlerini güncellemeli.';
+  }
+  if (/\b401\b/.test(message) || /not_installed|invalid_token/.test(message)) {
+    return '🧹 Temizleme başarısız: bot bu sunucuya kurulu değil ya da token geçersiz.';
+  }
+  if (/\b404\b/.test(message) || /channel_not_found/.test(message)) {
+    return '🧹 Temizleme başarısız: kanal bulunamadı.';
+  }
+  if (/\b429\b/.test(message) || /rate_limited/.test(message)) {
+    return '🧹 Çok hızlı — birkaç saniye sonra tekrar dene.';
+  }
+  return '🧹 Temizleme başarısız oldu. Ayrıntı bot günlüğünde.';
+}
+
+/**
+ * SLASH_COMMAND: the client parsed a `/clear` typed in an E2EE channel and the
+ * edge function fanned it out as an event (the bot cannot read message content).
+ */
+async function handleSlashCommand(event) {
+  const command = String(event.command ?? '').replace(/^\//, '').trim().toLowerCase();
+  const channelId = event.channel_id || event.channelId;
+  if (!channelId) {
+    console.warn('[bot] SLASH_COMMAND kanalsız geldi, atlandı');
+    return;
+  }
+  if (command !== 'clear') {
+    console.log('[bot] bilinmeyen slash komutu:', command || '(boş)');
+    return;
+  }
+
+  const count = clampCount(clearCount(event.args));
+  try {
+    const result = await api(`/bot/channels/${channelId}/purge`, {
+      method: 'POST',
+      body: JSON.stringify({ count }),
+    });
+    const deleted = Number(result?.deleted ?? 0);
+    console.log(`[bot] /clear ${count} → ${deleted} mesaj silindi (${channelId})`);
+    // Short confirmation; it deletes itself, so the channel stays clean.
+    await sendAutoDeleted(channelId, { content: `🧹 ${deleted} mesaj temizlendi` }, 3000);
+  } catch (err) {
+    console.warn('[bot] /clear hatası:', err.message);
+    // Never fail silently: the user must see *why* nothing was deleted.
+    await sendMessage(channelId, { content: purgeErrorText(err) })
+      .catch((sendErr) => console.warn('[bot] hata mesajı gönderilemedi:', sendErr.message));
+  }
 }
 
 function rankEmbed() {
@@ -157,7 +274,14 @@ async function gatewayLoop() {
   let cursor = 0;
   for (;;) {
     try {
-      const res = await fetch(`${API}/bot/events/stream?after=${cursor}`, {
+      // No cursor on the first connect: the gateway starts at "now" so a
+      // restart cannot replay old SLASH_COMMAND events (which are NOT
+      // idempotent — a replayed /clear would purge the channel again).
+      // Reconnects inside this process resume from the last seen event id.
+      const streamUrl = cursor > 0
+        ? `${API}/bot/events/stream?after=${cursor}`
+        : `${API}/bot/events/stream`;
+      const res = await fetch(streamUrl, {
         headers: { Authorization: `Bot ${TOKEN}`, Accept: 'text/event-stream' },
       });
       if (!res.ok || !res.body) throw new Error(`stream ${res.status}`);
@@ -186,9 +310,26 @@ async function gatewayLoop() {
               if (payload && typeof payload.id === 'number') cursor = payload.id;
               const type = payload?.event_type || currentEvent;
               const body = payload?.payload || payload;
-              if (type === 'READY') console.log('[bot] READY', body?.servers?.length ?? 0, 'sunucu');
-              else if (type === 'MESSAGE_CREATE') await handleCommand({ ...body, bot_id: body?.bot_id });
-              else if (type === 'INTERACTION_CREATE') await handleInteraction(body);
+              if (type === 'READY') {
+                console.log('[bot] READY', body?.servers?.length ?? 0, 'sunucu');
+                // Slash commands only reach bots installed with USE_SLASH_COMMANDS
+                // (bit 512). Say so loudly instead of failing silently later.
+                const missing = (body?.servers ?? []).filter(
+                  (server) => (Number(server?.permissions ?? 0) & 512) === 0,
+                );
+                if (missing.length > 0) {
+                  console.warn(
+                    '[bot] uyarı: şu sunucularda USE_SLASH_COMMANDS (512) izni yok, /clear ulaşmaz:',
+                    missing.map((server) => server.server_id).join(', '),
+                  );
+                }
+              } else if (type === 'MESSAGE_CREATE') {
+                await handleCommand({ ...body, bot_id: body?.bot_id });
+              } else if (type === 'SLASH_COMMAND') {
+                await handleSlashCommand(body);
+              } else if (type === 'INTERACTION_CREATE') {
+                await handleInteraction(body);
+              }
             }
             currentEvent = 'message';
             continue;

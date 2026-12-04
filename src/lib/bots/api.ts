@@ -120,6 +120,8 @@ export interface BotCommandOption {
   name: string;
   description?: string;
   required?: boolean;
+  /** Declared wire type (`integer`, `string`, `user`, …) when the bot sends one. */
+  type?: string;
 }
 
 export interface BotCommand {
@@ -129,6 +131,8 @@ export interface BotCommand {
   name: string;
   description: string;
   optionsHint: string;
+  /** Declared options, in order — used to turn `/clear 20` into `{ adet: 20 }`. */
+  options: BotCommandOption[];
 }
 
 export interface BotEmbedField {
@@ -389,6 +393,28 @@ export async function listServerBots(serverId: string): Promise<InstalledBot[]> 
 
 const commandCache = new Map<string, Promise<BotCommand[]>>();
 
+/**
+ * Option type from the wire. Bots send either a name (`integer`) or a numeric
+ * code (Discord-style `4` = integer); both map to the same name so argument
+ * coercion works with either sender.
+ */
+function normalizeOptionType(value: unknown): string | undefined {
+  if (typeof value === 'number') {
+    switch (value) {
+      case 3: return 'string';
+      case 4: return 'integer';
+      case 5: return 'boolean';
+      case 6: return 'user';
+      case 7: return 'channel';
+      case 8: return 'role';
+      case 10: return 'number';
+      default: return undefined;
+    }
+  }
+  const out = text(value).trim().toLowerCase();
+  return out || undefined;
+}
+
 export function parseCommandOptions(optionsJson: unknown): BotCommandOption[] {
   let value: unknown = optionsJson;
   if (typeof optionsJson === 'string') {
@@ -405,6 +431,7 @@ export function parseCommandOptions(optionsJson: unknown): BotCommandOption[] {
         name: text(option.name),
         description: nullableText(option.description) ?? undefined,
         required: option.required === true,
+        type: normalizeOptionType(option.type),
       };
     })
     .filter((option) => option.name);
@@ -428,6 +455,7 @@ export function normalizeCommand(raw: unknown): BotCommand | null {
     name,
     description: text(command.description),
     optionsHint: optionsHint(options),
+    options,
   };
 }
 
@@ -444,6 +472,97 @@ export function listCommands(serverId: string, options: { force?: boolean } = {}
     });
   commandCache.set(serverId, promise);
   return promise;
+}
+
+// ── Slash command dispatch ──────────────────────────────────────────────────
+//
+// Server channels are MLS/E2EE: the server (and therefore the bot) can never
+// read the message the user typed. The client still sends `/clear 20` as a
+// normal message, then calls `POST /bot-command` with the parsed command so the
+// edge function can fan it out as a `SLASH_COMMAND` bot event. Both halves are
+// independent — a bot failure must never fail or delay the send.
+
+export interface SlashCommandCall {
+  /** Lower-case command name, without the leading `/`. */
+  command: string;
+  /** Named options from the registered schema (`adet: 20`), else `{ input }`. */
+  args: Record<string, unknown>;
+  /** Everything after the command name, unparsed. */
+  rest: string;
+}
+
+/**
+ * Parse a chat message as a slash command.
+ *
+ * Returns null for normal messages. When a command list is available and the
+ * name is not registered, this is a plain message that happens to start with
+ * `/`, so it returns null. With an empty list (bot service unreachable or no
+ * bots installed) any `/word` is accepted and the server decides.
+ */
+export function parseSlashCommand(
+  content: string,
+  commands: readonly BotCommand[] = [],
+): SlashCommandCall | null {
+  const trimmed = content.trim();
+  const match = /^\/([a-z0-9][a-z0-9_-]{0,31})(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (!match) return null;
+
+  const command = match[1].toLowerCase();
+  const rest = (match[2] ?? '').trim();
+
+  if (commands.length === 0) {
+    return { command, args: rest ? { input: rest } : {}, rest };
+  }
+
+  const registered = commands.find((entry) => entry.name.toLowerCase() === command);
+  if (!registered) return null;
+
+  const tokens = rest ? rest.split(/\s+/) : [];
+  const args: Record<string, unknown> = {};
+  registered.options.forEach((option, index) => {
+    const token = tokens[index];
+    if (token === undefined) return;
+    const numeric = option.type === 'integer' || option.type === 'number';
+    args[option.name] = numeric && token.trim() !== '' && Number.isFinite(Number(token))
+      ? Number(token)
+      : token;
+  });
+  const freeText = tokens.slice(registered.options.length).join(' ');
+  if (freeText) args.input = freeText;
+  else if (registered.options.length === 0 && rest) args.input = rest;
+
+  return { command, args, rest };
+}
+
+export interface BotCommandDelivery {
+  /** Installed bots that received a `SLASH_COMMAND` event (0 when unknown). */
+  delivered: number;
+}
+
+/**
+ * `POST /bot-command` — tell the edge function that `command` was typed in
+ * `channelId`. JWT-authenticated (no Bot token); the server re-checks membership
+ * and, for destructive commands like `clear`, admin/`manage_messages`.
+ */
+export async function dispatchBotCommand(input: {
+  serverId: string;
+  channelId: string;
+  command: string;
+  args?: Record<string, unknown> | readonly unknown[];
+  messageId?: string | null;
+}): Promise<BotCommandDelivery> {
+  const command = input.command.trim().replace(/^\//, '').toLowerCase();
+  if (!input.serverId || !input.channelId || !command) {
+    throw new BotApiError('Bot komutu eksik.', { status: 400 });
+  }
+  const raw = await request<{ delivered?: unknown }>('POST', '/bot-command', {
+    serverId: input.serverId,
+    channelId: input.channelId,
+    command,
+    args: input.args ?? {},
+    messageId: input.messageId ?? null,
+  });
+  return { delivered: typeof raw?.delivered === 'number' ? raw.delivered : 0 };
 }
 
 // ── Message interactions ────────────────────────────────────────────────────

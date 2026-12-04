@@ -10,6 +10,14 @@ import { spaceStore } from './spaces';
 import { uiStore } from './ui';
 import { authStore } from './auth';
 import { mlsApi } from '$lib/api/tauri';
+import {
+  BotApiError,
+  botErrorMessage,
+  dispatchBotCommand,
+  listCommands,
+  parseSlashCommand,
+  type BotCommand,
+} from '$lib/bots/api';
 
 export interface Message {
   id: string;
@@ -224,6 +232,82 @@ function loadChannelCache(channelId: string): Message[] {
     }
   } catch { /* ignore */ }
   return [];
+}
+
+/**
+ * Server (space) that owns a channel, from the in-memory stores. DM and group-DM
+ * channels have no server, so they never dispatch slash commands.
+ */
+function serverIdForChannel(channelId: string): string | null {
+  const spaces = get(spaceStore);
+  for (const spaceId of Object.keys(spaces.channelsBySpace)) {
+    if (spaces.channelsBySpace[spaceId].some((channel) => channel.id === channelId)) {
+      return spaceId;
+    }
+  }
+  const ui = get(uiStore);
+  if (ui.activeChannelId === channelId && ui.activeSpaceId) return ui.activeSpaceId;
+  return null;
+}
+
+/**
+ * A `/command` message is E2EE, so the server never sees it. This runs *after*
+ * the message is confirmed and separately from the send: the bot call is
+ * fire-and-forget and can never fail or delay the message itself. A 404 (no bot
+ * registered the command) surfaces as a small toast.
+ */
+async function dispatchSlashCommand(
+  channelId: string,
+  content: string,
+  messageId: string,
+): Promise<void> {
+  if (!content.trim().startsWith('/')) return;
+  const serverId = serverIdForChannel(channelId);
+  if (!serverId) return;
+
+  let commands: BotCommand[] = [];
+  try {
+    commands = await listCommands(serverId);
+  } catch {
+    // Bot service unreachable: fall back to any `/word` and let the server
+    // answer. A bot outage must never turn into a chat error.
+    commands = [];
+  }
+
+  let parsed = parseSlashCommand(content, commands);
+  if (!parsed && commands.length > 0) {
+    // The session cache can predate a bot install / command registration.
+    // Refresh once before treating `/name` as ordinary chat text.
+    try {
+      commands = await listCommands(serverId, { force: true });
+      parsed = parseSlashCommand(content, commands);
+    } catch { /* keep parsed === null */ }
+  }
+  if (!parsed) return;
+
+  try {
+    const { delivered } = await dispatchBotCommand({
+      serverId,
+      channelId,
+      command: parsed.command,
+      args: parsed.args,
+      messageId,
+    });
+    if (delivered === 0) {
+      toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
+    }
+  } catch (err) {
+    if (err instanceof BotApiError && err.status === 404) {
+      toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
+      return;
+    }
+    if (err instanceof BotApiError && (err.status === 403 || err.unavailable)) {
+      toastStore.info(botErrorMessage(err));
+      return;
+    }
+    // Anything else (transport hiccup, timeout) stays out of the user's way.
+    console.warn('[messages] bot komutu gönderilemedi:', err);
+  }
 }
 
 function createMessageStore() {
@@ -935,6 +1019,13 @@ function createMessageStore() {
             },
           };
         });
+
+        // The message is already sent and visible. `/command` text is E2EE, so
+        // the server cannot parse it — dispatch the parsed command to installed
+        // bots now, fire-and-forget, after the send has fully resolved.
+        if (content.trim().startsWith('/')) {
+          void dispatchSlashCommand(channelId, content, sent.id);
+        }
       } catch (err) {
         const errMsg = shortSendError(err);
         const pending = isMlsPendingError(err);

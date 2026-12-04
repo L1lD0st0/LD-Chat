@@ -31,9 +31,20 @@
     displayName?: string;
     avatarHash?: string | null;
     onlineStatus?: string;
+    /** Bot platform account: no friendship/presence data exists for it. */
+    isBot?: boolean;
+    /** Bot description when the opener has it (the cached profile bio is used
+     *  as the fallback, so a bot always has a description to show). */
+    botDescription?: string | null;
   }
 
   const profile = $derived((ui.modalData as ProfileData | null) ?? null);
+
+  // Bots have no friendship rows, no mutual spaces and no presence heartbeat.
+  // The opener marks them (`isBot`); a member-list lookup covers every other
+  // opener that only passes a user id.
+  let spaceSaysBot = $state(false);
+  const isBot = $derived(profile?.isBot === true || spaceSaysBot);
 
   let full = $state<UserProfileInfo | null>(null);
   let loading = $state(false);
@@ -71,7 +82,11 @@
   const status = $derived(full?.friendStatus ?? 'none');
   const isSelf = $derived(!!profile && profile.userId === $authStore.identity?.id);
   const onlineStatus = $derived(
-    (isSelf ? $uiStore.presence : (full?.onlineStatus ?? profile?.onlineStatus ?? 'offline')) as 'online' | 'away' | 'dnd' | 'offline' | 'invisible'
+    (isBot
+      ? 'online'
+      : isSelf
+        ? $uiStore.presence
+        : (full?.onlineStatus ?? profile?.onlineStatus ?? 'offline')) as 'online' | 'away' | 'dnd' | 'offline' | 'invisible'
   );
 
   const PRESENCE_LABELS: Record<string, string> = {
@@ -113,6 +128,8 @@
       const member = members.find(m => m.userId === profile!.userId);
       if (member) {
         serverRoles = roles.filter(r => member.roleIds.includes(r.id));
+        // Covers openers that only pass a user id (message author, mention…).
+        if (member.isBot) spaceSaysBot = true;
       } else {
         serverRoles = [];
       }
@@ -124,7 +141,7 @@
   }
 
   async function loadMutuals() {
-    if (!profile || isSelf) return;
+    if (!profile || isSelf || isBot) return;
     mutualLoading = true;
     try {
       const [friends, spaces] = await Promise.all([
@@ -215,6 +232,11 @@
       ? ($authStore.identity?.bannerHash ?? null)
       : (full?.bannerHash ?? null)
   );
+
+  // Bots describe themselves instead of having a "Hakkımda": use the cached
+  // description/bio, or whatever the opener passed when the profile is not
+  // cached yet.
+  const description = $derived(isBot ? (bio ?? profile?.botDescription ?? null) : bio);
 
   /** "Şu An Dinliyor / Oynuyor" — kendi aktivitem ya da eşin yayınladığı aktivite. */
   const activity = $derived<LocalActivity | null>(
@@ -495,6 +517,16 @@
             <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
               <Icon name="link" size={14} />
             </button>
+          {:else if isBot}
+            <!-- Bots have no friendship, DM or call surface: nothing to accept,
+                 request or block. Their settings live in the bot settings. -->
+            <span class="veil-up-bot-note" title="Bu bir bot hesabı; bot ayarlarından yönetilir">
+              <Icon name="cpu" size={14} />
+              <span>Bot hesabı</span>
+            </span>
+            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
+              <Icon name="link" size={14} />
+            </button>
           {:else if status === 'friends'}
             <button class="btn btn-primary btn-sm" onclick={startDm}>
               <Icon name="chat" size={14} />
@@ -553,6 +585,9 @@
       <div class="veil-up-card veil-up-identity-card">
         <div class="veil-up-name-row" oncontextmenu={openIdMenu} role="presentation">
           <h2 class="veil-user-profile-name">{displayName}</h2>
+          {#if isBot}
+            <span class="veil-up-bot-badge" title="Bot hesabı">BOT</span>
+          {/if}
           <span class="veil-up-presence-pill {onlineStatus}">
             <span class="veil-up-dot {onlineStatus}" aria-hidden="true"></span>
             {PRESENCE_LABELS[onlineStatus] ?? 'Çevrimdışı'}
@@ -599,7 +634,7 @@
       </div>
 
       <!-- Tab Navigation -->
-      {#if !isSelf}
+      {#if !isSelf && !isBot}
         <div class="veil-up-tabs" role="tablist">
           <button
             type="button"
@@ -646,10 +681,10 @@
       <!-- Tab Contents -->
       {#if activeTab === 'overview' || isSelf}
         <!-- Bio -->
-        {#if bio}
+        {#if description}
           <div class="veil-up-card veil-up-bio">
-            <div class="veil-up-card-label">Hakkımda</div>
-            <p class="veil-up-bio-text">{bio}</p>
+            <div class="veil-up-card-label">{isBot ? 'Bot Açıklaması' : 'Hakkımda'}</div>
+            <p class="veil-up-bio-text">{description}</p>
           </div>
         {/if}
 
@@ -1001,6 +1036,32 @@
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.05em;
+  }
+
+  /* Bot badge — same green as the member list so the identity is consistent. */
+  .veil-up-bot-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: var(--radius-full);
+    background: hsl(160 84% 39% / 0.15);
+    border: 1px solid hsl(160 84% 39% / 0.35);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+  }
+
+  .veil-up-bot-note {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--radius-full);
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border-subtle);
+    font-size: var(--text-sm);
+    color: var(--veil-text-secondary);
   }
 
   .veil-user-profile-tag {

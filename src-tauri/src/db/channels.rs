@@ -84,6 +84,9 @@ pub struct MemberRow {
     pub avatar_hash: Option<String>,
     pub role_ids: Vec<Uuid>,
     pub online_status: String,
+    /// Bot platform account (`users.is_bot`): the member list renders a BOT
+    /// badge and always reports these as online.
+    pub is_bot: bool,
 }
 
 pub struct BanRow {
@@ -812,20 +815,130 @@ impl Database {
     }
 
     pub fn list_space_members(&self, space_id: &Uuid) -> VeilResult<Vec<MemberRow>> {
-        self.query_map(
+        // Bots are ordinary `space_members` rows here (mirrored from
+        // `server_bots` on every sync), so the same query returns them.
+        let _ = self.ensure_profile_bot_column();
+        let bot_aware = self.query_map(
             r#"SELECT m.user_id,
                       COALESCE(p.username, i.username, 'kullanici-' || substr(m.user_id, 1, 8)) AS username,
                       COALESCE(p.display_name, i.display_name, p.username, i.username, 'Kullanıcı') AS display_name,
                       COALESCE(p.avatar_hash, i.avatar_hash) AS avatar_hash,
                       m.role_ids,
-                      COALESCE(p.online_status, 'offline') AS online_status
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 'online'
+                           ELSE COALESCE(p.online_status, 'offline') END AS online_status,
+                      COALESCE(p.is_bot, 0) AS is_bot
                FROM space_members m
                LEFT JOIN user_profiles p ON p.id = m.user_id
                LEFT JOIN local_identity i ON i.id = m.user_id
                WHERE m.space_id = ?1 ORDER BY display_name ASC"#,
             params![space_id.to_string()],
             row_to_member_row,
-        )
+        );
+        match bot_aware {
+            Ok(rows) => Ok(rows),
+            // A database whose `user_profiles` predates the bot column (the
+            // ALTER is best-effort) must still list its members.
+            Err(_) => self.query_map(
+                r#"SELECT m.user_id,
+                          COALESCE(p.username, i.username, 'kullanici-' || substr(m.user_id, 1, 8)) AS username,
+                          COALESCE(p.display_name, i.display_name, p.username, i.username, 'Kullanıcı') AS display_name,
+                          COALESCE(p.avatar_hash, i.avatar_hash) AS avatar_hash,
+                          m.role_ids,
+                          COALESCE(p.online_status, 'offline') AS online_status,
+                          0 AS is_bot
+                   FROM space_members m
+                   LEFT JOIN user_profiles p ON p.id = m.user_id
+                   LEFT JOIN local_identity i ON i.id = m.user_id
+                   WHERE m.space_id = ?1 ORDER BY display_name ASC"#,
+                params![space_id.to_string()],
+                row_to_member_row,
+            ),
+        }
+    }
+
+    /// `user_profiles` predates the bot platform, so `is_bot` is added lazily
+    /// instead of through a new migration file (migrations are append-only and
+    /// shared with other release branches). Idempotent: the column check runs
+    /// once per process and the ALTER is guarded by it. Returns Ok even when the
+    /// ALTER is refused — callers fall back to the bot-unaware query.
+    fn ensure_profile_bot_column(&self) -> VeilResult<()> {
+        static ENSURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering;
+        if ENSURED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let has_column: i64 = self.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('user_profiles') WHERE name = 'is_bot'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_column == 0
+            && self
+                .execute(
+                    "ALTER TABLE user_profiles ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .is_err()
+        {
+            // Not fatal and not cached: a later call may succeed (or the
+            // fallback query keeps working without the column).
+            return Ok(());
+        }
+        ENSURED.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Caches a bot's public profile, marks it as a bot and uses its
+    /// `bot_description` (fallback: `bio`) as the profile description. Bots have
+    /// no device keys, so the key columns deliberately stay empty.
+    pub fn upsert_bot_profile(
+        &self,
+        id: &Uuid,
+        username: &str,
+        display_name: &str,
+        avatar_hash: Option<&str>,
+        description: Option<&str>,
+    ) -> VeilResult<()> {
+        let description = description.filter(|d| !d.is_empty());
+        self.upsert_profile(
+            id,
+            username,
+            display_name,
+            avatar_hash,
+            None,
+            None,
+            None,
+            description,
+            None,
+        )?;
+        self.set_profile_bot(id, true)
+    }
+
+    /// Flags (or clears) the cached `users.is_bot` state of a profile.
+    pub fn set_profile_bot(&self, user_id: &Uuid, is_bot: bool) -> VeilResult<()> {
+        self.ensure_profile_bot_column()?;
+        self.execute(
+            "UPDATE user_profiles SET is_bot = ?1, updated_at = unixepoch() WHERE id = ?2",
+            params![is_bot as i32, user_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Bot members already persisted for a space. Used to retire installs that
+    /// were removed on the control plane.
+    pub fn list_space_bot_member_ids(&self, space_id: &Uuid) -> VeilResult<Vec<Uuid>> {
+        self.ensure_profile_bot_column()?;
+        let rows: Vec<String> = self.query_map(
+            r#"SELECT m.user_id FROM space_members m
+               JOIN user_profiles p ON p.id = m.user_id
+               WHERE m.space_id = ?1 AND COALESCE(p.is_bot, 0) = 1"#,
+            params![space_id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(rows
+            .iter()
+            .filter_map(|s| Uuid::parse_str(s).ok())
+            .collect())
     }
 
     pub fn update_space_member_roles(
@@ -1791,6 +1904,7 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
     let display_name: Option<String> = row.get(2)?;
     let avatar_hash: Option<String> = row.get(3)?;
     let online_status: Option<String> = row.get(5)?;
+    let is_bot = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
 
     Ok(MemberRow {
         user_id: Uuid::parse_str(&user_id_str).unwrap_or_else(|_| Uuid::nil()),
@@ -1799,6 +1913,7 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
         avatar_hash,
         role_ids: parse_uuids(&role_ids_str),
         online_status: online_status.unwrap_or_else(|| "offline".to_string()),
+        is_bot,
     })
 }
 
@@ -2216,5 +2331,44 @@ mod tests {
         let role = db.get_role(&role_id).unwrap().unwrap();
         assert!(role.permissions.ban_members);
         assert!(!role.permissions.administrator);
+    }
+
+    #[test]
+    fn bot_members_are_listed_flagged_and_always_online() {
+        let db = test_db();
+        let space_id = Uuid::new_v4();
+        db.insert_space_full(&space_id, "Space", None, &me(), None, None, None, true)
+            .unwrap();
+        let bot = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+
+        // `upsert_bot_profile` creates the `is_bot` column lazily (no migration).
+        db.upsert_bot_profile(&bot, "helper", "Helper", None, Some("Yardım botu"))
+            .unwrap();
+        db.add_space_member(&space_id, &bot).unwrap();
+        // A presence sweep marks it offline; the member list must still say online.
+        db.update_presence(&bot, "offline").unwrap();
+
+        let members = db.list_space_members(&space_id).unwrap();
+        let row = members
+            .iter()
+            .find(|m| m.user_id == bot)
+            .expect("an installed bot is a local space member");
+        assert!(row.is_bot, "bot flag is carried to the member row");
+        assert_eq!(row.online_status, "online", "bots never go offline");
+        assert_eq!(row.display_name, "Helper");
+        assert_eq!(db.list_space_bot_member_ids(&space_id).unwrap(), vec![bot]);
+
+        // The description survives as the profile bio (used by the profile modal).
+        let (_, _, _, bio, _) = db.get_profile_by_id(&bot).unwrap().unwrap();
+        assert_eq!(bio.as_deref(), Some("Yardım botu"));
+
+        // Human members are not misflagged.
+        let human = db
+            .list_space_members(&space_id)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.user_id == me())
+            .expect("owner is a member");
+        assert!(!human.is_bot);
     }
 }

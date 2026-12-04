@@ -94,6 +94,8 @@ pub struct MemberInfo {
     pub avatar_hash: Option<String>,
     pub role_ids: Vec<String>,
     pub online_status: String,
+    /// Bot platform account — MemberList renders the BOT badge from `isBot`.
+    pub is_bot: bool,
 }
 
 // ── Inputs (Tauri maps camelCase JS keys onto these snake_case fields) ───────
@@ -315,7 +317,13 @@ fn to_member_info(row: &MemberRow) -> MemberInfo {
         display_name: row.display_name.clone(),
         avatar_hash: row.avatar_hash.clone(),
         role_ids: row.role_ids.iter().map(|r| r.to_string()).collect(),
-        online_status: row.online_status.clone(),
+        // Bots have no presence heartbeat — they are online whenever installed.
+        online_status: if row.is_bot {
+            "online".to_string()
+        } else {
+            row.online_status.clone()
+        },
+        is_bot: row.is_bot,
     }
 }
 
@@ -2607,6 +2615,254 @@ pub async fn spaces_set_custom_link(
 
 // ── Members ─────────────────────────────────────────────────────────────────
 
+/// Reads the space's installed bots.
+///
+/// The bots migration names the install column `server_id` (the schema calls
+/// the app's servers `spaces`), while a few deployments created it as
+/// `space_id`. Only a *failed* read falls through to the second name: an empty
+/// page is a real "no bots installed" answer and must not trigger a second
+/// request that can only fail.
+async fn select_bot_install_rows(
+    state: &AppState,
+    space_id: &Uuid,
+) -> Option<Vec<serde_json::Value>> {
+    for column in ["server_id", "space_id"] {
+        let filter = format!("{column}=eq.{space_id}&select=bot_user_id,permissions");
+        match super::auth::select_authenticated::<serde_json::Value>(
+            state,
+            "server_bots",
+            &filter,
+            None,
+            Some(200),
+        )
+        .await
+        {
+            Ok(rows) => return Some(rows),
+            Err(e) => {
+                warn!(
+                    "server_bots read via {} failed for space {}: {}",
+                    column, space_id, e
+                );
+            }
+        }
+    }
+    None
+}
+
+/// `users` rows for the installed bots. `bot_description` only exists once the
+/// bots migration ran, so the query degrades to the column set every deployment
+/// has (and finally to the set the human member sync already relies on). Null
+/// bio/custom_status/avatar values are tolerated by the caller.
+async fn fetch_bot_user_rows(state: &AppState, bot_ids: &[Uuid]) -> Vec<serde_json::Value> {
+    if bot_ids.is_empty() {
+        return Vec::new();
+    }
+    let id_list = bot_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let attempts = [
+        format!("id=in.({id_list})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,is_bot,bot_description"),
+        format!("id=in.({id_list})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,is_bot"),
+        format!("id=in.({id_list})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status"),
+    ];
+    for filter in attempts {
+        if let Ok(rows) = super::auth::select_authenticated::<serde_json::Value>(
+            state,
+            "users",
+            &filter,
+            None,
+            Some(200),
+        )
+        .await
+        {
+            return rows;
+        }
+    }
+    Vec::new()
+}
+
+/// Role ids held by the bots, from `role_members` rows (`None` = the read
+/// failed, so local role ids must be left alone rather than cleared). Bots get
+/// roles through the bot API's MANAGE_ROLES path, so this is usually empty.
+async fn fetch_bot_role_ids(
+    state: &AppState,
+    space_id: &Uuid,
+    bot_ids: &[Uuid],
+) -> Option<Vec<(Uuid, Vec<Uuid>)>> {
+    let space_role_ids: Vec<String> = {
+        let db = state.db.read().await;
+        db.list_roles(space_id)
+            .unwrap_or_default()
+            .iter()
+            .map(|role| role.id.to_string())
+            .collect()
+    };
+    if space_role_ids.is_empty() || bot_ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let bot_list = bot_ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let filter = format!(
+        "role_id=in.({})&user_id=in.({bot_list})&select=role_id,user_id",
+        space_role_ids.join(",")
+    );
+    let rows = super::auth::select_authenticated::<serde_json::Value>(
+        state,
+        "role_members",
+        &filter,
+        None,
+        Some(500),
+    )
+    .await
+    .ok()?;
+
+    let mut by_user: std::collections::HashMap<Uuid, Vec<Uuid>> = std::collections::HashMap::new();
+    for row in rows {
+        let rid = row
+            .get("role_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let uid = row
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        if let (Some(rid), Some(uid)) = (rid, uid) {
+            by_user.entry(uid).or_default().push(rid);
+        }
+    }
+    Some(by_user.into_iter().collect())
+}
+
+/// Distinct bot user ids from `server_bots` rows, independent of whether the
+/// install query used the canonical `server_id` or the legacy `space_id` column.
+fn bot_install_ids(rows: &[serde_json::Value]) -> Vec<Uuid> {
+    let mut ids: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|row| {
+            row.get("bot_user_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Mirrors a space's installed bots into the local DB.
+///
+/// ROOT CAUSE of the missing bots in the member list: the `bot-api` invite
+/// route only writes `server_bots` (+ a `users` row with `is_bot = true`); it
+/// never creates a `memberships` row, so a member list built from memberships
+/// can never contain a bot. Here the install becomes a normal local member:
+/// cached profile (`is_bot`, description), `space_members` row, roles and an
+/// always-online presence, so every later local/offline read lists it too.
+async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
+    let Some(install_rows) = select_bot_install_rows(state, space_id).await else {
+        // Control plane unreachable: keep the state the last successful sync
+        // persisted — the offline path still lists those bots.
+        return;
+    };
+
+    let installed = bot_install_ids(&install_rows);
+
+    let user_rows = fetch_bot_user_rows(state, &installed).await;
+    for u in &user_rows {
+        let Some(uid) = u
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        let username = u
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let display_name = u
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        // A bot user may be provisioned with blank names; never abort the row.
+        let username = if username.is_empty() {
+            format!("bot-{}", &uid.to_string()[..8])
+        } else {
+            username.to_string()
+        };
+        let display_name = if display_name.is_empty() {
+            username.clone()
+        } else {
+            display_name.to_string()
+        };
+        let avatar_hash = u
+            .get("avatar_hash")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        // Prefer the bot-specific description, then a normal bio.
+        let description = u
+            .get("bot_description")
+            .and_then(|v| v.as_str())
+            .or_else(|| u.get("bio").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty());
+
+        let db = state.db.read().await;
+        let _ = db.upsert_bot_profile(&uid, &username, &display_name, avatar_hash, description);
+        let _ = db.add_space_member(space_id, &uid);
+        // Bots are always online. This is a cached status only: no presence
+        // heartbeat or broadcast is faked for them.
+        let _ = db.update_presence(&uid, "online");
+    }
+
+    if !installed.is_empty() && user_rows.is_empty() {
+        warn!(
+            "Installed bots for space {} could not be read from users; keeping the cached bot members",
+            space_id
+        );
+    }
+
+    if !installed.is_empty() && !user_rows.is_empty() {
+        // Role ids are optional. `Some` means the read succeeded, so a bot whose
+        // roles were removed on the control plane is reset instead of keeping
+        // the stale ids; `None` leaves local role ids untouched. Only bots whose
+        // profile was actually mirrored take part — no profile-less member rows.
+        if let Some(bot_roles) = fetch_bot_role_ids(state, space_id, &installed).await {
+            let by_user: std::collections::HashMap<Uuid, Vec<Uuid>> = bot_roles.into_iter().collect();
+            let mirrored: Vec<Uuid> = user_rows
+                .iter()
+                .filter_map(|row| {
+                    row.get("id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                })
+                .collect();
+            let db = state.db.read().await;
+            for bot_id in installed.iter().filter(|id| mirrored.contains(id)) {
+                let role_ids = by_user.get(bot_id).cloned().unwrap_or_default();
+                let _ = db.update_space_member_roles(space_id, bot_id, &role_ids);
+            }
+        }
+    }
+
+    // Retire local bots whose install was removed on the control plane. Reaching
+    // this point means the install list was read successfully — an empty list is
+    // authoritative too, so the last uninstalled bot disappears as well.
+    {
+        let db = state.db.read().await;
+        for uid in db.list_space_bot_member_ids(space_id).unwrap_or_default() {
+            if !installed.contains(&uid) {
+                let _ = db.remove_space_member(space_id, &uid);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Result<Vec<MemberInfo>, VeilError> {
     state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
@@ -2774,9 +3030,23 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
         }
     }
 
+    // Bots are not in `memberships` (the bot-api invite only writes
+    // `server_bots`), so they are unioned in separately and mirrored locally.
+    if config::configured("VEILANON_SUPABASE_URL") {
+        sync_space_bots(&state, &space_id).await;
+    }
+
     let db = state.db.read().await;
     let rows = db.list_space_members(&space_id)?;
-    Ok(rows.iter().map(to_member_info).collect())
+    // One logical user may hold both a membership row and a bot install; the
+    // primary key already prevents that, but the emitted list is deduped anyway.
+    let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let members = rows
+        .iter()
+        .filter(|row| seen.insert(row.user_id))
+        .map(to_member_info)
+        .collect();
+    Ok(members)
 }
 
 #[tauri::command]
@@ -3390,6 +3660,61 @@ mod tests {
         let parsed = remote_role_from_value(&partial).expect("partial object parses");
         assert!(parsed.permissions.kick_members);
         assert!(!parsed.permissions.ban_members);
+    }
+
+    #[test]
+    fn member_info_exposes_is_bot_and_keeps_bots_online() {
+        let bot = MemberRow {
+            user_id: Uuid::new_v4(),
+            username: "helper".into(),
+            display_name: "Helper".into(),
+            avatar_hash: None,
+            role_ids: Vec::new(),
+            online_status: "offline".into(),
+            is_bot: true,
+        };
+        let info = to_member_info(&bot);
+        assert_eq!(info.online_status, "online", "bots are always online");
+        let json = serde_json::to_value(&info).expect("MemberInfo serializes");
+        // The frontend keys off camelCase `isBot` to render the BOT badge.
+        assert_eq!(json["isBot"], serde_json::json!(true));
+        assert_eq!(json["onlineStatus"], serde_json::json!("online"));
+
+        let human = MemberRow {
+            user_id: Uuid::new_v4(),
+            username: "peer".into(),
+            display_name: "Peer".into(),
+            avatar_hash: None,
+            role_ids: Vec::new(),
+            online_status: "away".into(),
+            is_bot: false,
+        };
+        let info = to_member_info(&human);
+        assert_eq!(info.online_status, "away");
+        let json = serde_json::to_value(&info).expect("MemberInfo serializes");
+        assert_eq!(json["isBot"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn bot_install_rows_are_parsed_from_either_column_name() {
+        let space_id = Uuid::new_v4();
+        let bot_a = Uuid::new_v4();
+        let bot_b = Uuid::new_v4();
+        // `server_id` is the canonical column; `space_id` is the legacy one.
+        // Only `bot_user_id` matters for the union, so both shapes parse.
+        for column in ["server_id", "space_id"] {
+            let mut row_a = serde_json::json!({ "bot_user_id": bot_a.to_string(), "permissions": 3 });
+            row_a[column] = serde_json::json!(space_id.to_string());
+            let row_b = serde_json::json!({ "bot_user_id": bot_b.to_string(), "permissions": 0 });
+            let ids = bot_install_ids(&[row_a, row_b]);
+            assert_eq!(ids.len(), 2, "{column} install rows parse");
+            assert!(ids.contains(&bot_a) && ids.contains(&bot_b));
+        }
+
+        // Duplicates collapse and a row without an id is ignored.
+        let duplicate = serde_json::json!({ "bot_user_id": bot_a.to_string() });
+        assert_eq!(bot_install_ids(&[duplicate.clone(), duplicate]), vec![bot_a]);
+        assert!(bot_install_ids(&[serde_json::json!({ "permissions": 1 })]).is_empty());
     }
 }
 
