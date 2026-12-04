@@ -12,6 +12,12 @@ export interface GiphyGif {
   fullUrl: string;
   width: number;
   height: number;
+  /** Profil avatarı için tercih edilen webp varyantları. */
+  fixedWidthUrl?: string;
+  fixedWidthSmallUrl?: string;
+  /** Profil bannerı için tercih edilen webp / orijinal varyantlar. */
+  originalUrl?: string;
+  downsizedMediumUrl?: string;
 }
 
 const API_BASE = 'https://api.giphy.com/v1/gifs';
@@ -64,6 +70,10 @@ function normalize(raw: GiphyRaw): GiphyGif {
     fullUrl: firstUrl(fixed?.webp, downsized?.url, original?.url, fixed?.url, small?.url),
     width: toNumber(fixed?.width ?? downsized?.width ?? small?.width),
     height: toNumber(fixed?.height ?? downsized?.height ?? small?.height),
+    fixedWidthUrl: fixed?.webp,
+    fixedWidthSmallUrl: small?.webp,
+    originalUrl: original?.webp,
+    downsizedMediumUrl: downsized?.url,
   };
 }
 
@@ -123,3 +133,66 @@ export async function searchGifs(q: string, offset = 0): Promise<GiphyGif[]> {
   });
   return request(`${API_BASE}/search?${params.toString()}`);
 }
+
+/** Seçilen GIF'in kaliteye göre kaydedilecek tam URL'i. */
+export function giphyUrlForQuality(
+  gif: GiphyGif,
+  quality: 'avatar' | 'banner' | 'chat'
+): string {
+  if (quality === 'avatar') {
+    return gif.fixedWidthUrl || gif.fixedWidthSmallUrl || gif.fullUrl;
+  }
+  if (quality === 'banner') {
+    return gif.originalUrl || gif.downsizedMediumUrl || gif.fullUrl;
+  }
+  return gif.fullUrl;
+}
+
+function isGiphyUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'giphy.com' || host.endsWith('.giphy.com');
+  } catch {
+    return false;
+  }
+}
+
+function splitUrl(url: string): { base: string; suffix: string } {
+  const cut = url.search(/[?#]/);
+  return cut === -1
+    ? { base: url, suffix: '' }
+    : { base: url.slice(0, cut), suffix: url.slice(cut) };
+}
+
+/** GIPHY animasyonlu GIF/WebP mi? */
+export function isAnimatedGifUrl(url: string): boolean {
+  if (!url) return false;
+  const { base } = splitUrl(url);
+  const clean = base.toLowerCase();
+  if (clean.endsWith('.gif')) return true;
+  if (!isGiphyUrl(base)) return false;
+  return clean.endsWith('.webp') || /\/(media|gifs)\//.test(clean);
+}
+
+/** Aynı GIF'in durağan (still) karesi; GIPHY dışı URL'ler değişmez. */
+export function getGiphyStillUrl(url: string): string {
+  if (!url || !isGiphyUrl(url) || !isAnimatedGifUrl(url)) return url;
+
+  const { base, suffix } = splitUrl(url);
+  const slash = base.lastIndexOf('/');
+  const file = base.slice(slash + 1).toLowerCase();
+  if (!file || /_s\.(gif|webp)$/.test(file)) return url;
+
+  const replace = (next: string) => `${base.slice(0, slash + 1)}${next}${suffix}`;
+
+  if (file === '200w.webp' || file === '200w.gif') return replace('200w_s.gif');
+  if (file === 'giphy.webp' || file === 'giphy.gif') return replace('giphy_s.gif');
+  if (file === 'downsized_medium.gif' || file === 'downsized.gif') return replace('giphy_s.gif');
+
+  const dot = file.lastIndexOf('.');
+  if (dot <= 0) return url;
+  return replace(`${file.slice(0, dot)}_s${file.slice(dot)}`);
+}
+
+/** Eski çağrılar için kısa alias. */
+export const isGifUrl = isAnimatedGifUrl;

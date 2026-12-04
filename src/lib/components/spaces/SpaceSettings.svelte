@@ -25,11 +25,14 @@
     botErrorMessage,
     createBot,
     inviteBot,
+    listCommands,
     listMyBots,
     listServerBots,
     permissionLabels,
     removeBot,
     resetBotToken,
+    updateBotPermissions,
+    type BotCommand,
     type InstalledBot,
     type MyBot,
   } from '$lib/bots/api';
@@ -800,6 +803,74 @@
   let inviteMask = $state(0);
   let botInviteBusy = $state(false);
 
+  // Sunucu ID'si + bot ID ile ekleme + kayıtlı komutlar
+  let serverIdCopied = $state(false);
+  let pasteBotId = $state('');
+  let pasteMask = $state(0);
+  let pasteInviteBusy = $state(false);
+  let botCommands = $state<BotCommand[]>([]);
+  let commandsLoading = $state(false);
+  let commandsError = $state<string | null>(null);
+  let commandsFor = $state<string | null>(null);
+
+  const BOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  async function copyServerId() {
+    if (!spaceId) return;
+    if (!(await copyText(spaceId))) {
+      toastStore.error('Sunucu ID kopyalanamadı.');
+      return;
+    }
+    serverIdCopied = true;
+    setTimeout(() => (serverIdCopied = false), 1600);
+    toastStore.success('Sunucu ID kopyalandı.');
+  }
+
+  async function loadBotCommands(targetSpaceId: string) {
+    commandsLoading = true;
+    commandsError = null;
+    try {
+      botCommands = await listCommands(targetSpaceId, { force: true });
+    } catch (err) {
+      botCommands = [];
+      commandsError = botErrorMessage(err);
+    } finally {
+      commandsLoading = false;
+    }
+  }
+
+  function commandsOf(botId: string): BotCommand[] {
+    return botCommands.filter((command) => command.botUserId === botId);
+  }
+
+  function toggleBotCommands(botId: string) {
+    commandsFor = commandsFor === botId ? null : botId;
+  }
+
+  async function inviteByPastedId() {
+    if (!spaceId || pasteInviteBusy) return;
+    const botId = pasteBotId.trim();
+    if (!BOT_ID_RE.test(botId)) {
+      toastStore.error('Geçerli bir bot ID gir (UUID).');
+      return;
+    }
+    pasteInviteBusy = true;
+    try {
+      await inviteBot(spaceId, botId, pasteMask);
+      installedBots = [
+        ...installedBots.filter((entry) => entry.id !== botId),
+        { id: botId, name: 'Bot', description: null, permissions: pasteMask, isLocal: true },
+      ];
+      pasteBotId = '';
+      toastStore.success('Bot sunucuya eklendi.');
+      void loadBotCommands(spaceId);
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      pasteInviteBusy = false;
+    }
+  }
+
   async function loadInstalledBots(targetSpaceId: string) {
     botsLoading = true;
     botsError = null;
@@ -831,10 +902,20 @@
     if (tab !== 'bots' || !spaceId) return;
     void loadInstalledBots(spaceId);
     void loadOwnBots();
+    void loadBotCommands(spaceId);
   });
 
   function toggleMask(mask: number, bit: number): number {
     return (mask ^ bit) >>> 0;
+  }
+
+  /** Son API çağrısına göre durum noktası: 5 dk içinde = canlı. */
+  function botStatus(bot: InstalledBot): { className: string; label: string } {
+    if (!bot.lastUsedAt) return { className: 'offline', label: 'hiç bağlanmadı' };
+    const date = new Date(bot.lastUsedAt);
+    if (Number.isNaN(date.getTime())) return { className: 'offline', label: 'hiç bağlanmadı' };
+    const fresh = Date.now() - date.getTime() < 5 * 60 * 1000;
+    return { className: fresh ? 'online' : 'idle', label: `son görülme ${date.toLocaleString('tr-TR')}` };
   }
 
   function openBotPermissions(bot: InstalledBot) {
@@ -850,9 +931,10 @@
     if (!spaceId) return;
     botBusyId = bot.id;
     try {
-      await inviteBot(spaceId, bot.id, botPermDraft, { name: bot.name, description: bot.description });
+      // Dedicated route: updates the row without ever creating one.
+      const result = await updateBotPermissions(spaceId, bot.id, botPermDraft);
       installedBots = installedBots.map((entry) =>
-        entry.id === bot.id ? { ...entry, permissions: botPermDraft } : entry,
+        entry.id === bot.id ? { ...entry, permissions: result.permissions } : entry,
       );
       botPermEditId = null;
       toastStore.success('Bot izinleri kaydedildi.');
@@ -874,7 +956,9 @@
     try {
       await removeBot(spaceId, bot.id);
       installedBots = installedBots.filter((entry) => entry.id !== bot.id);
+      if (commandsFor === bot.id) commandsFor = null;
       toastStore.success('Bot sunucudan çıkarıldı.');
+      void loadBotCommands(spaceId);
     } catch (err) {
       toastStore.error(botErrorMessage(err));
     } finally {
@@ -930,6 +1014,7 @@
         },
       ];
       toastStore.success('Bot sunucuya eklendi.');
+      void loadBotCommands(spaceId);
     } catch (err) {
       toastStore.error(botErrorMessage(err));
     } finally {
@@ -1585,6 +1670,18 @@
       <!-- ── BOTLAR & ENTEGRASYONLAR ───────────────────────────── -->
       {#if tab === 'bots'}
         <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Sunucu ID</div>
+          <div class="veil-bot-id-row">
+            <code class="veil-bot-id">{spaceId ?? '—'}</code>
+            <button class="btn btn-secondary btn-sm" onclick={copyServerId} disabled={!spaceId}>
+              <Icon name="copy" size={13} />
+              <span>{serverIdCopied ? 'Kopyalandı ✓' : 'Kopyala'}</span>
+            </button>
+          </div>
+          <p class="veil-settings-row-desc">Bot panellerinde ve API yanıtlarında bu ID görünür.</p>
+        </div>
+
+        <div class="veil-settings-group">
           <div class="veil-settings-group-label">Kurulu Botlar</div>
           {#if botsLoading && installedBots.length === 0}
             <div class="veil-bot-loading">
@@ -1598,6 +1695,8 @@
           {:else}
             <div class="veil-bot-list">
               {#each installedBots as bot (bot.id)}
+                {@const status = botStatus(bot)}
+                {@const botCommandsForBot = commandsOf(bot.id)}
                 <div class="veil-bot-card">
                   <div class="veil-bot-card-head">
                     <div class="veil-bot-avatar" aria-hidden="true">{bot.name.slice(0, 1).toUpperCase() || 'B'}</div>
@@ -1605,6 +1704,12 @@
                       <div class="veil-bot-card-name">
                         {bot.name}
                         <span class="veil-bot-badge">BOT</span>
+                        <span class="veil-bot-dot {status.className}" title={status.label} aria-hidden="true"></span>
+                      </div>
+                      <div class="veil-bot-card-meta">
+                        <span>{status.label}</span>
+                        <span>·</span>
+                        <span>{commandsLoading ? 'komutlar yükleniyor…' : `${botCommandsForBot.length} kayıtlı komut`}</span>
                       </div>
                       {#if bot.description}
                         <p class="veil-bot-card-desc">{bot.description}</p>
@@ -1628,12 +1733,43 @@
                         disabled={botBusyId === bot.id}
                       >İzinleri Düzenle</button>
                       <button
+                        class="btn btn-ghost btn-sm"
+                        onclick={() => toggleBotCommands(bot.id)}
+                        aria-expanded={commandsFor === bot.id}
+                      >
+                        Kayıtlı Komutlar ({botCommandsForBot.length})
+                        <Icon name={commandsFor === bot.id ? 'chevron-up' : 'chevron-down'} size={13} />
+                      </button>
+                      <button
                         class="btn btn-danger btn-sm"
                         onclick={() => removeInstalledBot(bot)}
                         disabled={botBusyId === bot.id}
                       >Sunucudan Çıkar</button>
                     </div>
                   </div>
+                  {#if commandsFor === bot.id}
+                    <div class="veil-bot-commands">
+                      {#if commandsLoading}
+                        <div class="veil-bot-loading">
+                          <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+                          Komutlar yükleniyor…
+                        </div>
+                      {:else if botCommandsForBot.length === 0}
+                        <p class="veil-settings-row-desc">
+                          {commandsError ?? 'Bu bot henüz komut kaydetmedi (PUT /bot/commands).'}
+                        </p>
+                      {:else}
+                        <ul>
+                          {#each botCommandsForBot as command (command.id)}
+                            <li>
+                              <code>/{command.name}{command.optionsHint ? ` ${command.optionsHint}` : ''}</code>
+                              <span>{command.description || 'Açıklama yok.'}</span>
+                            </li>
+                          {/each}
+                        </ul>
+                      {/if}
+                    </div>
+                  {/if}
                   {#if botPermEditId === bot.id}
                     <div class="veil-bot-perm-panel">
                       {@render permissionPicker(botPermDraft, (bit) => (botPermDraft = toggleMask(botPermDraft, bit)))}
@@ -1684,6 +1820,29 @@
               disabled={botCreating || !botNameDraft.trim()}
             >{botCreating ? 'Oluşturuluyor…' : 'Bot Oluştur'}</button>
           </div>
+        </div>
+
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Bot ID ile Ekle</div>
+          <p class="veil-settings-row-desc">
+            Başka biri tarafından oluşturulmuş bir botu, ID'sini yapıştırarak ekle.
+          </p>
+          <div class="veil-bot-form">
+            <input
+              class="veil-input veil-mono-input"
+              bind:value={pasteBotId}
+              placeholder="00000000-0000-0000-0000-000000000000"
+              aria-label="Eklenecek bot ID"
+              autocomplete="off"
+              spellcheck={false}
+            />
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={() => void inviteByPastedId()}
+              disabled={pasteInviteBusy || !pasteBotId.trim()}
+            >{pasteInviteBusy ? 'Ekleniyor…' : 'Ekle'}</button>
+          </div>
+          {@render permissionPicker(pasteMask, (bit) => (pasteMask = toggleMask(pasteMask, bit)))}
         </div>
 
         <div class="veil-settings-group">
@@ -2385,5 +2544,69 @@
     padding: var(--space-3) 0;
     font-size: 12.5px;
     color: var(--veil-text-muted);
+  }
+  .veil-bot-id-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    margin-top: var(--space-2);
+  }
+  .veil-bot-id {
+    flex: 1;
+    min-width: 200px;
+    padding: 7px 10px;
+    background: #0B0D11;
+    border: 1px solid #1E2430;
+    border-radius: 8px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #D1D5DB;
+    word-break: break-all;
+  }
+  .veil-bot-card-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--veil-text-muted);
+    flex-wrap: wrap;
+  }
+  .veil-bot-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #4B5563;
+  }
+  .veil-bot-dot.online { background: #10B981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16); }
+  .veil-bot-dot.idle { background: #F59E0B; }
+  .veil-bot-dot.offline { background: #4B5563; }
+  .veil-bot-commands {
+    padding: var(--space-3);
+    background: #0B0D11;
+    border: 1px solid #1E2430;
+    border-radius: 8px;
+  }
+  .veil-bot-commands ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .veil-bot-commands li {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--veil-text-muted);
+  }
+  .veil-bot-commands code {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #A7F3D0;
   }
 </style>

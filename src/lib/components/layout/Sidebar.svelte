@@ -7,6 +7,7 @@
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { isDevMode } from '$lib/utils/devMode';
   import { spaceApi, type SpaceInfo } from '$lib/api/tauri';
   import { friendsStore } from '$lib/stores/friends';
 
@@ -210,16 +211,20 @@
           toastStore.success('Sunucu bağlantısı kopyalandı.');
         },
       },
-      {
-        label: 'Sunucu ID\'sini Kopyala',
+      { label: '', separator: true },
+    );
+
+    if (isDevMode()) {
+      items.push({
+        label: 'Sunucu ID Kopyala',
         icon: 'copy',
         onClick: async () => {
           await copyText(sp.id);
-          toastStore.success('Sunucu ID\'si kopyalandı.');
+          toastStore.success('Sunucu ID kopyalandı.');
         },
-      },
-      { label: '', separator: true },
-    );
+      });
+      items.push({ label: '', separator: true });
+    }
 
     if (currentFolderId) {
       items.push({

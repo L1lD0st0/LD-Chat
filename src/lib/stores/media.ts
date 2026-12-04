@@ -29,11 +29,11 @@ import { settingsApi, mlsApi } from '$lib/api/tauri';
 import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
 import {
+  effectiveContentHint,
   loadScreenShareQuality,
   resolutionToCapture,
   saveScreenShareQuality,
   screenShareMaxBitrate,
-  type ScreenShareContentHint,
   type ScreenShareQuality as ScreenSharePreset,
 } from '$lib/utils/screenShareQuality';
 import {
@@ -1516,7 +1516,7 @@ function createMediaStore() {
         const captureResolution = explicitResolution ?? resolutionToCapture(preset);
         const frameRate = options?.frameRate ?? savedQuality.fps;
         const includeAudio = options?.audio ?? savedQuality.audio;
-        const contentHint: ScreenShareContentHint = savedQuality.contentHint;
+        const contentHint = effectiveContentHint(savedQuality);
 
         const maxBitrate = screenShareMaxBitrate(preset, frameRate >= 60 ? 60 : 30);
 
@@ -1636,7 +1636,7 @@ function createMediaStore() {
         } catch { /* keep the current capture if the browser refuses */ }
         if ('contentHint' in ms) {
           try {
-            ms.contentHint = quality.contentHint;
+            ms.contentHint = effectiveContentHint(quality);
           } catch { /* unsupported */ }
         }
         const sender = (pub?.videoTrack as { sender?: RTCRtpSender } | undefined)?.sender;

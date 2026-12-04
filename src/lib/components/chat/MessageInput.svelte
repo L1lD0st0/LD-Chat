@@ -1044,7 +1044,7 @@
           onclick={() => (gifPickerOpen = !gifPickerOpen)}
         >GIF</button>
         {#if gifPickerOpen}
-          <GifPicker onPick={pickGif} onClose={() => (gifPickerOpen = false)} />
+          <GifPicker onSelect={pickGif} onClose={() => (gifPickerOpen = false)} />
         {/if}
         <button
           class="btn-send"

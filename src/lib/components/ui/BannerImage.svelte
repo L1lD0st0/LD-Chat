@@ -16,21 +16,30 @@
 
 <script lang="ts">
   import { identityApi } from '$lib/api/tauri';
+  import { getGiphyStillUrl, isAnimatedGifUrl } from '$lib/utils/giphy';
 
   let {
     hash = null,
     alt = '',
     class: className = '',
+    animate = false,
   }: {
     hash?: string | null;
     alt?: string;
     class?: string;
+    /** GIF bannerı sürekli oynat; varsayılan yalnızca durağan kare + hover. */
+    animate?: boolean;
   } = $props();
 
   let resolvedSrc = $state<string | null>(null);
   let isLoaded = $state<boolean>(false);
   let hasError = $state(false);
   let lastHash = $state<string | null>(null);
+  let hoverAnimated = $state(false);
+
+  const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
+  const isAnimated = $derived(!!resolvedSrc && isAnimatedGifUrl(resolvedSrc));
+  const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
 
   $effect(() => {
     const cleanHash = (hash && typeof hash === 'string') ? hash.trim() : null;
@@ -84,18 +93,33 @@
   });
 </script>
 
-<div class="veil-banner-wrapper {className}">
+<div
+  class="veil-banner-wrapper {className}"
+  role="presentation"
+  onmouseenter={() => { if (isAnimated) hoverAnimated = true; }}
+  onmouseleave={() => { hoverAnimated = false; }}
+>
   <div class="veil-banner-fallback" aria-hidden="true"></div>
   {#if resolvedSrc && !hasError}
     <img
-      src={resolvedSrc}
+      src={stillSrc}
       {alt}
       loading="eager"
       class="veil-banner-img loaded"
       onload={() => { isLoaded = true; hasError = false; }}
       onerror={() => (hasError = true)}
     />
+    {#if showAnimated}
+      <img
+        src={resolvedSrc}
+        alt=""
+        aria-hidden="true"
+        loading="eager"
+        class="veil-banner-img veil-banner-anim loaded"
+      />
+    {/if}
   {/if}
+  <div class="veil-banner-gradient" aria-hidden="true"></div>
 </div>
 
 <style>
@@ -129,5 +153,12 @@
     opacity: 1;
     z-index: 2;
     transition: opacity 0.2s ease;
+  }
+  .veil-banner-gradient {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    background: linear-gradient(to top, rgba(20, 24, 31, 0.8), transparent);
   }
 </style>

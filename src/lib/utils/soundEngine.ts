@@ -6,16 +6,13 @@
  *   osc sine (+ osc triangle ≤ 18 % harmonic)
  *     → per-note gain (5–8 ms linear attack, exponential decay)
  *     → BiquadFilter lowpass 2400 Hz
- *     → master gain (0.3 by default)
+ *     → master gain (0.35 by default)
  *     → destination
  *
  * Only sine + a whisper of triangle is used — square/sawtooth are never created,
  * so nothing can turn into an old-school harsh beep.
  *
- * Optional custom files: drop `join.ogg` / `join.mp3` (any event name) into
- * `static/sounds/` and it is served from `/sounds/`; the file replaces the
- * synthesized cue and plays through an `<audio>` element so it can follow the
- * selected output device.
+ * Cues are always synthesized with Web Audio; there is no file override path.
  */
 
 export type SoundEvent =
@@ -39,11 +36,11 @@ export interface PlaySoundOptions {
 const ENABLED_KEY = 'ldchat_sfx_enabled';
 const VOLUME_KEY = 'ldchat_sfx_volume';
 
-const DEFAULT_VOLUME = 0.3;
+const DEFAULT_VOLUME = 0.35;
+const MIN_VOLUME = 0.05;
 const ATTACK = 0.006; // 6 ms
 const LOWPASS_HZ = 2400;
 const HARMONIC = 0.15; // triangle level relative to the sine fundamental (≤ 0.18)
-const SOUND_BASE = '/sounds';
 
 interface Note {
   /** Fundamental in Hz. */
@@ -120,7 +117,9 @@ function readVolume(): number {
   try {
     const raw = localStorage.getItem(VOLUME_KEY);
     const parsed = raw === null ? NaN : parseFloat(raw);
-    return Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : DEFAULT_VOLUME;
+    return Number.isFinite(parsed) && parsed > 0
+      ? Math.min(1, Math.max(MIN_VOLUME, parsed))
+      : DEFAULT_VOLUME;
   } catch {
     return DEFAULT_VOLUME;
   }
@@ -129,11 +128,8 @@ function readVolume(): number {
 let enabled = readEnabled();
 let masterVolume = readVolume();
 let soundSink: string | null = null;
+let sinkErrorLogged = false;
 let ctx: AudioContext | null = null;
-
-/** Cache of resolved custom files, and of the URLs already known to be missing. */
-const resolvedFiles: Partial<Record<SoundEvent, string>> = {};
-const missingFiles = new Set<string>();
 
 export function getSoundEnabled(): boolean {
   return enabled;
@@ -155,7 +151,9 @@ export function setSoundEnabled(value: boolean): void {
 }
 
 export function setSoundVolume(volume: number): void {
-  const next = Number.isFinite(volume) ? Math.min(1, Math.max(0, volume)) : DEFAULT_VOLUME;
+  const next = Number.isFinite(volume) && volume > 0
+    ? Math.min(1, Math.max(MIN_VOLUME, volume))
+    : DEFAULT_VOLUME;
   masterVolume = next;
   if (typeof window !== 'undefined') {
     try {
@@ -166,22 +164,31 @@ export function setSoundVolume(volume: number): void {
   }
 }
 
-/** Route every synthesized cue to this output device (`null` = system default). */
+/** Route every synthesized cue to this output device (`null`/`default` = system default). */
 export function setSoundSink(sinkId: string | null): void {
-  soundSink = sinkId || null;
+  const clean = typeof sinkId === 'string' ? sinkId.trim() : '';
+  soundSink = clean && clean !== 'default' ? clean : null;
   applySinkToContext();
 }
 
 function applySinkToContext(): void {
   const c = ctx;
-  if (!c || ctxClosed(c)) return;
+  if (!c || ctxClosed(c) || !soundSink) return;
   const setter = (c as AudioContext & { setSinkId?: (id: string) => Promise<void> }).setSinkId;
-  if (typeof setter !== 'function' || !soundSink) return;
+  if (typeof setter !== 'function') return;
   try {
-    void setter.call(c, soundSink).catch(() => {});
-  } catch {
-    // device selection is best-effort
+    void setter.call(c, soundSink).catch((err: unknown) => {
+      logSinkError(err);
+    });
+  } catch (err) {
+    logSinkError(err);
   }
+}
+
+function logSinkError(err: unknown): void {
+  if (sinkErrorLogged) return;
+  sinkErrorLogged = true;
+  console.error('[soundEngine] Çıkış cihazı seçilemedi, varsayılan çıkış kullanılacak.', err);
 }
 
 function ctxClosed(c: AudioContext): boolean {
@@ -207,57 +214,18 @@ function getContext(): AudioContext | null {
     }
     applySinkToContext();
   }
-  if (ctx.state === 'suspended') {
-    void ctx.resume().catch(() => {});
-  }
   return ctx;
 }
 
-/** `<event>.ogg` then `<event>.mp3`; 404s are remembered so we ask once. */
-async function resolveFile(event: SoundEvent): Promise<string | null> {
-  const cached = resolvedFiles[event];
-  if (cached) return cached;
-  if (typeof fetch !== 'function') return null;
-  for (const ext of ['ogg', 'mp3'] as const) {
-    const url = `${SOUND_BASE}/${event}.${ext}`;
-    if (missingFiles.has(url)) continue;
-    try {
-      const res = await fetch(url, { method: 'HEAD', cache: 'no-store' });
-      if (res.ok) {
-        resolvedFiles[event] = url;
-        return url;
-      }
-      missingFiles.add(url);
-    } catch {
-      missingFiles.add(url);
-    }
-  }
-  return null;
-}
-
-function playFile(url: string, opts?: PlaySoundOptions): void {
-  if (typeof window === 'undefined' || typeof Audio !== 'function') return;
-  try {
-    const el = new Audio(url);
-    el.preload = 'auto';
-    el.volume = Math.min(1, masterVolume * (opts?.volume ?? 1));
-    const sink = opts?.sinkId ?? soundSink;
-    const setter = (el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
-      .setSinkId;
-    if (sink && typeof setter === 'function') {
-      void setter.call(el, sink).catch(() => {});
-    }
-    void el.play().catch(() => {});
-  } catch {
-    // audio is always best-effort
-  }
-}
-
-function synthesize(design: EventDesign, opts?: PlaySoundOptions): void {
+async function synthesize(design: EventDesign, opts?: PlaySoundOptions): Promise<void> {
   const c = getContext();
   if (!c) return;
+  if (c.state === 'suspended') {
+    await c.resume();
+  }
+  const start = c.currentTime + 0.005;
+
   try {
-    const start = c.currentTime + 0.005;
     const filter = c.createBiquadFilter();
     filter.type = 'lowpass';
     filter.frequency.value = LOWPASS_HZ;
@@ -341,15 +309,6 @@ function synthesize(design: EventDesign, opts?: PlaySoundOptions): void {
   }
 }
 
-async function cue(event: SoundEvent, opts?: PlaySoundOptions): Promise<void> {
-  const file = await resolveFile(event);
-  if (file) {
-    playFile(file, opts);
-    return;
-  }
-  synthesize(EVENTS[event], opts);
-}
-
 /**
  * Play one UI cue. Safe on the server, safe when audio is disabled or broken:
  * it never throws and never returns a rejected promise.
@@ -357,5 +316,7 @@ async function cue(event: SoundEvent, opts?: PlaySoundOptions): Promise<void> {
 export function playSound(event: SoundEvent, opts?: PlaySoundOptions): void {
   if (typeof window === 'undefined' || !enabled) return;
   if (!EVENTS[event]) return;
-  void cue(event, opts).catch(() => {});
+  void synthesize(EVENTS[event], opts).catch((err: unknown) => {
+    console.error('[soundEngine] Ses efekti çalınamadı.', err);
+  });
 }

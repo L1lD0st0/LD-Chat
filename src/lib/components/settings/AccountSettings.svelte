@@ -11,6 +11,8 @@
   import BannerImage, { cacheBanner, removeBannerCache } from '$lib/components/ui/BannerImage.svelte';
   import BannerCropModal from '$lib/components/ui/BannerCropModal.svelte';
   import ImageCropModal from '$lib/components/ui/ImageCropModal.svelte';
+  import GifPicker from '$lib/components/chat/GifPicker.svelte';
+  import type { GiphyGif } from '$lib/utils/giphy';
   import Toggle from '$lib/components/ui/Toggle.svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
@@ -43,6 +45,7 @@
   let committedBio = $state('');
   let savingBio = $state(false);
   let avatarBusy = $state(false);
+  let gifPickerOpen = $state<'avatar' | 'banner' | null>(null);
 
   const auth = $derived($authStore);
   const identity = $derived(auth.identity);
@@ -265,6 +268,40 @@
     }
   }
 
+  function toggleGifPicker(target: 'avatar' | 'banner') {
+    gifPickerOpen = gifPickerOpen === target ? null : target;
+  }
+
+  async function handleGifSelect(gif: GiphyGif) {
+    const target = gifPickerOpen;
+    if (!target || !identity) return;
+    gifPickerOpen = null;
+    avatarBusy = true;
+    try {
+      if (target === 'avatar') {
+        await identityApi.updateProfile({
+          displayName: identity.displayName,
+          avatarHash: gif.fullUrl,
+        });
+        authStore.updateIdentity({ avatarHash: gif.fullUrl });
+        toastStore.success('Profil fotoğrafı güncellendi.');
+      } else {
+        await identityApi.updateProfile({
+          displayName: identity.displayName,
+          bannerHash: gif.fullUrl,
+        });
+        authStore.updateIdentity({ bannerHash: gif.fullUrl });
+        toastStore.success('Profil bannerı güncellendi.');
+      }
+    } catch {
+      toastStore.error(
+        target === 'avatar' ? 'Profil fotoğrafı güncellenemedi.' : 'Banner yüklenemedi.'
+      );
+    } finally {
+      avatarBusy = false;
+    }
+  }
+
   async function changeBanner() {
     if (avatarBusy) return;
     const selected = await open({
@@ -351,6 +388,17 @@
           <Icon name="image" size={13} />
           <span>{identity?.bannerHash ? 'Bannerı Değiştir' : 'Banner Ekle'}</span>
         </button>
+        <button
+          class="btn btn-secondary btn-sm veil-banner-action-btn"
+          type="button"
+          data-gif-toggle
+          onclick={() => toggleGifPicker('banner')}
+          disabled={avatarBusy}
+          aria-expanded={gifPickerOpen === 'banner'}
+        >
+          <Icon name="image" size={13} />
+          <span>GIF Seç</span>
+        </button>
         {#if identity?.bannerHash}
           <button class="btn btn-ghost btn-sm veil-banner-action-btn" type="button" onclick={removeBanner} disabled={avatarBusy}>
             Kaldır
@@ -382,6 +430,17 @@
           <button class="btn btn-secondary btn-sm" type="button" onclick={changeAvatar} disabled={avatarBusy}>
             <Icon name="user" size={13} />
             Fotoğraf Değiştir
+          </button>
+          <button
+            class="btn btn-secondary btn-sm"
+            type="button"
+            data-gif-toggle
+            onclick={() => toggleGifPicker('avatar')}
+            disabled={avatarBusy}
+            aria-expanded={gifPickerOpen === 'avatar'}
+          >
+            <Icon name="image" size={13} />
+            GIF Seç
           </button>
           {#if identity?.avatarHash}
             <button class="btn btn-ghost btn-sm" type="button" onclick={removeAvatar} disabled={avatarBusy}>
@@ -633,6 +692,16 @@
     </p>
   </div>
 
+  {#if gifPickerOpen}
+    <div class="veil-gif-picker-anchor">
+      <GifPicker
+        quality={gifPickerOpen}
+        onSelect={handleGifSelect}
+        onClose={() => (gifPickerOpen = null)}
+      />
+    </div>
+  {/if}
+
   {#if avatarCropSrc}
     <ImageCropModal
       src={avatarCropSrc}
@@ -733,6 +802,14 @@
     background: rgba(15, 17, 23, 0.98);
     border-color: rgba(255, 255, 255, 0.4);
     box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+  }
+  .veil-gif-picker-anchor {
+    position: fixed;
+    right: var(--space-6);
+    bottom: var(--space-6);
+    width: 0;
+    height: 0;
+    z-index: 9999;
   }
   .veil-profile-hero-body {
     padding: 0 var(--space-6) var(--space-5);

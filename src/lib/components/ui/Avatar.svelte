@@ -10,6 +10,7 @@
 
 <script lang="ts">
   import { identityApi } from '$lib/api/tauri';
+  import { getGiphyStillUrl, isAnimatedGifUrl } from '$lib/utils/giphy';
 
   let {
     name = 'veilanon',
@@ -19,6 +20,7 @@
     presence = null,
     speaking = false,
     themeColor = null,
+    animate = false,
   }: {
     name?: string;
     size?: 'sm' | 'md' | 'lg' | 'xl' | '2xl';
@@ -29,10 +31,13 @@
     speaking?: boolean;
     /** Konuşma halkası rengi (rol rengi veya tema rengi). */
     themeColor?: string | null;
+    /** GIF avatarı sürekli oynat; varsayılan yalnızca durağan kare + hover. */
+    animate?: boolean;
   } = $props();
 
   let resolvedSrc = $state<string | null>(null);
   let resolveFailed = $state(false);
+  let hoverAnimated = $state(false);
 
   const initials = $derived((name ?? 'veilanon').trim().slice(0, 2).toUpperCase() || 'V');
   const directSrc = $derived(
@@ -42,6 +47,9 @@
       : null)
   );
   const imgSrc = $derived(resolvedSrc ?? directSrc);
+  const isAnimated = $derived(!!imgSrc && isAnimatedGifUrl(imgSrc));
+  const stillSrc = $derived(imgSrc ? getGiphyStillUrl(imgSrc) : null);
+  const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
 
   // Avatar dosyaları IPC üzerinden data URL olarak yüklenir (yerel önbellek + Supabase).
   $effect(() => {
@@ -99,10 +107,17 @@
   style={speaking && themeColor ? `--speaking-color: ${themeColor};` : ''}
   role="img"
   aria-label={name}
+  onmouseenter={() => { if (isAnimated) hoverAnimated = true; }}
+  onmouseleave={() => { hoverAnimated = false; }}
 >
   <div class="veil-avatar-inner">
     {#if imgSrc && !resolveFailed}
-      <img class="veil-avatar-img" src={imgSrc} alt={name} />
+      {#if showAnimated}
+        <img class="veil-avatar-img" src={stillSrc} alt={name} />
+        <img class="veil-avatar-img veil-avatar-anim" src={imgSrc} alt="" aria-hidden="true" />
+      {:else}
+        <img class="veil-avatar-img" src={stillSrc} alt={name} />
+      {/if}
     {:else}
       {initials}
     {/if}
@@ -122,12 +137,18 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    position: relative;
   }
   .veil-avatar-img {
     width: 100%;
     height: 100%;
     object-fit: cover;
     border-radius: inherit;
+    display: block;
+  }
+  .veil-avatar-anim {
+    position: absolute;
+    inset: 0;
   }
   .veil-avatar.speaking {
     box-shadow: 0 0 0 2px #10b981;

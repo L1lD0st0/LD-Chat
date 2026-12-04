@@ -11,6 +11,13 @@ export interface ScreenShareQuality {
 
 const STORAGE_KEY = 'ldchat_screen_quality';
 
+/** Tek içerik ipucu kaynağı: 60 FPS oyun/video, 30 FPS kod/ekran metni. */
+export function effectiveContentHint(
+  quality: Pick<ScreenShareQuality, 'fps'>
+): ScreenShareContentHint {
+  return quality.fps >= 60 ? 'motion' : 'detail';
+}
+
 export const DEFAULT_SCREEN_SHARE_QUALITY: ScreenShareQuality = {
   resolution: 'source',
   fps: 60,
@@ -24,13 +31,14 @@ export function loadScreenShareQuality(): ScreenShareQuality {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SCREEN_SHARE_QUALITY };
     const parsed = JSON.parse(raw) as Partial<ScreenShareQuality>;
+    const fps: ScreenShareFps = parsed.fps === 30 ? 30 : 60;
     return {
       resolution:
         parsed.resolution === '720p' || parsed.resolution === '1080p' || parsed.resolution === 'source'
           ? parsed.resolution
           : DEFAULT_SCREEN_SHARE_QUALITY.resolution,
-      fps: parsed.fps === 30 ? 30 : 60,
-      contentHint: parsed.contentHint === 'detail' ? 'detail' : 'motion',
+      fps,
+      contentHint: effectiveContentHint({ fps }),
       audio: parsed.audio !== false,
     };
   } catch {
@@ -41,7 +49,10 @@ export function loadScreenShareQuality(): ScreenShareQuality {
 export function saveScreenShareQuality(quality: ScreenShareQuality): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(quality));
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({ ...quality, contentHint: effectiveContentHint(quality) })
+    );
   } catch { /* storage may be unavailable */ }
 }
 

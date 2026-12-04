@@ -37,6 +37,10 @@ function readStorage(): GiphyGif[] {
       fullUrl: gif.fullUrl,
       width: Number(gif.width) || 0,
       height: Number(gif.height) || 0,
+      fixedWidthUrl: gif.fixedWidthUrl,
+      fixedWidthSmallUrl: gif.fixedWidthSmallUrl,
+      originalUrl: gif.originalUrl,
+      downsizedMediumUrl: gif.downsizedMediumUrl,
     }));
   } catch {
     return [];

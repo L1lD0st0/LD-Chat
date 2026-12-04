@@ -46,18 +46,26 @@ export function botErrorMessage(err: unknown): string {
 
 // ── Permission bitmask ──────────────────────────────────────────────────────
 
+/**
+ * Wire bitmask, mirroring `BOT_PERMISSIONS` in
+ * `supabase/functions/bot-api/index.ts` and the SQL comment in
+ * `20260901000000_bots_platform.sql`. Order is the order every panel renders.
+ */
 export const BOT_PERMISSIONS = [
   { key: 'READ_MESSAGES', bit: 1 << 0, label: 'Mesajları Oku' },
   { key: 'SEND_MESSAGES', bit: 1 << 1, label: 'Mesaj Gönder' },
-  { key: 'MANAGE_MESSAGES', bit: 1 << 2, label: 'Mesajları Yönet' },
-  { key: 'KICK_MEMBERS', bit: 1 << 3, label: 'Üyeyi At' },
-  { key: 'BAN_MEMBERS', bit: 1 << 4, label: 'Üyeyi Yasakla' },
-  { key: 'TIMEOUT_MEMBERS', bit: 1 << 5, label: 'Üyeyi Sustur' },
+  { key: 'MANAGE_MESSAGES', bit: 1 << 2, label: 'Mesajları Yönet/Sil' },
+  { key: 'USE_SLASH_COMMANDS', bit: 1 << 9, label: 'Slash Komutları' },
+  { key: 'KICK_MEMBERS', bit: 1 << 3, label: 'Üye At' },
+  { key: 'BAN_MEMBERS', bit: 1 << 4, label: 'Üye Yasakla' },
+  { key: 'TIMEOUT_MEMBERS', bit: 1 << 5, label: 'Süreli Sustur' },
   { key: 'MANAGE_ROLES', bit: 1 << 6, label: 'Rolleri Yönet' },
-  { key: 'CONNECT_VOICE', bit: 1 << 7, label: 'Sese Bağlan' },
-  { key: 'SPEAK_VOICE', bit: 1 << 8, label: 'Seste Konuş' },
-  { key: 'USE_SLASH_COMMANDS', bit: 1 << 9, label: 'Eğik Çizgi Komutları' },
+  { key: 'CONNECT_VOICE', bit: 1 << 7, label: 'Ses Kanalına Bağlan' },
+  { key: 'SPEAK_VOICE', bit: 1 << 8, label: 'Ses Kanalında Konuş/Çal' },
 ] as const;
+
+/** Every bit at once (1023) — the largest mask the edge function accepts. */
+export const ALL_BOT_PERMISSIONS = 1023;
 
 export type BotPermissionKey = (typeof BOT_PERMISSIONS)[number]['key'];
 
@@ -90,6 +98,8 @@ export interface MyBot {
   displayName: string;
   description: string | null;
   createdAt: string | null;
+  /** Last time one of this bot's tokens authenticated; null = never connected. */
+  lastUsedAt: string | null;
   /** Where `GET /bots/mine` reports this bot installed (with its bitmask). */
   servers?: Array<{ serverId: string; permissions: number }>;
 }
@@ -102,6 +112,8 @@ export interface InstalledBot {
   permissions: number | null;
   /** Known from an invite made in this session (the server has no list endpoint). */
   isLocal: boolean;
+  /** Last authenticated API call; null when unknown or the bot never connected. */
+  lastUsedAt?: string | null;
 }
 
 export interface BotCommandOption {
@@ -148,7 +160,7 @@ export interface BotActionRow {
 
 // ── Transport ───────────────────────────────────────────────────────────────
 
-type HttpMethod = 'GET' | 'POST' | 'DELETE';
+type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
 
 async function request<T>(method: HttpMethod, path: string, body?: unknown): Promise<T> {
   try {
@@ -210,6 +222,7 @@ export function normalizeMyBot(raw: unknown): MyBot {
     displayName: text(bot.displayName ?? bot.display_name) || text(bot.username),
     description: nullableText(bot.description ?? bot.bot_description),
     createdAt: nullableText(bot.createdAt ?? bot.created_at),
+    lastUsedAt: nullableText(bot.lastUsedAt ?? bot.last_used_at),
     servers,
   };
 }
@@ -253,6 +266,42 @@ export async function inviteBot(
 export async function removeBot(serverId: string, botId: string): Promise<void> {
   await request<unknown>('DELETE', `/servers/${encodeURIComponent(serverId)}/bots/${encodeURIComponent(botId)}`);
   BOT_LOCAL_INSTALLS.get(serverId)?.delete(botId);
+}
+
+/** Owner-only: destroys the bot, its tokens, installs and commands (204). */
+export async function deleteBot(botId: string): Promise<void> {
+  await request<unknown>('DELETE', `/bots/${encodeURIComponent(botId)}`);
+  for (const perServer of BOT_LOCAL_INSTALLS.values()) perServer.delete(botId);
+}
+
+/**
+ * Rewrites an existing install's bitmask. Unlike `inviteBot` this never creates
+ * a row, so an unknown bot id fails with 404 instead of installing it.
+ */
+export async function updateBotPermissions(
+  serverId: string,
+  botId: string,
+  mask: number,
+): Promise<{ serverId: string; botId: string; permissions: number }> {
+  const raw = await request<{ server_bot?: unknown }>(
+    'PATCH',
+    `/servers/${encodeURIComponent(serverId)}/bots/${encodeURIComponent(botId)}/permissions`,
+    { permissions: mask >>> 0 },
+  );
+  const install = record(raw?.server_bot);
+  const permissions = typeof install.permissions === 'number' ? install.permissions >>> 0 : mask >>> 0;
+  const known = BOT_LOCAL_INSTALLS.get(serverId)?.get(botId);
+  if (known) known.permissions = permissions;
+  return { serverId, botId, permissions };
+}
+
+/**
+ * Installed bots for a server. The contract has no list endpoint, so this is
+ * derived from `GET /bots/mine` installs plus registered commands, and never
+ * throws: an unreachable bot service reads as "no bots" for the caller.
+ */
+export function listInstalledBots(serverId: string): Promise<InstalledBot[]> {
+  return listServerBots(serverId).catch(() => []);
 }
 
 // ── Session-local installed-bot cache ───────────────────────────────────────
@@ -301,6 +350,7 @@ export async function listServerBots(serverId: string): Promise<InstalledBot[]> 
         description: bot.description,
         permissions: install.permissions,
         isLocal: false,
+        lastUsedAt: bot.lastUsedAt,
       });
     }
     reachedAnyEndpoint = true;

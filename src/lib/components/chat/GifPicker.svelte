@@ -4,16 +4,32 @@
    * Üst bileşenin `position: relative` kapsayıcısı içinde popover olarak çizilir.
    */
   import { onDestroy, onMount } from 'svelte';
-  import { fetchTrending, isGiphyConfigured, searchGifs, type GiphyGif } from '$lib/utils/giphy';
+  import {
+    fetchTrending,
+    giphyUrlForQuality,
+    isGiphyConfigured,
+    searchGifs,
+    type GiphyGif,
+  } from '$lib/utils/giphy';
   import {
     ensureGifFavoritesLoaded,
     gifFavorites,
     toggleGifFavorite,
   } from '$lib/stores/gifFavorites';
 
-  let { onPick, onClose }: {
-    onPick: (gif: GiphyGif) => void;
-    onClose: () => void;
+  type GifPickerQuality = 'avatar' | 'banner' | 'chat';
+
+  let {
+    onSelect,
+    onClose,
+    quality = 'chat',
+    onPick,
+  }: {
+    onSelect?: (gif: GiphyGif) => void;
+    onClose?: () => void;
+    quality?: GifPickerQuality;
+    /** @deprecated `onSelect` kullanın. */
+    onPick?: (gif: GiphyGif) => void;
   } = $props();
 
   type Tab = 'trending' | 'favorites';
@@ -102,8 +118,17 @@
     return favorites.some((gif) => gif.id === id);
   }
 
+  function close() {
+    onClose?.();
+  }
+
   function pick(gif: GiphyGif) {
-    onPick(gif);
+    const chosen = { ...gif, fullUrl: giphyUrlForQuality(gif, quality) };
+    if (onSelect) {
+      onSelect(chosen);
+    } else if (onPick) {
+      onPick(chosen);
+    }
   }
 
   function toggleFavorite(gif: GiphyGif, e: MouseEvent) {
@@ -117,13 +142,13 @@
     if (target.closest('.gif-picker-root')) return;
     // Açma/kapama düğmesi kendi tıklamasıyla yönetilir.
     if (target.closest('[data-gif-toggle]')) return;
-    onClose();
+    close();
   }
 
   function onDocumentKeyDown(e: KeyboardEvent) {
     if (e.key !== 'Escape') return;
     e.preventDefault();
-    onClose();
+    close();
   }
 
   onMount(() => {
@@ -179,37 +204,39 @@
     <div class="gif-picker-empty">Henüz favori GIF yok</div>
   {:else}
     <div
-      class="gif-picker-grid"
+      class="gif-picker-scroll"
       onscroll={onGridScroll}
       role="group"
       aria-label={tab === 'favorites' ? 'Favori GIFler' : 'GIF sonuçları'}
     >
-      {#each visibleGifs as gif (gif.id)}
-        <div
-          class="gif-tile"
-          role="button"
-          tabindex="0"
-          aria-label={gif.title || 'GIF'}
-          onclick={() => pick(gif)}
-          onkeydown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              pick(gif);
-            }
-          }}
-        >
-          <img src={gif.previewUrl} alt={gif.title || 'GIF'} loading="lazy" decoding="async" />
-          <button
-            type="button"
-            class="gif-star"
-            class:on={isFavorite(gif.id)}
-            aria-pressed={isFavorite(gif.id)}
-            title={isFavorite(gif.id) ? 'Favorilerden çıkar' : 'Favorilere ekle'}
-            aria-label={isFavorite(gif.id) ? 'Favorilerden çıkar' : 'Favorilere ekle'}
-            onclick={(e) => toggleFavorite(gif, e)}
-          >★</button>
-        </div>
-      {/each}
+      <div class="gif-picker-grid">
+        {#each visibleGifs as gif (gif.id)}
+          <div
+            class="gif-tile"
+            role="button"
+            tabindex="0"
+            aria-label={gif.title || 'GIF'}
+            onclick={() => pick(gif)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                pick(gif);
+              }
+            }}
+          >
+            <img src={gif.previewUrl} alt={gif.title || 'GIF'} loading="lazy" decoding="async" />
+            <button
+              type="button"
+              class="gif-star"
+              class:on={isFavorite(gif.id)}
+              aria-pressed={isFavorite(gif.id)}
+              title={isFavorite(gif.id) ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+              aria-label={isFavorite(gif.id) ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+              onclick={(e) => toggleFavorite(gif, e)}
+            >★</button>
+          </div>
+        {/each}
+      </div>
 
       {#if tab === 'trending'}
         {#if loading}
@@ -228,9 +255,9 @@
             <span class="gif-spinner" aria-hidden="true"></span>
           </div>
         {:else if hasMore}
-          <div class="gif-picker-status">
-            <button type="button" class="gif-more" onclick={() => loadPage(false)}>Daha Fazla Yükle</button>
-          </div>
+          <button type="button" class="gif-more gif-more-block" onclick={() => loadPage(false)}>
+            Daha Fazla Yükle
+          </button>
         {/if}
       {/if}
     </div>
@@ -258,7 +285,7 @@
 
   .gif-picker-header {
     padding: 10px;
-    border-bottom: 1px solid #1e232d;
+    border-bottom: 1px solid #1e2430;
     flex-shrink: 0;
   }
 
@@ -266,8 +293,8 @@
     width: 100%;
     box-sizing: border-box;
     padding: 7px 10px;
-    background: #0b0d11;
-    border: 1px solid #1e232d;
+    background: #0e1116;
+    border: 1px solid #1e2430;
     border-radius: 8px;
     color: #e5e7eb;
     font-size: 12px;
@@ -288,7 +315,7 @@
     display: flex;
     gap: 4px;
     padding: 0 10px;
-    border-bottom: 1px solid #1e232d;
+    border-bottom: 1px solid #1e2430;
     flex-shrink: 0;
   }
 
@@ -314,23 +341,29 @@
     border-bottom-color: #10b981;
   }
 
-  .gif-picker-grid {
+  .gif-picker-scroll {
     flex: 1;
     min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+    box-sizing: border-box;
+  }
+
+  .gif-picker-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-    padding: 10px;
-    overflow-y: auto;
-    align-content: start;
+    grid-auto-rows: 110px;
   }
 
   .gif-tile {
     position: relative;
-    aspect-ratio: 1 / 1;
+    width: 100%;
+    height: 110px;
     border-radius: 8px;
     overflow: hidden;
     background: #0e1116;
+    flex-shrink: 0;
     cursor: pointer;
     outline: none;
   }
@@ -359,7 +392,7 @@
     font-size: 12px;
     line-height: 1;
     color: #9ca3af;
-    background: rgba(11, 13, 17, 0.82);
+    background: rgba(14, 17, 22, 0.82);
     border: 1px solid #252b36;
     border-radius: 6px;
     cursor: pointer;
@@ -384,7 +417,6 @@
   }
 
   .gif-picker-status {
-    grid-column: 1 / -1;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -427,6 +459,14 @@
     border-color: #10b981;
   }
 
+  .gif-more-block {
+    display: block;
+    margin-top: 8px;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 7px 10px;
+  }
+
   .gif-picker-empty {
     flex: 1;
     display: flex;
@@ -441,7 +481,7 @@
   .gif-picker-footer {
     flex-shrink: 0;
     padding: 6px 10px;
-    border-top: 1px solid #1e232d;
+    border-top: 1px solid #1e2430;
     font-size: 10px;
     color: #6b7280;
     text-align: right;

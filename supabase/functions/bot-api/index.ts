@@ -659,11 +659,27 @@ async function listMyBots(db: Db, user: UserContext, req: Request): Promise<Resp
     byBot.set(install.bot_user_id, list);
   }
 
+  // Last time any of the bot's tokens authenticated — the only "is it alive"
+  // signal the schema has, shown as the last-seen dot in the settings panels.
+  const { data: tokens } = await db
+    .from("bot_tokens")
+    .select("bot_user_id, last_used_at")
+    .in("bot_user_id", bots.map((row) => row.id))
+    .not("last_used_at", "is", null)
+    .order("last_used_at", { ascending: false });
+
+  const lastSeen = new Map<string, string>();
+  for (const token of tokens ?? []) {
+    if (!token.last_used_at) continue;
+    if (!lastSeen.has(token.bot_user_id)) lastSeen.set(token.bot_user_id, token.last_used_at);
+  }
+
   return json(
     {
       bots: bots.map((bot) => ({
         ...bot,
         description: bot.bot_description ?? null,
+        last_used_at: lastSeen.get(bot.id) ?? null,
         servers: byBot.get(bot.id) ?? [],
       })),
     },
@@ -705,6 +721,44 @@ async function resetBotToken(db: Db, user: UserContext, botId: string, req: Requ
 
   log(`bot token reset id=${botId} owner=${user.id}`);
   return json({ bot_id: botId, token: rawToken }, 200, req);
+}
+
+/**
+ * DELETE /bots/:botId — the owner destroys a bot for good.
+ *
+ * Rows are removed child-first so a mid-way failure leaves a bot that can still
+ * be retried from the same UI, and the users row goes last. Every one of these
+ * tables also cascades from `users`, but an explicit order is auditable.
+ */
+async function deleteBot(db: Db, user: UserContext, botId: string, req: Request): Promise<Response> {
+  if (!isUuid(botId)) return fail(400, "invalid_bot_id", req);
+
+  const { data: botRow } = await db
+    .from("users")
+    .select("id")
+    .eq("id", botId)
+    .eq("bot_owner_id", user.id)
+    .eq("is_bot", true)
+    .maybeSingle();
+  if (!botRow) return fail(404, "bot_not_found", req);
+
+  const ownedTables = ["bot_tokens", "server_bots", "bot_commands", "bot_interactions", "bot_events"];
+  for (const table of ownedTables) {
+    const { error } = await db.from(table).delete().eq("bot_user_id", botId);
+    if (error) {
+      console.error(`[bot-api] bot cleanup failed table=${table} code=${error.code ?? "unknown"}`);
+      return fail(500, "bot_cleanup_failed", req);
+    }
+  }
+
+  const { error: userError } = await db.from("users").delete().eq("id", botId);
+  if (userError) {
+    console.error(`[bot-api] bot delete failed code=${userError.code ?? "unknown"}`);
+    return fail(500, "bot_delete_failed", req);
+  }
+
+  log(`bot deleted id=${botId} owner=${user.id}`);
+  return new Response(null, { status: 204, headers: corsHeaders(req) });
 }
 
 async function inviteBot(db: Db, user: UserContext, serverId: string, req: Request): Promise<Response> {
@@ -792,6 +846,57 @@ async function removeBot(db: Db, user: UserContext, serverId: string, botId: str
 
   log(`bot removed server=${serverId} bot=${botId} by=${user.id}`);
   return json({ ok: true }, 200, req);
+}
+
+/**
+ * PATCH /servers/:serverId/bots/:botId/permissions — a server admin rewrites the
+ * bitmask of an existing install. Invite also upserts, but this route never
+ * creates a row, so a typo in the bot id cannot silently install anything.
+ */
+async function updateBotPermissions(
+  db: Db,
+  user: UserContext,
+  serverId: string,
+  botId: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(serverId)) return fail(400, "invalid_server_id", req);
+  if (!isUuid(botId)) return fail(400, "invalid_bot_id", req);
+  if (!(await isServerAdmin(db, serverId, user.id))) {
+    return fail(403, "not_server_admin", req);
+  }
+
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+
+  const raw = body.permissions;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > ALL_PERMISSIONS) {
+    return fail(400, "invalid_permissions", req);
+  }
+
+  const { data: install, error } = await db
+    .from("server_bots")
+    .update({ permissions: raw })
+    .eq("server_id", serverId)
+    .eq("bot_user_id", botId)
+    .select("server_id, bot_user_id, permissions, added_by, created_at")
+    .maybeSingle();
+
+  if (error) {
+    console.error(`[bot-api] permission update failed code=${error.code ?? "unknown"}`);
+    return fail(500, "permission_update_failed", req);
+  }
+  if (!install) return fail(404, "bot_not_installed", req);
+
+  await emitEvent(db, {
+    server_id: serverId,
+    bot_user_id: botId,
+    event_type: "BOT_PERMISSIONS_UPDATE",
+    payload: { server_id: serverId, bot_id: botId, permissions: raw, updated_by: user.id },
+  });
+
+  log(`bot permissions updated server=${serverId} bot=${botId} mask=${raw} by=${user.id}`);
+  return json({ server_bot: install }, 200, req);
 }
 
 async function listServerCommands(db: Db, user: UserContext, serverId: string, req: Request): Promise<Response> {
@@ -1720,6 +1825,16 @@ async function handle(req: Request): Promise<Response> {
     }
   }
 
+  // PATCH /servers/:serverId/bots/:botId/permissions
+  {
+    const match = /^\/servers\/([^/]+)\/bots\/([^/]+)\/permissions$/.exec(path);
+    if (method === "PATCH" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      return updateBotPermissions(db, auth.user, match[1], match[2], req);
+    }
+  }
+
   // DELETE /servers/:serverId/bots/:botId
   {
     const match = /^\/servers\/([^/]+)\/bots\/([^/]+)$/.exec(path);
@@ -1727,6 +1842,16 @@ async function handle(req: Request): Promise<Response> {
       const auth = await authenticateUser(req);
       if (!auth.ok) return auth.response;
       return removeBot(db, auth.user, match[1], match[2], req);
+    }
+  }
+
+  // DELETE /bots/:botId  (owner destroys the bot; 204 on success)
+  {
+    const match = /^\/bots\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      return deleteBot(db, auth.user, match[1], req);
     }
   }
 

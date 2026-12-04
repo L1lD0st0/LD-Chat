@@ -99,6 +99,7 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
   import { copyText } from '$lib/utils/clipboard';
+  import { isDevMode } from '$lib/utils/devMode';
   import type { Message } from '$lib/stores/messages';
   import { detectDomains } from '$lib/utils/domainDetector';
   import {
@@ -368,6 +369,16 @@
       },
       { label: 'Etiketi kopyala', icon: 'copy', onClick: async () => { await copyText(`@${resolvedAuthor.name}`); toastStore.success('Etiket kopyalandı.'); } },
     ];
+    if (isDevMode()) {
+      items.push({
+        label: 'Kullanıcı ID Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          if (await copyText(message.senderId)) toastStore.success('Kullanıcı ID kopyalandı.');
+          else toastStore.error('Kopyalanamadı.');
+        },
+      });
+    }
     if (!isOwn) {
       items.push(
         { label: '', separator: true },

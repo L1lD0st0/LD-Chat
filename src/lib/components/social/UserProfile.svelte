@@ -18,6 +18,8 @@
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
   import ImageCropModal from '../ui/ImageCropModal.svelte';
   import BannerCropModal from '../ui/BannerCropModal.svelte';
+  import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
+  import { isDevMode } from '$lib/utils/devMode';
 
   const ui = $derived($uiStore);
 
@@ -395,6 +397,32 @@
     uiStore.closeModal();
     void uiStore.navigateSpace(s.id);
   }
+
+  // ── Geliştirici modu: kullanıcı ID'sini kopyala ─────────────────────────
+  let menuOpen = $state(false);
+  let menuX = $state(0);
+  let menuY = $state(0);
+  let menuItems = $state<ContextMenuItem[]>([]);
+
+  function openIdMenu(e: MouseEvent) {
+    if (!isDevMode() || !profile) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const userId = profile.userId;
+    menuItems = [
+      {
+        label: 'Kullanıcı ID Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          if (await copyText(userId)) toastStore.success('Kullanıcı ID kopyalandı.');
+          else toastStore.error('Kopyalanamadı.');
+        },
+      },
+    ];
+    menuX = e.clientX;
+    menuY = e.clientY;
+    menuOpen = true;
+  }
 </script>
 
 {#if profile}
@@ -402,7 +430,7 @@
     <!-- Header Banner -->
     <div class="veil-up-banner" class:placeholder={!bannerHash}>
       {#if bannerHash}
-        <BannerImage hash={bannerHash} alt="" class="veil-up-banner-img" />
+        <BannerImage hash={bannerHash} alt="" class="veil-up-banner-img" animate={true} />
       {/if}
       <div class="veil-up-banner-overlay"></div>
       {#if isSelf}
@@ -423,8 +451,8 @@
     <div class="veil-up-body">
       <!-- Avatar row & Primary ID -->
       <div class="veil-up-avatar-section">
-        <div class="veil-up-avatar-wrapper">
-          <Avatar name={displayName} size="2xl" hash={avatarHash} presence={onlineStatus} />
+        <div class="veil-up-avatar-wrapper" oncontextmenu={openIdMenu} role="presentation">
+          <Avatar name={displayName} size="2xl" hash={avatarHash} presence={onlineStatus} animate={true} />
           {#if isSelf}
             <button
               type="button"
@@ -503,7 +531,7 @@
 
       <!-- Identity Details Card -->
       <div class="veil-up-card veil-up-identity-card">
-        <div class="veil-up-name-row">
+        <div class="veil-up-name-row" oncontextmenu={openIdMenu} role="presentation">
           <h2 class="veil-user-profile-name">{displayName}</h2>
           <span class="veil-up-presence-pill {onlineStatus}">
             <span class="veil-up-dot {onlineStatus}" aria-hidden="true"></span>
@@ -717,6 +745,8 @@
       <button class="btn btn-ghost veil-close-profile" onclick={() => uiStore.closeModal()}>Kapat</button>
     </div>
   </div>
+
+  <ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
 
   {#if avatarCropSrc}
     <ImageCropModal

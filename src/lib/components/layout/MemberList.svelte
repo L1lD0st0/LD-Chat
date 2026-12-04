@@ -11,6 +11,7 @@
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { isDevMode } from '$lib/utils/devMode';
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -316,14 +317,6 @@
             toastStore.success('Kullanıcı adı kopyalandı.');
           },
         },
-        {
-          label: 'Kullanıcı ID\'sini Kopyala',
-          icon: 'copy',
-          onClick: async () => {
-            await copyText(m.userId);
-            toastStore.success('Kullanıcı ID\'si kopyalandı.');
-          },
-        },
       );
     } else {
       items.push(
@@ -345,14 +338,6 @@
           onClick: async () => {
             await copyText(`@${m.username}`);
             toastStore.success('Kullanıcı adı kopyalandı.');
-          },
-        },
-        {
-          label: 'Kullanıcı ID\'sini Kopyala',
-          icon: 'copy',
-          onClick: async () => {
-            await copyText(m.userId);
-            toastStore.success('Kullanıcı ID\'si kopyalandı.');
           },
         },
       );
@@ -385,6 +370,17 @@
           items.push({ label: 'Sunucudan Yasakla (Ban)', icon: 'x', danger: true, onClick: () => void banMember(m) });
         }
       }
+    }
+    if (isDevMode()) {
+      items.push({ label: '', separator: true });
+      items.push({
+        label: 'Kullanıcı ID Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          if (await copyText(m.userId)) toastStore.success('Kullanıcı ID kopyalandı.');
+          else toastStore.error('Kopyalanamadı.');
+        },
+      });
     }
     menuItems = items;
     menuX = e.clientX;

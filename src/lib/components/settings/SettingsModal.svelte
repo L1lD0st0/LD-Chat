@@ -9,6 +9,7 @@
   import NotificationSettings from './NotificationSettings.svelte';
   import SecuritySettings from './SecuritySettings.svelte';
   import StreamerSettings from './StreamerSettings.svelte';
+  import DeveloperSettings from './DeveloperSettings.svelte';
   import AboutSettings from './AboutSettings.svelte';
 
   const ui = $derived($uiStore);
@@ -20,6 +21,7 @@
     { id: 'audio-video', label: 'Ses & Görüntü', icon: 'mic', keywords: ['ses', 'görüntü', 'mikrofon', 'kamera', 'kulaklık', 'cihaz', 'bas-konuş', 'girişi', 'çıkışı', 'susturma', 'yankı', 'gürültü', 'audio', 'video', 'device', 'input', 'output', 'push to talk', 'ptt'] },
     { id: 'notifications', label: 'Bildirimler', icon: 'bell', keywords: ['bildirim', 'ses', 'masaüstü', 'mesaj', 'bahsetme', 'susturma', 'gece', 'notification', 'sound', 'alert', 'dnd', 'rahatsız etmeyin'] },
     { id: 'security', label: 'Güvenlik', icon: 'shield', keywords: ['güvenlik', 'parola', 'oturum', 'cihaz', 'şifreleme', 'kurtarma', 'otomatik', 'başlangıç', 'security', 'password', 'session', 'device', 'recovery', 'lock', 'kilit'] },
+    { id: 'developer', label: 'Geliştirici', icon: 'terminal', keywords: ['geliştirici', 'developer', 'bot', 'botlar', 'api', 'token', 'entegrasyon', 'terminal', 'env', 'sunucu id', 'kullanıcı id'] },
     { id: 'about', label: 'Hakkında', icon: 'info', keywords: ['hakkında', 'sürüm', 'lisans', 'versiyon', 'geliştirici', 'aegissoft', 'github', 'destek', 'about', 'version', 'license', 'developer', 'update', 'güncelleme'] },
   ];
 
@@ -112,6 +114,10 @@
 
     // About
     { tabId: 'about', tabLabel: 'Hakkında', tabIcon: 'info', title: 'LD Chat Sürümü & Güncellemeler', description: 'Tek tıkla güncelleme, otomatik denetim, sürüm notları ve lisans bilgileri.', keywords: ['sürüm', 'güncelleme', 'update', 'güncelle ve kur', 'otomatik denetim', 'sürüm notu', 'hakkında', 'lisans', 'versiyon'] },
+
+    // Developer
+    { tabId: 'developer', tabLabel: 'Geliştirici', tabIcon: 'terminal', title: 'Geliştirici Modu', description: 'Bot panelini ve sağ tık menülerindeki "ID kopyala" seçeneklerini açar.', keywords: ['geliştirici modu', 'dev mode', 'developer', 'id kopyala', 'terminal'] },
+    { tabId: 'developer', tabLabel: 'Geliştirici', tabIcon: 'terminal', title: 'Bot Yönetimi', description: 'Bot oluştur, token yenile, .env kopyala, sunucuya ekle veya botu sil.', keywords: ['bot', 'bot oluştur', 'token', 'env', '.env', 'bot id', 'davet', 'api', 'entegrasyon'] },
   ];
 
   let searchQuery = $state('');
@@ -132,7 +138,7 @@
   const GROUPS: Array<{ label: string; ids: string[] }> = [
     { label: 'Profil', ids: ['account'] },
     { label: 'Tercihler', ids: ['privacy', 'streamer', 'audio-video', 'notifications'] },
-    { label: 'Sistem', ids: ['security', 'about'] },
+    { label: 'Sistem', ids: ['security', 'developer', 'about'] },
   ];
 
   let overlayEl = $state<HTMLDivElement | null>(null);
@@ -278,6 +284,8 @@
           <NotificationSettings />
         {:else if ui.settingsTab === 'security'}
           <SecuritySettings />
+        {:else if ui.settingsTab === 'developer'}
+          <DeveloperSettings />
         {:else if ui.settingsTab === 'about'}
           <AboutSettings />
         {:else}
