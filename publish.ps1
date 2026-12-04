@@ -44,12 +44,22 @@ $tauriConfig = Get-Content $tauriConfigPath -Raw | ConvertFrom-Json
 $version = $tauriConfig.version
 Write-Host "[BILGI] Paketlenecek Sürüm: v$version" -ForegroundColor Yellow
 
-# Otomatik sürüm notları: son commit başlıkları (Notes boş bırakıldıysa)
+# Otomatik sürüm notları: son commit başlıkları, conventional-commit önekleri temizlenir
 if ([string]::IsNullOrWhiteSpace($Notes)) {
     try {
-        $logLines = & git log -12 --pretty=format:"- %s" 2>$null
+        $logLines = & git log -20 --pretty=format:"%s" 2>$null
         if ($LASTEXITCODE -eq 0 -and $logLines) {
-            $Notes = ((@("LD Chat v$version") + $logLines) -join "`n")
+            $clean = @()
+            foreach ($line in $logLines) {
+                $text = $line.Trim()
+                if ($text -match '^(chore|docs|test|style)\b') { continue }
+                $text = $text -replace '^(feat|fix|refactor|perf|build|ci)(\([^)]*\))?:\s*', ''
+                if ($text) { $clean += "- $text" }
+                if ($clean.Count -ge 6) { break }
+            }
+            if ($clean.Count -gt 0) {
+                $Notes = ((@("LD Chat v$version") + $clean) -join "`n")
+            }
         }
     } catch { /* git yoksa varsayılan nota düş */ }
     if ([string]::IsNullOrWhiteSpace($Notes)) {
