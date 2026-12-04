@@ -17,6 +17,7 @@ import {
   type E2EEOptions,
   type LocalAudioTrack,
   type LocalTrackPublication,
+  type Participant,
   type RemoteParticipant,
   type RemoteTrack,
   type RemoteTrackPublication,
@@ -175,6 +176,76 @@ async function forceScreenAudioSenderParams(activeRoom: Room): Promise<void> {
   }
 }
 
+/**
+ * MLS-aware variant of LiveKit's `ExternalE2EEKeyProvider`.
+ *
+ * The stock provider always stores its shared key at index 0 and hard-codes
+ * `ratchetWindowSize: 0`. On an MLS epoch change the call key is replaced, so
+ * simply calling `setKey()` again overwrites index 0 while receivers still hold
+ * frames encrypted with the previous epoch key at that same index — those
+ * frames fail to decrypt (one-way / silent audio). The SFrame trailer carries the
+ * key index, and every participant derives the same per-epoch export key, so
+ * installing each epoch key at a monotonically increasing index (the MLS epoch)
+ * lets receivers keep the previous epoch in their keyring and decrypt both old
+ * and new frames.
+ */
+class MlsE2eeKeyProvider extends ExternalE2EEKeyProvider {
+  constructor(ratchetWindowSize = 4) {
+    super();
+    // `ExternalE2EEKeyProvider` forces `ratchetWindowSize: 0`; widen it so the
+    // worker keeps neighbouring epoch keys available while frames are in flight.
+    // `getOptions()` exposes the live options object the room hands to the worker.
+    const options = this.getOptions();
+    if (options) {
+      options.ratchetWindowSize = Math.max(2, Math.trunc(ratchetWindowSize));
+      if (typeof options.keyringSize !== 'number' || options.keyringSize < 16) {
+        options.keyringSize = 16;
+      }
+    }
+  }
+
+  /**
+   * Install `key` at an explicit, monotonically increasing epoch index.
+   * `ExternalE2EEKeyProvider.setKey()` ignores key indices entirely, so the
+   * material is derived exactly like the SDK does (PBKDF2 for strings, HKDF for
+   * raw bytes) and handed to the internal key-registration hook with the index.
+   */
+  override async setKey(
+    key: string | Uint8Array | ArrayBuffer,
+    keyIndex?: number,
+  ): Promise<void> {
+    const raw =
+      typeof key === 'string'
+        ? new TextEncoder().encode(key)
+        : key instanceof Uint8Array
+          ? key
+          : new Uint8Array(key);
+    const material = await crypto.subtle.importKey(
+      'raw',
+      raw,
+      typeof key === 'string' ? { name: 'PBKDF2' } : 'HKDF',
+      false,
+      ['deriveBits', 'deriveKey'],
+    );
+    if (keyIndex === undefined) {
+      // Stock behaviour when no epoch index is supplied.
+      (this as unknown as {
+        onSetEncryptionKey(material: CryptoKey, participantIdentity?: string): void;
+      }).onSetEncryptionKey(material);
+      return;
+    }
+    // `onSetEncryptionKey` is marked @internal in the SDK typings, but it is the
+    // only API that records key material together with its explicit index.
+    (this as unknown as {
+      onSetEncryptionKey(
+        material: CryptoKey,
+        participantIdentity?: string,
+        keyIndex?: number,
+      ): void;
+    }).onSetEncryptionKey(material, undefined, Math.max(0, Math.trunc(keyIndex)));
+  }
+}
+
 function createMediaStore() {
   const { subscribe, update, set } = writable<VoiceState>({
     isInCall: false,
@@ -194,7 +265,17 @@ function createMediaStore() {
   });
 
   let room: Room | null = null;
-  let activeKeyProvider: ExternalE2EEKeyProvider | null = null;
+  let activeKeyProvider: MlsE2eeKeyProvider | null = null;
+  /** E2EE worker owned by the active room; terminated whenever the room is disposed. */
+  let activeE2eeWorker: Worker | null = null;
+  /** Index of the MLS epoch key currently installed (`0` = first key, monotonic). */
+  let e2eeKeyIndex = 0;
+  /** Last MLS call key installed, so an unchanged epoch does not churn keys. */
+  let e2eeKeyFingerprint: string | null = null;
+  /** Serialises overlapping MLS epoch refreshes; only the newest may install a key. */
+  let e2eeRefreshSeq = 0;
+  /** Human-readable scope of the active MLS media encryption (e.g. group E2EE). */
+  let e2eeScopeLabel = '';
   let audioOpts: AudioCaptureOptions = DEFAULT_AUDIO_OPTS;
   let currentMicSettings: MicSettingsLike = {};
   let activeNsProcessor: AiNoiseSuppressionProcessor | null = null;
@@ -203,14 +284,26 @@ function createMediaStore() {
   let latencyTimer: ReturnType<typeof setInterval> | null = null;
   let localAudioCtx: AudioContext | null = null;
   let localAnalyser: AnalyserNode | null = null;
+  let localVadSource: MediaStreamAudioSourceNode | null = null;
   let localVadTimer: ReturnType<typeof setInterval> | null = null;
   let vadTrackCleanup: (() => void) | null = null;
+  /** Track analysed by the local VAD; reused so track events do not rebuild audio. */
+  let localVadTrack: MediaStreamTrack | null = null;
   /** Last time each participant was reported as an active speaker (ms). */
   const speakingSeenAt = new Map<string, number>();
   let speakingWatchdog: ReturnType<typeof setInterval> | null = null;
   /** Fallback mode (no local VAD): last time the server reported the local mic as active. */
   let localSpeakingSeenAt = 0;
   let isJoining = false;
+  /**
+   * Generation counter for connect/disconnect races. Every joinVoice /
+   * switchVoiceChannel / leaveVoice starts a new generation; a connect whose
+   * captured generation is stale must dispose itself instead of becoming a
+   * ghost room or clobbering the newest session.
+   */
+  let joinSeq = 0;
+  /** User's own mute intent — deafen is tracked separately so undeafen restores it. */
+  let mutedByUser = false;
   let previewStream: MediaStream | null = null;
   /** Peer of the 1:1 call this client initiated (for decline/end filtering). */
   let callPeerId: string | null = null;
@@ -553,8 +646,22 @@ function createMediaStore() {
     startLocalVad();
   }
 
+  /** Reuse one local VAD AudioContext per call; create it lazily, never per track event. */
+  function ensureLocalAudioContext(): AudioContext | null {
+    if (localAudioCtx && localAudioCtx.state !== 'closed') return localAudioCtx;
+    localAudioCtx = null;
+    localAnalyser = null;
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      localAudioCtx = new AudioCtx();
+    } catch {
+      localAudioCtx = null;
+    }
+    return localAudioCtx;
+  }
+
   function startLocalVad() {
-    stopLocalVad();
     try {
       const lp = room?.localParticipant;
       const pub = lp?.getTrackPublication(Track.Source.Microphone);
@@ -562,7 +669,20 @@ function createMediaStore() {
       // Measure the AI-denoised processedTrack when active so background noise never triggers speaking ring
       const mediaStreamTrack =
         localAudioTrack?.getProcessor()?.processedTrack ?? localAudioTrack?.mediaStreamTrack;
-      if (!mediaStreamTrack) return;
+      if (!mediaStreamTrack) {
+        stopLocalVad();
+        return;
+      }
+      // Track events fire constantly (publish/mute/unmute). When this exact
+      // track is already analysed there is nothing to rebuild: recreating the
+      // AudioContext on every event caused speaking-ring flicker and leaked
+      // AudioContexts in WebView2.
+      if (localVadTimer && localAnalyser && localVadTrack === mediaStreamTrack) {
+        return;
+      }
+
+      stopLocalVad();
+      localVadTrack = mediaStreamTrack;
 
       // Safety reset: a dead/ended/muted track must never leave the ring lit.
       const onTrackGone = () => {
@@ -578,10 +698,8 @@ function createMediaStore() {
       };
 
       const stream = new MediaStream([mediaStreamTrack]);
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      localAudioCtx = ctx;
+      const ctx = ensureLocalAudioContext();
+      if (!ctx) return;
       // A suspended context yields silence, which used to keep the ring off.
       if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
       const source = ctx.createMediaStreamSource(stream);
@@ -589,6 +707,7 @@ function createMediaStore() {
       analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0;
       source.connect(analyser);
+      localVadSource = source;
       localAnalyser = analyser;
 
       // Hysteresis VAD: attack above -48 dB, release below -54 dB, 280 ms hold.
@@ -667,18 +786,25 @@ function createMediaStore() {
     }
   }
 
-  function stopLocalVad() {
+  function stopLocalVad(closeContext = false) {
     if (localVadTimer) {
       clearInterval(localVadTimer);
       localVadTimer = null;
     }
     vadTrackCleanup?.();
     vadTrackCleanup = null;
-    if (localAudioCtx) {
-      localAudioCtx.close().catch(() => {});
+    try {
+      localVadSource?.disconnect();
+    } catch { /* already disconnected */ }
+    localVadSource = null;
+    localAnalyser = null;
+    localVadTrack = null;
+    if (closeContext && localAudioCtx) {
+      // Only call teardown closes the shared context: mute/unmute and track
+      // churn keep reusing it, which is what prevents the AudioContext leak.
+      void localAudioCtx.close().catch(() => {});
       localAudioCtx = null;
     }
-    localAnalyser = null;
     if (get({ subscribe }).isSpeaking) {
       update((s) => ({ ...s, isSpeaking: false }));
     }
@@ -859,13 +985,130 @@ function createMediaStore() {
     }
   }
 
-  function resetState() {
+  function terminateE2eeWorker(worker: Worker | null | undefined) {
+    if (!worker) return;
+    try {
+      worker.terminate();
+    } catch { /* already terminated */ }
+  }
+
+  /** Stop every local capture track a disposed room may still hold. */
+  function stopLocalTracksOf(targetRoom: Room) {
+    const lp = targetRoom.localParticipant;
+    if (!lp) return;
+    for (const publication of lp.trackPublications.values()) {
+      const track = publication.track as { mediaStreamTrack?: MediaStreamTrack } | undefined;
+      try {
+        track?.mediaStreamTrack?.stop();
+      } catch { /* best effort */ }
+    }
+  }
+
+  /**
+   * Tear down a room that either lost the connect race or is being left:
+   * terminate its E2EE worker, stop its captures and disconnect it.
+   */
+  async function disposeRoomSession(targetRoom: Room | null, worker: Worker | null = null): Promise<void> {
+    terminateE2eeWorker(worker);
+    if (!targetRoom) return;
+    try {
+      stopLocalTracksOf(targetRoom);
+    } catch { /* best effort */ }
+    try {
+      await targetRoom.disconnect();
+    } catch { /* already disconnected */ }
+  }
+
+  function isMissingDeviceError(err: unknown): boolean {
+    const name = (err as { name?: string } | null)?.name;
+    return name === 'NotFoundError' || name === 'OverconstrainedError' || name === 'DevicesNotFoundError';
+  }
+
+  /**
+   * Enable the microphone without ever throwing at the caller: a removed/stale
+   * saved device (NotFoundError / OverconstrainedError) falls back to the system
+   * default and finally to plain WebRTC capture. A vanished USB/Bluetooth mic
+   * must never abort a join or leave the call silently without a microphone.
+   */
+  async function enableMicrophoneWithFallback(
+    targetRoom: Room,
+    preferred?: AudioCaptureOptions,
+  ): Promise<boolean> {
+    const lp = targetRoom.localParticipant;
+    if (!lp) return false;
+    const base = preferred ?? audioOpts;
+    /** Device-less retry of the requested constraints, then a plain WebRTC fallback. */
+    const attempts: AudioCaptureOptions[] = [];
+    if (base?.deviceId) {
+      attempts.push({ ...base, deviceId: undefined });
+    }
+    attempts.push({ ...FALLBACK_WEBRTC_AUDIO_OPTS });
+
+    try {
+      await lp.setMicrophoneEnabled(true, base);
+      return true;
+    } catch (err) {
+      if (isMissingDeviceError(err)) {
+        console.warn('[media] saved microphone is gone, falling back to the default device:', err);
+      } else {
+        console.warn('[media] microphone enable failed, retrying with fallbacks:', err);
+      }
+    }
+    for (const attempt of attempts) {
+      try {
+        await lp.setMicrophoneEnabled(true, attempt);
+        return true;
+      } catch (retryErr) {
+        console.warn('[media] microphone retry failed:', retryErr);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Enable media E2EE on an already-connected room and expose the *real* local
+   * encryption state (a configured key provider alone encrypts nothing). Never
+   * throws: a failed enablement must not block the call.
+   */
+  async function ensureRoomE2ee(targetRoom: Room): Promise<boolean> {
+    if (!targetRoom.localParticipant?.isE2EEEnabled) {
+      try {
+        await targetRoom.setE2EEEnabled(true);
+      } catch (err) {
+        console.warn('[media] could not enable MLS media E2EE:', err);
+      }
+    }
+    const active = Boolean(targetRoom.localParticipant?.isE2EEEnabled);
+    if (room === targetRoom) {
+      update((s) => ({
+        ...s,
+        isE2ee: active,
+        e2eeScope: active
+          ? e2eeScopeLabel || s.e2eeScope
+          : 'MLS E2EE etkinleştirilemedi — medya şifrelemesi kapalı',
+      }));
+    }
+    return active;
+  }
+
+  function resetState(options: { preserveLocalState?: boolean } = {}) {
+    const previous = get({ subscribe });
+    const preserveLocalState = options.preserveLocalState === true;
     activeKeyProvider = null;
+    e2eeKeyIndex = 0;
+    e2eeKeyFingerprint = null;
+    e2eeRefreshSeq++;
+    e2eeScopeLabel = '';
+    terminateE2eeWorker(activeE2eeWorker);
+    activeE2eeWorker = null;
     callPeerId = null;
     stopLatencyProbe();
-    stopLocalVad();
+    stopLocalVad(true);
     stopSpeakingWatchdog();
-    speakingSeenAt.clear();    destroyActiveNsProcessor();
+    speakingSeenAt.clear();
+    destroyActiveNsProcessor();
+    if (!preserveLocalState) mutedByUser = false;
+
     if (typeof document !== 'undefined') {
       document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
         try {
@@ -892,8 +1135,8 @@ function createMediaStore() {
       channelId: null,
       roomName: null,
       connectionState: 'disconnected',
-      isMuted: false,
-      isDeafened: false,
+      isMuted: preserveLocalState ? previous.isMuted : false,
+      isDeafened: preserveLocalState ? previous.isDeafened : false,
       isSpeaking: false,
       isCameraOn: false,
       isScreenSharing: false,
@@ -956,10 +1199,36 @@ function createMediaStore() {
         if (current.channelId === channelId) return;
       }
       isJoining = true;
+      /** Generation of this connect; a newer join/switch/leave invalidates it. */
+      const seq = ++joinSeq;
 
-      const previousMuted = current.isMuted;
+      // Mute/deafen are user intent, not room state: joining or switching must
+      // never silently unmute the microphone or clear an active deafen.
+      const previousMuted = mutedByUser;
       const previousDeafened = current.isDeafened;
       const previousCameraOn = current.isCameraOn;
+
+      let targetRoom: Room | null = null;
+      let targetWorker: Worker | null = null;
+      let keyProvider: MlsE2eeKeyProvider | null = null;
+      /** True when the E2EE room/key could not even be created (unsupported browser). */
+      let e2eeSetupFailed = false;
+
+      /**
+       * Post-await guard: once a newer generation starts, dispose the half-built
+       * session (new room + E2EE worker + tracks) instead of leaving a ghost
+       * room/audio behind. Only the latest generation may set `room`.
+       */
+      const abortIfStale = async (): Promise<boolean> => {
+        if (seq === joinSeq) return false;
+        const staleRoom = targetRoom;
+        targetRoom = null;
+        if (staleRoom && room === staleRoom) room = null;
+        if (targetWorker && activeE2eeWorker === targetWorker) activeE2eeWorker = null;
+        if (keyProvider && activeKeyProvider === keyProvider) activeKeyProvider = null;
+        await disposeRoomSession(staleRoom, targetWorker);
+        return true;
+      };
 
       if (previewStream) {
         previewStream.getTracks().forEach(t => t.stop());
@@ -967,11 +1236,13 @@ function createMediaStore() {
       }
       if (room) {
         const oldRoom = room;
+        const oldWorker = activeE2eeWorker;
         room = null;
-        try {
-          await oldRoom.disconnect();
-        } catch { /* cleanup old room */ }
-        resetState();
+        activeE2eeWorker = null;
+        activeKeyProvider = null;
+        resetState({ preserveLocalState: true });
+        await disposeRoomSession(oldRoom, oldWorker);
+        if (await abortIfStale()) return;
       }
 
       update(s => ({
@@ -982,24 +1253,29 @@ function createMediaStore() {
         latencyMs: null,
       }));
 
-      let targetRoom: Room | null = null;
-
       try {
         // Determine whether this is a 1:1 DM or a server/group E2EE voice channel.
         const spacesSnapshot = get(spaceStore);
         const dmChannel = spacesSnapshot.dmChannels.find(d => d.id === channelId);
         const isDirectDm = forceDirect || Boolean(dmChannel && dmChannel.channelType === 'dm');
+        /** MLS epoch of the key we are about to install (0 for 1:1 DM keys). */
+        let mlsEpoch = 0;
 
         // For every server / group E2EE voice channel, sync OpenMLS (Welcome + Commits + member adds)
         // BEFORE requesting the LiveKit token & call key so voice calls NEVER fall back to non-MLS DTLS-SRTP.
         if (!isDirectDm) {
           const mlsStatus = await mlsApi.syncChannel(channelId);
+          if (await abortIfStale()) return;
           if (!mlsStatus.ready || mlsStatus.pendingHandshake) {
             throw new Error(
               mlsStatus.statusMessage ||
                 'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda sesli kanala katılabilirsiniz.'
             );
           }
+          // The MLS export secret (and therefore the call key) changes per epoch.
+          // Using the epoch as the SFrame key index keeps the key labelled the
+          // same way for everybody, including late joiners.
+          mlsEpoch = Number.isFinite(mlsStatus.epoch) ? Math.max(0, Math.trunc(mlsStatus.epoch)) : 0;
         }
 
         // Load audio settings & warm up local AI WASM/model assets in parallel with LiveKit token fetch
@@ -1016,6 +1292,7 @@ function createMediaStore() {
           }),
           loadAudioOpts(),
         ]);
+        if (await abortIfStale()) return;
         audioOpts = initialAudioOpts;
 
         // Defense-in-depth: if backend returned no key for a server E2EE channel, fetch directly from MLS
@@ -1023,18 +1300,19 @@ function createMediaStore() {
         let effectiveE2eeKey = tokenResp.e2eeKey ?? null;
         if (!isDirectDm && !effectiveE2eeKey) {
           effectiveE2eeKey = await mlsApi.callKey(channelId).catch(() => null);
+          if (await abortIfStale()) return;
         }
         if (!isDirectDm && !effectiveE2eeKey) {
           throw new Error(
             'Şifreli ses anahtarı (MLS E2EE) hazırlanamadı — şifresiz bağlantı reddedildi. Lütfen birkaç saniye sonra tekrar deneyin.'
           );
         }
-        const effectiveIsE2ee = Boolean(effectiveE2eeKey) || tokenResp.isE2ee;
         const effectiveE2eeScope = effectiveE2eeKey
           ? (tokenResp.e2eeScope && tokenResp.e2eeScope !== 'transport-encrypted'
               ? tokenResp.e2eeScope
               : 'MLS media E2EE (odadaki herkes için uçtan uca)')
           : tokenResp.e2eeScope;
+        e2eeScopeLabel = effectiveE2eeKey ? effectiveE2eeScope : '';
 
         const roomOpts = {
           adaptiveStream: true,
@@ -1054,26 +1332,61 @@ function createMediaStore() {
           audioCaptureDefaults: initialAudioOpts,
         };
 
-        targetRoom = new Room(roomOpts as any);
+        // The token fetch above runs `mls_call_key` (which syncs MLS itself), so
+        // re-read the epoch right before installing: the key belongs to the
+        // latest epoch, not necessarily to the one seen before the token call.
+        let initialKeyIndex = mlsEpoch;
+        if (effectiveE2eeKey && !isDirectDm) {
+          const latestStatus = await mlsApi.channelStatus(channelId).catch(() => null);
+          if (await abortIfStale()) return;
+          if (latestStatus && Number.isFinite(latestStatus.epoch)) {
+            initialKeyIndex = Math.max(mlsEpoch, Math.trunc(latestStatus.epoch));
+          }
+        }
+
         activeKeyProvider = null;
         if (effectiveE2eeKey) {
-          const keyProvider = new ExternalE2EEKeyProvider();
-          const e2ee: E2EEOptions = {
-            keyProvider,
-            worker: new E2EEWorker(),
-          };
-          targetRoom = new Room({ ...roomOpts, e2ee } as any);
-          const keyBytes = base64ToBytes(effectiveE2eeKey);
-          if (typeof (keyProvider as any).setKey === 'function') {
-            try {
-              await (keyProvider as any).setKey(keyBytes.buffer);
-            } catch {
-              await (keyProvider as any).setKey(effectiveE2eeKey);
+          // A key provider alone does not encrypt anything: media E2EE is enabled
+          // explicitly after connect (below), before the first track is published.
+          const provider = new MlsE2eeKeyProvider();
+          const worker = new E2EEWorker();
+          keyProvider = provider;
+          targetWorker = worker;
+          try {
+            const e2ee: E2EEOptions = {
+              keyProvider: provider,
+              worker,
+            };
+            targetRoom = new Room({ ...roomOpts, e2ee } as any);
+            // Install the first call key at the current MLS epoch index (0 for DMs
+            // and brand-new channels) so late joiners and existing members label
+            // the same epoch key identically.
+            await provider.setKey(base64ToBytes(effectiveE2eeKey), initialKeyIndex);
+          } catch (e2eeSetupErr) {
+            // E2EE unsupported/broken: never block the call. Fall back to a plain
+            // (transport-encrypted) room and keep the badge honest.
+            console.warn('[media] MLS media E2EE setup failed; continuing without it:', e2eeSetupErr);
+            e2eeSetupFailed = true;
+            const failedRoom = targetRoom;
+            targetRoom = null;
+            keyProvider = null;
+            if (failedRoom) {
+              await disposeRoomSession(failedRoom, worker);
+            } else {
+              terminateE2eeWorker(worker);
             }
-          } else if (typeof (keyProvider as any).setSharedKey === 'function') {
-            await (keyProvider as any).setSharedKey(keyBytes);
+            targetWorker = null;
+            targetRoom = new Room(roomOpts as any);
           }
-          activeKeyProvider = keyProvider;
+          if (await abortIfStale()) return;
+          if (!e2eeSetupFailed && keyProvider) {
+            activeKeyProvider = keyProvider;
+            activeE2eeWorker = targetWorker;
+            e2eeKeyIndex = initialKeyIndex;
+            e2eeKeyFingerprint = effectiveE2eeKey;
+          }
+        } else {
+          targetRoom = new Room(roomOpts as any);
         }
 
         const r = targetRoom;
@@ -1214,6 +1527,19 @@ function createMediaStore() {
         });
         r.on(RoomEvent.TrackMuted, refresh);
         r.on(RoomEvent.TrackUnmuted, refresh);
+        // Keep the E2EE badge on the room's real local encryption state instead
+        // of the requested/key-presence flag.
+        r.on(RoomEvent.ParticipantEncryptionStatusChanged, (enabled: boolean, participant?: Participant) => {
+          if (room !== r) return;
+          const localIdentity = r.localParticipant?.identity;
+          if (participant && localIdentity && participant.identity !== localIdentity) return;
+          update((s) => ({ ...s, isE2ee: enabled }));
+        });
+        r.on(RoomEvent.EncryptionError, (error: Error) => {
+          if (room !== r) return;
+          console.warn('[media] E2EE encryption error:', error);
+          update((s) => ({ ...s, isE2ee: Boolean(r.localParticipant?.isE2EEEnabled) }));
+        });
         r.on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakersChanged);
         r.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant, _kind?: unknown, topic?: string) => {
           // A stale room must never feed handlers after a channel switch.
@@ -1275,7 +1601,12 @@ function createMediaStore() {
             reconnectTimer = null;
           }
           if (room === r) {
-            update(s => ({ ...s, connectionState: 'connected' }));
+            update(s => ({
+              ...s,
+              connectionState: 'connected',
+              // Reconnect must not keep a stale encryption claim.
+              isE2ee: Boolean(r.localParticipant?.isE2EEEnabled),
+            }));
             refresh();
             syncLocalState();
             startLatencyProbe();
@@ -1296,7 +1627,26 @@ function createMediaStore() {
 
         startSpeakingWatchdog();
         await r.connect(tokenResp.url, tokenResp.token);
+        if (await abortIfStale()) return;
+        // Only the latest generation owns the room.
         room = r;
+
+        // `new Room({ e2ee })` only configures the worker; the media encryption
+        // transform is armed by setE2EEEnabled(). This must happen after connect
+        // and before the first track is published, otherwise every track is
+        // published unencrypted while the UI claims "MLS E2EE".
+        let e2eeActive = false;
+        if (keyProvider) {
+          e2eeActive = await ensureRoomE2ee(r);
+          if (await abortIfStale()) return;
+        }
+        if (!e2eeActive && (keyProvider || e2eeSetupFailed)) {
+          // Never block the call: fall back to transport encryption but make the
+          // badge tell the truth.
+          toastStore.warning(
+            'MLS medya şifrelemesi etkinleştirilemedi — ses taşıma şifrelemesiyle devam ediyor.',
+          );
+        }
 
         update(s => ({
           ...s,
@@ -1308,24 +1658,26 @@ function createMediaStore() {
         await r.startAudio().catch((err) => {
           console.warn('LiveKit startAudio autoplay info:', err);
         });
+        if (await abortIfStale()) return;
 
         const s = await settingsApi.get().catch(() => currentMicSettings);
+        if (await abortIfStale()) return;
         currentMicSettings = s;
         audioOpts = buildMicrophoneCaptureOptions(s);
         if ((s as { outputVolume?: number }).outputVolume !== undefined) {
           masterVolume = Math.min(1, Math.max(0, ((s as { outputVolume?: number }).outputVolume ?? 100) / 100));
         }
         const pttActive = !!(s as { pushToTalk?: boolean }).pushToTalk;
-        if (!pttActive && r.localParticipant) {
-          const relaxedAudioOpts = buildMicrophoneCaptureOptions({ ...s, inputDeviceId: null });
-          await r.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(async () => {
-            await r.localParticipant
-              ?.setMicrophoneEnabled(true, relaxedAudioOpts)
-              .catch(async () => {
-                await r.localParticipant?.setMicrophoneEnabled(true, FALLBACK_WEBRTC_AUDIO_OPTS).catch(() => {});
-              });
-          });
-          await syncMicrophoneNoiseProcessor(r, s);
+        // Preserve mute/deafen: only open the mic when the user was neither
+        // muted nor deafened; PTT keeps ownership of the mic in PTT mode.
+        const shouldEnableMic = !pttActive && !previousMuted && !previousDeafened;
+        if (shouldEnableMic && r.localParticipant) {
+          const micEnabled = await enableMicrophoneWithFallback(r, audioOpts);
+          if (await abortIfStale()) return;
+          if (micEnabled) {
+            await syncMicrophoneNoiseProcessor(r, s);
+            if (await abortIfStale()) return;
+          }
         } else {
           update((st) => ({ ...st, activeNoiseSuppression: resolveNoiseSuppressionMode(s) }));
         }
@@ -1361,15 +1713,22 @@ function createMediaStore() {
         if (withScreen && r.localParticipant) {
           await this.startScreenShare().catch(() => {});
         }
+        if (await abortIfStale()) return;
 
         update(state => ({
           ...state,
           isInCall: true,
           channelId,
           roomName: tokenResp.roomName,
-          isE2ee: effectiveIsE2ee,
-          e2eeScope: effectiveE2eeScope,
-          isMuted: pttActive ? true : previousMuted,
+          // Real room state, never the requested/key-presence flag: a failed
+          // setE2EEEnabled must not leave an "MLS E2EE" badge on.
+          isE2ee: e2eeActive,
+          e2eeScope: e2eeActive
+            ? effectiveE2eeScope
+            : keyProvider || e2eeSetupFailed
+              ? 'MLS E2EE etkinleştirilemedi — medya şifrelemesi kapalı'
+              : tokenResp.e2eeScope,
+          isMuted: pttActive || previousMuted || previousDeafened,
           isDeafened: previousDeafened,
           // From the room's real state, never from the requested flag: a failed
           // camera publish must not be reported as "camera on".
@@ -1383,17 +1742,23 @@ function createMediaStore() {
         startLatencyProbe();
         playSfx('join');
       } catch (err) {
+        if (seq !== joinSeq) {
+          // A newer join/switch/leave superseded this attempt: dispose our own
+          // session without touching (or reporting on) the new one.
+          await abortIfStale();
+          return;
+        }
         console.error('Voice join failed:', err);
-        if (targetRoom) {
-          targetRoom.disconnect().catch(() => {});
-        }
-        if (room === targetRoom) {
-          room = null;
-        }
-        resetState();
+        const failedRoom = targetRoom;
+        targetRoom = null;
+        if (failedRoom && room === failedRoom) room = null;
+        if (targetWorker && activeE2eeWorker === targetWorker) activeE2eeWorker = null;
+        if (keyProvider && activeKeyProvider === keyProvider) activeKeyProvider = null;
+        resetState({ preserveLocalState: true });
+        await disposeRoomSession(failedRoom, targetWorker);
         throw err;
       } finally {
-        isJoining = false;
+        if (seq === joinSeq) isJoining = false;
       }
     },
 
@@ -1435,26 +1800,34 @@ function createMediaStore() {
     },
 
     async leaveVoice() {
+      // Invalidate every in-flight connect/switch before tearing the room down,
+      // so a slow join cannot re-attach after the user already left.
+      joinSeq++;
       isJoining = false;
       const r = room;
+      const worker = activeE2eeWorker;
       room = null;
+      activeE2eeWorker = null;
+      activeKeyProvider = null;
       resetState();
       playSfx('leave');
-      if (r) {
-        try {
-          await r.disconnect();
-        } catch { /* ignored */ }
-      }
+      await disposeRoomSession(r, worker);
       try {
         await invoke('leave_voice_channel');
       } catch { /* idempotent */ }
     },
 
     async switchVoiceChannel(channelId: string, withCamera = false, forceDirect = false) {
+      // A switch is a new generation: invalidate in-flight connects and carry
+      // the user's mute/deafen state into the new channel.
+      const seq = ++joinSeq;
       isJoining = false;
       const oldRoom = room;
+      const oldWorker = activeE2eeWorker;
       room = null;
-      resetState();
+      activeE2eeWorker = null;
+      activeKeyProvider = null;
+      resetState({ preserveLocalState: true });
       update(s => ({
         ...s,
         isInCall: true,
@@ -1463,44 +1836,60 @@ function createMediaStore() {
         latencyMs: null,
       }));
 
-      if (oldRoom) {
-        try {
-          await oldRoom.disconnect();
-        } catch { /* ignored */ }
-      }
+      await disposeRoomSession(oldRoom, oldWorker);
+      // A concurrent leave/switch must win: never reconnect behind the user.
+      if (seq !== joinSeq) return;
       try {
         await invoke('leave_voice_channel');
       } catch { /* idempotent */ }
+      if (seq !== joinSeq) return;
       await this.joinVoice(channelId, withCamera, false, forceDirect);
     },
 
     async toggleMute() {
-      const current = get({ subscribe });
-      const nextMuted = !current.isMuted;
+      // Mute toggles the user's *intent*; while deafened or in PTT mode the mic
+      // hardware is owned by that mode, so only the intent/state changes here.
+      const nextMuted = !mutedByUser;
+      mutedByUser = nextMuted;
 
-      if (!room) {
-        update(s => ({ ...s, isMuted: nextMuted }));
-        playSfx(nextMuted ? 'mute' : 'unmute');
-        return;
+      const roomRef = room;
+      let pttActive = false;
+      if (roomRef) {
+        try {
+          pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+        } catch { /* defaults */ }
+        if (room !== roomRef) return;
       }
 
-      let pttActive = false;
-      try {
-        const s = await settingsApi.get();
-        pttActive = !!s.pushToTalk;
-      } catch { /* defaults */ }
-      if (pttActive && nextMuted) {
+      if (!roomRef || pttActive || get({ subscribe }).isDeafened) {
+        // Never force the mic open here: in PTT mode that locks it on, and while
+        // deafened the mic must stay off until undeafen.
+        update(s => ({ ...s, isMuted: nextMuted || s.isDeafened }));
+        playSfx(nextMuted ? 'mute' : 'unmute');
+        if (roomRef) syncLocalState();
         return;
       }
 
       audioOpts = await loadAudioOpts();
+      if (room !== roomRef) return;
       try {
-        await room.localParticipant.setMicrophoneEnabled(!nextMuted, audioOpts);
-        update(s => ({ ...s, isMuted: nextMuted }));
-        playSfx(nextMuted ? 'mute' : 'unmute');
-        if (!nextMuted) {
-          await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+        if (nextMuted) {
+          await roomRef.localParticipant.setMicrophoneEnabled(false);
+          update(s => ({ ...s, isMuted: true }));
+        } else {
+          const micEnabled = await enableMicrophoneWithFallback(roomRef, audioOpts);
+          if (room !== roomRef) return;
+          if (micEnabled) {
+            await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings);
+          } else {
+            // The fallback chain also failed (no device at all): report it and
+            // keep the muted state honest instead of pretending the mic is on.
+            mutedByUser = true;
+            toastStore.error('Mikrofon açılamadı — varsayılan cihaz da kullanılamıyor.');
+          }
+          update(s => ({ ...s, isMuted: !micEnabled }));
         }
+        playSfx(nextMuted ? 'mute' : 'unmute');
       } catch (err) {
         toastStore.error(`Mikrofon değiştirilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
       } finally {
@@ -1510,34 +1899,55 @@ function createMediaStore() {
 
     /** Bas-konuş: tuşa basıldı — mikrofon açılır. */
     async pttPress() {
-      if (!room) return;
-      await room.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(() => {});
-      await syncMicrophoneNoiseProcessor(room, currentMicSettings).catch(() => {});
+      const current = get({ subscribe });
+      if (!room || current.isDeafened) return;
+      const roomRef = room;
+      await enableMicrophoneWithFallback(roomRef, audioOpts);
+      if (room !== roomRef) return;
+      await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
       syncLocalState();
     },
 
     /** Bas-konuş: tuş bırakıldı — mikrofon kapanır. */
     async pttRelease() {
-      if (!room) return;
-      await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
-      syncLocalState();
+      const roomRef = room;
+      if (!roomRef) return;
+      await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+      if (room === roomRef) syncLocalState();
     },
 
     /** Kulaklık (deafen): kendi mikrofonunu kapatır ve tüm uzak sesleri susturur. */
     async toggleDeafen() {
       const current = get({ subscribe });
       const newDeafened = !current.isDeafened;
-      update(s => ({ ...s, isDeafened: newDeafened, isMuted: newDeafened ? true : s.isMuted }));
+      // Deafen implies mic-off in the UI, but must not destroy the user's mute
+      // intent: undeafen restores the mic unless the user muted themselves.
+      update(s => ({ ...s, isDeafened: newDeafened, isMuted: newDeafened ? true : mutedByUser }));
       playSfx(newDeafened ? 'deafen' : 'undeafen');
-      if (room) {
+
+      const roomRef = room;
+      if (roomRef) {
         if (newDeafened) {
-          await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
-        } else if (!current.isMuted) {
-          audioOpts = await loadAudioOpts();
-          await room.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(() => {});
-          await syncMicrophoneNoiseProcessor(room, currentMicSettings).catch(() => {});
+          await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+        } else {
+          // Undeafen: restore the microphone unless the user is (still) muted,
+          // and never force it on while PTT owns the mic.
+          let pttActive = false;
+          try {
+            pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+          } catch { /* defaults */ }
+          if (room !== roomRef) return;
+          if (!mutedByUser && !pttActive) {
+            audioOpts = await loadAudioOpts();
+            if (room !== roomRef) return;
+            if (await enableMicrophoneWithFallback(roomRef, audioOpts)) {
+              await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+            } else {
+              toastStore.error('Mikrofon açılamadı — varsayılan cihaz da kullanılamıyor.');
+            }
+          }
         }
-        applyAudioVolumesForRoom(room);
+        applyAudioVolumesForRoom(roomRef);
       }
       syncLocalState();
     },
@@ -1701,6 +2111,7 @@ function createMediaStore() {
 
     async startScreenShare(options?: ScreenShareOptions) {
       if (!room) return;
+      const shareRoom = room;
       const lp = room.localParticipant;
       let createdTracks: Awaited<ReturnType<typeof lp.createScreenTracks>> = [];
       try {
@@ -1801,7 +2212,9 @@ function createMediaStore() {
               } catch { /* unsupported */ }
             }
             localTrack.mediaStreamTrack.onended = () => {
-              void mediaStore.stopScreenShare();
+              // A disposed/stale room's track must not stop the current room's
+              // (possibly new) screen share.
+              if (room === shareRoom) void mediaStore.stopScreenShare();
             };
             publishPromises.push(
               lp.publishTrack(localTrack, videoPublishOpts).catch((codecErr) => {
@@ -1920,8 +2333,17 @@ function createMediaStore() {
         try {
           const lp = room.localParticipant;
           if (kind === 'audioinput') {
-            await lp.setMicrophoneEnabled(true, { deviceId: { exact: deviceId } } as any);
-            await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+            // A removed/unplugged device falls back to the system default instead
+            // of throwing out of the switch handler.
+            const switched = await enableMicrophoneWithFallback(room, {
+              ...audioOpts,
+              deviceId: { exact: deviceId },
+            });
+            if (switched) {
+              await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+            } else {
+              toastStore.error('Mikrofon değiştirilemedi — varsayılan cihaz da kullanılamıyor.');
+            }
             startLocalVad();
           } else if (kind === 'videoinput') {
             // Real re-capture with the new device: unmuting an existing camera
@@ -1955,27 +2377,54 @@ function createMediaStore() {
     },
 
     /**
-     * Rotate the active LiveKit ExternalE2EEKeyProvider key when the voice
-     * channel's MLS epoch advances (e.g. a new member joins mid-call).
+     * Rotate the media key when the voice channel's MLS epoch advances (e.g. a
+     * new member joins mid-call, a Welcome/Commit lands, or the app receives an
+     * `mls:commit` / `mls:welcome` / `mls:session-updated` event).
+     *
+     * The new call key is installed at a *new* key index. Keeping the previous
+     * epoch key at its old index is what lets receivers decrypt frames that were
+     * already in flight, instead of the hard cut that caused one-way/silent audio.
      */
     async refreshE2eeKey(channelId: string) {
       const current = get({ subscribe });
-      if (!room || !activeKeyProvider || !current.isInCall || current.channelId !== channelId) {
+      const r = room;
+      const provider = activeKeyProvider;
+      if (!r || !provider || !current.isInCall || current.channelId !== channelId) {
         return;
       }
+      // Epoch events can arrive in bursts (welcome + commit + session-updated).
+      // Only the newest refresh may install a key, so an older/slower response
+      // can never roll the sender back to a previous epoch index.
+      const refreshSeq = ++e2eeRefreshSeq;
+      const superseded = () =>
+        refreshSeq !== e2eeRefreshSeq || room !== r || activeKeyProvider !== provider;
       try {
+        // Read the MLS epoch *before* exporting so the new key can be labelled
+        // with the same index every participant uses for that epoch. If the
+        // export itself advances the epoch, the next `mls:commit` refresh will
+        // re-install the same material at the newer index.
+        const status = await mlsApi.channelStatus(channelId).catch(() => null);
+        if (superseded()) return;
+        const epoch =
+          status && Number.isFinite(status.epoch) ? Math.max(0, Math.trunc(status.epoch)) : null;
+
         const nextKey = await mlsApi.callKey(channelId);
-        if (!nextKey || !activeKeyProvider) return;
-        const keyBytes = base64ToBytes(nextKey);
-        if (typeof (activeKeyProvider as any).setKey === 'function') {
-          try {
-            await (activeKeyProvider as any).setKey(keyBytes.buffer);
-          } catch {
-            await (activeKeyProvider as any).setKey(nextKey);
-          }
-        } else if (typeof (activeKeyProvider as any).setSharedKey === 'function') {
-          await (activeKeyProvider as any).setSharedKey(keyBytes);
+        // A newer call/room/refresh may have replaced this session while we awaited MLS.
+        if (!nextKey || superseded()) return;
+        if (nextKey === e2eeKeyFingerprint && (epoch === null || epoch <= e2eeKeyIndex)) {
+          // Same epoch material: nothing to rotate, but make sure E2EE is still
+          // actually enabled and the badge matches reality.
+          await ensureRoomE2ee(r);
+          return;
         }
+        const nextKeyIndex = Math.max(e2eeKeyIndex + 1, epoch ?? 0);
+        await provider.setKey(base64ToBytes(nextKey), nextKeyIndex);
+        if (superseded()) return;
+        e2eeKeyIndex = nextKeyIndex;
+        e2eeKeyFingerprint = nextKey;
+        // If E2EE had failed to arm at join time, retry now that the epoch key is
+        // installed; a failed retry still never blocks the call.
+        await ensureRoomE2ee(r);
       } catch (err) {
         console.warn('MLS voice E2EE key rotation skipped:', err);
       }

@@ -23,26 +23,17 @@ pub struct NetworkManager {
 }
 
 impl NetworkManager {
-    pub fn new() -> Self {
-        Self {
-            api: ApiClient::new(),
-            realtime: RealtimeManager::new(),
-        }
+    /// Cloneable snapshot of the REST client so background work can drop the
+    /// `state.network` read guard before long HTTP loops (token refresh needs
+    /// the write guard).
+    pub fn api_snapshot(&self) -> ApiClient {
+        self.api.clone()
     }
 
-    #[allow(dead_code)] // surfaced by the connection-status UI in a later iteration
-    pub fn is_connected(&self) -> bool {
-        self.realtime.is_connected()
-    }
-
-    /// Push queued ciphertext messages to the control plane. Called by the
-    /// background flush loop; returns how many messages were delivered.
-    ///
-    /// `sender_id` comes from the live identity: the queued row only stores the
-    /// ciphertext, and a nil sender id is rejected by the `messages` RLS check
-    /// (`sender_id = auth.uid()`) with a permanent 403.
-    pub async fn flush_offline_queue(
-        &self,
+    /// Offline-queue flush that owns its API client snapshot and therefore
+    /// never blocks `network.write()` (token refresh) for its whole loop.
+    pub async fn flush_offline_queue_with(
+        api: ApiClient,
         db: &Database,
         sender_device_id: Uuid,
         sender_id: Uuid,
@@ -59,8 +50,6 @@ impl NetworkManager {
         for queued in pending {
             let msg = &queued.message;
             let is_mls = msg.crypto_meta.as_deref() == Some("mls");
-            // `messages.iv` is NOT NULL CHECK (iv <> ''); MLS keeps no separate
-            // nonce, so rows queued before that rule get the placeholder.
             let iv = if is_mls && msg.iv.is_empty() {
                 crate::commands::messages::MLS_IV_PLACEHOLDER
             } else {
@@ -82,11 +71,6 @@ impl NetworkManager {
                 "client_created_at": msg.created_at.to_rfc3339(),
                 "disappears_at": msg.disappears_at.map(|dt| dt.to_rfc3339()),
             });
-            // Supabase columns are NOT NULL with defaults; JSON null from
-            // Option<T> fields is rejected with 400. Drop nulls so the DB
-            // default applies instead. Plain insert (not upsert) — PostgREST
-            // on_conflict + RLS rejects rows whose conflict column differs
-            // from auth.uid() with 403.
             let payload = match payload {
                 serde_json::Value::Object(map) => serde_json::Value::Object(
                     map.into_iter().filter(|(_, v)| !v.is_null()).collect(),
@@ -94,8 +78,7 @@ impl NetworkManager {
                 other => other,
             };
 
-            // Row-count proof: a 2xx with zero rows means the write did not land.
-            if self.api.insert_checked("messages", &payload).await.is_ok_and(|n| n > 0) {
+            if api.insert_checked("messages", &payload).await.is_ok_and(|n| n > 0) {
                 if db.update_message_status(&msg.id, &MessageStatus::Sent).is_ok() {
                     let _ = db.dequeue_message(&queued.id);
                 }
@@ -109,6 +92,34 @@ impl NetworkManager {
             info!("Flushed {} queued message(s)", flushed);
         }
         flushed
+    }
+
+    pub fn new() -> Self {
+        Self {
+            api: ApiClient::new(),
+            realtime: RealtimeManager::new(),
+        }
+    }
+
+    #[allow(dead_code)] // surfaced by the connection-status UI in a later iteration
+    pub fn is_connected(&self) -> bool {
+        self.realtime.is_connected()
+    }
+
+    /// Push queued ciphertext messages to the control plane. Called by the
+    /// background flush loop; returns how many messages were delivered.
+    ///
+    /// `sender_id` comes from the live identity: the queued row only stores the
+    /// ciphertext, and a nil sender id is rejected by the `messages` RLS check
+    /// (`sender_id = auth.uid()`) with a permanent 403.
+    #[allow(dead_code)]
+    pub async fn flush_offline_queue(
+        &self,
+        db: &Database,
+        sender_device_id: Uuid,
+        sender_id: Uuid,
+    ) -> usize {
+        Self::flush_offline_queue_with(self.api.clone(), db, sender_device_id, sender_id).await
     }
 }
 

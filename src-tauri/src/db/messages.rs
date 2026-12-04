@@ -7,6 +7,22 @@ use crate::error::{VeilError, VeilResult};
 use crate::db::{cipher, Database};
 use crate::models::message::{Message, MessageStatus, MessageType, Reaction, AttachmentRef};
 
+/// Outcome of merging one remote row into the local store.
+/// `local_status` is the status the row had *before* the merge (`None` when the
+/// row did not exist locally yet).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteMergeOutcome {
+    pub changed: bool,
+    pub local_status: Option<MessageStatus>,
+}
+
+/// Compare two serializable values by their JSON shape. `Reaction` and
+/// `AttachmentRef` intentionally do not derive `PartialEq` (they mirror the
+/// wire format), so the merge check uses their canonical serialization.
+fn same_json<T: serde::Serialize>(a: &T, b: &T) -> bool {
+    serde_json::to_string(a).ok() == serde_json::to_string(b).ok()
+}
+
 impl Database {
     /// Insert a message (ciphertext only — never plaintext)
     pub fn insert_message(&self, msg: &Message) -> VeilResult<()> {
@@ -43,6 +59,106 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    /// Merge one already-encrypted remote row into the local store.
+    ///
+    /// Unlike [`insert_message`], this never resurrects locally deleted rows and
+    /// never downgrades a row the user can still act on:
+    /// - `sending` / `failed` / `queued` / `waiting_key` keep their local status
+    ///   (a failed send must stay failed and retryable, not become `locked`).
+    /// - An empty incoming ciphertext (e.g. a tombstone-ish row) never wipes the
+    ///   local ciphertext.
+    ///
+    /// Returns whether the row was new/mutated and the local status *before* the
+    /// merge, so callers can hide locally unconfirmed rows from later decrypt
+    /// merges (`None` = brand new remote row).
+    pub fn upsert_remote_message(&self, msg: &Message) -> VeilResult<RemoteMergeOutcome> {
+        let existing = self.get_message(&msg.id)?;
+        let local_status = existing.as_ref().map(|m| m.status.clone());
+        let changed = match &existing {
+            None => true,
+            Some(prev) => {
+                prev.ciphertext != msg.ciphertext
+                    || prev.iv != msg.iv
+                    || prev.crypto_meta != msg.crypto_meta
+                    || prev.message_type != msg.message_type
+                    || prev.reply_to_id != msg.reply_to_id
+                    || prev.pinned != msg.pinned
+                    || prev.edited_at != msg.edited_at
+                    || prev.deleted_at != msg.deleted_at
+                    || prev.disappears_at != msg.disappears_at
+                    || prev.schema_version != msg.schema_version
+                    || !same_json(&prev.reactions, &msg.reactions)
+                    || !same_json(&prev.attachments, &msg.attachments)
+            }
+        };
+        if !changed {
+            return Ok(RemoteMergeOutcome { changed: false, local_status });
+        }
+
+        let reactions_json =
+            serde_json::to_string(&msg.reactions).map_err(|_| VeilError::SerializationError)?;
+        let attachments_json =
+            serde_json::to_string(&msg.attachments).map_err(|_| VeilError::SerializationError)?;
+        self.execute(
+            r#"INSERT INTO messages
+               (id, channel_id, sender_id, sender_device_id, ciphertext, iv,
+                message_type, status, reply_to_id, pinned, reactions, attachments,
+                edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+               ON CONFLICT(id) DO UPDATE SET
+                   ciphertext = CASE WHEN excluded.ciphertext = '' THEN messages.ciphertext
+                                     ELSE excluded.ciphertext END,
+                   iv = CASE WHEN excluded.ciphertext = '' THEN messages.iv
+                             ELSE excluded.iv END,
+                   crypto_meta = COALESCE(excluded.crypto_meta, messages.crypto_meta),
+                   message_type = excluded.message_type,
+                   reply_to_id = COALESCE(excluded.reply_to_id, messages.reply_to_id),
+                   pinned = excluded.pinned,
+                   reactions = excluded.reactions,
+                   attachments = excluded.attachments,
+                   edited_at = COALESCE(excluded.edited_at, messages.edited_at),
+                   deleted_at = COALESCE(excluded.deleted_at, messages.deleted_at),
+                   disappears_at = COALESCE(excluded.disappears_at, messages.disappears_at),
+                   schema_version = excluded.schema_version,
+                   status = CASE
+                       WHEN messages.status IN ('sending','failed','queued','waiting_key')
+                       THEN messages.status ELSE excluded.status END"#,
+            params![
+                msg.id.to_string(),
+                msg.channel_id.to_string(),
+                msg.sender_id.to_string(),
+                msg.sender_device_id.to_string(),
+                msg.ciphertext,
+                msg.iv,
+                format!("{:?}", msg.message_type).to_lowercase(),
+                status_db_string(&msg.status),
+                msg.reply_to_id.map(|id| id.to_string()),
+                msg.pinned as i32,
+                reactions_json,
+                attachments_json,
+                msg.edited_at.map(|dt| dt.timestamp()),
+                msg.created_at.timestamp(),
+                msg.deleted_at.map(|dt| dt.timestamp()),
+                msg.disappears_at.map(|dt| dt.timestamp()),
+                msg.schema_version as i32,
+                msg.crypto_meta,
+            ],
+        )?;
+        Ok(RemoteMergeOutcome { changed: true, local_status })
+    }
+
+    /// Apply a remote tombstone (`deleted_at` set server-side) to a local row.
+    /// Returns true when this was a new deletion for us (so the caller can tell
+    /// the UI to drop the bubble).
+    pub fn apply_remote_tombstone(&self, id: &Uuid, deleted_at: i64) -> VeilResult<bool> {
+        let updated = self.execute(
+            r#"UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = ''
+               WHERE id = ?2 AND (deleted_at IS NULL OR deleted_at < ?1)"#,
+            params![deleted_at, id.to_string()],
+        )?;
+        Ok(updated > 0)
     }
 
     /// Fetch messages for a channel (encrypted — caller decrypts)
@@ -277,8 +393,11 @@ impl Database {
     pub const DM_SESSION_VERSION: i64 = 2;
 
     /// Persist a DM ratchet state, encrypted with the DB key.
-    /// Requires an authenticated session (db_key present).
-    #[allow(dead_code)] // DM ratchet persistence wired by session commands
+    ///
+    /// This is the *creation* path (no row existed yet / the row was just
+    /// deleted), so it writes unconditionally. Incremental saves use
+    /// [`save_dm_session_checked`] so a stale in-memory state can never clobber
+    /// a newer persisted one.
     pub fn save_dm_session(
         &self,
         channel_id: &Uuid,
@@ -301,26 +420,85 @@ impl Database {
         Ok(())
     }
 
+    /// Persist a DM ratchet state only when the row on disk is not newer than
+    /// the copy this state was loaded from (`loaded_updated_at`).
+    ///
+    /// Compare-and-set happens inside one SQL statement, so it also holds for
+    /// writers that do not share this process's per-channel mutex (e.g. a second
+    /// app instance): the update clause is skipped when the persisted row has a
+    /// higher `updated_at`, i.e. a newer session is never overwritten by an
+    /// older in-memory copy. Returns `false` when the write was skipped.
+    pub fn save_dm_session_checked(
+        &self,
+        channel_id: &Uuid,
+        peer_id: &Uuid,
+        ratchet_json: &str,
+        db_key: Option<&[u8; 32]>,
+        loaded_updated_at: Option<i64>,
+    ) -> VeilResult<bool> {
+        let key = db_key.ok_or(VeilError::Unauthenticated)?;
+        let stored = seal_ratchet(key, ratchet_json)?;
+        // A missing row has no version to compare against: `0` still refuses to
+        // overwrite a row that another writer created in the meantime.
+        let expected = loaded_updated_at.unwrap_or(0);
+        let written = self.execute(
+            r#"INSERT INTO dm_sessions (id, peer_id, ratchet_state, session_version, updated_at)
+               VALUES (?1, ?2, ?3, ?4, unixepoch())
+               ON CONFLICT(id) DO UPDATE SET
+                   peer_id = excluded.peer_id,
+                   ratchet_state = excluded.ratchet_state,
+                   session_version = excluded.session_version,
+                   updated_at = excluded.updated_at
+               WHERE dm_sessions.updated_at <= ?5"#,
+            params![
+                channel_id.to_string(),
+                peer_id.to_string(),
+                stored,
+                Self::DM_SESSION_VERSION,
+                expected
+            ],
+        )?;
+        Ok(written > 0)
+    }
+
+    /// `updated_at` of the persisted DM session, used as the compare-and-set
+    /// version for [`save_dm_session_checked`].
+    pub fn dm_session_updated_at(&self, channel_id: &Uuid) -> VeilResult<Option<i64>> {
+        let rows = self.query_map(
+            "SELECT updated_at FROM dm_sessions WHERE id = ?1",
+            params![channel_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(rows.into_iter().next())
+    }
+
     /// Load and decrypt a DM ratchet state.
-    /// Returns `(peer_id, ratchet_json, session_version)`.
+    /// Returns `(peer_id, ratchet_json, session_version, updated_at)`.
     #[allow(dead_code)] // DM ratchet persistence wired by session commands
     pub fn load_dm_session(
         &self,
         channel_id: &Uuid,
         db_key: Option<&[u8; 32]>,
-    ) -> VeilResult<Option<(Uuid, String, i64)>> {
+    ) -> VeilResult<Option<(Uuid, String, i64, i64)>> {
         let key = db_key.ok_or(VeilError::Unauthenticated)?;
         let row = self.query_map(
-            "SELECT peer_id, ratchet_state, session_version FROM dm_sessions WHERE id = ?1",
+            "SELECT peer_id, ratchet_state, session_version, updated_at FROM dm_sessions WHERE id = ?1",
             params![channel_id.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
         )?;
 
         match row.into_iter().next() {
-            Some((peer_id, stored, version)) => {
+            Some((peer_id, stored, version, updated_at)) => {
                 let peer = Uuid::parse_str(&peer_id).map_err(|_| VeilError::SerializationError)?;
                 let ratchet_json = open_ratchet(key, &stored)?;
-                Ok(Some((peer, ratchet_json, version)))
+                Ok(Some((peer, ratchet_json, version, updated_at)))
             }
             None => Ok(None),
         }
@@ -469,7 +647,17 @@ impl Database {
             r#"INSERT INTO pending_dm_messages
                (id, channel_id, peer_id, content, content_cipher, content_nonce, message_type, reply_to_id,
                 attachments, disappears_at, created_at)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"#,
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+               ON CONFLICT(id) DO UPDATE SET
+                   channel_id = excluded.channel_id,
+                   peer_id = excluded.peer_id,
+                   content = excluded.content,
+                   content_cipher = excluded.content_cipher,
+                   content_nonce = excluded.content_nonce,
+                   message_type = excluded.message_type,
+                   reply_to_id = excluded.reply_to_id,
+                   attachments = excluded.attachments,
+                   disappears_at = excluded.disappears_at"#,
             params![
                 id.to_string(),
                 channel_id.to_string(),
@@ -542,6 +730,73 @@ impl Database {
         self.execute(
             "DELETE FROM pending_dm_messages WHERE peer_id = ?1",
             params![peer_id.to_string()],
+        )?;
+        Ok(())
+    }
+}
+
+// ── Incremental remote-sync cursor ─────────────────────────────────────────
+//
+// `sync_messages` used to pull a fixed first 200 rows and then skip everything
+// it already had, so a channel whose total message count crossed 200 never
+// received another message. The cursor below is the per-channel high-water
+// mark (`server_received_at` of the newest row we merged) plus the last time we
+// ran a full reconcile of the recent window (pins/reactions have no server
+// timestamp column, so they cannot be fetched by range).
+//
+// The table is created lazily (idempotent DDL) instead of adding a migration so
+// this module stays self-contained; `CREATE TABLE IF NOT EXISTS` is a no-op on
+// every call after the first.
+
+impl Database {
+    fn ensure_message_sync_state(&self) -> VeilResult<()> {
+        self.execute(
+            r#"CREATE TABLE IF NOT EXISTS message_sync_state (
+                   channel_id               TEXT PRIMARY KEY,
+                   last_server_received_at  TEXT,
+                   last_reconcile_at        INTEGER,
+                   updated_at               INTEGER NOT NULL DEFAULT (unixepoch())
+               )"#,
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Read `(last_server_received_at, last_reconcile_at)` for a channel.
+    pub fn load_message_sync_state(
+        &self,
+        channel_id: &Uuid,
+    ) -> VeilResult<Option<(Option<String>, Option<i64>)>> {
+        self.ensure_message_sync_state()?;
+        let rows = self.query_map(
+            "SELECT last_server_received_at, last_reconcile_at FROM message_sync_state WHERE channel_id = ?1",
+            params![channel_id.to_string()],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )?;
+        Ok(rows.into_iter().next())
+    }
+
+    /// Persist the sync cursor. `None` values keep the existing value, so a call
+    /// that only advances the cursor cannot clear the reconcile timestamp (and
+    /// vice versa).
+    pub fn save_message_sync_state(
+        &self,
+        channel_id: &Uuid,
+        cursor: Option<&str>,
+        reconcile_at: Option<i64>,
+    ) -> VeilResult<()> {
+        self.ensure_message_sync_state()?;
+        self.execute(
+            r#"INSERT INTO message_sync_state
+                   (channel_id, last_server_received_at, last_reconcile_at, updated_at)
+               VALUES (?1, ?2, ?3, unixepoch())
+               ON CONFLICT(channel_id) DO UPDATE SET
+                   last_server_received_at = COALESCE(excluded.last_server_received_at,
+                                                      message_sync_state.last_server_received_at),
+                   last_reconcile_at = COALESCE(excluded.last_reconcile_at,
+                                                message_sync_state.last_reconcile_at),
+                   updated_at = excluded.updated_at"#,
+            params![channel_id.to_string(), cursor, reconcile_at],
         )?;
         Ok(())
     }
@@ -693,5 +948,161 @@ mod tests {
         assert_eq!(fetched.reactions[0].emoji, "👍");
         assert_eq!(fetched.reactions[0].user_ids, vec![actor]);
         assert_eq!(fetched.reactions[0].count, 1);
+    }
+
+    // ── Remote merge / sync cursor / DM session CAS ────────────────────────
+
+    fn remote_message(id: Uuid, channel_id: Uuid, ciphertext: &str) -> Message {
+        Message {
+            ciphertext: ciphertext.to_string(),
+            iv: "cmVtb3RlLWl2".to_string(),
+            ..encrypted_message(&DB_KEY, id, channel_id, "unused")
+        }
+    }
+
+    #[test]
+    fn remote_upsert_never_downgrades_a_failed_local_row() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+        let id = Uuid::new_v4();
+
+        let mut local = remote_message(id, channel, "bG9jYWw=");
+        local.status = MessageStatus::Failed;
+        // The failed row was produced by an encryption that did fill the
+        // ciphertext; keep it real so the "empty ciphertext" rule is separate.
+        db.insert_message(&local).unwrap();
+
+        // The server row with the same id must not turn the failed bubble into
+        // a "sent" row (the user still sees the retry affordance) ...
+        let server = remote_message(id, channel, "c2VydmVy");
+        let outcome = db.upsert_remote_message(&server).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.local_status, Some(MessageStatus::Failed));
+        let kept = db.get_message(&id).unwrap().unwrap();
+        assert_eq!(kept.status, MessageStatus::Failed);
+        // ... but its ciphertext/pin/reaction data is refreshed.
+        assert_eq!(kept.ciphertext, "c2VydmVy");
+    }
+
+    #[test]
+    fn remote_upsert_keeps_local_ciphertext_when_remote_is_empty() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+        let id = Uuid::new_v4();
+
+        let mut local = remote_message(id, channel, "bG9jYWw=");
+        local.status = MessageStatus::Sent;
+        db.insert_message(&local).unwrap();
+
+        let mut empty = remote_message(id, channel, "");
+        empty.iv = String::new();
+        db.upsert_remote_message(&empty).unwrap();
+
+        let kept = db.get_message(&id).unwrap().unwrap();
+        assert_eq!(kept.ciphertext, "bG9jYWw=");
+        assert_eq!(kept.iv, "cmVtb3RlLWl2");
+    }
+
+    #[test]
+    fn remote_upsert_reports_unchanged_rows() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+        let msg = remote_message(Uuid::new_v4(), channel, "Y3Q=");
+
+        assert!(db.upsert_remote_message(&msg).unwrap().changed);
+        assert!(!db.upsert_remote_message(&msg).unwrap().changed);
+    }
+
+    #[test]
+    fn remote_tombstone_hides_and_clears_the_row_once() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+        let msg = encrypted_message(&DB_KEY, Uuid::new_v4(), channel, "sil beni");
+        db.insert_message(&msg).unwrap();
+
+        assert!(db.apply_remote_tombstone(&msg.id, 1_700_000_000).unwrap());
+        // Re-applying the same tombstone is not a new change.
+        assert!(!db.apply_remote_tombstone(&msg.id, 1_700_000_000).unwrap());
+        assert!(!db.apply_remote_tombstone(&msg.id, 1_600_000_000).unwrap());
+
+        let kept = db.get_message(&msg.id).unwrap().unwrap();
+        assert!(kept.deleted_at.is_some());
+        assert_eq!(kept.ciphertext, "");
+        assert!(db.get_messages(&channel, None, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_cursor_round_trips_and_merges_fields() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+
+        assert!(db.load_message_sync_state(&channel).unwrap().is_none());
+        db.save_message_sync_state(&channel, Some("2026-01-01T00:00:00Z"), None)
+            .unwrap();
+        let (cursor, reconcile) = db.load_message_sync_state(&channel).unwrap().unwrap();
+        assert_eq!(cursor.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert!(reconcile.is_none());
+
+        db.save_message_sync_state(&channel, None, Some(42)).unwrap();
+        let (cursor, reconcile) = db.load_message_sync_state(&channel).unwrap().unwrap();
+        assert_eq!(
+            cursor.as_deref(),
+            Some("2026-01-01T00:00:00Z"),
+            "advancing only the reconcile clock must keep the cursor"
+        );
+        assert_eq!(reconcile, Some(42));
+    }
+
+    #[test]
+    fn dm_session_checked_save_never_overwrites_a_newer_row() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+
+        // Creation (no row) always writes.
+        assert!(db
+            .save_dm_session_checked(&channel, &peer, "{\"v\":1}", Some(&DB_KEY), None)
+            .unwrap());
+        let loaded_at = db.dm_session_updated_at(&channel).unwrap().unwrap();
+
+        // A stale state loaded before a newer write must be refused.
+        assert!(!db
+            .save_dm_session_checked(&channel, &peer, "{\"v\":0}", Some(&DB_KEY), Some(loaded_at - 1))
+            .unwrap());
+        let (_, json, _, _) = db.load_dm_session(&channel, Some(&DB_KEY)).unwrap().unwrap();
+        assert_eq!(json, "{\"v\":1}");
+
+        // The current version may advance.
+        assert!(db
+            .save_dm_session_checked(&channel, &peer, "{\"v\":2}", Some(&DB_KEY), Some(loaded_at))
+            .unwrap());
+    }
+
+    #[test]
+    fn pending_dm_insert_is_idempotent_for_the_same_id() {
+        let db = test_db();
+        let id = Uuid::new_v4();
+        let channel = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        seed_channel(&db, &channel);
+
+        db.insert_pending_dm_encrypted(
+            &id, &channel, &peer, "merhaba", "text", None, &[], None, Some(&DB_KEY),
+        )
+        .unwrap();
+        // A retry of the very same send (same bubble id) must not hit the
+        // PRIMARY KEY, and must keep the plaintext readable.
+        db.insert_pending_dm_encrypted(
+            &id, &channel, &peer, "merhaba", "text", None, &[], None, Some(&DB_KEY),
+        )
+        .unwrap();
+
+        let pending = db.get_pending_dms_by_peer_decrypted(&peer, Some(&DB_KEY)).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].2, "merhaba");
     }
 }

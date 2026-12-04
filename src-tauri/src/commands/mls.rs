@@ -44,33 +44,74 @@ const MAX_CONCURRENT_ADD_RETRIES: usize = 3;
 pub const MLS_PENDING_HANDSHAKE_MSG: &str =
     "Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda kanal otomatik olarak açılacak.";
 
-/// Hard cap for one full MLS sync (Welcome/Commit/KeyPackage network chain)
-/// when a message send or a UI command is waiting on it. Without this cap the
-/// chain is a sequence of HTTP calls (each allowed its own client timeout), so a
-/// stalled endpoint could keep a send spinning for a minute or more.
+/// Budget for one full MLS sync (Welcome/Commit/KeyPackage network chain) when a
+/// message send or a UI command is waiting on it. Without this cap the chain is a
+/// sequence of HTTP calls (each allowed its own client timeout), so a stalled
+/// endpoint could keep a send spinning for a minute or more.
 pub(crate) const MLS_SYNC_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const MLS_SYNC_TIMEOUT_MSG: &str =
     "Mesaj gönderilemedi: şifreli kanal el sıkışması zaman aşımına uğradı.";
 
-/// Run one MLS sync behind a hard timeout. The inner function serializes on a
-/// per-channel lock, so this also bounds the time a caller can wait behind a
-/// concurrent sync. Cancellation is safe: the lock guard is dropped and the
-/// next sync re-reads/rewrites the session from SQLite.
+/// How many consecutive failed handshake attempts before a locked-out member
+/// publishes an explicit "please re-add me" Welcome request.
+const WELCOME_REQUEST_AFTER_ATTEMPTS: i64 = 3;
+
+/// Minimum seconds between two re-add requests for the same channel (a slow but
+/// perfectly valid first Welcome must not trigger a duplicate leaf).
+const WELCOME_REQUEST_COOLDOWN_SECS: i64 = 30;
+
+/// Marks a `mls_welcomes` row as "this member has no usable group state, please
+/// re-add me" instead of an actual Welcome envelope.
+const WELCOME_REQUEST_ENCODING: &str = "welcome_request";
+
+/// Cooperative deadline for one sync.
+///
+/// This used to be a plain `tokio::time::timeout(..)` around the whole sync,
+/// which CANCELLED the future mid-transaction: the `mls_commits` row could be
+/// published while the local epoch (`mls_sessions`) or the Welcome row was still
+/// pending. That left the sender behind its own commit — every later add lost the
+/// epoch slot with 409 forever — and left the added member in the ratchet tree
+/// with no Welcome (permanent `waiting_key`).
+///
+/// Cancellation is now only observed at *safe boundaries* (before starting a new
+/// network round-trip / member). The publish transaction itself always runs to
+/// completion, is journalled in `mls_pending_publish` before its first remote
+/// write, and is finished (or rolled back) by `recover_pending_publish` on the
+/// next sync. Local timings still keep the whole sync close to the 8 s budget;
+/// the only overshoot is one in-flight request or one publish transaction.
+#[derive(Debug, Clone, Copy)]
+struct SyncBudget {
+    deadline: tokio::time::Instant,
+}
+
+impl SyncBudget {
+    fn start() -> Self {
+        Self { deadline: tokio::time::Instant::now() + MLS_SYNC_TIMEOUT }
+    }
+
+    /// `true` while new work may still be started. Never cancels in-flight work.
+    fn available(&self, channel_id: &Uuid, stage: &str) -> bool {
+        if tokio::time::Instant::now() >= self.deadline {
+            warn!(
+                "MLS_SYNC_BUDGET_EXHAUSTED channel={} stage={} budget_ms={} action=finish_started_work",
+                channel_id,
+                stage,
+                MLS_SYNC_TIMEOUT.as_millis()
+            );
+            return false;
+        }
+        true
+    }
+}
+
+/// Run one MLS sync within the cooperative time budget. The inner function
+/// serializes on a per-channel lock; the lock is only dropped once the current
+/// step finished, so a waiting caller never observes a half-written epoch.
 pub(crate) async fn sync_channel_with_timeout(
     state: &AppState,
     channel_id: &Uuid,
 ) -> VeilResult<MlsChannelStatus> {
-    match tokio::time::timeout(MLS_SYNC_TIMEOUT, sync_channel_inner(state, channel_id)).await {
-        Ok(result) => result,
-        Err(_) => {
-            warn!(
-                "SEND_MESSAGE_TIMEOUT channel={} stage=mls_sync timeout_ms={}",
-                channel_id,
-                MLS_SYNC_TIMEOUT.as_millis()
-            );
-            Err(VeilError::Network(MLS_SYNC_TIMEOUT_MSG.into()))
-        }
-    }
+    sync_channel_inner(state, channel_id, SyncBudget::start()).await
 }
 
 static CHANNEL_LOCKS: Lazy<std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
@@ -118,6 +159,34 @@ fn ensure_local_mls_tables(db: &Database) -> VeilResult<()> {
         )",
         [],
     )?;
+    // Journal for an in-flight commit publish. Written BEFORE the first remote
+    // write and cleared only once the commit is durably published (or confirmed
+    // lost to a concurrent commit). Payload is AES-256-GCM encrypted with the
+    // device `db_key` — it carries the pre-commit session snapshot.
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS mls_pending_publish (
+            channel_id TEXT PRIMARY KEY,
+            payload    TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch())
+        )",
+        [],
+    )?;
+    // Consecutive failed handshake attempts per channel: decides when a
+    // locked-out member (wiped DB / new device) asks to be re-added.
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS mls_handshake_attempts (
+            channel_id      TEXT PRIMARY KEY,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at INTEGER NOT NULL DEFAULT 0,
+            last_request_at INTEGER NOT NULL DEFAULT 0
+        )",
+        [],
+    )?;
+    // Upgrade a table created by an earlier build of this same change.
+    let _ = db.execute(
+        "ALTER TABLE mls_handshake_attempts ADD COLUMN last_request_at INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     Ok(())
 }
 
@@ -206,6 +275,356 @@ pub(crate) async fn save_session(
         rusqlite::params![channel_id.to_string(), B64.encode(&payload)],
     )?;
     Ok(())
+}
+
+/// Full rollback snapshot of a session (base64 of the same bytes `save_session`
+/// encrypts). Taken before a speculative commit so a lost epoch race can be
+/// undone without ever persisting a half-committed group.
+fn session_snapshot(session: &MlsGroupSession) -> VeilResult<String> {
+    Ok(B64.encode(session.serialize()?))
+}
+
+fn session_from_snapshot(snapshot_b64: &str) -> VeilResult<MlsGroupSession> {
+    let bytes = B64.decode(snapshot_b64).map_err(|_| VeilError::SerializationError)?;
+    MlsGroupSession::deserialize(&bytes)
+}
+
+async fn delete_local_session(state: &AppState, channel_id: &Uuid) {
+    let db = state.db.read().await;
+    let _ = db.execute(
+        "DELETE FROM mls_sessions WHERE channel_id = ?1",
+        rusqlite::params![channel_id.to_string()],
+    );
+}
+
+// ── Interrupted-publish journal (cancellation / crash safety) ───────────────
+
+/// Intent record for one commit publish. The publish order is:
+/// 1. journal (this row, encrypted), 2. local session at the new epoch,
+/// 3. Welcome row, 4. `mls_commits` insert, 5. clear journal.
+/// Any interruption between 1 and 5 is finished or rolled back by
+/// [`recover_pending_publish`] on the next sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingPublish {
+    epoch: u64,
+    commit_b64: String,
+    welcome_envelope: String,
+    welcome_encoding: String,
+    member_id: String,
+    key_package_id: Option<String>,
+    pre_commit_session_b64: String,
+}
+
+async fn store_pending_publish(
+    state: &AppState,
+    channel_id: &Uuid,
+    pending: &PendingPublish,
+) -> VeilResult<()> {
+    let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
+    let plain = serde_json::to_vec(pending).map_err(|_| VeilError::SerializationError)?;
+    let (ct, nonce) = crate::crypto::encrypt_aes_gcm(&db_key, &plain)?;
+    let mut payload = ct;
+    payload.extend_from_slice(&nonce);
+    let db = state.db.read().await;
+    ensure_local_mls_tables(&db)?;
+    db.execute(
+        "INSERT INTO mls_pending_publish (channel_id, payload, created_at)
+         VALUES (?1, ?2, unixepoch())
+         ON CONFLICT(channel_id) DO UPDATE SET payload = ?2, created_at = unixepoch()",
+        rusqlite::params![channel_id.to_string(), B64.encode(&payload)],
+    )?;
+    Ok(())
+}
+
+async fn load_pending_publish(state: &AppState, channel_id: &Uuid) -> Option<PendingPublish> {
+    let db_key = state.get_db_key().await?;
+    let blob = {
+        let db = state.db.read().await;
+        ensure_local_mls_tables(&db).ok()?;
+        db.query_row(
+            "SELECT payload FROM mls_pending_publish WHERE channel_id = ?1",
+            rusqlite::params![channel_id.to_string()],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()?
+    };
+    let payload = B64.decode(blob).ok()?;
+    if payload.len() < 12 {
+        return None;
+    }
+    let split = payload.len() - 12;
+    let plain = crate::crypto::decrypt_aes_gcm(&db_key, &payload[..split], &payload[split..]).ok()?;
+    serde_json::from_slice(&plain).ok()
+}
+
+async fn clear_pending_publish(state: &AppState, channel_id: &Uuid) {
+    let db = state.db.read().await;
+    let _ = ensure_local_mls_tables(&db);
+    let _ = db.execute(
+        "DELETE FROM mls_pending_publish WHERE channel_id = ?1",
+        rusqlite::params![channel_id.to_string()],
+    );
+}
+
+/// Record one failed handshake attempt and decide whether a re-add request is
+/// due now. Requests need repeated failures and are rate-limited to one per
+/// [`WELCOME_REQUEST_COOLDOWN_SECS`], so a slow (but still valid) first Welcome
+/// cannot make existing members add a duplicate leaf.
+async fn record_handshake_attempt(state: &AppState, channel_id: &Uuid) -> (i64, bool) {
+    let db = state.db.read().await;
+    if ensure_local_mls_tables(&db).is_err() {
+        return (0, false);
+    }
+    let previous: Option<(i64, i64)> = db
+        .query_row(
+            "SELECT attempts, last_request_at FROM mls_handshake_attempts WHERE channel_id = ?1",
+            rusqlite::params![channel_id.to_string()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .ok();
+    let (previous_attempts, last_request_at) = previous.unwrap_or((0, 0));
+    let _ = db.execute(
+        "INSERT INTO mls_handshake_attempts (channel_id, attempts, last_attempt_at)
+         VALUES (?1, 1, unixepoch())
+         ON CONFLICT(channel_id) DO UPDATE SET attempts = attempts + 1, last_attempt_at = unixepoch()",
+        rusqlite::params![channel_id.to_string()],
+    );
+    let attempts = previous_attempts + 1;
+    let now = chrono::Utc::now().timestamp();
+    let due = attempts >= WELCOME_REQUEST_AFTER_ATTEMPTS
+        && now - last_request_at >= WELCOME_REQUEST_COOLDOWN_SECS;
+    (attempts, due)
+}
+
+/// Stamp the last time this device actually published a re-add request.
+async fn mark_welcome_request_sent(state: &AppState, channel_id: &Uuid) {
+    let db = state.db.read().await;
+    if ensure_local_mls_tables(&db).is_err() {
+        return;
+    }
+    let _ = db.execute(
+        "INSERT INTO mls_handshake_attempts (channel_id, attempts, last_attempt_at, last_request_at)
+         VALUES (?1, 0, 0, unixepoch())
+         ON CONFLICT(channel_id) DO UPDATE SET last_request_at = unixepoch()",
+        rusqlite::params![channel_id.to_string()],
+    );
+}
+
+async fn reset_handshake_attempts(state: &AppState, channel_id: &Uuid) {
+    let db = state.db.read().await;
+    let _ = ensure_local_mls_tables(&db);
+    let _ = db.execute(
+        "DELETE FROM mls_handshake_attempts WHERE channel_id = ?1",
+        rusqlite::params![channel_id.to_string()],
+    );
+}
+
+// ── Remote MLS state helpers ────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+struct RemoteCommit {
+    sender_id: Option<Uuid>,
+}
+
+/// Which commit owns `epoch`?
+/// `Ok(None)` = nothing published there (safe to publish ours), `Err(_)` = state
+/// unknown. Callers must never roll back a local epoch on `Err` — only on a
+/// *confirmed* foreign commit, because a lost HTTP response may still have been
+/// committed server-side.
+async fn fetch_remote_commit_epoch(
+    state: &AppState,
+    channel_id: &Uuid,
+    epoch: u64,
+) -> VeilResult<Option<RemoteCommit>> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(None);
+    }
+    let filter = format!(
+        "channel_id=eq.{}&epoch=eq.{}&select=epoch,sender_id",
+        channel_id, epoch
+    );
+    let rows = {
+        let network = state.network.read().await;
+        network
+            .api
+            .select::<serde_json::Value>("mls_commits", &filter, None, Some(1))
+            .await?
+    };
+    Ok(rows.first().map(|row| RemoteCommit {
+        sender_id: row
+            .get("sender_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok()),
+    }))
+}
+
+async fn insert_mls_commit(
+    state: &AppState,
+    channel_id: &Uuid,
+    sender_id: &Uuid,
+    epoch: u64,
+    commit_b64: &str,
+) -> VeilResult<()> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(());
+    }
+    let network = state.network.read().await;
+    network
+        .api
+        .insert(
+            "mls_commits",
+            &serde_json::json!({
+                "channel_id": channel_id.to_string(),
+                "epoch": epoch,
+                "sender_id": sender_id.to_string(),
+                "commit_data": commit_b64,
+            }),
+        )
+        .await
+}
+
+/// Persist a Welcome locally and upsert it remotely (idempotent on
+/// `channel_id,user_id`). Deliberately written BEFORE the matching commit is
+/// published so a member never sits in the ratchet tree without a Welcome.
+#[allow(clippy::too_many_arguments)]
+async fn upsert_welcome(
+    state: &AppState,
+    channel_id: &Uuid,
+    sender_id: &Uuid,
+    member_id: &Uuid,
+    key_package_id: Option<&str>,
+    epoch: u64,
+    envelope: &str,
+    encoding: &str,
+) -> VeilResult<()> {
+    {
+        let db = state.db.read().await;
+        let _ = ensure_local_mls_tables(&db);
+        let _ = db.execute(
+            "INSERT INTO mls_welcomes (channel_id, user_id, envelope, created_at)
+             VALUES (?1, ?2, ?3, unixepoch())
+             ON CONFLICT(channel_id, user_id) DO UPDATE SET envelope = ?3, created_at = unixepoch()",
+            rusqlite::params![channel_id.to_string(), member_id.to_string(), envelope],
+        );
+    }
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(());
+    }
+    let mut row = serde_json::json!({
+        "channel_id": channel_id.to_string(),
+        "user_id": member_id.to_string(),
+        "sender_id": sender_id.to_string(),
+        "epoch": epoch,
+        "encoding": encoding,
+        "envelope": envelope,
+    });
+    if let Some(kp) = key_package_id {
+        row["key_package_id"] = serde_json::Value::String(kp.to_string());
+    }
+    let network = state.network.read().await;
+    network
+        .api
+        .upsert("mls_welcomes", &row, "channel_id,user_id")
+        .await
+}
+
+/// Raw `mls_welcomes` row state for one member: `(epoch, sender_id, encoding)`.
+async fn fetch_welcome_row_raw(
+    state: &AppState,
+    channel_id: &Uuid,
+    user_id: &Uuid,
+) -> Option<(u64, Option<Uuid>, String)> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return None;
+    }
+    let filter = format!(
+        "channel_id=eq.{}&user_id=eq.{}&select=epoch,sender_id,encoding",
+        channel_id, user_id
+    );
+    let rows = {
+        let network = state.network.read().await;
+        network
+            .api
+            .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
+            .await
+            .ok()?
+    };
+    let row = rows.first()?;
+    Some((
+        row.get("epoch").and_then(|v| v.as_u64()).unwrap_or(0),
+        row
+            .get("sender_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok()),
+        row
+            .get("encoding")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+    ))
+}
+
+/// Re-write the journalled Welcome unless a *newer* Welcome already exists:
+/// another member re-added this user at a later epoch and their tree must win.
+async fn upsert_journal_welcome(
+    state: &AppState,
+    channel_id: &Uuid,
+    self_id: &Uuid,
+    member_id: &Uuid,
+    pending: &PendingPublish,
+    journal_epoch: u64,
+) -> VeilResult<bool> {
+    if let Some((epoch, _sender, _encoding)) =
+        fetch_welcome_row_raw(state, channel_id, member_id).await
+    {
+        if epoch > journal_epoch {
+            debug!(
+                "MLS_WELCOME_SUPERSEDED channel={} member={} journal_epoch={} existing_epoch={}",
+                channel_id, member_id, journal_epoch, epoch
+            );
+            return Ok(false);
+        }
+    }
+    upsert_welcome(
+        state,
+        channel_id,
+        self_id,
+        member_id,
+        pending.key_package_id.as_deref(),
+        journal_epoch,
+        &pending.welcome_envelope,
+        &pending.welcome_encoding,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Remove a Welcome this device published for a commit that lost its epoch race
+/// (it points at a tree that does not exist), so the member is re-added cleanly
+/// instead of joining a phantom epoch.
+async fn withdraw_welcome(
+    state: &AppState,
+    channel_id: &Uuid,
+    sender_id: &Uuid,
+    member_id: &Uuid,
+    epoch: u64,
+) {
+    {
+        let db = state.db.read().await;
+        let _ = db.execute(
+            "DELETE FROM mls_welcomes WHERE channel_id = ?1 AND user_id = ?2",
+            rusqlite::params![channel_id.to_string(), member_id.to_string()],
+        );
+    }
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return;
+    }
+    let filter = format!(
+        "channel_id=eq.{}&user_id=eq.{}&sender_id=eq.{}&epoch=eq.{}",
+        channel_id, member_id, sender_id, epoch
+    );
+    let network = state.network.read().await;
+    let _ = network.api.delete("mls_welcomes", &filter).await;
 }
 
 // ── Decrypted MLS message cache (AES-256-GCM encrypted at rest with db_key) ─
@@ -641,12 +1060,23 @@ fn is_category_type(channel_type: &str) -> bool {
     channel_type == "category"
 }
 
-async fn resolve_channel_members(
+/// Result of channel-membership resolution.
+struct MemberResolution {
+    members: Vec<Uuid>,
+    /// Number of rows the authoritative remote membership query returned, when
+    /// it succeeded. `None` means "not configured" or "query failed", and a
+    /// `Some(0)` response cannot be trusted for group creation either: the owner
+    /// is always a member, so an empty list means the response is degraded.
+    remote_rows: Option<usize>,
+}
+
+async fn resolve_channel_members_ex(
     state: &AppState,
     channel_id: &Uuid,
     ctx: &ChannelContext,
-) -> Vec<Uuid> {
+) -> MemberResolution {
     let mut members: HashSet<Uuid> = HashSet::new();
+    let mut remote_rows: Option<usize> = None;
     if let Some(oid) = ctx.owner_id {
         members.insert(oid);
     }
@@ -668,11 +1098,11 @@ async fn resolve_channel_members(
                     .api
                     .select::<serde_json::Value>("memberships", &filter, None, Some(250))
                     .await
-                    .unwrap_or_default()
             };
-            if !remote.is_empty() {
+            if let Ok(rows) = remote {
+                remote_rows = Some(rows.len());
                 let db = state.db.read().await;
-                for row in remote {
+                for row in rows {
                     if let Some(uid) = row
                         .get("user_id")
                         .and_then(|v| v.as_str())
@@ -701,11 +1131,11 @@ async fn resolve_channel_members(
                     .api
                     .select::<serde_json::Value>("channel_members", &filter, None, Some(100))
                     .await
-                    .unwrap_or_default()
             };
-            if !remote.is_empty() {
+            if let Ok(rows) = remote {
+                remote_rows = Some(rows.len());
                 let db = state.db.read().await;
-                for row in remote {
+                for row in rows {
                     if let Some(uid) = row
                         .get("user_id")
                         .and_then(|v| v.as_str())
@@ -721,7 +1151,18 @@ async fn resolve_channel_members(
 
     let mut sorted: Vec<Uuid> = members.into_iter().collect();
     sorted.sort();
-    sorted
+    MemberResolution { members: sorted, remote_rows }
+}
+
+/// Membership list only (best effort) — used by diagnostics and legacy callers.
+async fn resolve_channel_members(
+    state: &AppState,
+    channel_id: &Uuid,
+    ctx: &ChannelContext,
+) -> Vec<Uuid> {
+    resolve_channel_members_ex(state, channel_id, ctx)
+        .await
+        .members
 }
 
 // ── Welcome wrap / unwrap helpers ───────────────────────────────────────────
@@ -833,6 +1274,11 @@ async fn fetch_welcome_for_user(
                     .and_then(|v| v.as_str())
                     .unwrap_or("dh_v1")
                     .to_string();
+                // A re-add request is not a Welcome: ignore it here (it is written
+                // by the locked-out member and answered by `reissue_requested_welcomes`).
+                if encoding == WELCOME_REQUEST_ENCODING {
+                    return None;
+                }
                 return Some(WelcomeRecord {
                     envelope: envelope.to_string(),
                     sender_id,
@@ -876,21 +1322,32 @@ async fn delete_consumed_welcome(state: &AppState, channel_id: &Uuid, user_id: &
     }
 }
 
+/// Outcome of one Welcome-consumption attempt.
+enum WelcomeConsume {
+    Joined(Box<MlsGroupSession>),
+    /// Nothing addressed to this device.
+    NoWelcome,
+    /// A Welcome row exists but this device cannot use it (its KeyPackage private
+    /// key is gone after a DB wipe / device change). This is what triggers a
+    /// re-add request.
+    Unusable,
+}
+
 async fn try_consume_welcome_inner(
     state: &AppState,
     channel_id: &Uuid,
     user_id: &Uuid,
     fallback_owner_id: Option<Uuid>,
-) -> VeilResult<Option<MlsGroupSession>> {
+) -> VeilResult<WelcomeConsume> {
     let Some(welcome_rec) = fetch_welcome_for_user(state, channel_id, user_id).await else {
-        return Ok(None);
+        return Ok(WelcomeConsume::NoWelcome);
     };
 
     let welcome_bytes = match unwrap_welcome_record(state, &welcome_rec, fallback_owner_id).await {
         Ok(b) => b,
         Err(e) => {
             warn!("Failed to unwrap MLS Welcome for channel {}: {}", channel_id, e);
-            return Ok(None);
+            return Ok(WelcomeConsume::Unusable);
         }
     };
 
@@ -914,7 +1371,7 @@ async fn try_consume_welcome_inner(
                 session.epoch(),
                 kp_id
             );
-            return Ok(Some(session));
+            return Ok(WelcomeConsume::Joined(Box::new(session)));
         }
     }
 
@@ -922,18 +1379,28 @@ async fn try_consume_welcome_inner(
         "MLS Welcome found for channel {} (kp {:?}), but no matching local KeyPackage could join",
         channel_id, welcome_rec.key_package_id
     );
-    Ok(None)
+    Ok(WelcomeConsume::Unusable)
 }
 
 // ── Pending Commit application ──────────────────────────────────────────────
+
+#[derive(Debug, Default)]
+struct CommitApplyOutcome {
+    applied: usize,
+    /// A commit above our epoch exists but could not be applied. When the first
+    /// such commit is our own, this device is in the state the old
+    /// mid-transaction cancellation produced and needs explicit repair.
+    blocked: bool,
+}
 
 async fn apply_pending_commits_inner(
     state: &AppState,
     channel_id: &Uuid,
     session: &mut MlsGroupSession,
-) -> VeilResult<usize> {
+    budget: SyncBudget,
+) -> VeilResult<CommitApplyOutcome> {
     if !config::configured("VEILANON_SUPABASE_URL") {
-        return Ok(0);
+        return Ok(CommitApplyOutcome::default());
     }
 
     let cur_epoch = session.epoch();
@@ -950,8 +1417,11 @@ async fn apply_pending_commits_inner(
             .unwrap_or_default()
     };
 
-    let mut applied = 0usize;
+    let mut outcome = CommitApplyOutcome::default();
     for row in rows {
+        if !budget.available(channel_id, "apply_commits") {
+            break;
+        }
         let Some(target_epoch) = row.get("epoch").and_then(|v| v.as_u64()) else {
             continue;
         };
@@ -968,7 +1438,7 @@ async fn apply_pending_commits_inner(
         match session.process_commit(&commit_bytes) {
             Ok(new_epoch) => {
                 save_session(state, channel_id, session).await?;
-                applied += 1;
+                outcome.applied += 1;
                 debug!(
                     "Applied MLS Commit for channel {} -> epoch {}",
                     channel_id, new_epoch
@@ -979,12 +1449,13 @@ async fn apply_pending_commits_inner(
                     "Failed to apply MLS Commit (target epoch {}) for channel {}: {}",
                     target_epoch, channel_id, e
                 );
+                outcome.blocked = true;
                 break;
             }
         }
     }
 
-    Ok(applied)
+    Ok(outcome)
 }
 
 // ── Missing Member Addition (Welcome + Commit push with 409 conflict retry) ─
@@ -1000,12 +1471,475 @@ fn session_member_uuid_set(session: &MlsGroupSession, self_id: &Uuid) -> HashSet
     set
 }
 
+/// Result of one commit-publish attempt.
+#[derive(Debug)]
+enum PublishOutcome {
+    /// Commit is durably published at this epoch and the Welcome was written.
+    Published { epoch: u64 },
+    /// Another member's commit owns the epoch slot. The speculative local state
+    /// and the stale Welcome were rolled back; the caller merges the winner and
+    /// retries.
+    Lost { epoch: u64 },
+    /// Outcome unknown (network fault / unreadable epoch state). The journal and
+    /// the advanced local epoch are kept so the next sync finishes the publish
+    /// instead of leaving this device behind its own commit.
+    Deferred { epoch: u64, reason: String },
+}
+
+/// Add one member and publish the resulting Commit/Welcome cancellation-safely.
+///
+/// Ordering (the whole point of this function):
+/// 1. journal the intent (pre-commit snapshot + exact bytes to publish),
+/// 2. persist the *advanced* local session — so this device can never be behind
+///    a commit it authored itself (which caused endless 409s),
+/// 3. upsert the Welcome — so the member is never in the tree without one
+///    (which caused a permanent `waiting_key`),
+/// 4. publish the Commit, 5. clear the journal.
+/// A timeout can no longer cancel between 3 and 5: the caller's budget is only
+/// checked before the transaction starts.
+async fn publish_add(
+    state: &AppState,
+    channel_id: &Uuid,
+    self_id: &Uuid,
+    session: &mut MlsGroupSession,
+    member_id: &Uuid,
+    key_package_bytes: &[u8],
+    key_package_id: Option<&str>,
+) -> VeilResult<PublishOutcome> {
+    let pre_commit_snapshot = session_snapshot(session)?;
+    let (commit_bytes, welcome_bytes, new_epoch) =
+        match session.add_key_package_with_commit(key_package_bytes) {
+            Ok(tuple) => tuple,
+            Err(e) => {
+                *session = session_from_snapshot(&pre_commit_snapshot)?;
+                return Err(e);
+            }
+        };
+
+    // Wrap the Welcome before the journal: this only reads the peer's DH key and
+    // a failure here means nothing was written yet.
+    let (envelope, encoding) = match wrap_welcome_for_member(state, member_id, &welcome_bytes).await {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            *session = session_from_snapshot(&pre_commit_snapshot)?;
+            return Err(e);
+        }
+    };
+
+    let pending = PendingPublish {
+        epoch: new_epoch,
+        commit_b64: B64.encode(&commit_bytes),
+        welcome_envelope: envelope.clone(),
+        welcome_encoding: encoding.to_string(),
+        member_id: member_id.to_string(),
+        key_package_id: key_package_id.map(str::to_string),
+        pre_commit_session_b64: pre_commit_snapshot.clone(),
+    };
+
+    // 1. Durable intent BEFORE any remote write.
+    if let Err(e) = store_pending_publish(state, channel_id, &pending).await {
+        // Nothing was written: keep the in-memory session identical to the DB.
+        *session = session_from_snapshot(&pre_commit_snapshot)?;
+        return Err(e);
+    }
+
+    // 2. Local epoch first: never behind our own commit.
+    if let Err(e) = save_session(state, channel_id, session).await {
+        // The DB still holds the pre-commit epoch, so drop the journal and roll
+        // the in-memory session back to match it.
+        clear_pending_publish(state, channel_id).await;
+        *session = session_from_snapshot(&pre_commit_snapshot)?;
+        return Err(e);
+    }
+
+    // 3. Welcome before the commit becomes visible to the new member.
+    if let Err(e) = upsert_welcome(
+        state,
+        channel_id,
+        self_id,
+        member_id,
+        key_package_id,
+        new_epoch,
+        &envelope,
+        encoding,
+    )
+    .await
+    {
+        // Non-fatal: the journal re-upserts the Welcome on the next sync.
+        warn!(
+            "MLS_WELCOME_UPLOAD_FAILED channel={} member={} epoch={} err={} action=journal_retry",
+            channel_id, member_id, new_epoch, e
+        );
+    }
+
+    // 4. Publish the commit.
+    match insert_mls_commit(state, channel_id, self_id, new_epoch, &pending.commit_b64).await {
+        Ok(()) => {
+            clear_pending_publish(state, channel_id).await;
+            // A concurrent adder may have overwritten the Welcome row with one that
+            // belongs to a tree that just lost this epoch. The Welcome must match
+            // the winning commit, so re-assert ours when that happened.
+            if let Some((row_epoch, sender, row_encoding)) =
+                fetch_welcome_row_raw(state, channel_id, member_id).await
+            {
+                if row_epoch == new_epoch
+                    && sender != Some(*self_id)
+                    && row_encoding != WELCOME_REQUEST_ENCODING
+                {
+                    warn!(
+                        "MLS_WELCOME_ROW_CONFLICT channel={} member={} epoch={} action=rewrite_winner",
+                        channel_id, member_id, new_epoch
+                    );
+                    if let Err(e) = upsert_welcome(
+                        state,
+                        channel_id,
+                        self_id,
+                        member_id,
+                        key_package_id,
+                        new_epoch,
+                        &envelope,
+                        encoding,
+                    )
+                    .await
+                    {
+                        warn!(
+                            "MLS_WELCOME_REWRITE_FAILED channel={} member={} epoch={} err={}",
+                            channel_id, member_id, new_epoch, e
+                        );
+                    }
+                }
+            }
+            info!(
+                "Auto-added member {} to MLS channel {} (epoch {})",
+                member_id, channel_id, new_epoch
+            );
+            Ok(PublishOutcome::Published { epoch: new_epoch })
+        }
+        Err(e) => {
+            // A lost response can still mean the row was written, so ask the
+            // server who owns this epoch before touching the local state.
+            match fetch_remote_commit_epoch(state, channel_id, new_epoch).await {
+                Ok(Some(remote)) if remote.sender_id == Some(*self_id) => {
+                    clear_pending_publish(state, channel_id).await;
+                    info!(
+                        "MLS_COMMIT_ALREADY_PUBLISHED channel={} epoch={} (insert reported: {})",
+                        channel_id, new_epoch, e
+                    );
+                    Ok(PublishOutcome::Published { epoch: new_epoch })
+                }
+                Ok(Some(_)) => {
+                    // Confirmed loss: roll the speculative epoch back and drop the
+                    // Welcome that points at a tree that never existed.
+                    *session = session_from_snapshot(&pre_commit_snapshot)?;
+                    save_session(state, channel_id, session).await?;
+                    clear_pending_publish(state, channel_id).await;
+                    withdraw_welcome(state, channel_id, self_id, member_id, new_epoch).await;
+                    warn!(
+                        "MLS_COMMIT_CONFLICT channel={} epoch={} member={} err={} action=rollback_and_merge_winner",
+                        channel_id, new_epoch, member_id, e
+                    );
+                    Ok(PublishOutcome::Lost { epoch: new_epoch })
+                }
+                Ok(None) if matches!(e, VeilError::ServerError { code: 409 }) => {
+                    // 409 but the winning row is not readable yet: keep everything.
+                    Ok(PublishOutcome::Deferred { epoch: new_epoch, reason: e.to_string() })
+                }
+                Ok(None) => {
+                    // Definitively not published: safe to roll back.
+                    *session = session_from_snapshot(&pre_commit_snapshot)?;
+                    save_session(state, channel_id, session).await?;
+                    clear_pending_publish(state, channel_id).await;
+                    withdraw_welcome(state, channel_id, self_id, member_id, new_epoch).await;
+                    Err(e)
+                }
+                Err(check_err) => {
+                    warn!(
+                        "MLS_COMMIT_OUTCOME_UNKNOWN channel={} epoch={} insert_err={} check_err={} action=journal_retry",
+                        channel_id, new_epoch, e, check_err
+                    );
+                    Ok(PublishOutcome::Deferred { epoch: new_epoch, reason: e.to_string() })
+                }
+            }
+        }
+    }
+}
+
+/// Finish (or roll back) a publish that a timeout/crash interrupted.
+///
+/// - journal epoch > local epoch: the local session was never advanced, so no
+///   commit was published (the journal is written before `save_session`) → drop
+///   the journal and let the normal flow retry.
+/// - journal epoch < local epoch: stale journal → drop it.
+/// - journal epoch == local epoch: ask the server who owns that epoch. Ours →
+///   done. Foreign → roll back to the pre-commit snapshot and merge the winner.
+///   Nobody → republish the journalled commit idempotently (409-safe).
+async fn recover_pending_publish(
+    state: &AppState,
+    channel_id: &Uuid,
+    self_id: &Uuid,
+    session: &mut MlsGroupSession,
+) -> VeilResult<Option<u64>> {
+    let Some(pending) = load_pending_publish(state, channel_id).await else {
+        return Ok(None);
+    };
+    let journal_epoch = pending.epoch;
+    let local_epoch = session.epoch();
+
+    if local_epoch != journal_epoch {
+        warn!(
+            "MLS_PENDING_PUBLISH_STALE channel={} journal_epoch={} local_epoch={} action=discard",
+            channel_id, journal_epoch, local_epoch
+        );
+        clear_pending_publish(state, channel_id).await;
+        return Ok(None);
+    }
+
+    let Some(member_id) = Uuid::parse_str(&pending.member_id).ok() else {
+        clear_pending_publish(state, channel_id).await;
+        return Ok(None);
+    };
+
+    match fetch_remote_commit_epoch(state, channel_id, journal_epoch).await {
+        Ok(Some(remote)) if remote.sender_id == Some(*self_id) => {
+            clear_pending_publish(state, channel_id).await;
+            info!(
+                "MLS_PENDING_PUBLISH_RECOVERED channel={} epoch={} action=commit_already_published",
+                channel_id, journal_epoch
+            );
+            // Make sure the member can actually consume the epoch we just kept.
+            if let Err(e) = upsert_journal_welcome(
+                state,
+                channel_id,
+                self_id,
+                &member_id,
+                &pending,
+                journal_epoch,
+            )
+            .await
+            {
+                warn!(
+                    "MLS_RECOVERED_WELCOME_UPSERT_FAILED channel={} member={} err={}",
+                    channel_id, member_id, e
+                );
+            }
+            Ok(Some(journal_epoch))
+        }
+        Ok(Some(_)) => {
+            *session = session_from_snapshot(&pending.pre_commit_session_b64)?;
+            save_session(state, channel_id, session).await?;
+            clear_pending_publish(state, channel_id).await;
+            withdraw_welcome(state, channel_id, self_id, &member_id, journal_epoch).await;
+            warn!(
+                "MLS_PENDING_PUBLISH_LOST channel={} epoch={} member={} action=rollback_and_merge_winner",
+                channel_id, journal_epoch, member_id
+            );
+            Ok(None)
+        }
+        Ok(None) => {
+            // Re-publish idempotently: the Welcome is already there, the commit is
+            // the only missing write.
+            if let Err(e) = upsert_journal_welcome(
+                state,
+                channel_id,
+                self_id,
+                &member_id,
+                &pending,
+                journal_epoch,
+            )
+            .await
+            {
+                warn!(
+                    "MLS_PENDING_WELCOME_RETRY_FAILED channel={} member={} err={}",
+                    channel_id, member_id, e
+                );
+            }
+            match insert_mls_commit(state, channel_id, self_id, journal_epoch, &pending.commit_b64).await
+            {
+                Ok(()) => {
+                    clear_pending_publish(state, channel_id).await;
+                    info!(
+                        "MLS_PENDING_PUBLISH_RECOVERED channel={} epoch={} member={} action=commit_republished",
+                        channel_id, journal_epoch, member_id
+                    );
+                    Ok(Some(journal_epoch))
+                }
+                Err(e) => {
+                    // Re-check the slot: a 409 here means somebody else won while
+                    // we were retrying, otherwise keep the journal for later.
+                    match fetch_remote_commit_epoch(state, channel_id, journal_epoch).await {
+                        Ok(Some(remote)) if remote.sender_id == Some(*self_id) => {
+                            clear_pending_publish(state, channel_id).await;
+                            Ok(Some(journal_epoch))
+                        }
+                        Ok(Some(_)) => {
+                            *session = session_from_snapshot(&pending.pre_commit_session_b64)?;
+                            save_session(state, channel_id, session).await?;
+                            clear_pending_publish(state, channel_id).await;
+                            withdraw_welcome(state, channel_id, self_id, &member_id, journal_epoch).await;
+                            Ok(None)
+                        }
+                        _ => {
+                            warn!(
+                                "MLS_PENDING_PUBLISH_RETRY_FAILED channel={} epoch={} err={} action=keep_journal",
+                                channel_id, journal_epoch, e
+                            );
+                            Err(e)
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            warn!(
+                "MLS_PENDING_PUBLISH_UNKNOWN channel={} epoch={} err={} action=keep_journal",
+                channel_id, journal_epoch, e
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Outcome of one "ensure this member has group state" attempt.
+struct MemberAddResult {
+    added: bool,
+    commits_applied: usize,
+    /// A commit publish is journalled but not yet confirmed on the server. Stop
+    /// starting new epochs until the next sync finishes it — a later commit would
+    /// otherwise reference an epoch the server does not have yet.
+    deferred: bool,
+}
+
+impl MemberAddResult {
+    fn plain(added: bool, commits_applied: usize) -> Self {
+        Self { added, commits_applied, deferred: false }
+    }
+}
+
+/// Make sure `member_id` has usable group state.
+///
+/// `reissue = true` is used when the member explicitly asked for a new Welcome
+/// (wiped DB / new device): they are usually ALREADY in the ratchet tree, so the
+/// normal "already a member" short-circuit is skipped and a fresh KeyPackage is
+/// added as a new leaf they can actually decrypt with.
+async fn ensure_member_in_group(
+    state: &AppState,
+    channel_id: &Uuid,
+    self_id: &Uuid,
+    member_id: &Uuid,
+    session: &mut MlsGroupSession,
+    budget: SyncBudget,
+    reissue: bool,
+) -> VeilResult<MemberAddResult> {
+    let mut applied_commits = 0usize;
+
+    for attempt in 0..MAX_CONCURRENT_ADD_RETRIES {
+        // Pull and apply any commits that arrived before we commit.
+        applied_commits +=
+            apply_pending_commits_inner(state, channel_id, session, budget)
+                .await?
+                .applied;
+
+        let already_member = session_member_uuid_set(session, self_id).contains(member_id);
+        if already_member && !reissue {
+            return Ok(MemberAddResult::plain(false, applied_commits));
+        }
+        if !budget.available(channel_id, "add_member") {
+            return Ok(MemberAddResult::plain(false, applied_commits));
+        }
+
+        // Atomically claim one unused KeyPackage for `member_id`.
+        let claimed: Vec<ClaimedKeyPackage> = {
+            let network = state.network.read().await;
+            network
+                .api
+                .rpc(
+                    "claim_mls_key_package",
+                    &serde_json::json!({ "p_user_id": member_id.to_string() }),
+                )
+                .await
+                .unwrap_or_default()
+        };
+        let Some(kp) = claimed.into_iter().next() else {
+            debug!(
+                "No unused MLS KeyPackage available yet for user {} (channel {})",
+                member_id, channel_id
+            );
+            return Ok(MemberAddResult::plain(false, applied_commits));
+        };
+        let Ok(kp_bytes) = B64.decode(&kp.key_package) else {
+            warn!("Invalid base64 KeyPackage {} for user {}", kp.id, member_id);
+            return Ok(MemberAddResult::plain(false, applied_commits));
+        };
+
+        // Never start the publish transaction without budget left: it must run to
+        // completion, so beginning it at the deadline would overrun by a whole
+        // transaction. The claimed KeyPackage is replenished on a later sync.
+        if !budget.available(channel_id, "publish_commit") {
+            return Ok(MemberAddResult::plain(false, applied_commits));
+        }
+
+        match publish_add(
+            state,
+            channel_id,
+            self_id,
+            session,
+            member_id,
+            &kp_bytes,
+            Some(&kp.id),
+        )
+        .await
+        {
+            Ok(PublishOutcome::Published { epoch }) => {
+                info!(
+                    "MLS_MEMBER_ADDED channel={} member={} epoch={} attempt={} reissue={}",
+                    channel_id, member_id, epoch, attempt + 1, reissue
+                );
+                return Ok(MemberAddResult::plain(true, applied_commits));
+            }
+            Ok(PublishOutcome::Lost { epoch }) => {
+                info!(
+                    "Concurrent MLS commit conflict at epoch {} on channel {} (attempt {}), merging winner",
+                    epoch,
+                    channel_id,
+                    attempt + 1
+                );
+                continue;
+            }
+            Ok(PublishOutcome::Deferred { epoch, reason }) => {
+                warn!(
+                    "MLS_ADD_DEFERRED channel={} member={} epoch={} reason={} action=journal_retry",
+                    channel_id, member_id, epoch, reason
+                );
+                return Ok(MemberAddResult {
+                    added: false,
+                    commits_applied: applied_commits,
+                    deferred: true,
+                });
+            }
+            Err(e) => {
+                warn!(
+                    "OpenMLS add/publish failed for user {} in channel {}: {}",
+                    member_id, channel_id, e
+                );
+                return Ok(MemberAddResult::plain(false, applied_commits));
+            }
+        }
+    }
+
+    warn!(
+        "MLS_ADD_GAVE_UP channel={} member={} attempts={}",
+        channel_id, member_id, MAX_CONCURRENT_ADD_RETRIES
+    );
+    Ok(MemberAddResult::plain(false, applied_commits))
+}
+
 async fn add_missing_members_inner(
     state: &AppState,
     channel_id: &Uuid,
     self_id: &Uuid,
     all_members: &[Uuid],
     session: &mut MlsGroupSession,
+    budget: SyncBudget,
 ) -> VeilResult<(usize, usize)> {
     if !config::configured("VEILANON_SUPABASE_URL") {
         return Ok((0, 0));
@@ -1018,187 +1952,307 @@ async fn add_missing_members_inner(
         if member_id == *self_id {
             continue;
         }
-        let current_set = session_member_uuid_set(session, self_id);
-        if current_set.contains(&member_id) {
+        if session_member_uuid_set(session, self_id).contains(&member_id) {
             continue;
         }
-
-        for attempt in 0..MAX_CONCURRENT_ADD_RETRIES {
-            // Pull and apply any commits that arrived before we commit.
-            let applied = apply_pending_commits_inner(state, channel_id, session).await?;
-            total_commits_applied += applied;
-
-            if session_member_uuid_set(session, self_id).contains(&member_id) {
-                break;
-            }
-
-            // Atomically claim one unused KeyPackage for `member_id`.
-            let claimed: Vec<ClaimedKeyPackage> = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .rpc(
-                        "claim_mls_key_package",
-                        &serde_json::json!({ "p_user_id": member_id.to_string() }),
-                    )
-                    .await
-                    .unwrap_or_default()
-            };
-            let Some(kp) = claimed.into_iter().next() else {
-                debug!(
-                    "No unused MLS KeyPackage available yet for user {} (channel {})",
-                    member_id, channel_id
-                );
-                break;
-            };
-
-            let Ok(kp_bytes) = B64.decode(&kp.key_package) else {
-                warn!("Invalid base64 KeyPackage {} for user {}", kp.id, member_id);
-                break;
-            };
-
-            // Mutate in-memory session ONLY — do NOT persist to SQLite until `mls_commits` INSERT wins!
-            let (commit_bytes, welcome_bytes, new_epoch) =
-                match session.add_key_package_with_commit(&kp_bytes) {
-                    Ok(tuple) => tuple,
-                    Err(e) => {
-                        warn!(
-                            "OpenMLS add_key_package_with_commit failed for user {} in channel {}: {}",
-                            member_id, channel_id, e
-                        );
-                        // Reload pristine session from SQLite in case of partial mutation.
-                        if let Ok(Some(clean)) = load_session_optional(state, channel_id).await {
-                            *session = clean;
-                        }
-                        break;
-                    }
-                };
-
-            let commit_insert_res = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .insert(
-                        "mls_commits",
-                        &serde_json::json!({
-                            "channel_id": channel_id.to_string(),
-                            "epoch": new_epoch,
-                            "sender_id": self_id.to_string(),
-                            "commit_data": B64.encode(&commit_bytes),
-                        }),
-                    )
-                    .await
-            };
-
-            match commit_insert_res {
-                Ok(()) => {
-                    // Commit won the epoch slot — persist session locally first!
-                    save_session(state, channel_id, session).await?;
-
-                    // Wrap and upload Welcome for the newly added member.
-                    let (envelope, encoding) =
-                        wrap_welcome_for_member(state, &member_id, &welcome_bytes).await?;
-
-                    {
-                        let db = state.db.read().await;
-                        let _ = db.execute(
-                            "INSERT INTO mls_welcomes (channel_id, user_id, envelope, created_at)
-                             VALUES (?1, ?2, ?3, unixepoch())
-                             ON CONFLICT(channel_id, user_id) DO UPDATE SET envelope = ?3, created_at = unixepoch()",
-                            rusqlite::params![
-                                channel_id.to_string(),
-                                member_id.to_string(),
-                                envelope
-                            ],
-                        );
-                    }
-
-                    let welcome_res = {
-                        let network = state.network.read().await;
-                        network
-                            .api
-                            .upsert(
-                                "mls_welcomes",
-                                &serde_json::json!({
-                                    "channel_id": channel_id.to_string(),
-                                    "user_id": member_id.to_string(),
-                                    "sender_id": self_id.to_string(),
-                                    "key_package_id": kp.id,
-                                    "epoch": new_epoch,
-                                    "encoding": encoding,
-                                    "envelope": envelope,
-                                }),
-                                "channel_id,user_id",
-                            )
-                            .await
-                    };
-                    if let Err(e) = welcome_res {
-                        warn!(
-                            "Failed to upload MLS Welcome for user {} in channel {}: {}",
-                            member_id, channel_id, e
-                        );
-                    }
-
-                    total_added += 1;
-                    info!(
-                        "Auto-added member {} to MLS channel {} (epoch {})",
-                        member_id, channel_id, new_epoch
-                    );
-                    break;
-                }
-                Err(VeilError::ServerError { code: 409 }) => {
-                    // Concurrent commit from another online member won `new_epoch`!
-                    // Discard speculative in-memory session, reload clean pre-commit session, and retry.
-                    info!(
-                        "Concurrent MLS commit conflict at epoch {} on channel {} (attempt {}), reloading and merging winner",
-                        new_epoch,
-                        channel_id,
-                        attempt + 1
-                    );
-                    if let Ok(Some(clean)) = load_session_optional(state, channel_id).await {
-                        *session = clean;
-                    } else {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to upload MLS Commit for channel {} (epoch {}): {}",
-                        channel_id, new_epoch, e
-                    );
-                    if let Ok(Some(clean)) = load_session_optional(state, channel_id).await {
-                        *session = clean;
-                    }
-                    break;
-                }
-            }
+        if !budget.available(channel_id, "add_missing_members") {
+            break;
+        }
+        let result =
+            ensure_member_in_group(state, channel_id, self_id, &member_id, session, budget, false)
+                .await?;
+        total_commits_applied += result.commits_applied;
+        if result.added {
+            total_added += 1;
+        }
+        if result.deferred {
+            break;
         }
     }
 
     Ok((total_added, total_commits_applied))
 }
 
-async fn channel_has_remote_commits(state: &AppState, channel_id: &Uuid) -> bool {
-    if !config::configured("VEILANON_SUPABASE_URL") {
-        return false;
+// ── Locked-out member recovery (wiped DB / new device) ──────────────────────
+
+async fn local_key_package_ids(state: &AppState, user_id: &Uuid) -> HashSet<String> {
+    let db = state.db.read().await;
+    if ensure_local_mls_tables(&db).is_err() {
+        return HashSet::new();
     }
-    let filter = format!("channel_id=eq.{}&select=epoch", channel_id);
+    db.query_map(
+        "SELECT id FROM mls_local_key_packages WHERE user_id = ?1",
+        rusqlite::params![user_id.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .collect()
+}
+
+/// Ask existing members to re-add this device.
+///
+/// A consumed Welcome is deleted and existing members only check the ratchet
+/// tree, so a member whose local DB was wiped (or who moved to a new device)
+/// used to stay locked out forever. They now publish an explicit request row
+/// (same primary key as a Welcome, `encoding = welcome_request`); existing
+/// members answer it by adding a fresh KeyPackage and overwriting the row with a
+/// real Welcome.
+///
+/// A still-usable Welcome is never overwritten: the request is only written when
+/// no Welcome exists or its `key_package_id` is no longer in this device's pool.
+async fn request_welcome_reissue(
+    state: &AppState,
+    channel_id: &Uuid,
+    self_id: &Uuid,
+) -> VeilResult<bool> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(false);
+    }
+    if let Some(existing) = fetch_welcome_for_user(state, channel_id, self_id).await {
+        let usable = match existing.key_package_id {
+            Some(kp_id) => local_key_package_ids(state, self_id)
+                .await
+                .contains(&kp_id.to_string()),
+            // No key package hint (legacy local row): assume it may still work.
+            None => true,
+        };
+        if usable {
+            return Ok(false);
+        }
+    }
+    let network = state.network.read().await;
+    network
+        .api
+        .upsert(
+            "mls_welcomes",
+            &serde_json::json!({
+                "channel_id": channel_id.to_string(),
+                "user_id": self_id.to_string(),
+                "sender_id": self_id.to_string(),
+                "epoch": 0,
+                "encoding": WELCOME_REQUEST_ENCODING,
+                "envelope": "",
+            }),
+            "channel_id,user_id",
+        )
+        .await?;
+    drop(network);
+    mark_welcome_request_sent(state, channel_id).await;
+    info!(
+        "MLS_WELCOME_REISSUE_REQUESTED channel={} user={}",
+        channel_id, self_id
+    );
+    Ok(true)
+}
+
+/// Members of this channel that explicitly asked to be re-added.
+async fn fetch_welcome_requests(state: &AppState, channel_id: &Uuid) -> Vec<Uuid> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Vec::new();
+    }
+    let filter = format!(
+        "channel_id=eq.{}&encoding=eq.{}&select=user_id",
+        channel_id, WELCOME_REQUEST_ENCODING
+    );
     let rows = {
         let network = state.network.read().await;
         network
             .api
-            .select::<serde_json::Value>("mls_commits", &filter, None, Some(1))
+            .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(50))
+            .await
+            .unwrap_or_default()
+    };
+    rows.iter()
+        .filter_map(|row| {
+            row.get("user_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+        })
+        .collect()
+}
+
+async fn welcome_request_pending(state: &AppState, channel_id: &Uuid, user_id: &Uuid) -> bool {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return false;
+    }
+    let filter = format!(
+        "channel_id=eq.{}&user_id=eq.{}&encoding=eq.{}&select=user_id",
+        channel_id, user_id, WELCOME_REQUEST_ENCODING
+    );
+    let rows = {
+        let network = state.network.read().await;
+        network
+            .api
+            .select::<serde_json::Value>("mls_welcomes", &filter, None, Some(1))
             .await
             .unwrap_or_default()
     };
     !rows.is_empty()
 }
 
-// ── Core per-channel MLS sync orchestrator ──────────────────────────────────
-
-pub(crate) async fn sync_channel_inner(
+/// Answer outstanding re-add requests (including the "already in the tree but
+/// has no usable state" case).
+async fn reissue_requested_welcomes(
     state: &AppState,
     channel_id: &Uuid,
+    self_id: &Uuid,
+    session: &mut MlsGroupSession,
+    budget: SyncBudget,
+) -> VeilResult<(usize, usize, bool)> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok((0, 0, false));
+    }
+    let mut added = 0usize;
+    let mut commits = 0usize;
+    let mut deferred = false;
+
+    for requester in fetch_welcome_requests(state, channel_id).await {
+        if requester == *self_id {
+            continue;
+        }
+        if !budget.available(channel_id, "reissue_welcome") {
+            break;
+        }
+        // Another member may have answered it between the listing and now.
+        if !welcome_request_pending(state, channel_id, &requester).await {
+            continue;
+        }
+        let in_tree = session_member_uuid_set(session, self_id).contains(&requester);
+        let result = ensure_member_in_group(
+            state,
+            channel_id,
+            self_id,
+            &requester,
+            session,
+            budget,
+            in_tree,
+        )
+        .await?;
+        commits += result.commits_applied;
+        if result.added {
+            added += 1;
+        }
+        if result.deferred {
+            deferred = true;
+            break;
+        }
+    }
+
+    Ok((added, commits, deferred))
+}
+
+// ── Remote group existence / inconsistency detection ────────────────────────
+
+/// Does a group already exist remotely (commits or delivered Welcomes)?
+///
+/// Tri-state on purpose: a transient failure must never be reported as "empty",
+/// because the owner uses that answer to decide whether to create an epoch-0
+/// group. Reporting a false negative created a split-brain group.
+async fn remote_group_exists(state: &AppState, channel_id: &Uuid) -> VeilResult<bool> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(false);
+    }
+    let mut last_err: Option<VeilError> = None;
+    for _ in 0..2 {
+        match remote_group_exists_once(state, channel_id).await {
+            Ok(exists) => return Ok(exists),
+            Err(e) => {
+                last_err = Some(e);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap_or(VeilError::Network(
+        "MLS grup durumu okunamadı".into(),
+    )))
+}
+
+async fn remote_group_exists_once(state: &AppState, channel_id: &Uuid) -> VeilResult<bool> {
+    let commit_filter = format!("channel_id=eq.{}&select=epoch", channel_id);
+    let commits = {
+        let network = state.network.read().await;
+        network
+            .api
+            .select::<serde_json::Value>("mls_commits", &commit_filter, None, Some(1))
+            .await?
+    };
+    if !commits.is_empty() {
+        return Ok(true);
+    }
+    // Re-add requests are not group state: a locked-out member's own request row
+    // must never make an empty channel look like it already has a group.
+    let welcome_filter = format!(
+        "channel_id=eq.{}&encoding=neq.{}&select=user_id",
+        channel_id, WELCOME_REQUEST_ENCODING
+    );
+    let welcomes = {
+        let network = state.network.read().await;
+        network
+            .api
+            .select::<serde_json::Value>("mls_welcomes", &welcome_filter, None, Some(1))
+            .await?
+    };
+    Ok(!welcomes.is_empty())
+}
+
+/// True when the commit that should advance us by one epoch is *our own* commit
+/// but the local session is still behind it — the exact state the old
+/// mid-transaction cancellation produced. Such a commit can never be processed
+/// by its author, so the only repair is to drop the stale session and ask to be
+/// re-added at a newer epoch.
+async fn detect_self_commit_gap(
+    state: &AppState,
+    channel_id: &Uuid,
+    self_id: &Uuid,
+    local_epoch: u64,
+) -> bool {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return false;
+    }
+    let filter = format!(
+        "channel_id=eq.{}&epoch=gt.{}&select=epoch,sender_id",
+        channel_id, local_epoch
+    );
+    let rows = {
+        let network = state.network.read().await;
+        network
+            .api
+            .select::<serde_json::Value>("mls_commits", &filter, Some("epoch.asc"), Some(1))
+            .await
+            .unwrap_or_default()
+    };
+    let Some(row) = rows.first() else {
+        return false;
+    };
+    let epoch = row.get("epoch").and_then(|v| v.as_u64());
+    let sender = row
+        .get("sender_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    epoch == Some(local_epoch + 1) && sender == Some(*self_id)
+}
+
+// ── Core per-channel MLS sync orchestrator ──────────────────────────────────
+
+fn pending_status(channel_id: &Uuid) -> MlsChannelStatus {
+    MlsChannelStatus {
+        channel_id: channel_id.to_string(),
+        ready: false,
+        pending_handshake: true,
+        epoch: 0,
+        member_count: 0,
+        added_members: 0,
+        applied_commits: 0,
+        consumed_welcome: false,
+        status_message: Some(MLS_PENDING_HANDSHAKE_MSG.to_string()),
+    }
+}
+
+async fn sync_channel_inner(
+    state: &AppState,
+    channel_id: &Uuid,
+    budget: SyncBudget,
 ) -> VeilResult<MlsChannelStatus> {
     let identity = state
         .get_or_restore_identity()
@@ -1211,17 +2265,7 @@ pub(crate) async fn sync_channel_inner(
 
     let Some(ctx) = resolve_channel_context(state, channel_id).await? else {
         // Channel metadata not found yet — treat as not ready without crashing.
-        return Ok(MlsChannelStatus {
-            channel_id: channel_id.to_string(),
-            ready: false,
-            pending_handshake: true,
-            epoch: 0,
-            member_count: 0,
-            added_members: 0,
-            applied_commits: 0,
-            consumed_welcome: false,
-            status_message: Some(MLS_PENDING_HANDSHAKE_MSG.to_string()),
-        });
+        return Ok(pending_status(channel_id));
     };
 
     // 1:1 DMs use Double Ratchet; category headers are structural only.
@@ -1243,22 +2287,55 @@ pub(crate) async fn sync_channel_inner(
         super::auth::ensure_supabase_session(state).await;
     }
 
+    if !budget.available(channel_id, "sync_start") {
+        return Err(VeilError::Network(MLS_SYNC_TIMEOUT_MSG.into()));
+    }
+
     let mut consumed_welcome = false;
     let mut auto_initialized = false;
     let mut applied_commits = 0usize;
     let mut added_members = 0usize;
 
-    let all_members = resolve_channel_members(state, channel_id, &ctx).await;
+    let resolution = resolve_channel_members_ex(state, channel_id, &ctx).await;
+    let all_members = resolution.members;
 
-    // 1. Load local session, or consume Welcome, or auto-init if owner/creator.
+    // 1. Load local session, finish an interrupted publish, or consume a Welcome.
     let mut session_opt = load_session_optional(state, channel_id).await?;
 
+    if let Some(session) = session_opt.as_mut() {
+        // Finish (or roll back) a publish that a previous timeout/crash cut short,
+        // BEFORE applying remote commits: applying our own unpersisted commit can
+        // never succeed and used to poison the channel permanently.
+        match recover_pending_publish(state, channel_id, &identity.id, session).await {
+            Ok(Some(epoch)) => {
+                applied_commits += 1;
+                info!(
+                    "MLS_PENDING_PUBLISH_FINISHED channel={} epoch={}",
+                    channel_id, epoch
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    "MLS_PENDING_PUBLISH_BLOCKED channel={} err={} action=abort_sync",
+                    channel_id, e
+                );
+                return Err(e);
+            }
+        }
+    }
+
     if session_opt.is_none() {
-        if let Some(joined) =
-            try_consume_welcome_inner(state, channel_id, &identity.id, ctx.owner_id).await?
-        {
-            session_opt = Some(joined);
-            consumed_welcome = true;
+        match try_consume_welcome_inner(state, channel_id, &identity.id, ctx.owner_id).await? {
+            WelcomeConsume::Joined(joined) => {
+                session_opt = Some(*joined);
+                consumed_welcome = true;
+                reset_handshake_attempts(state, channel_id).await;
+                // A journal from an older local epoch can no longer describe this
+                // device's state (we just joined a fresh group).
+                clear_pending_publish(state, channel_id).await;
+            }
+            WelcomeConsume::NoWelcome | WelcomeConsume::Unusable => {}
         }
     }
 
@@ -1266,25 +2343,75 @@ pub(crate) async fn sync_channel_inner(
         let is_owner = ctx.owner_id == Some(identity.id)
             || (ctx.space_id.is_none()
                 && all_members.first().copied() == Some(identity.id));
-        let has_commits = channel_has_remote_commits(state, channel_id).await;
-
-        if is_owner && (!has_commits || all_members.len() <= 1) {
-            let new_session = MlsGroupSession::create_with_group_id(
-                MLS_CIPHERSUITE,
-                &identity.id.to_string(),
-                channel_id.as_bytes(),
-            )?;
-            save_session(state, channel_id, &new_session).await?;
-            session_opt = Some(new_session);
-            auto_initialized = true;
-            info!("Auto-initialized OpenMLS session for channel {}", channel_id);
+        if is_owner {
+            // Split-brain guard: only ever create the epoch-0 group when the server
+            // positively confirms there is no group yet AND the membership response
+            // is trustworthy (a transient empty response must not create a new group).
+            match remote_group_exists(state, channel_id).await {
+                Ok(false)
+                    if resolution.remote_rows.unwrap_or(0) >= 1
+                        && all_members.len() <= 1
+                        && all_members.first() == Some(&identity.id) =>
+                {
+                    let new_session = MlsGroupSession::create_with_group_id(
+                        MLS_CIPHERSUITE,
+                        &identity.id.to_string(),
+                        channel_id.as_bytes(),
+                    )?;
+                    save_session(state, channel_id, &new_session).await?;
+                    session_opt = Some(new_session);
+                    auto_initialized = true;
+                    info!("Auto-initialized OpenMLS session for channel {}", channel_id);
+                }
+                Ok(false) => {
+                    warn!(
+                        "MLS_INIT_SKIPPED channel={} reason=membership_not_confirmed members={} remote_rows={:?} action=wait_for_handshake",
+                        channel_id,
+                        all_members.len(),
+                        resolution.remote_rows
+                    );
+                }
+                Ok(true) => {
+                    debug!(
+                        "MLS_INIT_SKIPPED channel={} reason=remote_group_exists action=wait_for_welcome",
+                        channel_id
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "MLS_INIT_ABORTED channel={} reason=remote_state_unknown err={} action=no_split_brain",
+                        channel_id, e
+                    );
+                }
+            }
         }
     }
 
     let Some(mut session) = session_opt else {
-        // Still waiting for Welcome from owner or an existing online member.
-        // Ensure our KeyPackages are published so they can welcome us immediately on connect.
+        // Still waiting for a Welcome from the owner or an existing online member.
+        // Ensure our KeyPackages are published so they can welcome us immediately.
         let _ = ensure_key_packages_published(state).await;
+        // No local session means an interrupted publish journal describes a group
+        // this device no longer holds; keeping it would only confuse recovery.
+        clear_pending_publish(state, channel_id).await;
+        // A member whose device state is gone (DB wipe / new device) is already in
+        // the ratchet tree, so no member would ever produce another Welcome for
+        // them. Ask explicitly (only after repeated failures + a cooldown, so a
+        // transient error cannot overwrite a Welcome that is still valid).
+        let (attempts, request_due) = record_handshake_attempt(state, channel_id).await;
+        if request_due {
+            match request_welcome_reissue(state, channel_id, &identity.id).await {
+                Ok(true) => info!(
+                    "MLS_HANDSHAKE_WAITING channel={} attempts={} action=reissue_requested",
+                    channel_id, attempts
+                ),
+                Ok(false) => {}
+                Err(e) => warn!(
+                    "MLS_WELCOME_REISSUE_REQUEST_FAILED channel={} err={}",
+                    channel_id, e
+                ),
+            }
+        }
         let _ = state.app.emit(
             "mls:handshake-pending",
             serde_json::json!({
@@ -1292,28 +2419,66 @@ pub(crate) async fn sync_channel_inner(
                 "message": MLS_PENDING_HANDSHAKE_MSG,
             }),
         );
-        return Ok(MlsChannelStatus {
-            channel_id: channel_id.to_string(),
-            ready: false,
-            pending_handshake: true,
-            epoch: 0,
-            member_count: 0,
-            added_members: 0,
-            applied_commits: 0,
-            consumed_welcome: false,
-            status_message: Some(MLS_PENDING_HANDSHAKE_MSG.to_string()),
-        });
+        return Ok(pending_status(channel_id));
     };
 
     // 2. Apply any pending remote Commits to advance to the latest epoch.
-    applied_commits += apply_pending_commits_inner(state, channel_id, &mut session).await?;
+    let apply = apply_pending_commits_inner(state, channel_id, &mut session, budget).await?;
+    applied_commits += apply.applied;
 
-    // 3. Add any space/channel members not yet present in the MLS ratchet tree.
-    let (added, more_commits) =
-        add_missing_members_inner(state, channel_id, &identity.id, &all_members, &mut session)
-            .await?;
-    added_members += added;
-    applied_commits += more_commits;
+    // 2b. Explicit recovery for the state the old cancellation bug produced: the
+    // next remote commit is OUR OWN, but we never persisted the local epoch. It
+    // can never be processed by its author, so drop the stale session and get
+    // re-added at a newer epoch instead of looping on 409 forever. Only probed
+    // after a failed apply, so the happy path costs no extra request.
+    if apply.blocked
+        && detect_self_commit_gap(state, channel_id, &identity.id, session.epoch()).await
+    {
+        warn!(
+            "MLS_SELF_COMMIT_GAP_REPAIR channel={} local_epoch={} action=drop_stale_session_and_request_readd",
+            channel_id,
+            session.epoch()
+        );
+        delete_local_session(state, channel_id).await;
+        clear_pending_publish(state, channel_id).await;
+        let _ = record_handshake_attempt(state, channel_id).await;
+        let _ = ensure_key_packages_published(state).await;
+        match request_welcome_reissue(state, channel_id, &identity.id).await {
+            Ok(true) => info!(
+                "MLS_SELF_COMMIT_GAP_REPAIR channel={} action=reissue_requested",
+                channel_id
+            ),
+            Ok(false) => {}
+            Err(e) => warn!(
+                "MLS_SELF_COMMIT_GAP_REPAIR channel={} reissue_request_failed={}",
+                channel_id, e
+            ),
+        }
+        return Ok(pending_status(channel_id));
+    }
+
+    // 3. Answer explicit re-add requests (wiped DB / changed KeyPackage).
+    let (reissued, reissue_commits, reissue_deferred) =
+        reissue_requested_welcomes(state, channel_id, &identity.id, &mut session, budget).await?;
+    added_members += reissued;
+    applied_commits += reissue_commits;
+
+    // 4. Add any space/channel members not yet present in the MLS ratchet tree.
+    // Skipped when a publish is still journalled: another commit on top of an
+    // unpublished epoch would be un-appliable for every other member.
+    if !reissue_deferred {
+        let (added, more_commits) = add_missing_members_inner(
+            state,
+            channel_id,
+            &identity.id,
+            &all_members,
+            &mut session,
+            budget,
+        )
+        .await?;
+        added_members += added;
+        applied_commits += more_commits;
+    }
 
     let final_epoch = session.epoch();
     let member_count = session_member_uuid_set(&session, &identity.id).len();
@@ -1680,12 +2845,23 @@ pub async fn mls_init_channel(channel_id: String, state: State<'_, AppState>) ->
         return Ok(());
     }
 
+    // Never start a second epoch-0 group for a channel that already has remote
+    // group state (split-brain guard); wait for the Welcome instead.
+    if let Ok(true) = remote_group_exists(&state, &channel_id).await {
+        warn!(
+            "MLS_INIT_SKIPPED channel={} reason=remote_group_exists action=wait_for_welcome",
+            channel_id
+        );
+        return Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()));
+    }
+
     let session = MlsGroupSession::create_with_group_id(
         MLS_CIPHERSUITE,
         &identity.id.to_string(),
         channel_id.as_bytes(),
     )?;
     save_session(&state, &channel_id, &session).await?;
+    clear_pending_publish(&state, &channel_id).await;
     info!("MLS session initialized for channel {}", channel_id);
     Ok(())
 }
@@ -1741,70 +2917,82 @@ pub async fn mls_add_member(input: MlsAddMemberInput, state: State<'_, AppState>
     let lock = channel_lock(channel_id);
     let _guard = lock.lock().await;
 
+    let budget = SyncBudget::start();
     let mut session = load_session(&state, &channel_id).await?;
-    let _ = apply_pending_commits_inner(&state, &channel_id, &mut session).await;
 
-    let (commit_bytes, welcome_bytes, new_epoch) = session.add_key_package_with_commit(&kp_bytes)?;
+    // Finish any interrupted publish first: committing on a stale epoch would
+    // lose the 409 race forever.
+    recover_pending_publish(&state, &channel_id, &identity.id, &mut session).await?;
+    let _ = apply_pending_commits_inner(&state, &channel_id, &mut session, budget).await;
 
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        network
-            .api
-            .insert(
-                "mls_commits",
-                &serde_json::json!({
-                    "channel_id": channel_id.to_string(),
-                    "epoch": new_epoch,
-                    "sender_id": identity.id.to_string(),
-                    "commit_data": B64.encode(&commit_bytes),
-                }),
-            )
-            .await?;
+    for attempt in 0..MAX_CONCURRENT_ADD_RETRIES {
+        if session_member_uuid_set(&session, &identity.id).contains(&member_id) {
+            info!(
+                "MLS_ADD_MEMBER_SKIPPED channel={} member={} reason=already_in_tree",
+                channel_id, member_id
+            );
+            return Ok(());
+        }
+        match publish_add(
+            &state,
+            &channel_id,
+            &identity.id,
+            &mut session,
+            &member_id,
+            &kp_bytes,
+            None,
+        )
+        .await?
+        {
+            PublishOutcome::Published { epoch } => {
+                let _ = state.app.emit(
+                    "mls:session-updated",
+                    serde_json::json!({
+                        "channelId": channel_id.to_string(),
+                        "epoch": epoch,
+                        "ready": true,
+                    }),
+                );
+                info!(
+                    "MLS member {} added to channel {} (epoch {})",
+                    member_id, channel_id, epoch
+                );
+                return Ok(());
+            }
+            PublishOutcome::Lost { epoch } => {
+                // Another member's commit won the epoch; merge it and retry.
+                info!(
+                    "MLS_ADD_MEMBER_CONFLICT channel={} epoch={} attempt={}",
+                    channel_id,
+                    epoch,
+                    attempt + 1
+                );
+                let _ = apply_pending_commits_inner(&state, &channel_id, &mut session, budget).await;
+            }
+            PublishOutcome::Deferred { epoch, reason } => {
+                // The commit may still be written by the journal retry; the local
+                // session is already at `epoch`, so report success without lying
+                // about a hard failure.
+                warn!(
+                    "MLS_ADD_MEMBER_DEFERRED channel={} member={} epoch={} reason={} action=journal_retry",
+                    channel_id, member_id, epoch, reason
+                );
+                let _ = state.app.emit(
+                    "mls:session-updated",
+                    serde_json::json!({
+                        "channelId": channel_id.to_string(),
+                        "epoch": epoch,
+                        "ready": true,
+                    }),
+                );
+                return Ok(());
+            }
+        }
     }
 
-    save_session(&state, &channel_id, &session).await?;
-
-    let (envelope, encoding) = wrap_welcome_for_member(&state, &member_id, &welcome_bytes).await?;
-
-    {
-        let db = state.db.read().await;
-        db.execute(
-            "INSERT INTO mls_welcomes (channel_id, user_id, envelope, created_at) VALUES (?1, ?2, ?3, unixepoch())
-             ON CONFLICT(channel_id, user_id) DO UPDATE SET envelope = ?3, created_at = unixepoch()",
-            rusqlite::params![channel_id.to_string(), member_id.to_string(), envelope],
-        )?;
-    }
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .upsert(
-                "mls_welcomes",
-                &serde_json::json!({
-                    "channel_id": channel_id.to_string(),
-                    "user_id": member_id.to_string(),
-                    "sender_id": identity.id.to_string(),
-                    "epoch": new_epoch,
-                    "encoding": encoding,
-                    "envelope": envelope,
-                }),
-                "channel_id,user_id",
-            )
-            .await;
-    }
-
-    let _ = state.app.emit(
-        "mls:session-updated",
-        serde_json::json!({
-            "channelId": channel_id.to_string(),
-            "epoch": new_epoch,
-            "ready": true,
-        }),
-    );
-
-    info!("MLS member {} added to channel {} (epoch {})", member_id, channel_id, new_epoch);
-    Ok(())
+    Err(VeilError::Network(
+        "MLS üye ekleme çakışması çözülemedi — lütfen tekrar deneyin".into(),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1859,8 +3047,17 @@ pub async fn mls_consume_welcome(input: MlsJoinInput, state: State<'_, AppState>
     )?;
     save_session(&state, &channel_id, &session).await?;
     delete_consumed_welcome(&state, &channel_id, &identity.id).await;
+    reset_handshake_attempts(&state, &channel_id).await;
+    // Any journal from before this join describes a group we no longer hold.
+    clear_pending_publish(&state, &channel_id).await;
 
-    let _ = apply_pending_commits_inner(&state, &channel_id, &mut session).await;
+    let _ = apply_pending_commits_inner(
+        &state,
+        &channel_id,
+        &mut session,
+        SyncBudget::start(),
+    )
+    .await;
 
     let _ = state.app.emit(
         "mls:session-updated",

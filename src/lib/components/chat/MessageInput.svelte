@@ -307,9 +307,15 @@
       draftStore.clearDraft(channelId);
       uiStore.setReplyTo(null);
     } catch (err) {
-      content = prev;
-      pendingFiles = files;
-      syncDraft();
+      // A failed send must not overwrite text the user typed after pressing
+      // Enter. Restore the previous draft only while the composer is still
+      // empty (the state right after a send), never over new input.
+      const draftUnchanged = content.trim() === '' && pendingFiles.length === 0;
+      if (draftUnchanged) {
+        content = prev;
+        pendingFiles = files;
+        syncDraft();
+      }
       const errorMsg = String(err);
       if (errorMsg.includes('Kullanıcının genel anahtarı henüz kayıtlı değil')) {
         toastStore.error('Karşının anahtarı henüz senkronize edilmemiş. Karşı taraf uygulamayı açtığında otomatik düzelecek.');
@@ -319,13 +325,8 @@
         toastStore.error('Mesaj içeriği boş olamaz.');
       } else {
         toastStore.error('Mesaj gönderilemedi. Yeniden deneniyor...');
-        setTimeout(() => {
-          if (prev.trim()) {
-            content = prev;
-            pendingFiles = files;
-            syncDraft();
-          }
-        }, 2000);
+        // No delayed re-restore here: a timer would clobber whatever the user
+        // typed during the next two seconds, which was the original bug.
       }
     } finally {
       sending = false;

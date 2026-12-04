@@ -37,7 +37,6 @@ const ENABLED_KEY = 'ldchat_sfx_enabled';
 const VOLUME_KEY = 'ldchat_sfx_volume';
 
 const DEFAULT_VOLUME = 0.35;
-const MIN_VOLUME = 0.05;
 const MAX_VOLUME = 1;
 const ATTACK = 0.006; // 6 ms
 const LOWPASS_HZ = 2400;
@@ -109,9 +108,10 @@ const EVENTS: Record<SoundEvent, EventDesign> = {
   },
 };
 
+/** 0 is a valid volume (silent); `FLOOR` only protects exponential ramps. */
 function clampVolume(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_VOLUME;
-  return Math.min(MAX_VOLUME, Math.max(MIN_VOLUME, value));
+  return Math.min(MAX_VOLUME, Math.max(0, value));
 }
 
 /**
@@ -134,8 +134,9 @@ function readVolume(): number {
   try {
     const raw = localStorage.getItem(VOLUME_KEY);
     const parsed = raw === null ? NaN : parseFloat(raw);
-    // NaN / empty / zero / negative all mean "unset" → default, never a silent engine.
-    return Number.isFinite(parsed) && parsed > 0 ? clampVolume(parsed) : DEFAULT_VOLUME;
+    // Missing / NaN / negative → default. An explicit 0 is a real setting and
+    // must stay silent instead of being ignored.
+    return Number.isFinite(parsed) && parsed >= 0 ? clampVolume(parsed) : DEFAULT_VOLUME;
   } catch {
     return DEFAULT_VOLUME;
   }
@@ -150,6 +151,8 @@ let sinkErrorLogged = false;
 let ctx: AudioContext | null = null;
 let master: GainNode | null = null;
 let fallbackEl: HTMLAudioElement | null = null;
+/** Dedicated muted element used only to unlock playback in the first gesture. */
+let primeEl: HTMLAudioElement | null = null;
 let fallbackPrimed = false;
 let unlockBound = false;
 const wavCache = new Map<number, string>();
@@ -278,12 +281,18 @@ function bindUnlock(): void {
 /** Call from a user-gesture handler (test buttons) to make sure audio can start. */
 export async function unlockAudio(): Promise<boolean> {
   const c = getContext();
-  if (!c) return false;
+  if (!c) {
+    // No Web Audio at all: the WAV fallback is the only path, so warm it inside
+    // this gesture instead of waiting for a later (blocked) play().
+    primeFallback();
+    return false;
+  }
   const running = await ensureRunning(c);
   console.info('[sfx] unlock', { state: c.state, running });
-  if (running) {
-    primeFallback();
-  } else {
+  // Also warm the fallback path: it is exactly what gets used when Web Audio
+  // cannot run, and only a gesture can unlock media playback.
+  primeFallback();
+  if (!running) {
     console.warn('[sfx] AudioContext hâlâ çalışmıyor; WAV yedeği kullanılacak');
   }
   return running;
@@ -321,24 +330,44 @@ async function enumerateOutputs(): Promise<Set<string>> {
 }
 
 /**
- * A stale/unknown device id must never mute the app: the sink is only applied when
- * `AudioContext.setSinkId` exists and the device is a real `audiooutput`.
+ * Apply an output device only when it is provably present in the current device
+ * list. `enumerateDevices()` returns entries without ids/labels until microphone
+ * permission is granted, so an empty list means "cannot verify", NOT "the saved
+ * device was removed" — the saved sink must survive that state instead of being
+ * wiped (and silently reset to the default device forever).
  */
 async function ensureSink(c: AudioContext, wanted: string | null | undefined): Promise<string | null> {
   const setter = (c as AudioContext & { setSinkId?: (id: string) => Promise<void> }).setSinkId;
-  const raw = typeof wanted === 'string' ? wanted.trim() : '';
-  let target: string | null = raw && raw !== 'default' ? raw : null;
+  if (typeof setter !== 'function') return null;
 
-  if (target) {
-    if (typeof setter !== 'function') {
-      target = null;
-    } else if (!(await enumerateOutputs()).has(target)) {
-      console.warn('[sfx] çıkış cihazı listede yok — varsayılan çıkış kullanılacak', target);
-      target = null;
+  const raw = typeof wanted === 'string' ? wanted.trim() : '';
+  const requested = raw && raw !== 'default' ? raw : null;
+
+  const available = await enumerateOutputs();
+  let target: string | null = null;
+  if (requested) {
+    if (available.size === 0) {
+      // Permission still missing: keep `soundSink` saved, play on the default
+      // output for now, and retry the saved device once ids are visible again.
+      if (appliedSink !== null) {
+        try {
+          await setter.call(c, '');
+        } catch (err) {
+          logSinkError(err);
+          if ((err as { name?: string } | null)?.name === 'InvalidStateError') {
+            dropContext(c);
+          }
+        }
+        appliedSink = null;
+      }
+      return null;
+    }
+    if (available.has(requested)) {
+      target = requested;
+    } else {
+      console.warn('[sfx] çıkış cihazı listede yok — varsayılan çıkış kullanılacak', requested);
     }
   }
-  if (!target && soundSink) soundSink = null;
-  if (typeof setter !== 'function') return null;
   if (target === appliedSink) return target;
 
   try {
@@ -352,7 +381,8 @@ async function ensureSink(c: AudioContext, wanted: string | null | undefined): P
       dropContext(c);
     }
     appliedSink = null;
-    soundSink = null;
+    // Never clear `soundSink`: the device may come back, or the id became
+    // temporarily inaccessible because labels are hidden.
     return null;
   }
 }
@@ -493,10 +523,29 @@ function ensureFallbackElement(): HTMLAudioElement | null {
   return fallbackEl;
 }
 
-/** Warm the fallback element inside the first gesture so later plays are not blocked. */
+/**
+ * A separate element for the one-time unlock. Priming must never share the
+ * playback element: `primeFallback()` mutes and pauses its element, which would
+ * mute or stop a cue that `playFallback()` is playing at the same time.
+ */
+function ensurePrimeElement(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!primeEl) {
+    primeEl = new Audio();
+    primeEl.preload = 'auto';
+    primeEl.muted = true;
+  }
+  return primeEl;
+}
+
+/**
+ * Warm a dedicated muted element inside the first gesture. `playFallback()` uses
+ * its own element, so priming can never mute or stop a cue that is already
+ * playing (the shared-element race this replaces).
+ */
 function primeFallback(): void {
   if (fallbackPrimed) return;
-  const el = ensureFallbackElement();
+  const el = ensurePrimeElement();
   if (!el) return;
   fallbackPrimed = true;
   try {
@@ -507,13 +556,12 @@ function primeFallback(): void {
       .then(() => {
         el.pause();
         el.currentTime = 0;
-        el.muted = false;
       })
       .catch(() => {
-        el.muted = false;
+        // Still inside the unlock attempt; the first real cue will retry.
       });
   } catch {
-    el.muted = false;
+    // Priming is best effort and must never break the caller.
   }
 }
 
@@ -531,10 +579,15 @@ function playFallback(
   const note = design.notes[0];
   const volume = clampVolume(masterVolume * (opts?.volume ?? 1) * design.level);
   const setter = (el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }).setSinkId;
+  if (volume <= 0) {
+    console.info('[sfx] atlandı: ses seviyesi 0', event);
+    return;
+  }
 
   try {
     el.src = wavUrl(note.f);
     el.loop = false;
+    el.muted = false;
     el.volume = volume;
     if (sinkId && typeof setter === 'function') {
       void setter.call(el, sinkId).catch((err) => {
@@ -551,6 +604,14 @@ function playFallback(
 }
 
 async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOptions): Promise<void> {
+  // A 0% volume is a legitimate setting: produce no sound, but never throw and
+  // never create an AudioContext only to schedule silence.
+  const volume = clampVolume(masterVolume * (opts?.volume ?? 1));
+  if (volume <= 0) {
+    console.info('[sfx] atlandı: ses seviyesi 0', event);
+    return;
+  }
+
   const c = getContext();
   if (!c) {
     console.error('[sfx] AudioContext yok — WAV yedeğine geçiliyor', event);
@@ -560,7 +621,6 @@ async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOpti
 
   const running = await ensureRunning(c);
   const sinkId = await ensureSink(c, opts?.sinkId !== undefined ? opts.sinkId : soundSink);
-  const volume = clampVolume(masterVolume * (opts?.volume ?? 1));
 
   console.info('[sfx]', event, { state: c.state, volume, sinkId });
 

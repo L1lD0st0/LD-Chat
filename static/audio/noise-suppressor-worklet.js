@@ -783,17 +783,50 @@ class AiNoiseSuppressorProcessor extends AudioWorkletProcessor {
       this.outQueue.popInto(dest, count);
       return;
     }
-    // Linear interpolation from 48000 Hz -> ctxSampleRate
+    // Linear interpolation from 48000 Hz -> ctxSampleRate.
+    // `outPhase` is a fractional read cursor: it may legitimately exceed 1 after
+    // advancing by `step` (e.g. 1.088 at 44.1 kHz), but it must never *survive*
+    // an underrun as a stale large value — that made the next loop drain and
+    // swallow the freshly arriving frames (silence after any dropout). The
+    // cursor is therefore wrapped into [0, 1) and reset on every underrun.
     const step = this.outRatio;
     for (let i = 0; i < count; i++) {
-      let phase = this.outPhase;
-      while (phase >= 1.0 && this.outQueue.length > 0) {
+      while (this.outPhase >= 1.0) {
+        if (this.outQueue.length === 0) {
+          // Underrun: drop the accumulated fractional phase instead of letting
+          // it grow unbounded; the held sample fades out for continuity.
+          this.outPhase = 0;
+          break;
+        }
         this.prevOutSample = this.outQueue.popSample();
-        phase -= 1.0;
+        this.outPhase -= 1.0;
       }
-      const nextSample = this.outQueue.length > 0 ? this.outQueue.peekSample() : this.prevOutSample;
-      dest[i] = this.prevOutSample + (nextSample - this.prevOutSample) * phase;
-      this.outPhase = phase + step;
+      if (!(this.outPhase >= 0) || !(this.outPhase < 1.0)) {
+        this.outPhase = 0;
+      }
+      if (this.outQueue.length === 0) {
+        // No frame available: reset the fractional cursor so the next incoming
+        // frame starts at interpolation phase 0, and fade the held sample out.
+        this.outPhase = 0;
+        dest[i] = this.prevOutSample;
+        this.prevOutSample *= 0.5;
+        continue;
+      }
+      const nextSample = this.outQueue.peekSample();
+      dest[i] = this.prevOutSample + (nextSample - this.prevOutSample) * this.outPhase;
+      this.outPhase += step;
+    }
+    if (!Number.isFinite(this.outPhase) || this.outPhase < 0) {
+      this.outPhase = 0;
+    }
+    // Normalise the read cursor so the stored phase is always in [0, 1), even
+    // when the last sample advanced it past 1 (44.1 kHz) or the queue ran dry.
+    while (this.outPhase >= 1.0 && this.outQueue.length > 0) {
+      this.prevOutSample = this.outQueue.popSample();
+      this.outPhase -= 1.0;
+    }
+    if (!(this.outPhase >= 0) || !(this.outPhase < 1.0)) {
+      this.outPhase = 0;
     }
   }
 
@@ -890,6 +923,14 @@ class AiNoiseSuppressorProcessor extends AudioWorkletProcessor {
       for (let ch = 0; ch < output.length; ch++) {
         output[ch].fill(0);
       }
+      // Reset the stateful resampler across silence so a stale fractional phase
+      // or an old FIFO tail can never bleed into the next active quantum.
+      this.inQueue.clear();
+      this.outQueue.clear();
+      this.inPhase = 0;
+      this.outPhase = 0;
+      this.prevInSample = 0;
+      this.prevOutSample = 0;
       return true;
     }
 

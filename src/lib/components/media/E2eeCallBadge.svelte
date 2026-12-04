@@ -45,12 +45,13 @@
     class="veil-e2ee-badge"
     onclick={() => (showDetails = !showDetails)}
     aria-expanded={showDetails}
-    title="Uçtan uca şifreli görüşme (E2EE)"
+    class:off={!media.isE2ee}
+    title={media.isE2ee ? 'Uçtan uca şifreli görüşme (E2EE)' : 'Medya şifrelemesi bu görüşmede etkin değil'}
   >
     <span class="veil-e2ee-lock" aria-hidden="true">
       <Icon name="lock" size={11} />
     </span>
-    <span class="veil-e2ee-text">E2EE</span>
+    <span class="veil-e2ee-text">{media.isE2ee ? 'E2EE' : 'Şifresiz'}</span>
   </button>
 
   {#if showDetails}
@@ -61,23 +62,25 @@
           <Icon name="lock" size={14} />
         </div>
         <div class="veil-e2ee-header-titles">
-          <div class="veil-e2ee-title">Uçtan Uca Şifreli Görüşme</div>
-          <div class="veil-e2ee-subtitle">Sıfır Bilgi (Zero-Knowledge)</div>
+          <div class="veil-e2ee-title">{media.isE2ee ? 'Uçtan Uca Şifreli Görüşme' : 'Medya Şifrelemesi Kapalı'}</div>
+          <div class="veil-e2ee-subtitle">{media.isE2ee ? 'Sıfır Bilgi (Zero-Knowledge)' : 'Yalnızca taşıma katmanı (DTLS-SRTP)'}</div>
         </div>
       </div>
 
       <p class="veil-e2ee-desc">
-        Bu görüşmedeki tüm ses, görüntü ve ekran akışları katılımcı cihazlarında uçtan uca şifrelenir.
+        {media.isE2ee
+          ? 'Bu görüşmedeki tüm ses, görüntü ve ekran akışları katılımcı cihazlarında uçtan uca şifrelenir.'
+          : 'Bu görüşmede uçtan uca medya şifrelemesi etkinleştirilemedi. Akışlar yalnızca taşıma katmanında (DTLS-SRTP) korunur.'}
       </p>
 
       <div class="veil-e2ee-specs">
         <div class="veil-e2ee-spec-row">
           <span>Protokol</span>
-          <span class="val">MLS E2EE</span>
+          <span class="val">{media.isE2ee ? (media.e2eeScope || 'MLS E2EE') : 'Kapalı'}</span>
         </div>
         <div class="veil-e2ee-spec-row">
           <span>Şifreleme</span>
-          <span class="val">AES-256-GCM</span>
+          <span class="val">{media.isE2ee ? 'SFrame / AES-256-GCM' : '—'}</span>
         </div>
         <div class="veil-e2ee-spec-row">
           <span>Gecikme</span>
@@ -94,6 +97,12 @@
     display: inline-flex;
     align-items: center;
     z-index: 100;
+  }
+
+  .veil-e2ee-badge.off {
+    color: #f59e0b;
+    border-color: #3a2c14;
+    background: #171208;
   }
 
   .veil-e2ee-badge {

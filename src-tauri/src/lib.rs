@@ -219,14 +219,18 @@ pub fn run() {
                     }) else {
                         continue;
                     };
-                    let (db, network) = {
-                        let db = state.db.read().await;
+                    // Snapshot the API client and drop the network read guard before
+                    // the HTTP loop: holding it would block token refresh
+                    // (`network.write()`) for the whole flush.
+                    let (db, api) = {
                         let network = state.network.read().await;
-                        (db, network)
+                        let api = network.api_snapshot();
+                        (state.db.read().await, api)
                     };
-                    // Lock order: identity → db → network (matches commands).
-                    let _ = network.flush_offline_queue(&db, device_id, sender_id).await;
-                    drop(network);
+                    let _ = crate::network::NetworkManager::flush_offline_queue_with(
+                        api, &db, device_id, sender_id,
+                    )
+                    .await;
                     drop(db);
                     messages::purge_expired(&state).await;
                     messages::flush_pending_dm_messages(&state).await;
@@ -252,32 +256,16 @@ pub fn run() {
                     let Some(state) = refresh_handle.try_state::<AppState>() else {
                         continue;
                     };
-                    let token = {
-                        let guard = state.supabase_refresh_token.read().await;
-                        guard.clone()
-                    };
-                    let Some(refresh_token) = token else { continue };
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        async {
-                            let network = state.network.read().await;
-                            network.api.refresh_access_token(&refresh_token).await
-                        },
+                    if state.supabase_refresh_token.read().await.is_none() {
+                        continue;
+                    }
+                    // Process-wide single-flight: never race a 401-driven refresh
+                    // for the same one-time refresh token.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        crate::commands::auth::force_refresh_supabase_session(&state),
                     )
                     .await;
-                    if let Ok(Ok(auth)) = result {
-                        let mut network = state.network.write().await;
-                        network.api.set_access_token(auth.access_token.clone());
-                        network.realtime.set_token(Some(auth.access_token));
-                        network.realtime.force_reconnect();
-                        drop(network);
-                        *state.supabase_refresh_token.write().await = Some(auth.refresh_token.clone());
-                        let db = state.db.read().await;
-                        let identity = state.get_or_restore_identity().await;
-                        if let Some(ref id) = identity {
-                            let _ = db.save_supabase_refresh_token(&id.id, &auth.refresh_token);
-                        }
-                    }
                 }
             });
 

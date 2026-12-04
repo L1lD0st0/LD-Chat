@@ -233,6 +233,42 @@ impl Database {
         Ok(count as u64)
     }
 
+    /// Does this database schema actually contain `table`? Some user tables
+    /// (`mls_local_key_packages`, `mls_decrypted_cache`) are created lazily by
+    /// feature code, so a wipe must never assume every `USER_TABLES` entry
+    /// exists.
+    #[allow(dead_code)] // used by wipe_user_tables and available to reset paths
+    pub fn table_exists(&self, table: &str) -> VeilResult<bool> {
+        self.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            rusqlite::params![table],
+            |row| row.get::<_, bool>(0),
+        )
+    }
+
+    /// Wipe every user-data table, skipping tables that do not exist in this
+    /// schema. This is the safe replacement for iterating `USER_TABLES` and
+    /// issuing unconditional `DELETE`s. Returns the deleted row count.
+    #[allow(dead_code)] // reset paths should call this; existing loop is being migrated
+    pub fn wipe_user_tables(&self) -> VeilResult<usize> {
+        let conn = self.lock()?;
+        let mut deleted = 0usize;
+        for table in USER_TABLES {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                rusqlite::params![table],
+                |row| row.get(0),
+            )?;
+            if exists {
+                deleted += conn.execute(
+                    &format!("DELETE FROM {}", quote_ident(table)),
+                    [],
+                )?;
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Dump every user table as `{ "<table>": [ { "<col>": value, ... }, ... ] }`.
     /// Used by the encrypted data-export archive. Raw ciphertext is exported
     /// as-is (it is already AES-256-GCM at the column layer) — never plaintext.
@@ -329,7 +365,11 @@ impl Database {
 // ── Data-portability archive helpers ─────────────────────────────────────────
 
 /// User tables exported/imported by the data-portability archive and wiped by
-/// `reset_identity`. `_schema_migrations` is intentionally excluded.
+/// `reset_identity`. `_schema_migrations` is intentionally excluded. Keep this
+/// list complete: anything missing here survives a device reset as stale,
+/// unreadable rows (DM ratchet state, MLS caches, bans, membership links …).
+/// Lazily-created tables (MLS caches) may not exist yet; readers/wipers must
+/// guard with `table_exists` / `wipe_user_tables`.
 const EXPORT_TABLES: &[&str] = &[
     "local_identity",
     "user_profiles",
@@ -341,9 +381,21 @@ const EXPORT_TABLES: &[&str] = &[
     "messages",
     "offline_queue",
     "dm_sessions",
+    "dm_pairs",
     "friends",
     "voice_state_cache",
     "app_settings",
+    "file_metadata",
+    "channel_members",
+    "message_keys",
+    "pending_dm_messages",
+    "banned_members",
+    "space_folders",
+    "mls_sessions",
+    "mls_welcomes",
+    "mls_local_key_packages",
+    "mls_decrypted_cache",
+    "discord_webhooks",
 ];
 
 /// Every user-data table — used by the identity reset command to wipe the
@@ -621,5 +673,77 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn user_tables_covers_every_table_created_by_migrations() {
+        let db = test_db();
+        let tables: Vec<String> = db
+            .query_map(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table'
+                   AND name NOT LIKE 'sqlite_%'
+                   AND name <> '_schema_migrations'
+                 ORDER BY name",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!tables.is_empty());
+        for table in tables {
+            assert!(
+                USER_TABLES.contains(&table.as_str()),
+                "USER_TABLES is missing migrated table `{table}`; a device reset would leave stale rows"
+            );
+        }
+    }
+
+    #[test]
+    fn wipe_user_tables_covers_previously_missed_tables_and_skips_lazy_ones() {
+        let db = test_db();
+        let id = Uuid::new_v4();
+        insert_identity(&db, &id);
+        seed_archive_rows(&db);
+        // Rows in tables that used to be missing from USER_TABLES.
+        db.execute(
+            "INSERT INTO dm_pairs (pair_key, channel_id) VALUES ('a:b', 'ch1')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pending_dm_messages (id, channel_id, peer_id, content)
+             VALUES ('p1', 'ch1', 'peer', 'local-only')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO spaces (id, name, owner_id) VALUES ('s', 'S', 'u')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO banned_members (space_id, user_id, banned_by) VALUES ('s', 'u', 'b')",
+            [],
+        )
+        .unwrap();
+
+        let deleted = db.wipe_user_tables().unwrap();
+        // Cascades make the row count smaller than the number of seeded rows;
+        // the per-table check below is the real proof that everything is gone.
+        assert!(deleted > 0, "wipe must delete the seeded user rows");
+
+        for table in USER_TABLES {
+            if !db.table_exists(table).unwrap() {
+                continue; // lazily-created tables are allowed to be absent
+            }
+            let count: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM \"{}\"", table), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "table {table} still holds rows after reset");
+        }
+
+        // The guard keeps a lazy table absent instead of failing the wipe.
+        assert!(!db.table_exists("mls_local_key_packages").unwrap());
+        assert_eq!(db.wipe_user_tables().unwrap(), 0);
     }
 }

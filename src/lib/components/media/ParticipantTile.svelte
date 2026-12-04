@@ -151,6 +151,12 @@
   function syncVideoAttachment(node: HTMLVideoElement | null, currentRoom: Room | null, p: Participant) {
     if (!node || !p) return;
 
+    // Audio state is independent of the camera publication. Compute it BEFORE the
+    // camera lookup so a participant without a camera publication still gets the
+    // mute icon and speaking ring (they used to be skipped by the early return).
+    remoteMicActive = p.isMicrophoneEnabled;
+    remoteSpeaking = p.isSpeaking;
+
     const pub = cameraPublication(p, currentRoom);
     if (!pub) {
       remoteVideoActive = false;
@@ -198,8 +204,6 @@
     // Enabled publication ⇒ show the video box even before frames arrive: a
     // display:none element also keeps adaptiveStream from resuming the stream.
     remoteVideoActive = !pub.isMuted;
-    remoteMicActive = p.isMicrophoneEnabled;
-    remoteSpeaking = p.isSpeaking;
 
     if (!track || track.kind !== Track.Kind.Video || pub.isMuted) {
       if (attachedTrack) detachCurrent(node);

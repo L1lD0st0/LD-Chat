@@ -147,6 +147,66 @@ pub struct JoinBundle {
     pub member_role_ids: Vec<Uuid>,
 }
 
+/// A channel row as returned by the control plane. Every field except `id` is
+/// optional: an omitted column must never overwrite local state with a
+/// fabricated default during reconciliation.
+#[derive(Debug, Clone)]
+pub struct RemoteChannel {
+    pub id: Uuid,
+    pub name: Option<String>,
+    pub channel_type: Option<String>,
+    pub position: Option<i32>,
+    pub is_nsfw: Option<bool>,
+    pub is_e2ee: Option<bool>,
+}
+
+/// Canonical role-permission format: the `Permissions` struct serialized as a
+/// JSON object (camelCase keys). Older clients wrote a bare array of enabled
+/// ids (`["administrator", …]`); both shapes are accepted here so existing
+/// data keeps working. `Database::{get_role, list_roles}` rewrites legacy
+/// array-shaped rows to the canonical object on read.
+pub fn permissions_from_value(value: &serde_json::Value) -> Permissions {
+    if let Some(ids) = value.as_array() {
+        let mut permissions = Permissions::default();
+        let ids: Vec<String> = ids
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        permissions.apply_ids(&ids);
+        return permissions;
+    }
+    // Defensive: a double-encoded JSON string still yields the right struct.
+    if let Some(raw) = value.as_str() {
+        return permissions_from_json_str(raw);
+    }
+    // Full object (the canonical shape).
+    if let Ok(permissions) = serde_json::from_value::<Permissions>(value.clone()) {
+        return permissions;
+    }
+    // Partial object: merge over defaults so missing booleans stay false.
+    let mut merged = serde_json::to_value(Permissions::default())
+        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+    if let (Some(base), Some(incoming)) = (merged.as_object_mut(), value.as_object()) {
+        for (key, val) in incoming {
+            base.insert(key.clone(), val.clone());
+        }
+    }
+    serde_json::from_value(merged).unwrap_or_default()
+}
+
+/// Tolerant parse of the stored permission JSON (object or legacy array).
+pub fn permissions_from_json_str(raw: &str) -> Permissions {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|v| permissions_from_value(&v))
+        .unwrap_or_default()
+}
+
+/// Serialize permissions in the one canonical format (JSON object).
+pub fn permissions_to_value(permissions: &Permissions) -> serde_json::Value {
+    serde_json::to_value(permissions)
+        .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+}
+
 fn parse_uuids(json: &str) -> Vec<Uuid> {
     serde_json::from_str::<Vec<String>>(json)
         .unwrap_or_default()
@@ -174,6 +234,12 @@ impl Database {
             // ON CONFLICT DO UPDATE, not INSERT OR REPLACE: REPLACE deletes the
             // old row first, and `ON DELETE CASCADE` would then wipe the
             // channel's messages and channel_members on every resync.
+            //
+            // Field-preserving update: this model is also fed by remote sync
+            // payloads that carry fabricated defaults (unread 0, mentioned
+            // false, empty overrides, no topic). Those columns are LOCAL-ONLY
+            // and are never overwritten here. Topic / slow mode / last message
+            // are only advanced when the caller actually supplies a value.
             r#"INSERT INTO channels
                (id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
                 slow_mode_seconds, permission_overrides, last_message_id,
@@ -182,16 +248,28 @@ impl Database {
                ON CONFLICT (id) DO UPDATE SET
                    space_id = excluded.space_id,
                    name = excluded.name,
-                   channel_type = excluded.channel_type,
+                   -- `text` is the default used by sync payloads that do not
+                   -- know (or omit) the real type. Never downgrade a local
+                   -- category/voice/announcement/forum/DM row to it, but do
+                   -- honor every other explicit type change.
+                   channel_type = CASE
+                       WHEN excluded.channel_type = 'text'
+                            AND channels.channel_type <> 'text'
+                       THEN channels.channel_type
+                       ELSE excluded.channel_type
+                   END,
                    position = excluded.position,
                    is_nsfw = excluded.is_nsfw,
                    is_e2ee = excluded.is_e2ee,
-                   slow_mode_seconds = excluded.slow_mode_seconds,
-                   permission_overrides = excluded.permission_overrides,
-                   last_message_id = excluded.last_message_id,
-                   unread_count = excluded.unread_count,
-                   mentioned = excluded.mentioned,
-                   topic_ciphertext = excluded.topic_ciphertext,
+                   slow_mode_seconds = CASE
+                       WHEN excluded.slow_mode_seconds > 0 THEN excluded.slow_mode_seconds
+                       ELSE channels.slow_mode_seconds
+                   END,
+                   permission_overrides = channels.permission_overrides,
+                   last_message_id = COALESCE(excluded.last_message_id, channels.last_message_id),
+                   unread_count = channels.unread_count,
+                   mentioned = channels.mentioned,
+                   topic_ciphertext = COALESCE(excluded.topic_ciphertext, channels.topic_ciphertext),
                    updated_at = unixepoch()"#,
             params![
                 channel.id.to_string(),
@@ -211,6 +289,58 @@ impl Database {
             ],
         )?;
         Ok(())
+    }
+
+    /// Upsert one remote-owned channel without touching any local-only column
+    /// (unread state, mentions, permission overrides, topic, slow mode).
+    /// `channel_type`/`position`/flags are only written when the remote row
+    /// actually supplied them, so a partial payload cannot rewrite the local
+    /// category or sidebar order.
+    #[allow(dead_code)] // single-row helper; bulk sync uses reconcile_space_channels
+    pub fn upsert_remote_channel(&self, space_id: &Uuid, channel: &RemoteChannel) -> VeilResult<()> {
+        self.transaction(|tx| write_remote_channel(tx, space_id, channel).map(|_| ()))
+    }
+
+    /// Reconcile the local channel list of one space with a complete remote
+    /// page: remote channels are upserted (add/reorder/rename propagate), and
+    /// only when `remote_complete` is true are local channels missing from the
+    /// page removed (deleted remotely). An error or partial page never deletes.
+    /// Returns the number of locally removed channels.
+    pub fn reconcile_space_channels(
+        &self,
+        space_id: &Uuid,
+        remote: &[RemoteChannel],
+        remote_complete: bool,
+    ) -> VeilResult<usize> {
+        let sid = space_id.to_string();
+        self.transaction(|tx| {
+            for channel in remote {
+                write_remote_channel(tx, space_id, channel)?;
+            }
+            if !remote_complete {
+                return Ok(0);
+            }
+
+            let remote_ids: std::collections::HashSet<String> =
+                remote.iter().map(|c| c.id.to_string()).collect();
+            let local_ids: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT id FROM channels WHERE space_id = ?1")?;
+                let rows = stmt.query_map(params![&sid], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+
+            let mut removed = 0usize;
+            for id in local_ids {
+                if !remote_ids.contains(&id) {
+                    // Messages and channel_members cascade with the channel row.
+                    removed += tx.execute(
+                        "DELETE FROM channels WHERE id = ?1 AND space_id = ?2",
+                        params![id, &sid],
+                    )?;
+                }
+            }
+            Ok(removed)
+        })
     }
 
     pub fn get_channel(&self, id: &Uuid, db_key: Option<&[u8; 32]>) -> VeilResult<Option<Channel>> {
@@ -514,7 +644,7 @@ impl Database {
         );
         let _ = self.execute("DELETE FROM roles WHERE space_id = ?1", params![sid]);
         let _ = self.execute("DELETE FROM space_members WHERE space_id = ?1", params![sid]);
-        let _ = self.execute("DELETE FROM bans WHERE space_id = ?1", params![sid]);
+        let _ = self.execute("DELETE FROM banned_members WHERE space_id = ?1", params![sid]);
         let _ = self.execute("DELETE FROM invites WHERE space_id = ?1", params![sid]);
         let _ = self.execute("DELETE FROM spaces WHERE id = ?1", params![sid]);
         Ok(())
@@ -904,6 +1034,7 @@ impl Database {
     }
 
     pub fn get_role(&self, id: &Uuid) -> VeilResult<Option<RoleRow>> {
+        let _ = self.normalize_legacy_role_permissions();
         let rows = self.query_map(
             "SELECT id, space_id, name, color, permissions, position, is_default FROM roles WHERE id = ?1",
             params![id.to_string()],
@@ -913,11 +1044,43 @@ impl Database {
     }
 
     pub fn list_roles(&self, space_id: &Uuid) -> VeilResult<Vec<RoleRow>> {
+        let _ = self.normalize_legacy_role_permissions();
         self.query_map(
             "SELECT id, space_id, name, color, permissions, position, is_default FROM roles WHERE space_id = ?1 ORDER BY position DESC, name ASC",
             params![space_id.to_string()],
             row_to_role_row,
         )
+    }
+
+    /// Rewrite roles whose `permissions` column is still the legacy JSON array
+    /// (`["administrator", …]`) into the canonical `Permissions` object. Read
+    /// paths parse both shapes anyway; this persists the migration so every
+    /// future reader (and export) sees one format.
+    fn normalize_legacy_role_permissions(&self) -> VeilResult<()> {
+        let rows = self.query_map(
+            "SELECT id, permissions FROM roles",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        for (id, raw) in rows {
+            let legacy = match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Array(_)) => true,
+                Ok(serde_json::Value::Object(_)) => false,
+                // Corrupt row: normalize to a valid canonical object.
+                _ => true,
+            };
+            if !legacy {
+                continue;
+            }
+            let permissions = permissions_from_json_str(&raw);
+            let canonical = serde_json::to_string(&permissions)
+                .map_err(|_| VeilError::SerializationError)?;
+            let _ = self.execute(
+                "UPDATE roles SET permissions = ?1 WHERE id = ?2",
+                params![canonical, id],
+            );
+        }
+        Ok(())
     }
 
     pub fn delete_role(&self, id: &Uuid) -> VeilResult<()> {
@@ -1512,6 +1675,40 @@ impl Database {
 
 // ── Row mapping helpers ─────────────────────────────────────────────────────
 
+/// Write a remote channel row inside an existing transaction. Local-only
+/// columns keep their current values on conflict; remote fields only change
+/// when present.
+fn write_remote_channel(
+    tx: &rusqlite::Transaction<'_>,
+    space_id: &Uuid,
+    channel: &RemoteChannel,
+) -> VeilResult<usize> {
+    let changed = tx.execute(
+        r#"INSERT INTO channels
+             (id, space_id, name, channel_type, position, is_nsfw, is_e2ee)
+           VALUES (?1, ?2, COALESCE(?3, 'kanal'), COALESCE(?4, 'text'),
+                   COALESCE(?5, 0), COALESCE(?6, 0), COALESCE(?7, 0))
+           ON CONFLICT (id) DO UPDATE SET
+             space_id = excluded.space_id,
+             name = COALESCE(?3, channels.name),
+             channel_type = COALESCE(?4, channels.channel_type),
+             position = COALESCE(?5, channels.position),
+             is_nsfw = COALESCE(?6, channels.is_nsfw),
+             is_e2ee = COALESCE(?7, channels.is_e2ee),
+             updated_at = unixepoch()"#,
+        params![
+            channel.id.to_string(),
+            space_id.to_string(),
+            channel.name.as_deref(),
+            channel.channel_type.as_deref(),
+            channel.position,
+            channel.is_nsfw.map(|b| b as i32),
+            channel.is_e2ee.map(|b| b as i32),
+        ],
+    )?;
+    Ok(changed)
+}
+
 fn row_to_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRow> {
     Ok(ChannelRow {
         id: Uuid::parse_str(&row.get::<_, String>(0)?).unwrap_or_else(|_| Uuid::nil()),
@@ -1557,7 +1754,7 @@ fn row_to_role_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoleRow> {
         space_id: Uuid::parse_str(&row.get::<_, String>(1)?).unwrap_or_else(|_| Uuid::nil()),
         name: row.get(2)?,
         color: row.get(3)?,
-        permissions: serde_json::from_str(&perms_json).unwrap_or_default(),
+        permissions: permissions_from_json_str(&perms_json),
         position: row.get::<_, Option<i32>>(5)?.unwrap_or(0),
         is_default: row.get::<_, Option<i32>>(6)?.unwrap_or(0) != 0,
     })
@@ -1781,6 +1978,41 @@ mod tests {
         assert_eq!(messages, 1);
     }
 
+    #[test]
+    fn upsert_channel_does_not_downgrade_a_category_to_text() {
+        let db = test_db();
+        let space_id = Uuid::new_v4();
+        db.insert_space_full(&space_id, "Space", None, &me(), None, None, None, true)
+            .unwrap();
+        let channel_id = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO channels (id, space_id, name, channel_type, position)
+             VALUES (?1, ?2, 'kategori', 'category', 0)",
+            params![channel_id.to_string(), space_id.to_string()],
+        )
+        .unwrap();
+
+        // A legacy sync payload that mapped every unknown type to `text`.
+        let downgraded = Channel {
+            id: channel_id,
+            space_id: Some(space_id),
+            name: "kategori".into(),
+            channel_type: ChannelType::Text,
+            position: 0,
+            topic: None,
+            is_nsfw: false,
+            is_e2ee: true,
+            slow_mode_seconds: 0,
+            permission_overrides: Vec::new(),
+            created_at: Utc::now(),
+            last_message_id: None,
+            unread_count: 0,
+            mentioned: false,
+        };
+        db.upsert_channel(&downgraded, None).unwrap();
+        assert_eq!(raw_channel_state(&db, &channel_id).5, "category");
+    }
+
     fn create_banner_space(db: &Database, banner: &str) -> Uuid {
         let id = Uuid::new_v4();
         db.insert_space_full(&id, "Space", None, &me(), Some(banner), None, None, true)
@@ -1823,5 +2055,166 @@ mod tests {
             db.get_space(&id).unwrap().unwrap().banner_hash.as_deref(),
             Some("local-banner.png"),
         );
+    }
+
+    fn raw_channel_state(db: &Database, id: &Uuid) -> (i64, i64, String, Option<String>, i32, String) {
+        db.query_row(
+            "SELECT unread_count, mentioned, permission_overrides, topic_ciphertext, position, channel_type
+             FROM channels WHERE id = ?1",
+            params![id.to_string()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn upsert_channel_preserves_local_only_state() {
+        let db = test_db();
+        let created = db.create_direct_dm(&me(), &peer(), "Peer", None).unwrap();
+        db.execute(
+            "UPDATE channels SET unread_count = 7, mentioned = 1,
+                    permission_overrides = '[{\"local\":true}]',
+                    topic_ciphertext = 'nonce.ciphertext'
+             WHERE id = ?1",
+            params![created.id.to_string()],
+        )
+        .unwrap();
+
+        // A sync payload carries fabricated defaults for local-only fields.
+        let sync = Channel {
+            id: created.id,
+            space_id: None,
+            name: "Renamed".into(),
+            channel_type: ChannelType::DirectMessage,
+            position: 42,
+            topic: None,
+            is_nsfw: false,
+            is_e2ee: true,
+            slow_mode_seconds: 0,
+            permission_overrides: Vec::new(),
+            created_at: Utc::now(),
+            last_message_id: None,
+            unread_count: 0,
+            mentioned: false,
+        };
+        db.upsert_channel(&sync, None).unwrap();
+
+        let (unread, mentioned, overrides, topic, position, _) = raw_channel_state(&db, &created.id);
+        assert_eq!(unread, 7, "unread state must survive a resync");
+        assert_eq!(mentioned, 1, "mention flag must survive a resync");
+        assert_eq!(overrides, "[{\"local\":true}]", "overrides are local-only");
+        assert_eq!(topic.as_deref(), Some("nonce.ciphertext"), "topic is local-only");
+        assert_eq!(position, 42, "explicit remote position still updates");
+    }
+
+    #[test]
+    fn reconcile_space_channels_updates_adds_and_deletes_only_on_complete_page() {
+        let db = test_db();
+        let space_id = Uuid::new_v4();
+        db.insert_space_full(&space_id, "Space", None, &me(), None, None, None, true)
+            .unwrap();
+
+        let kept = Uuid::new_v4();
+        let stale = Uuid::new_v4();
+        let remote = |id, name: &str, ctype: &str, position: i32| RemoteChannel {
+            id,
+            name: Some(name.into()),
+            channel_type: Some(ctype.into()),
+            position: Some(position),
+            is_nsfw: Some(false),
+            is_e2ee: Some(true),
+        };
+        db.upsert_remote_channel(&space_id, &remote(kept, "genel", "text", 5))
+            .unwrap();
+        // Category channels must not be downgraded to text.
+        db.upsert_remote_channel(&space_id, &remote(stale, "kategori", "category", 0))
+            .unwrap();
+        db.execute(
+            "UPDATE channels SET unread_count = 3, mentioned = 1 WHERE id = ?1",
+            params![kept.to_string()],
+        )
+        .unwrap();
+
+        // Partial page: update + insert, but never delete.
+        let added = Uuid::new_v4();
+        let partial = vec![
+            remote(kept, "duyurular", "announcement", 2),
+            remote(added, "yeni", "text", 9),
+        ];
+        assert_eq!(db.reconcile_space_channels(&space_id, &partial, false).unwrap(), 0);
+        assert_eq!(db.get_channels_for_space(&space_id).unwrap().len(), 3);
+
+        let rows = db.get_channels_for_space(&space_id).unwrap();
+        let kept_row = rows.iter().find(|r| r.id == kept).unwrap();
+        assert_eq!(kept_row.name, "duyurular");
+        assert_eq!(kept_row.channel_type, "announcement");
+        assert_eq!(kept_row.position, 2);
+        assert_eq!(kept_row.unread_count, 3, "reconcile keeps local unread state");
+        assert!(kept_row.mentioned);
+        let category = rows.iter().find(|r| r.id == stale).unwrap();
+        assert_eq!(category.channel_type, "category");
+
+        // Complete page without `stale`/`added`: they are gone remotely.
+        // Deletion is only allowed on a provably complete page.
+        let complete = vec![remote(kept, "duyurular", "announcement", 2)];
+        assert_eq!(db.reconcile_space_channels(&space_id, &complete, true).unwrap(), 2);
+        let rows = db.get_channels_for_space(&space_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, kept);
+    }
+
+    #[test]
+    fn legacy_role_permission_array_is_read_and_migrated() {
+        let db = test_db();
+        let space_id = Uuid::new_v4();
+        db.insert_space_full(&space_id, "Space", None, &me(), None, None, None, true)
+            .unwrap();
+        let role_id = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO roles (id, space_id, name, permissions, position)
+             VALUES (?1, ?2, 'Admin', '[\"administrator\",\"manage_roles\"]', 1)",
+            params![role_id.to_string(), space_id.to_string()],
+        )
+        .unwrap();
+
+        let role = db.get_role(&role_id).unwrap().expect("legacy role must load");
+        assert!(role.permissions.administrator, "administrator parses from the legacy array");
+        assert!(role.permissions.manage_roles);
+        assert!(!role.permissions.send_messages);
+
+        // Reading it migrates the stored form to the canonical JSON object.
+        let raw: String = db
+            .query_row(
+                "SELECT permissions FROM roles WHERE id = ?1",
+                params![role_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw.trim_start().starts_with('{'), "legacy array rewritten as object: {raw}");
+
+        // Canonical objects keep working.
+        let mut canonical = Permissions::default();
+        canonical.ban_members = true;
+        db.upsert_role(
+            &role_id,
+            &space_id,
+            "Admin",
+            None,
+            &canonical,
+            1,
+        )
+        .unwrap();
+        let role = db.get_role(&role_id).unwrap().unwrap();
+        assert!(role.permissions.ban_members);
+        assert!(!role.permissions.administrator);
     }
 }

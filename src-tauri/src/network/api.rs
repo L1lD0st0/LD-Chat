@@ -11,6 +11,7 @@ use tracing::{debug, error, warn};
 use crate::error::{VeilError, VeilResult};
 use crate::config;
 
+#[derive(Clone)]
 pub struct ApiClient {
     client: Client,
     base_url: String,
@@ -406,37 +407,84 @@ impl ApiClient {
     /// Upload an opaque (already encrypted) blob to Supabase Storage.
     /// Paths are namespaced: `files/{channel}/{fileId}` — plaintext filenames
     /// never reach the server.
+    ///
+    /// Retry policy (deliberately narrow):
+    /// * `401` — the JWT is expired. Re-sending the *same* token (as POST or as a
+    ///   PUT fallback) can never succeed, so this fails fast with
+    ///   [`VeilError::Unauthenticated`] and logs the real status; the caller is
+    ///   expected to refresh the Supabase session and retry. (The refresh itself
+    ///   lives in `commands::auth` because it needs the persisted refresh token —
+    ///   this client only holds an access token.)
+    /// * `403` — bucket/policy denial. Never retried, never downgraded to a PUT
+    ///   fallback: the same headers would be rejected again.
+    /// * `404` / `405` / `501` — the deployment does not accept `POST` for this
+    ///   object route, so one `PUT` fallback is attempted.
+    /// * anything else — final (the real status is logged).
+    ///
+    /// All storage requests keep the long [`STORAGE_TRANSFER_TIMEOUT`] (an
+    /// encrypted file upload is not a control-plane call).
     pub async fn upload_blob(&self, path: &str, bytes: Vec<u8>) -> VeilResult<()> {
         let url = format!("{}/storage/v1/object/{}", self.base_url, path);
         // The `avatars`/`banners` buckets only accept image/* MIME types, so the
         // content type must match the file, not the generic octet-stream.
         let content_type = content_type_for_path(path);
-        let resp = self.client
-            .post(&url)
+
+        let resp = self
+            .storage_write(reqwest::Method::POST, &url, content_type, &bytes)
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+
+        if storage_write_fallback(status.as_u16()) {
+            let put_resp = self
+                .storage_write(reqwest::Method::PUT, &url, content_type, &bytes)
+                .await?;
+            let put_status = put_resp.status();
+            if put_status.is_success() {
+                return Ok(());
+            }
+            let reason = postgrest_reason(&put_resp.text().await.unwrap_or_default());
+            warn!(
+                "Storage upload failed for {}: POST {} then PUT {} ({})",
+                path, status, put_status, reason
+            );
+            return Err(status_error(put_status.as_u16(), &reason));
+        }
+
+        // Never retried here (see the retry policy above); just report the truth.
+        let reason = postgrest_reason(&resp.text().await.unwrap_or_default());
+        warn!(
+            "Storage upload failed for {} with status {} ({})",
+            path, status, reason
+        );
+        Err(status_error(status.as_u16(), &reason))
+    }
+
+    /// One storage write attempt. Every call carries the long transfer timeout.
+    async fn storage_write(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> VeilResult<reqwest::Response> {
+        let request = if method == reqwest::Method::PUT {
+            self.client.put(url)
+        } else {
+            self.client.post(url)
+        };
+        let resp = request
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
             .header("Content-Type", content_type)
             .header("x-upsert", "true")
-            .body(bytes.clone())
+            .body(bytes.to_vec())
             .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await?;
-        if resp.status().is_client_error() {
-            let put_resp = self.client
-                .put(&url)
-                .header("apikey", &self.anon_key)
-                .header("Authorization", self.auth_header())
-                .header("Content-Type", content_type)
-                .header("x-upsert", "true")
-                .body(bytes)
-                .timeout(STORAGE_TRANSFER_TIMEOUT)
-                .send()
-                .await?;
-            self.check_status(put_resp.status())?;
-            return Ok(());
-        }
-        self.check_status(resp.status())?;
-        Ok(())
+        Ok(resp)
     }
 
     /// Download an opaque blob from Supabase Storage.
@@ -690,6 +738,14 @@ fn postgrest_reason(body: &str) -> String {
     out.chars().take(200).collect()
 }
 
+/// Storage verb fallback policy: only when the server says the `POST` route or
+/// method itself is unsupported. `401` (expired JWT) and `403` (bucket policy)
+/// must never be retried — repeating the same request cannot change the answer,
+/// and a blind `PUT` retry just doubled the failed transfer.
+fn storage_write_fallback(status: u16) -> bool {
+    matches!(status, 404 | 405 | 501)
+}
+
 /// Same mapping as [`ApiClient::check_status`], but carries the server's own
 /// explanation into the 400 (validation/constraint) case.
 fn status_error(status: u16, reason: &str) -> VeilError {
@@ -702,5 +758,37 @@ fn status_error(status: u16, reason: &str) -> VeilError {
         403 => VeilError::PermissionDenied,
         429 => VeilError::RateLimitError,
         s => VeilError::ServerError { code: s },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_upload_never_retries_auth_failures() {
+        // 401 (expired JWT) and 403 (bucket policy) must fail fast: a blind
+        // POST→PUT retry used to burn a second 120 s transfer and log a useless
+        // "400" instead of the real status.
+        assert!(!storage_write_fallback(401));
+        assert!(!storage_write_fallback(403));
+    }
+
+    #[test]
+    fn storage_upload_falls_back_only_when_the_verb_is_unsupported() {
+        for status in [404u16, 405, 501] {
+            assert!(storage_write_fallback(status), "status {status} should retry");
+        }
+        for status in [200u16, 201, 400, 409, 413, 415, 429, 500, 502, 503] {
+            assert!(!storage_write_fallback(status), "status {status} should not retry");
+        }
+    }
+
+    #[test]
+    fn timeouts_keep_control_plane_fast_and_storage_transfers_long() {
+        // Control-plane calls fail fast; storage transfers keep their own budget.
+        assert_eq!(API_REQUEST_TIMEOUT, std::time::Duration::from_secs(10));
+        assert_eq!(API_CONNECT_TIMEOUT, std::time::Duration::from_secs(5));
+        assert_eq!(STORAGE_TRANSFER_TIMEOUT, std::time::Duration::from_secs(120));
     }
 }

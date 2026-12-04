@@ -111,6 +111,9 @@
       }
     } catch (err) {
       const msg = String(err);
+      // A failed join may still have announced presence server-side (the Rust
+      // join broadcast happens before the LiveKit connect); clear the ghost.
+      void invoke('leave_voice_channel').catch(() => {});
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
         toastStore.error(`Arama başlatılamadı: ${msg.replace(/^Error:\s*/, '')}`);
       }
@@ -146,25 +149,67 @@
     isScreenSharing?: boolean;
     isSpeaking?: boolean;
     isBot?: boolean;
+    /** Wall-clock of the last `voice_presence` seen for this user (ghost TTL). */
+    lastSeen: number;
   }
   let remoteVoiceUsers = $state<Record<string, VoiceUserEntry[]>>({});
+
+  // Presence is ephemeral: a client that crashes or loses the network never sends
+  // `leave`. Every in-call client re-announces its state on this heartbeat, and
+  // entries older than the TTL are pruned as ghosts.
+  const VOICE_PRESENCE_HEARTBEAT_MS = 15_000;
+  const VOICE_PRESENCE_TTL_MS = 60_000;
+  let presenceHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let presencePruneTimer: ReturnType<typeof setInterval> | null = null;
+
+  /**
+   * Broadcast this client's voice state. The only presence command the Rust side
+   * exposes is `broadcast_voice_state`; an empty `channel_id` is the presence
+   * *query* marker (the receiver answers with its real channel), which is how a
+   * space switch asks "who is in voice?" without a dedicated Rust command.
+   */
+  function broadcastVoiceState(channelId: string) {
+    void invoke('broadcast_voice_state', {
+      input: {
+        channel_id: channelId,
+        is_muted: media.isMuted,
+        is_deafened: media.isDeafened,
+        is_camera_on: media.isCameraOn,
+        is_screen_sharing: media.isScreenSharing,
+        is_speaking: media.isSpeaking,
+      },
+    }).catch(() => {});
+  }
+
+  function requestVoicePresence() {
+    broadcastVoiceState('');
+  }
+
+  function isVoicePresenceRequest(p: any): boolean {
+    if (p?.type === 'request_voice_presence' || p?.action === 'query_voice_presence') return true;
+    // Query shape emitted by requestVoicePresence() through broadcast_voice_state.
+    return p?.type === 'voice_presence' && p?.action === 'state' && !p?.channel_id;
+  }
+
+  function pruneStaleVoiceUsers() {
+    const cutoff = Date.now() - VOICE_PRESENCE_TTL_MS;
+    let changed = false;
+    const next: Record<string, VoiceUserEntry[]> = {};
+    for (const [cid, list] of Object.entries(remoteVoiceUsers)) {
+      const fresh = list.filter((u) => u.lastSeen >= cutoff);
+      if (fresh.length !== list.length) changed = true;
+      if (fresh.length > 0) next[cid] = fresh;
+    }
+    if (changed) remoteVoiceUsers = next;
+  }
 
   onMount(() => {
     const unlisten = listen('veilanon:broadcast', (e: any) => {
       const p = e.payload;
-      if (p?.type === 'request_voice_presence' || p?.action === 'query_voice_presence') {
-        if (media.isInCall && media.channelId) {
-          void invoke('broadcast_voice_state', {
-            input: {
-              channel_id: media.channelId,
-              is_muted: media.isMuted,
-              is_deafened: media.isDeafened,
-              is_camera_on: media.isCameraOn,
-              is_screen_sharing: media.isScreenSharing,
-              is_speaking: media.isSpeaking,
-            },
-          }).catch(() => {});
-        }
+
+      if (isVoicePresenceRequest(p)) {
+        // Someone switched space / opened a voice channel: answer with our state.
+        if (media.isInCall && media.channelId) broadcastVoiceState(media.channelId);
         return;
       }
 
@@ -174,8 +219,21 @@
         const name = p.display_name || p.username || 'Kullanıcı';
         const avatarHash = p.avatar_hash || null;
         if (!uid) return;
+        // Ignore our own echo — our row is rendered from media.participants.
+        if ($authStore.identity?.id === uid) return;
         if ((p.action === 'join' || p.action === 'state') && cid) {
-          const list = remoteVoiceUsers[cid] ?? [];
+          // A user can only be in one voice channel: scrub stale copies from any
+          // other channel before upserting the fresh entry.
+          const next: Record<string, VoiceUserEntry[]> = { ...remoteVoiceUsers };
+          for (const other of Object.keys(next)) {
+            if (other === cid) continue;
+            const remaining = next[other].filter((u) => u.id !== uid);
+            if (remaining.length !== next[other].length) {
+              if (remaining.length > 0) next[other] = remaining;
+              else delete next[other];
+            }
+          }
+          const list = next[cid] ?? [];
           const existingIdx = list.findIndex((u) => u.id === uid);
           const entry: VoiceUserEntry = {
             id: uid,
@@ -187,46 +245,71 @@
             isScreenSharing: p.is_screen_sharing ?? false,
             isSpeaking: p.is_speaking ?? false,
             isBot: p.is_bot === true || p.isBot === true,
+            lastSeen: Date.now(),
           };
           if (existingIdx !== -1) {
             const copy = [...list];
             copy[existingIdx] = { ...copy[existingIdx], ...entry };
-            remoteVoiceUsers = { ...remoteVoiceUsers, [cid]: copy };
+            next[cid] = copy;
           } else {
-            remoteVoiceUsers = {
-              ...remoteVoiceUsers,
-              [cid]: [...list, entry],
-            };
+            next[cid] = [...list, entry];
           }
+          remoteVoiceUsers = next;
         } else if (p.action === 'leave') {
           const updated: Record<string, VoiceUserEntry[]> = {};
           for (const c in remoteVoiceUsers) {
-            updated[c] = (remoteVoiceUsers[c] ?? []).filter((u) => u.id !== uid);
+            const remaining = (remoteVoiceUsers[c] ?? []).filter((u) => u.id !== uid);
+            if (remaining.length > 0) updated[c] = remaining;
           }
           remoteVoiceUsers = updated;
         }
       }
     });
 
+    presencePruneTimer = setInterval(pruneStaleVoiceUsers, VOICE_PRESENCE_HEARTBEAT_MS);
+    presenceHeartbeatTimer = setInterval(() => {
+      // Keep our own entry fresh for peers while we are connected.
+      if (media.isInCall && media.channelId) broadcastVoiceState(media.channelId);
+    }, VOICE_PRESENCE_HEARTBEAT_MS);
+
     return () => {
+      if (presencePruneTimer) clearInterval(presencePruneTimer);
+      if (presenceHeartbeatTimer) clearInterval(presenceHeartbeatTimer);
+      presencePruneTimer = null;
+      presenceHeartbeatTimer = null;
       unlisten.then((fn) => fn()).catch(() => {});
     };
   });
 
-  // Query voice presence when switching spaces so we immediately see who is in voice
+  // Query voice presence when the active space changes (and again once its voice
+  // channels have loaded) so the sidebar immediately shows who is connected.
+  let presenceRequestKey = '';
   $effect(() => {
-    if (ui.activeSpaceId) {
-      void invoke('broadcast_voice_state', {
-        input: {
-          channel_id: '',
-          is_muted: media.isMuted,
-          is_deafened: media.isDeafened,
-          is_camera_on: media.isCameraOn,
-          is_screen_sharing: media.isScreenSharing,
-          is_speaking: media.isSpeaking,
-        },
-      }).catch(() => {});
+    const spaceId = ui.activeSpaceId;
+    if (!spaceId) {
+      presenceRequestKey = '';
+      return;
     }
+    const voiceIds = channels.filter((c) => c.channelType === 'voice').map((c) => c.id);
+    const key = `${spaceId}:${voiceIds.join(',')}`;
+    if (key === presenceRequestKey) return;
+    presenceRequestKey = key;
+    requestVoicePresence();
+  });
+
+  // Also query when we subscribe to a voice channel, so we learn about peers who
+  // joined before us and never re-announced their state.
+  let presenceChannelId: string | null = null;
+  $effect(() => {
+    const inCall = media.isInCall;
+    const channelId = media.channelId;
+    if (!inCall || !channelId) {
+      presenceChannelId = null;
+      return;
+    }
+    if (channelId === presenceChannelId) return;
+    presenceChannelId = channelId;
+    requestVoicePresence();
   });
 
   // Broadcast local voice state to space members when active in a channel
@@ -258,7 +341,8 @@
         await mediaStore.joinVoice(ch.id);
       }
     } catch {
-      // error handled smoothly
+      // The join announced presence before connecting; make sure no ghost stays.
+      void invoke('leave_voice_channel').catch(() => {});
     } finally {
       joiningChannelId = null;
     }

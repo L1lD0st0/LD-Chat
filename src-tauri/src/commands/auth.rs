@@ -3,13 +3,14 @@
 //! SECURITY: Passphrase never logged. Private keys never returned via IPC.
 //! Only public keys and non-sensitive status information cross the IPC boundary.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{Emitter, Manager, State};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use tracing::{debug, info, warn};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use once_cell::sync::Lazy;
 
 use crate::state::AppState;
 use crate::config;
@@ -17,6 +18,7 @@ use crate::error::{VeilError, VeilResult};
 use crate::crypto::identity::{fingerprint_for_keys, DeviceIdentity, DevicePublicIdentity};
 use crate::crypto::keystore::{format_recovery_code, parse_recovery_code, DecryptedKeyBundle};
 use crate::models::user::Identity;
+use crate::network::api::AuthResponse;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -139,6 +141,27 @@ fn reset_attempts(state: &AppState) {
     state.failed_attempts.store(0, Ordering::Relaxed);
 }
 
+/// Deterministic GoTrue email for a local username.
+///
+/// Username changes MUST keep this in sync with the Auth account, otherwise the
+/// next `load_identity` derives a different email/password pair and GoTrue
+/// answers 400 (which used to be mistaken for a deleted account).
+fn auth_email_for(username: &str) -> String {
+    format!("{}@user.veilanon.internal", username.trim().to_lowercase())
+}
+
+/// A destructive "account deleted" wipe is allowed ONLY on a positive deletion
+/// signal from the server.
+///
+/// GoTrue answers `400 invalid_grant` for a wrong password, a rotated
+/// one-time credential or a transient mailer/rate-limit fault. None of those
+/// prove the account is gone, so they must never erase the keystore/local DB.
+/// A real `404` from the auth endpoint is the only confirmation available to
+/// the client.
+fn account_deletion_confirmed(error: &VeilError) -> bool {
+    matches!(error, VeilError::ServerError { code: 404 })
+}
+
 /// Create a new identity (first-time setup or clean reset)
 /// Returns the recovery code ONCE — user must store it safely
 #[tauri::command]
@@ -196,7 +219,7 @@ pub async fn create_identity(
     let public = device_identity.public_identity()?;
     let recovery_code = format_recovery_code(&recovery_entropy);
 
-    let auth_email = format!("{}@user.veilanon.internal", clean_username);
+    let auth_email = auth_email_for(&clean_username);
     let initial_display_name = if input.display_name.trim().is_empty() {
         clean_username.clone()
     } else {
@@ -407,9 +430,33 @@ pub async fn login_with_credentials(
         return Err(VeilError::InvalidInput("Parola en az 8 karakter olmalıdır.".into()));
     }
 
-    // 1. Derive deterministic keys and Supabase credentials
-    let (device_identity, db_key, recovery_entropy, auth_password) =
-        crate::crypto::derive_identity_bundle(&clean_username, &input.passphrase)?;
+    // 1. Prefer the on-device keystore bundle when it belongs to this username.
+    //    Deterministic derivation is username-bound: after a username change,
+    //    only the stored bundle (and its recovery entropy) still describes this
+    //    identity. Deriving fresh keys here would silently replace them.
+    let local_bundle = {
+        let stored_username = state
+            .get_or_restore_identity()
+            .await
+            .map(|identity| identity.username.to_lowercase());
+        if stored_username.as_deref() == Some(clean_username.as_str()) {
+            state.keystore.load_keys(&input.passphrase).ok()
+        } else {
+            None
+        }
+    };
+
+    let (device_identity, db_key, recovery_entropy, auth_password) = if let Some(bundle) = local_bundle {
+        let device_identity = DeviceIdentity::from_bytes(bundle.dh_private, bundle.signing_private);
+        let auth_password = crate::crypto::derive_identity_bundle_from_recovery(
+            &clean_username,
+            &bundle.recovery_entropy,
+        )?
+        .2;
+        (device_identity, bundle.db_key, bundle.recovery_entropy, auth_password)
+    } else {
+        crate::crypto::derive_identity_bundle(&clean_username, &input.passphrase)?
+    };
     let (dh_priv, sign_priv) = device_identity.export_private_bytes();
     let public = device_identity.public_identity()?;
 
@@ -421,7 +468,7 @@ pub async fn login_with_credentials(
     };
 
     // 2. Authenticate to Supabase GoTrue with deterministic credentials
-    let auth_email = format!("{}@user.veilanon.internal", clean_username);
+    let auth_email = auth_email_for(&clean_username);
     let mut auth_user_id: Option<Uuid> = None;
     let mut remote_profile: Option<(String, String, Option<String>, Option<String>)> = None;
 
@@ -432,6 +479,30 @@ pub async fn login_with_credentials(
             state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
         )
         .await;
+
+        // Legacy accounts whose server password predates the entropy-derived
+        // scheme: retry once with the passphrase-derived secret (only computed
+        // after a rejection, since Argon2 is expensive).
+        let auth_res = match &auth_res {
+            Ok(Err(VeilError::InvalidInput(_))) => {
+                if let Ok((_, _, _, legacy_password)) =
+                    crate::crypto::derive_identity_bundle(&clean_username, &input.passphrase)
+                {
+                    if legacy_password != auth_password {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            state.network.read().await.api.sign_in_with_password(&auth_email, &legacy_password),
+                        )
+                        .await
+                    } else {
+                        auth_res
+                    }
+                } else {
+                    auth_res
+                }
+            }
+            _ => auth_res,
+        };
 
         match auth_res {
             Ok(Ok(auth)) => {
@@ -455,17 +526,21 @@ pub async fn login_with_credentials(
         // Now with authenticated JWT, fetch user's real profile from Supabase
         if let Some(uid) = &auth_user_id {
             let filter = format!("id=eq.{}", uid);
-            let rows: Vec<serde_json::Value> = state
-                .network
-                .read()
-                .await
-                .api
-                .select("users", &filter, None, Some(1))
-                .await
-                .unwrap_or_default();
+            let rows: Vec<serde_json::Value> =
+                select_authenticated(&state, "users", &filter, None, Some(1))
+                    .await
+                    .unwrap_or_default();
 
             if let Some(row) = rows.first() {
-                let un = row.get("username").and_then(|v| v.as_str()).unwrap_or(&clean_username).to_string();
+                // Never let a stale remote row rename the account out from
+                // under the deterministic Auth email/password (see
+                // `load_identity` for the same guard).
+                let un = row
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.eq_ignore_ascii_case(&clean_username))
+                    .unwrap_or(&clean_username)
+                    .to_string();
                 let disp = row.get("display_name").and_then(|v| v.as_str()).unwrap_or(&clean_username).to_string();
                 let av = row.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
                 let ban = row.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
@@ -714,6 +789,12 @@ pub async fn login_with_credentials(
 
 /// Update the local identity's display name / avatar hash (profile edit).
 /// No key material is touched; only non-sensitive profile metadata.
+///
+/// A username change also rewrites the deterministic Supabase Auth identity
+/// (`<username>@user.veilanon.internal` + password derived from the stored
+/// recovery entropy). That update happens BEFORE the local rename, so a
+/// rejected/unconfirmed change leaves the device on the old, working identity
+/// instead of breaking the next `load_identity` sign-in.
 #[tauri::command]
 pub async fn update_profile(
     input: UpdateProfileInput,
@@ -728,6 +809,13 @@ pub async fn update_profile(
     if let Some(hash) = &input.avatar_hash {
         if hash.len() > 512 {
             return Err(VeilError::InvalidInput("Avatar hash too long".into()));
+        }
+    }
+    // Validate before writing anything: the old code checked the bio limit
+    // after the profile rows had already been updated.
+    if let Some(bio) = &input.bio {
+        if bio.chars().count() > 200 {
+            return Err(VeilError::InvalidInput("Bio must be 1-200 characters".into()));
         }
     }
 
@@ -779,8 +867,8 @@ pub async fn update_profile(
         }
         // Unique check if changed
         if u != old_username.to_lowercase() && config::configured("VEILANON_SUPABASE_URL") {
-            let network = state.network.read().await;
-            if let Ok(users) = network.api.select::<serde_json::Value>(
+            if let Ok(users) = select_authenticated::<serde_json::Value>(
+                &state,
                 "users",
                 &format!("username=eq.{}", u),
                 None,
@@ -797,13 +885,63 @@ pub async fn update_profile(
         }
         u
     } else {
-        old_username
+        old_username.clone()
     };
 
-    {
+    let username_changed = target_username != old_username;
+
+    // The keystore caches the recovery entropy while unlocked; the Auth
+    // password is HKDF(username || entropy), so renaming needs it to keep the
+    // account credentials derivable on the next launch.
+    let mut rename_entropy: Option<[u8; 24]> = None;
+    if username_changed && config::configured("VEILANON_SUPABASE_URL") {
+        let entropy = state.keystore.recovery_entropy().ok_or_else(|| {
+            VeilError::InvalidInput(
+                "Kullanıcı adını değiştirmek için oturumu parolanızla yeniden açmanız gerekiyor."
+                    .into(),
+            )
+        })?;
+        update_remote_auth_identity(&state, &old_username, &target_username, &entropy).await?;
+
+        // `public.users.username` is the authoritative uniqueness constraint
+        // for discovery; a rename that only reached Auth would leave other
+        // clients on the old handle. Require this mirror to land too, or roll
+        // the Auth email/password back so both sides stay on the old name.
+        let mirrored = {
+            let network = state.network.read().await;
+            upsert_remote_user_resilient(
+                &network.api,
+                &identity_id,
+                &target_username,
+                display_name,
+                target_avatar.as_deref(),
+                target_banner.as_deref(),
+                input.bio.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                input
+                    .custom_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            )
+            .await
+        };
+        if let Err(e) = mirrored {
+            warn!(
+                "Username rename could not be mirrored to public.users ({}); rolling back Auth change",
+                e
+            );
+            let _ = update_remote_auth_identity(&state, &target_username, &old_username, &entropy).await;
+            return Err(VeilError::Network(
+                "Kullanıcı adı sunucuya yazılamadı; lütfen tekrar deneyin.".into(),
+            ));
+        }
+        rename_entropy = Some(entropy);
+    }
+
+    let db_result: VeilResult<()> = async {
         let db = state.db.read().await;
         db.update_local_identity(&identity_id, display_name, target_avatar.as_deref())?;
-        if input.username.is_some() {
+        if username_changed {
             db.set_local_identity_username(&identity_id, &target_username)?;
         }
         db.set_local_identity_banner(&identity_id, target_banner.as_deref())?;
@@ -814,9 +952,6 @@ pub async fn update_profile(
         }
         // "Hakkımda" metni yerel profilde şifreli saklanır (DB anahtarıyla).
         if let Some(bio) = &input.bio {
-            if bio.chars().count() > 200 {
-                return Err(VeilError::InvalidInput("Bio must be 1-200 characters".into()));
-            }
             db.update_local_bio(&identity_id, Some(bio.trim()))?;
             let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
             let (ct, nonce) = crate::crypto::encrypt_aes_gcm(&db_key, bio.as_bytes())?;
@@ -824,6 +959,17 @@ pub async fn update_profile(
             payload.extend_from_slice(&nonce);
             db.update_profile_bio(&identity_id, Some(&B64.encode(&payload)))?;
         }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = db_result {
+        // Auth email/password were already rotated. Put them back so a failed
+        // local write never leaves the account unreachable on the next launch.
+        if let Some(entropy) = rename_entropy {
+            let _ = update_remote_auth_identity(&state, &target_username, &old_username, &entropy).await;
+        }
+        return Err(err);
     }
 
     {
@@ -888,6 +1034,157 @@ pub async fn update_profile(
     let _ = state.app.emit("presence:changed", serde_json::json!({ "userId": identity_id.to_string() }));
     info!("Profile updated");
     Ok(())
+}
+
+/// Rewrite the deterministic GoTrue identity after a local username change.
+///
+/// The email (`<username>@user.veilanon.internal`) and the derived password are
+/// exactly what the next `load_identity` will use. The request borrows the
+/// user's own session (APIs: `PUT /auth/v1/user`), which is refreshed through
+/// the single-flight gate first because the in-memory access token is private
+/// to `ApiClient`.
+///
+/// Returns `Err` when GoTrue did not actually apply the new email (e.g. email
+/// confirmation is enabled). In that case the old password is restored and the
+/// caller must not rename locally.
+async fn update_remote_auth_identity(
+    state: &AppState,
+    old_username: &str,
+    new_username: &str,
+    recovery_entropy: &[u8; 24],
+) -> VeilResult<()> {
+    let base_url = config::var("VEILANON_SUPABASE_URL").unwrap_or_default();
+    let anon_key = config::var("VEILANON_SUPABASE_ANON_KEY").unwrap_or_default();
+    if base_url.trim().is_empty() || anon_key.trim().is_empty() {
+        return Err(VeilError::NotConfigured(
+            "Sunucu bağlantısı yapılandırılmamış.".into(),
+        ));
+    }
+    let base_url = base_url.trim_end_matches('/').to_string();
+
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .ok_or(VeilError::Unauthenticated)?;
+
+    // Always rotate under the gate for this call: we need the raw access token
+    // and `ApiClient` never exposes it. This is one refresh per rename.
+    let auth = match refresh_session_shared(
+        Some(identity.id),
+        &state.db,
+        &state.network,
+        &state.supabase_refresh_token,
+        true,
+    )
+    .await
+    {
+        RefreshOutcome::Refreshed(auth) => auth,
+        _ => {
+            return Err(VeilError::Network(
+                "Oturum yenilenemedi; kullanıcı adı değiştirilemedi.".into(),
+            ))
+        }
+    };
+
+    let proxy = state
+        .network
+        .read()
+        .await
+        .api
+        .get_active_proxy()
+        .map(str::to_string);
+    let client = crate::network::ApiClient::build_http_client(proxy.as_deref())?;
+
+    let access_token = auth.access_token;
+    let new_email = auth_email_for(new_username);
+    let new_password = crate::crypto::derive_identity_bundle_from_recovery(
+        new_username,
+        recovery_entropy,
+    )?
+    .2;
+
+    let resp = gotrue_update_user(
+        &client,
+        &base_url,
+        &anon_key,
+        &access_token,
+        &serde_json::json!({
+            "email": new_email,
+            "password": new_password,
+        }),
+    )
+    .await?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        // Never log the body (it can echo account data); the status is enough.
+        warn!("GoTrue username update rejected with status {}", status);
+        return Err(match status.as_u16() {
+            400 => VeilError::InvalidInput(
+                "Kullanıcı adı sunucuda güncellenemedi; lütfen tekrar deneyin.".into(),
+            ),
+            401 => VeilError::Unauthenticated,
+            403 => VeilError::PermissionDenied,
+            429 => VeilError::RateLimitError,
+            code => VeilError::ServerError { code },
+        });
+    }
+
+    let applied = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("email").and_then(|e| e.as_str()).map(|e| e.eq_ignore_ascii_case(&new_email)))
+        .unwrap_or(false);
+    if !applied {
+        // Email confirmation is enabled: GoTrue accepted the request but the
+        // address is still pending. The password may have changed, so restore
+        // the old one to keep the account usable with the old username.
+        warn!("GoTrue did not apply the new email (confirmation required); restoring old password");
+        let old_password = crate::crypto::derive_identity_bundle_from_recovery(
+            old_username,
+            recovery_entropy,
+        )?
+        .2;
+        let _ = gotrue_update_user(
+            &client,
+            &base_url,
+            &anon_key,
+            &access_token,
+            &serde_json::json!({ "password": old_password }),
+        )
+        .await;
+        return Err(VeilError::InvalidInput(
+            "Kullanıcı adı değişikliği e-posta doğrulaması gerektiriyor; bu cihazda uygulanamıyor."
+                .into(),
+        ));
+    }
+
+    debug!("Supabase Auth identity renamed for {}", new_username);
+    Ok(())
+}
+
+/// `PUT /auth/v1/user` against GoTrue using the user's own Bearer session.
+async fn gotrue_update_user(
+    client: &reqwest::Client,
+    base_url: &str,
+    anon_key: &str,
+    access_token: &str,
+    body: &serde_json::Value,
+) -> VeilResult<reqwest::Response> {
+    let client = client.clone();
+    let url = format!("{}/auth/v1/user", base_url);
+    let anon_key = anon_key.to_string();
+    let access_token = access_token.to_string();
+    let body = body.clone();
+    let resp = client
+        .put(&url)
+        .header("apikey", &anon_key)
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await?;
+    Ok(resp)
 }
 
 /// Check if a username is available globally (unique check)
@@ -1020,17 +1317,43 @@ pub async fn load_identity(
         load_or_rebuild_identity_row(&db, &public, &device_id)?;
     drop(db);
 
-    // Supabase sunucu doğrulaması: Hesap sunucudan silinmiş mi kontrol et
+    // Supabase sunucu doğrulaması: hesap sunucuda hâlâ var mı?
     if config::configured("VEILANON_SUPABASE_URL") {
         let clean_user = username.trim().to_lowercase();
-        let auth_email = format!("{}@user.veilanon.internal", clean_user);
-        let (_, _, _, auth_password) = crate::crypto::derive_identity_bundle(&clean_user, &passphrase)?;
+        let auth_email = auth_email_for(&clean_user);
 
-        let auth_check = tokio::time::timeout(
+        // The Auth password is HKDF(username || recovery entropy) using the
+        // entropy stored in the keystore — never the passphrase directly.
+        // Deriving from the passphrase after a username change would produce a
+        // different bundle and be rejected on every launch.
+        let mut auth_password = crate::crypto::derive_identity_bundle_from_recovery(
+            &clean_user,
+            &keys.recovery_entropy,
+        )?
+        .2;
+
+        let mut auth_check = tokio::time::timeout(
             std::time::Duration::from_secs(6),
             state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
         )
         .await;
+
+        // Legacy accounts whose keystore entropy does not match the password
+        // the server knows: retry once with the passphrase-derived secret.
+        if matches!(&auth_check, Ok(Err(VeilError::InvalidInput(_)))) {
+            if let Ok((_, _, _, legacy_password)) =
+                crate::crypto::derive_identity_bundle(&clean_user, &passphrase)
+            {
+                if legacy_password != auth_password {
+                    auth_password = legacy_password;
+                    auth_check = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
+                    )
+                    .await;
+                }
+            }
+        }
 
         match auth_check {
             Ok(Ok(auth)) => {
@@ -1046,21 +1369,22 @@ pub async fn load_identity(
                 drop(db);
 
                 // Başka cihazda güncellenen profil alanlarını (avatar/banner/ad) çek ve yerel DB'ye yansıt.
-                let remote = state
-                    .network
-                    .read()
-                    .await
-                    .api
-                    .select::<serde_json::Value>(
-                        "users",
-                        &format!("id=eq.{}", id),
-                        None,
-                        Some(1),
-                    )
-                    .await
-                    .unwrap_or_default();
+                let remote = select_authenticated::<serde_json::Value>(
+                    &state,
+                    "users",
+                    &format!("id=eq.{}", id),
+                    None,
+                    Some(1),
+                )
+                .await
+                .unwrap_or_default();
                 if let Some(row) = remote.first() {
-                    let ru = row.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                    // Auth email/password are derived from the LOCAL username.
+                    // A remote username that differs is either a stale mirror
+                    // of this device's rename or a cross-device rename whose
+                    // credentials cannot be derived here; adopting it would
+                    // break the next sign-in.
+                    let ru = row.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).filter(|s| s.eq_ignore_ascii_case(&username)).map(str::to_string);
                     let rd = row.get("display_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
                     let ra = row.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
                     let rb = row.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
@@ -1099,26 +1423,33 @@ pub async fn load_identity(
                 }
             }
             Ok(Err(e)) => {
-                // Sunucu yanıt verdi fakat hesap bulunamadı / kimlik bilgisi geçersiz (veritabanı sıfırlanmış / kullanıcı silinmiş):
-                // Yerel yetim veriyi temizle ve IdentityNotFound döndürerek tertemiz onboarding ekranına yönlendir!
-                if matches!(e, VeilError::InvalidInput(_) | VeilError::Unauthenticated | VeilError::PermissionDenied) {
-                    warn!("load_identity: account {} no longer exists on Supabase, wiping stale local data", username);
+                // Only a positive deletion signal may destroy local key
+                // material. 400 (wrong/rotated credentials, rate limit) and
+                // 401/403 (expired token) do NOT prove the account is gone —
+                // wiping on them erased the keystore + local DB after a
+                // username change.
+                if account_deletion_confirmed(&e) {
+                    warn!(
+                        "load_identity: Supabase Auth reports account {} as deleted (404), wiping stale local data",
+                        username
+                    );
                     let _ = state.keystore.clear_auto_unlock();
                     let _ = state.keystore.delete_keys();
                     state.clear_db_key().await;
                     *state.identity.write().await = None;
                     *state.device_identity.write().await = None;
                     state.network.write().await.api.clear_token();
+                    SESSION_REFRESH.forget_access_token();
                     {
                         let db = state.db.read().await;
-                        for table in crate::db::USER_TABLES {
-                            let sql = format!("DELETE FROM {}", table);
-                            let _ = db.execute(&sql, []);
-                        }
+                        let _ = db.wipe_user_tables();
                     }
                     return Err(VeilError::IdentityNotFound);
                 }
-                warn!("load_identity: server sign-in check failed ({:?}), proceeding with local verified identity for {}", e, username);
+                warn!(
+                    "load_identity: server sign-in check rejected ({:?}), keeping local verified identity for {}",
+                    e, username
+                );
             }
             Err(_) => {
                 // Zaman aşımı / çevrimdışı: yerel modda devam et
@@ -1244,6 +1575,11 @@ pub async fn recover_identity(
     let mut entropy = [0u8; 24];
     entropy.copy_from_slice(&supplied);
 
+    // Supabase Auth user id (auth.uid()) proven by the recovery sign-in. The
+    // local identity MUST adopt it: RLS policies compare every row's user_id
+    // with auth.uid(), so a locally-minted UUID gets 403/empty results.
+    let mut authenticated_user_id: Option<Uuid> = None;
+
     let (keys, new_recovery_code) = if let Some(un) = &username {
         let clean_un = un.trim().to_lowercase();
         if clean_un.len() < 2 || clean_un.len() > 32 {
@@ -1254,7 +1590,7 @@ pub async fn recover_identity(
             let (_dev_id, _db_key, auth_password) =
                 crate::crypto::derive_identity_bundle_from_recovery(&clean_un, &entropy)?;
 
-            let auth_email = format!("{}@user.veilanon.internal", clean_un);
+            let auth_email = auth_email_for(&clean_un);
             let auth_res = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 state.network.read().await.api.sign_in_with_password(&auth_email, &auth_password),
@@ -1263,6 +1599,7 @@ pub async fn recover_identity(
 
             match auth_res {
                 Ok(Ok(auth)) => {
+                    authenticated_user_id = Uuid::parse_str(&auth.user.id).ok();
                     let mut network = state.network.write().await;
                     network.api.set_access_token(auth.access_token.clone());
                     network.realtime.set_token(Some(auth.access_token));
@@ -1339,11 +1676,52 @@ pub async fn recover_identity(
 
     // Load identity record from DB (rebuilds a stable row if it went missing).
     let db = state.db.read().await;
-    let (id, un, display_name, avatar_hash, banner_hash, device_id) =
+    let (mut id, un, display_name, avatar_hash, banner_hash, device_id) =
         load_or_rebuild_identity_row(&db, &public, &device_id)?;
+    // Cross-device recovery used to mint `stable_identity_id(dh_public)` here,
+    // which never equals `auth.uid()` — every RLS-protected read/write then
+    // failed with 403. Adopt the authenticated session's user id and re-link
+    // the rows the rebuilt local identity already owns.
+    if let Some(remote_id) = authenticated_user_id {
+        if remote_id != id {
+            relink_local_identity(&db, id, remote_id)?;
+            info!("Recovered identity adopted authenticated user id {}", remote_id);
+            id = remote_id;
+        }
+    }
     drop(db);
 
-    let final_username = username.unwrap_or(un);
+    let final_username = username
+        .as_deref()
+        .map(|u| u.trim().to_lowercase())
+        .filter(|u| !u.is_empty())
+        .unwrap_or(un);
+
+    // Persist the recovered username: on a fresh device the rebuilt row carries
+    // a placeholder (`kullanici-…`), and the next `load_identity` derives the
+    // Auth email from this column.
+    {
+        let db = state.db.read().await;
+        let _ = db.set_local_identity_username(&id, &final_username);
+        let _ = db.upsert_profile(
+            &id,
+            &final_username,
+            &display_name,
+            avatar_hash.as_deref(),
+            Some(&public.dh_public_key),
+            Some(&public.signing_public_key),
+            banner_hash.as_deref(),
+            None,
+            None,
+        );
+        // The recovery sign-in obtained a fresh refresh token; persist it under
+        // the (possibly adopted) identity id so the next cold start reuses this
+        // session instead of signing in again.
+        if let Some(token) = state.supabase_refresh_token.read().await.clone() {
+            let _ = db.save_supabase_refresh_token(&id, &token);
+        }
+    }
+
     let identity = crate::models::user::Identity {
         id,
         username: final_username.clone(),
@@ -1455,59 +1833,187 @@ pub(crate) async fn ensure_supabase_session(state: &AppState) -> bool {
     force_refresh_supabase_session(state).await
 }
 
-/// Forces a refresh of the Supabase JWT using the stored refresh token (used when
-/// an API call fails with 401/403 due to token expiry or cold restore).
-pub(crate) async fn force_refresh_supabase_session(state: &AppState) -> bool {
-    if !config::configured("VEILANON_SUPABASE_URL") {
-        return false;
+/// Process-wide Supabase session refresh state.
+struct SessionRefreshGate {
+    /// Bumped after every successful refresh. A caller that waited on the gate
+    /// can tell a refresh already happened and reuse its rotated token.
+    epoch: AtomicU64,
+    /// Serializes refresh requests: Supabase refresh tokens are single-use.
+    gate: tokio::sync::Mutex<()>,
+    /// Access token installed by the last successful refresh. `ApiClient`
+    /// never exposes its token, and the media-download fallback needs an
+    /// owned copy without holding the network lock.
+    last_access_token: std::sync::Mutex<Option<String>>,
+}
+
+static SESSION_REFRESH: Lazy<SessionRefreshGate> = Lazy::new(|| SessionRefreshGate {
+    epoch: AtomicU64::new(0),
+    gate: tokio::sync::Mutex::new(()),
+    last_access_token: std::sync::Mutex::new(None),
+});
+
+impl SessionRefreshGate {
+    fn latest_access_token(&self) -> Option<String> {
+        self.last_access_token.lock().ok().and_then(|t| t.clone())
     }
 
-    let identity = state.get_or_restore_identity().await;
-    let mut refresh_token = state.supabase_refresh_token.read().await.clone();
-    if refresh_token.is_none() {
-        if let Some(ref id) = identity {
-            let db = state.db.read().await;
-            refresh_token = db.supabase_refresh_token(&id.id).ok().flatten();
+    fn remember_access_token(&self, token: &str) {
+        if let Ok(mut slot) = self.last_access_token.lock() {
+            *slot = Some(token.to_string());
         }
     }
 
-    let Some(rt) = refresh_token else {
-        return false;
+    fn forget_access_token(&self) {
+        if let Ok(mut slot) = self.last_access_token.lock() {
+            *slot = None;
+        }
+    }
+}
+
+enum RefreshOutcome {
+    Refreshed(AuthResponse),
+    /// Another task refreshed while this caller waited; its token is installed.
+    AlreadyRefreshed,
+    Failed,
+}
+
+/// Single-flight refresh of the Supabase session.
+///
+/// Supabase rotates the refresh token on every use, so two parallel 401 paths
+/// exchanging the same stored token leave one of them holding a consumed token
+/// (permanent 401 until the next successful sign-in). Only one caller performs
+/// the exchange; callers queued behind it observe the bumped epoch and reuse
+/// the already-installed token instead of rotating again.
+async fn refresh_session_shared(
+    identity_id: Option<Uuid>,
+    db_arc: &std::sync::Arc<tokio::sync::RwLock<crate::db::Database>>,
+    network_arc: &std::sync::Arc<tokio::sync::RwLock<crate::network::NetworkManager>>,
+    refresh_token_arc: &std::sync::Arc<tokio::sync::RwLock<Option<String>>>,
+    bypass_waiter_cache: bool,
+) -> RefreshOutcome {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return RefreshOutcome::Failed;
+    }
+
+    // Fail fast (without the gate) when there is no refresh token at all.
+    let mut has_candidate = refresh_token_arc.read().await.is_some();
+    if !has_candidate {
+        if let Some(id) = identity_id {
+            let db = db_arc.read().await;
+            has_candidate = db.supabase_refresh_token(&id).ok().flatten().is_some();
+        }
+    }
+    if !has_candidate {
+        return RefreshOutcome::Failed;
+    }
+
+    let seen_epoch = SESSION_REFRESH.epoch.load(Ordering::SeqCst);
+    let _gate = SESSION_REFRESH.gate.lock().await;
+
+    if !bypass_waiter_cache && SESSION_REFRESH.epoch.load(Ordering::SeqCst) != seen_epoch {
+        return RefreshOutcome::AlreadyRefreshed;
+    }
+
+    // Re-read under the gate: the previous holder may have just rotated the
+    // one-time token, so a value captured before waiting can already be dead.
+    let mut refresh_token = refresh_token_arc.read().await.clone();
+    if refresh_token.is_none() {
+        if let Some(id) = identity_id {
+            let db = db_arc.read().await;
+            refresh_token = db.supabase_refresh_token(&id).ok().flatten();
+        }
+    }
+    let Some(refresh_token) = refresh_token else {
+        return RefreshOutcome::Failed;
     };
 
-    let res = tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(8),
         async {
-            let network = state.network.read().await;
-            network.api.refresh_access_token(&rt).await
+            let network = network_arc.read().await;
+            network.api.refresh_access_token(&refresh_token).await
         },
     )
     .await;
 
-    match res {
+    match result {
         Ok(Ok(auth)) => {
+            SESSION_REFRESH.remember_access_token(&auth.access_token);
             {
-                let mut network = state.network.write().await;
+                let mut network = network_arc.write().await;
                 network.api.set_access_token(auth.access_token.clone());
-                network.realtime.set_token(Some(auth.access_token));
+                network.realtime.set_token(Some(auth.access_token.clone()));
                 network.realtime.force_reconnect();
             }
-            *state.supabase_refresh_token.write().await = Some(auth.refresh_token.clone());
-            if let Some(ref id) = identity {
-                let db = state.db.read().await;
-                let _ = db.save_supabase_refresh_token(&id.id, &auth.refresh_token);
+            let fresh_refresh_token = auth.refresh_token.clone();
+            *refresh_token_arc.write().await = Some(fresh_refresh_token.clone());
+            if let Some(id) = identity_id {
+                let db = db_arc.read().await;
+                let _ = db.save_supabase_refresh_token(&id, &fresh_refresh_token);
             }
+            SESSION_REFRESH.epoch.fetch_add(1, Ordering::SeqCst);
             debug!("Supabase session refreshed successfully");
-            true
+            RefreshOutcome::Refreshed(auth)
         }
         Ok(Err(e)) => {
             warn!("Supabase session refresh failed: {}", e);
-            false
+            RefreshOutcome::Failed
         }
         Err(_) => {
             warn!("Supabase session refresh timed out");
-            false
+            RefreshOutcome::Failed
         }
+    }
+}
+
+/// Forces a refresh of the Supabase JWT using the stored refresh token (used when
+/// an API call fails with 401/403 due to token expiry or cold restore).
+pub(crate) async fn force_refresh_supabase_session(state: &AppState) -> bool {
+    let identity_id = state.get_or_restore_identity().await.map(|identity| identity.id);
+    !matches!(
+        refresh_session_shared(
+            identity_id,
+            &state.db,
+            &state.network,
+            &state.supabase_refresh_token,
+            false,
+        )
+        .await,
+        RefreshOutcome::Failed
+    )
+}
+
+/// PostgREST `select` with a one-shot 401/403 refresh-and-retry.
+///
+/// Reads that silently degrade to "no rows" on an expired JWT made friends,
+/// spaces, members and invites look empty right after the token expired. A
+/// single refresh + retry keeps the read authoritative without an anon-key
+/// downgrade (the restrictive RLS migration revoked all `anon` grants).
+pub(crate) async fn select_authenticated<T>(
+    state: &AppState,
+    table: &str,
+    filter: &str,
+    order: Option<&str>,
+    limit: Option<u32>,
+) -> VeilResult<Vec<T>>
+where
+    T: for<'de> serde::Deserialize<'de>,
+{
+    ensure_supabase_session(state).await;
+    let first = {
+        let network = state.network.read().await;
+        network.api.select::<T>(table, filter, order, limit).await
+    };
+    match first {
+        Err(VeilError::Unauthenticated | VeilError::PermissionDenied) => {
+            if force_refresh_supabase_session(state).await {
+                let network = state.network.read().await;
+                network.api.select::<T>(table, filter, order, limit).await
+            } else {
+                first
+            }
+        }
+        other => other,
     }
 }
 
@@ -1534,41 +2040,25 @@ pub async fn bind_control_plane_handles(
     let mut session_ready = already_has_token;
 
     if !already_has_token {
-        let mut stored_token = supabase_refresh_token_arc.read().await.clone();
-        if stored_token.is_none() {
-            let db = db_arc.read().await;
-            stored_token = db.supabase_refresh_token(&identity.id).ok().flatten();
-        }
-
-        if let Some(refresh_token) = stored_token {
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(8),
-                async {
-                    let network = network_arc.read().await;
-                    network.api.refresh_access_token(&refresh_token).await
-                },
-            )
-            .await;
-            match result {
-                Ok(Ok(auth)) => {
-                    auth_uid = Uuid::parse_str(&auth.user.id).ok();
-                    {
-                        let mut network = network_arc.write().await;
-                        network.api.set_access_token(auth.access_token.clone());
-                        network.realtime.set_token(Some(auth.access_token));
-                        network.realtime.force_reconnect();
-                    }
-                    let fresh_token = auth.refresh_token;
-                    *supabase_refresh_token_arc.write().await = Some(fresh_token.clone());
-                    {
-                        let db = db_arc.read().await;
-                        let _ = db.save_supabase_refresh_token(&identity.id, &fresh_token);
-                    }
-                    session_ready = true;
-                }
-                _ => {
-                    warn!("Refresh token rejected or timed out during bind_control_plane");
-                }
+        match refresh_session_shared(
+            Some(identity.id),
+            &db_arc,
+            &network_arc,
+            &supabase_refresh_token_arc,
+            false,
+        )
+        .await
+        {
+            RefreshOutcome::Refreshed(auth) => {
+                auth_uid = Uuid::parse_str(&auth.user.id).ok();
+                session_ready = true;
+            }
+            RefreshOutcome::AlreadyRefreshed => {
+                // Another task refreshed while we waited; its JWT is installed.
+                session_ready = true;
+            }
+            RefreshOutcome::Failed => {
+                warn!("Refresh token rejected or timed out during bind_control_plane");
             }
         }
     }
@@ -1751,6 +2241,7 @@ pub async fn reset_identity(state: State<'_, AppState>) -> Result<(), VeilError>
         network.realtime.force_reconnect();
     }
     *state.supabase_refresh_token.write().await = None;
+    SESSION_REFRESH.forget_access_token();
     state.clear_db_key().await;
     state.keystore.clear_cached_secrets();
     let _ = state.keystore.clear_auto_unlock();
@@ -1758,10 +2249,8 @@ pub async fn reset_identity(state: State<'_, AppState>) -> Result<(), VeilError>
 
     {
         let db = state.db.read().await;
-        for table in crate::db::USER_TABLES {
-            let sql = format!("DELETE FROM {}", table);
-            let _ = db.execute(&sql, []);
-        }
+        // Existence-guarded: lazily created tables (MLS caches) may be absent.
+        let _ = db.wipe_user_tables();
     }
 
     info!("Identity reset — device wiped, onboarding will start fresh");
@@ -1780,6 +2269,7 @@ pub async fn sign_out(state: State<'_, AppState>) -> Result<(), VeilError> {
         network.realtime.set_token(None);
         network.realtime.force_reconnect();
     }
+    SESSION_REFRESH.forget_access_token();
     state.keystore.clear_cached_secrets();
     state.clear_db_key().await;
     info!("User signed out");
@@ -1988,6 +2478,93 @@ fn load_or_rebuild_identity_row(
     Ok((id, fallback_name.clone(), fallback_name, None, None, *device_id))
 }
 
+/// Move every locally stored reference from `old_id` to `new_id` (the Supabase
+/// `auth.uid()`), so RLS-protected rows keep matching the authenticated user
+/// after a cross-device recovery. Runs in one transaction; rows that would
+/// collide with an existing row for `new_id` are dropped (the duplicate is
+/// equivalent data for the same account).
+fn relink_local_identity(
+    db: &crate::db::Database,
+    old_id: Uuid,
+    new_id: Uuid,
+) -> VeilResult<()> {
+    if old_id == new_id {
+        return Ok(());
+    }
+    let old = old_id.to_string();
+    let new = new_id.to_string();
+
+    db.transaction(|tx| {
+        // Identity/profile primary keys. A profile row already synced for the
+        // authenticated id is preferred over the placeholder local one.
+        tx.execute(
+            "UPDATE OR REPLACE local_identity SET id = ?1 WHERE id = ?2",
+            rusqlite::params![new, old],
+        )?;
+        tx.execute(
+            "DELETE FROM user_profiles WHERE id = ?2
+             AND EXISTS (SELECT 1 FROM user_profiles WHERE id = ?1)",
+            rusqlite::params![new, old],
+        )?;
+        tx.execute(
+            "UPDATE OR REPLACE user_profiles SET id = ?1 WHERE id = ?2",
+            rusqlite::params![new, old],
+        )?;
+
+        // Single-column ownership references.
+        for sql in [
+            "UPDATE spaces SET owner_id = ?1 WHERE owner_id = ?2",
+            "UPDATE messages SET sender_id = ?1 WHERE sender_id = ?2",
+            "UPDATE invites SET creator_id = ?1 WHERE creator_id = ?2",
+            "UPDATE banned_members SET banned_by = ?1 WHERE banned_by = ?2",
+        ] {
+            tx.execute(sql, rusqlite::params![new, old])?;
+        }
+
+        // Composite-primary-key tables: move when possible, drop colliding
+        // duplicates that already exist for the authenticated id.
+        for (table, id_col) in [
+            ("space_members", "user_id"),
+            ("channel_members", "user_id"),
+            ("banned_members", "user_id"),
+            ("mls_welcomes", "user_id"),
+        ] {
+            tx.execute(
+                &format!("UPDATE OR IGNORE {table} SET {id_col} = ?1 WHERE {id_col} = ?2"),
+                rusqlite::params![new, old],
+            )?;
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE {id_col} = ?1"),
+                rusqlite::params![old],
+            )?;
+        }
+
+        // Friendships reference the identity from both sides.
+        tx.execute(
+            "UPDATE OR IGNORE friends SET user_id = ?1 WHERE user_id = ?2",
+            rusqlite::params![new, old],
+        )?;
+        tx.execute("DELETE FROM friends WHERE user_id = ?1", rusqlite::params![old])?;
+        tx.execute(
+            "UPDATE OR IGNORE friends SET friend_id = ?1 WHERE friend_id = ?2",
+            rusqlite::params![new, old],
+        )?;
+        tx.execute("DELETE FROM friends WHERE friend_id = ?1", rusqlite::params![old])?;
+
+        // Deterministic DM pair keys embed both user ids.
+        tx.execute(
+            "UPDATE OR IGNORE dm_pairs SET pair_key = replace(pair_key, ?2, ?1) WHERE pair_key LIKE '%' || ?2 || '%'",
+            rusqlite::params![new, old],
+        )?;
+        tx.execute(
+            "DELETE FROM dm_pairs WHERE pair_key LIKE '%' || ?1 || '%'",
+            rusqlite::params![old],
+        )?;
+
+        Ok(())
+    })
+}
+
 /// Get the recovery code (requires passphrase re-verification)
 #[tauri::command]
 pub async fn get_recovery_code(
@@ -2141,6 +2718,10 @@ pub(crate) fn write_blob_atomic(
 /// Resolve a blob hash from the durable app-data folders, falling back to
 /// Supabase Storage (the shared source of truth for other devices) and caching
 /// whatever it downloads. `None` means this hash cannot be rendered here.
+///
+/// The storage transfer runs on an owned `ApiClient`: cloning the live client
+/// is not possible (`ApiClient: !Clone`, token private), and holding
+/// `state.network` across a 120 s transfer blocked every other command.
 pub(crate) async fn read_media_blob(state: &AppState, safe_hash: &str) -> Option<Vec<u8>> {
     let data_dir = state.app.path().app_data_dir().ok()?;
     for sub in ["banners", "avatars"] {
@@ -2151,13 +2732,30 @@ pub(crate) async fn read_media_blob(state: &AppState, safe_hash: &str) -> Option
     if !config::configured("VEILANON_SUPABASE_URL") {
         return None;
     }
+
+    let proxy = {
+        let network = state.network.read().await;
+        network.api.get_active_proxy().map(str::to_string)
+    };
+    let mut owned = crate::network::ApiClient::new();
+    let _ = owned.apply_proxy(proxy.as_deref());
+
     for candidate in [
         format!("files/banners/{safe_hash}"),
         format!("files/avatars/{safe_hash}"),
         format!("banners/{safe_hash}"),
         format!("avatars/{safe_hash}"),
     ] {
-        let fetched = state.network.read().await.api.download_blob(&candidate).await;
+        // Public buckets (banners/avatars) succeed with the anon key. Only an
+        // auth denial (private bucket / expired token) pays for a refreshed
+        // JWT — a 404 must not rotate the session.
+        let mut fetched = owned.download_blob(&candidate).await;
+        if matches!(&fetched, Err(VeilError::Unauthenticated | VeilError::PermissionDenied)) {
+            if let Some(token) = access_token_for_storage(state).await {
+                owned.set_access_token(token);
+                fetched = owned.download_blob(&candidate).await;
+            }
+        }
         if let Ok(bytes) = fetched {
             if let Ok(dir) = media_dir(&state.app, "avatars") {
                 let _ = write_blob_atomic(&dir, safe_hash, &bytes);
@@ -2166,6 +2764,35 @@ pub(crate) async fn read_media_blob(state: &AppState, safe_hash: &str) -> Option
         }
     }
     None
+}
+
+/// Access token for a private storage object, obtained through the
+/// single-flight refresh gate. Public buckets never need this, so the token
+/// rotation only happens on the private fallback path.
+async fn access_token_for_storage(state: &AppState) -> Option<String> {
+    if let Some(token) = SESSION_REFRESH.latest_access_token() {
+        return Some(token);
+    }
+    if !state.network.read().await.api.has_access_token() {
+        return None;
+    }
+    let identity_id = state
+        .get_or_restore_identity()
+        .await
+        .map(|identity| identity.id);
+    match refresh_session_shared(
+        identity_id,
+        &state.db,
+        &state.network,
+        &state.supabase_refresh_token,
+        false,
+    )
+    .await
+    {
+        RefreshOutcome::Refreshed(auth) => Some(auth.access_token),
+        RefreshOutcome::AlreadyRefreshed => SESSION_REFRESH.latest_access_token(),
+        RefreshOutcome::Failed => None,
+    }
 }
 
 /// Adopt a banner hash synced from another device only when its bytes are
@@ -2440,3 +3067,195 @@ pub async fn revoke_session(device_id: String, state: State<'_, AppState>) -> Re
 }
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn test_db() -> crate::db::Database {
+        let db = crate::db::Database::open(std::path::Path::new(":memory:")).expect("open in-memory db");
+        db.run_migrations().expect("run migrations");
+        db
+    }
+
+    #[test]
+    fn auth_email_is_the_deterministic_gotrue_identity() {
+        assert_eq!(auth_email_for("Alice"), "alice@user.veilanon.internal");
+        assert_eq!(auth_email_for("  Bob_1 "), "bob_1@user.veilanon.internal");
+    }
+
+    #[test]
+    fn only_a_confirmed_404_may_wipe_local_data() {
+        assert!(account_deletion_confirmed(&VeilError::ServerError { code: 404 }));
+        // Wrong/rotated credentials, expired tokens, rate limits and server
+        // faults are NOT proof of deletion — wiping on them destroyed the
+        // keystore after a username change.
+        for error in [
+            VeilError::InvalidInput("invalid credentials".into()),
+            VeilError::Unauthenticated,
+            VeilError::PermissionDenied,
+            VeilError::RateLimitError,
+            VeilError::ServerError { code: 500 },
+        ] {
+            assert!(
+                !account_deletion_confirmed(&error),
+                "{error:?} must keep local key material"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_password_matches_what_load_identity_derives() {
+        let entropy = [7u8; 24];
+        let (_, _, old_password) =
+            crate::crypto::derive_identity_bundle_from_recovery("oldname", &entropy).unwrap();
+        let (_, _, new_password) =
+            crate::crypto::derive_identity_bundle_from_recovery("newname", &entropy).unwrap();
+
+        // The deterministic Auth password is username-bound, which is exactly
+        // why a rename must update GoTrue and why load_identity derives from
+        // the stored entropy + the CURRENT username.
+        assert_ne!(old_password, new_password);
+        let (_, _, again) =
+            crate::crypto::derive_identity_bundle_from_recovery("newname", &entropy).unwrap();
+        assert_eq!(new_password, again);
+    }
+
+    #[test]
+    fn relink_moves_identity_and_every_user_reference_to_auth_uid() {
+        let db = test_db();
+        let old = Uuid::new_v4();
+        let new = Uuid::new_v4();
+        let space = Uuid::new_v4();
+        let channel = Uuid::new_v4();
+        let old_s = old.to_string();
+        let new_s = new.to_string();
+
+        db.execute(
+            "INSERT INTO local_identity
+               (id, username, display_name, dh_public_key, signing_public_key, device_id)
+             VALUES (?1, 'alice', 'Alice', 'dh', 'sg', ?2)",
+            params![old_s, Uuid::new_v4().to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO user_profiles (id, username, display_name, dh_public_key, signing_public_key)
+             VALUES (?1, 'alice', 'Alice', 'dh', 'sg')",
+            params![old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO spaces (id, name, owner_id) VALUES (?1, 'Topluluk', ?2)",
+            params![space.to_string(), old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO channels (id, name) VALUES (?1, 'genel')",
+            params![channel.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages
+               (id, channel_id, sender_id, sender_device_id, ciphertext, iv, created_at)
+             VALUES ('m1', ?1, ?2, 'dev', 'ct', 'iv', 1)",
+            params![channel.to_string(), old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO space_members (space_id, user_id) VALUES (?1, ?2)",
+            params![space.to_string(), old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO channel_members (channel_id, user_id) VALUES (?1, ?2)",
+            params![channel.to_string(), old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO friends (user_id, friend_id) VALUES (?1, 'peer')",
+            params![old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO friends (user_id, friend_id) VALUES ('peer', ?1)",
+            params![old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO banned_members (space_id, user_id, banned_by) VALUES (?1, ?2, ?2)",
+            params![space.to_string(), old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO mls_welcomes (channel_id, user_id, envelope) VALUES (?1, ?2, 'env')",
+            params![channel.to_string(), old_s],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO dm_pairs (pair_key, channel_id) VALUES (?1, ?2)",
+            params![format!("{old_s}:peer"), channel.to_string()],
+        )
+        .unwrap();
+
+        relink_local_identity(&db, old, new).unwrap();
+
+        let identity_ids: Vec<String> = db
+            .query_map("SELECT id FROM local_identity", [], |r| r.get::<_, String>(0))
+            .unwrap();
+        assert_eq!(identity_ids, vec![new_s.clone()]);
+
+        let profile_ids: Vec<String> = db
+            .query_map("SELECT id FROM user_profiles", [], |r| r.get::<_, String>(0))
+            .unwrap();
+        assert_eq!(profile_ids, vec![new_s.clone()]);
+
+        for (table, column) in [
+            ("spaces", "owner_id"),
+            ("messages", "sender_id"),
+            ("space_members", "user_id"),
+            ("channel_members", "user_id"),
+            ("banned_members", "user_id"),
+            ("banned_members", "banned_by"),
+            ("mls_welcomes", "user_id"),
+        ] {
+            let leftovers: i64 = db
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
+                    params![old_s],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(leftovers, 0, "{table}.{column} still references the old id");
+            let moved: i64 = db
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
+                    params![new_s],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(moved, 1, "{table}.{column} was not moved");
+        }
+
+        let outgoing: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM friends WHERE user_id = ?1 AND friend_id = 'peer'",
+                params![new_s],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let incoming: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM friends WHERE user_id = 'peer' AND friend_id = ?1",
+                params![new_s],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((outgoing, incoming), (1, 1));
+
+        let pair_key: String = db
+            .query_row("SELECT pair_key FROM dm_pairs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pair_key, format!("{new_s}:peer"));
+    }
+}

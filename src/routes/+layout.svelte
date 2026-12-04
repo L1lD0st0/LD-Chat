@@ -389,16 +389,24 @@
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
 
-    // Periodic presence heartbeat: ensures active session stays online and cleans up stale presence
+    // Periodic presence heartbeat: keeps the session inside the 90 s presence
+    // TTL and cleans up stale presence. `presence_update` now writes ONLY the
+    // presence table / online_status column (never profile columns) and no
+    // longer emits `user:updated`, so this tick can no longer feed the
+    // `user:updated` -> `refresh_profile` loop. The in-flight guard keeps slow
+    // IPC/network calls from stacking up heartbeats.
+    let presenceHeartbeatBusy = false;
     const presenceHeartbeat = setInterval(async () => {
-      if (!isOffline && $authStore.isAuthenticated) {
-        try {
-          const { presenceApi } = await getTauriApi();
-          const curr = $uiStore.presence;
-          if (curr !== 'invisible' && curr !== 'offline') {
-            await presenceApi.update(curr);
-          }
-        } catch { /* best effort */ }
+      if (presenceHeartbeatBusy || isOffline || !$authStore.isAuthenticated) return;
+      presenceHeartbeatBusy = true;
+      try {
+        const { presenceApi } = await getTauriApi();
+        const curr = $uiStore.presence;
+        if (curr !== 'invisible' && curr !== 'offline') {
+          await presenceApi.update(curr);
+        }
+      } catch { /* best effort */ } finally {
+        presenceHeartbeatBusy = false;
       }
     }, 30000);
 

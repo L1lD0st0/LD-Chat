@@ -183,20 +183,37 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   // Insert the envelope. RLS re-checks channel membership on write.
+  //
+  // `sender_id` is REQUIRED: the messages insert policy is
+  //   WITH CHECK (auth.uid() IS NOT NULL AND sender_id = auth.uid())
+  // (migration 20260820210000_restrictive_rls_fix.sql). Without it the row
+  // violates the policy and PostgREST returns 42501 → we used to answer 500
+  // `insert_failed` for every delivery. The caller's verified `user.id` is the
+  // only acceptable value (never a client-supplied sender).
   const { error: insertError } = await supabase
     .from("messages")
     .insert({
       channel_id: body.channel_id,
+      sender_id: user.id,
       sender_device_id: body.sender_device_id,
       ciphertext: body.ciphertext,
       iv: body.iv,
       schema_version: body.schema_version,
       client_created_at: body.client_created_at,
+      // Every other NOT NULL column on `messages` has a DB default
+      // (id, server_received_at, schema_version, pinned, reactions, attachments,
+      // message_type, status), so only `sender_id` had to be supplied here.
     });
 
   if (insertError) {
-    // Deliberately generic: never leak RLS/constraint internals.
-    console.error(`[deliver-message] insert failed uid=${user.id} ch=${body.channel_id}`);
+    // Deliberately generic to the caller: never leak RLS/constraint internals.
+    // Server logs keep only the PostgREST code + message (never `details`, which
+    // can echo the row/ciphertext).
+    console.error(
+      `[deliver-message] insert failed uid=${user.id} ch=${body.channel_id} code=${
+        insertError.code ?? "unknown"
+      } message=${insertError.message ?? "unknown"}`,
+    );
     return json({ error: "insert_failed" }, 500, req);
   }
 

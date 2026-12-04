@@ -153,8 +153,10 @@ fn map_fetch_error(err: String) -> VeilError {
     VeilError::Network(PROFILE_UNREACHABLE_MSG.into())
 }
 
-/// Executes a PostgREST `select` with automatic session ensure + one-shot
+/// Executes a PostgREST `select` with automatic session ensure + single-flight
 /// refresh retry on 401/403 so an expired JWT never masquerades as "not found".
+/// Delegates to the shared auth helper so friends, DMs, spaces and members all
+/// use one refresh gate.
 async fn select_with_auth_retry<T: for<'de> Deserialize<'de>>(
     state: &AppState,
     table: &str,
@@ -162,22 +164,7 @@ async fn select_with_auth_retry<T: for<'de> Deserialize<'de>>(
     order: Option<&str>,
     limit: Option<u32>,
 ) -> VeilResult<Vec<T>> {
-    super::auth::ensure_supabase_session(state).await;
-    let first = {
-        let network = state.network.read().await;
-        network.api.select::<T>(table, filter, order, limit).await
-    };
-    match first {
-        Err(VeilError::Unauthenticated | VeilError::PermissionDenied) => {
-            if super::auth::force_refresh_supabase_session(state).await {
-                let network = state.network.read().await;
-                network.api.select::<T>(table, filter, order, limit).await
-            } else {
-                first
-            }
-        }
-        other => other,
-    }
+    super::auth::select_authenticated(state, table, filter, order, limit).await
 }
 
 /// Authoritative remote profile lookup against Supabase `public.users`.
@@ -1384,9 +1371,16 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
     if config::configured("VEILANON_SUPABASE_URL") {
         super::auth::ensure_supabase_session(&state).await;
         let db_key = state.get_db_key().await;
-        let network = state.network.read().await;
         let filter = format!("user_id=eq.{}", identity.id);
-        if let Ok(memberships) = network.api.select::<serde_json::Value>("channel_members", &filter, None, Some(200)).await {
+        if let Ok(memberships) = select_with_auth_retry::<serde_json::Value>(
+            &state,
+            "channel_members",
+            &filter,
+            None,
+            Some(200),
+        )
+        .await
+        {
             let mut remote_cids: Vec<String> = Vec::new();
             for m in &memberships {
                 if let Some(cid) = m.get("channel_id").and_then(|v| v.as_str()) {
@@ -1410,7 +1404,15 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                 remote_cids.sort();
                 remote_cids.dedup();
                 let ch_filter = format!("id=in.({})&space_id=is.null", remote_cids.join(","));
-                if let Ok(channels) = network.api.select::<serde_json::Value>("channels", &ch_filter, None, Some(100)).await {
+                if let Ok(channels) = select_with_auth_retry::<serde_json::Value>(
+                    &state,
+                    "channels",
+                    &ch_filter,
+                    None,
+                    Some(100),
+                )
+                .await
+                {
                     for ch in channels {
                         if let (Some(cid_str), Some(cname)) = (
                             ch.get("id").and_then(|v| v.as_str()),
@@ -1442,9 +1444,14 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
 
                                 // Pull other members for this channel before acquiring DB lock
                                 let cm_filter = format!("channel_id=eq.{}", cid);
-                                let fetched_members: Vec<Uuid> = network
-                                    .api
-                                    .select::<serde_json::Value>("channel_members", &cm_filter, None, Some(50))
+                                let fetched_members: Vec<Uuid> =
+                                    select_with_auth_retry::<serde_json::Value>(
+                                        &state,
+                                        "channel_members",
+                                        &cm_filter,
+                                        None,
+                                        Some(50),
+                                    )
                                     .await
                                     .unwrap_or_default()
                                     .into_iter()
@@ -1490,12 +1497,19 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
     drop(db);
 
     if !missing_peers.is_empty() && config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
         missing_peers.sort();
         missing_peers.dedup();
         let p_ids: Vec<String> = missing_peers.iter().map(|u| u.to_string()).collect();
         let u_filter = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash", p_ids.join(","));
-        if let Ok(u_rows) = network.api.select::<serde_json::Value>("users", &u_filter, None, Some(100)).await {
+        if let Ok(u_rows) = select_with_auth_retry::<serde_json::Value>(
+            &state,
+            "users",
+            &u_filter,
+            None,
+            Some(100),
+        )
+        .await
+        {
             let db = state.db.read().await;
             for u in u_rows {
                 if let (Some(uid_str), Some(uname)) = (u.get("id").and_then(|v| v.as_str()), u.get("username").and_then(|v| v.as_str())) {
@@ -1528,12 +1542,19 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
             }
         }
         if !peer_ids.is_empty() && config::configured("VEILANON_SUPABASE_URL") {
-            let network = state.network.read().await;
             peer_ids.sort();
             peer_ids.dedup();
             let p_ids: Vec<String> = peer_ids.iter().map(|u| u.to_string()).collect();
             let presence_filter = format!("user_id=in.({})&select=user_id,status,heartbeat_at,last_seen", p_ids.join(","));
-            if let Ok(presences) = network.api.select::<serde_json::Value>("presence", &presence_filter, None, Some(200)).await {
+            if let Ok(presences) = select_with_auth_retry::<serde_json::Value>(
+                &state,
+                "presence",
+                &presence_filter,
+                None,
+                Some(200),
+            )
+            .await
+            {
                 let db = state.db.read().await;
                 let now = chrono::Utc::now();
                 for p in presences {
@@ -1733,40 +1754,30 @@ pub async fn presence_update(status: String, state: State<'_, AppState>) -> Resu
         _ => return Err(VeilError::InvalidInput("Invalid presence status".into())),
     };
 
+    // IMPORTANT: presence must never write profile columns.
+    //
+    // This used to call `upsert_profile` and mirror the whole row into
+    // `public.users` on every heartbeat. Each of those writes produced a
+    // realtime `users` change on every client -> `user:updated` ->
+    // `refresh_profile` -> `user:updated` ... i.e. a permanent storm. The
+    // users mirror could also clobber a non-null remote `banner_hash` with
+    // null (the profile row had no banner yet on this device).
+    //
+    // Liveness is carried by (a) the realtime presence channel, (b) the
+    // dedicated `presence` row below and (c) this single `online_status`
+    // column update. Profile fields are owned exclusively by the profile
+    // commands (`set_avatar`/`set_banner`/`update_profile`, `refresh_profile`).
     let db = state.db.read().await;
-    db.upsert_profile(
-        &identity.id,
-        &identity.username,
-        &identity.display_name,
-        None,
-        Some(identity.identity_key_public.as_str()),
-        Some(identity.signing_key_public.as_str()),
-        None,
-        None,
-        None,
-    )?;
     db.update_presence(&identity.id, &normalized)?;
+    // Read back for the custom-status payload; only the presence column above
+    // was written, so avatar/banner/display_name are untouched.
     let profile_full = db.get_profile_full_by_id(&identity.id).ok().flatten();
-    let avatar_str = profile_full.as_ref().and_then(|p| p.2.as_deref()).unwrap_or("");
-    let banner_str = profile_full.as_ref().and_then(|p| p.3.as_deref());
     let custom_status_str = profile_full.as_ref().and_then(|p| p.6.as_deref());
     drop(db);
 
-    // Best-effort: mirror user + presence to the control plane.
+    // Best-effort: mirror presence (never the profile) to the control plane.
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
-        let mut user_payload = serde_json::json!({
-            "id": identity.id.to_string(),
-            "username": identity.username,
-            "display_name": identity.display_name,
-            "avatar_hash": avatar_str,
-            "banner_hash": banner_str,
-        });
-        if let Some(cs) = custom_status_str {
-            user_payload["custom_status"] = serde_json::json!(cs);
-        }
-        let _ = network.api.upsert("users", &user_payload, "id").await;
-
         let mut pres_payload = serde_json::json!({
             "user_id": identity.id.to_string(),
             "status": normalized,
@@ -1998,6 +2009,22 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
     })
 }
 
+/// Canonical revision of the user-visible profile fields.
+///
+/// `AppLayout.svelte` reduces both this payload and realtime `users` rows to the
+/// exact same string (`profileRevision`) and uses it to drop `user:updated`
+/// echoes produced by its own `refresh_profile` call. Keep the field order in
+/// sync with the webview helper.
+fn profile_revision(
+    username: &str,
+    display_name: &str,
+    avatar_hash: Option<&str>,
+    banner_hash: Option<&str>,
+    custom_status: Option<&str>,
+) -> String {
+    serde_json::json!([username, display_name, avatar_hash, banner_hash, custom_status]).to_string()
+}
+
 /// Kendi profilini Supabase'ten yetkili olarak yeniden çeker ve yerel durumu
 /// (local_identity + user_profiles + bellek içi identity) günceller; açılışta
 /// ve realtime `user:updated`'da çağrılır — banner/avatar her zaman DB ile senkron kalır.
@@ -2005,6 +2032,15 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
 pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileResponse, VeilError> {
     let identity = state.get_or_restore_identity().await;
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?.clone();
+
+    // Snapshot the visible row BEFORE applying anything remote. The emit at the
+    // end is gated on this snapshot actually changing: emitting unconditionally
+    // here used to make `user:updated` -> `refresh_profile` -> `user:updated`
+    // a self-sustaining loop.
+    let previous_profile = {
+        let db = state.db.read().await;
+        db.get_profile_full_by_id(&identity.id).ok().flatten()
+    };
 
     if config::configured("VEILANON_SUPABASE_URL") {
         let filter = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status", identity.id);
@@ -2055,8 +2091,6 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
         }
     }
 
-    let _ = state.app.emit("user:updated", serde_json::json!({ "id": identity.id.to_string() }));
-
     let db_key = state.get_db_key().await;
     let (username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status) = {
         let db = state.db.read().await;
@@ -2072,6 +2106,47 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
             None,
         ))
     };
+
+    // Only announce a profile update when the payload actually changed. The
+    // webview refreshes profile + spaces + DMs on `user:updated`, so an
+    // unconditional emit from this command feeds itself forever. Presence and
+    // local-only refreshes (no remote row / identical row) therefore stay
+    // silent, while real remote changes still propagate exactly once.
+    let visible_changed = match previous_profile.as_ref() {
+        None => true,
+        Some(previous) => {
+            previous.0 != username
+                || previous.1 != display_name
+                || previous.2 != avatar_hash
+                || previous.3 != banner_hash
+                || previous.6 != custom_status
+        }
+    };
+
+    if visible_changed {
+        let revision = profile_revision(
+            &username,
+            &display_name,
+            avatar_hash.as_deref(),
+            banner_hash.as_deref(),
+            custom_status.as_deref(),
+        );
+        let _ = state.app.emit(
+            "user:updated",
+            serde_json::json!({
+                "id": identity.id.to_string(),
+                "revision": revision,
+                "username": &username,
+                "display_name": &display_name,
+                "avatar_hash": &avatar_hash,
+                "banner_hash": &banner_hash,
+                "custom_status": &custom_status,
+            }),
+        );
+        debug!(revision = %revision, "refresh_profile: emitted user:updated");
+    } else {
+        debug!("refresh_profile: profile unchanged, suppressed user:updated");
+    }
 
     let bio = match (bio_ciphertext, db_key) {
         (Some(encoded), Some(key)) => {

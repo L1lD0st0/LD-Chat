@@ -53,6 +53,29 @@ export interface MessageState {
   mlsPending: Record<string, string | null>;
 }
 
+/** `veilanon:realtime-resync` — the socket (re)connected and every change
+ *  emitted while it was down was lost (postgres_changes has no replay). */
+interface RealtimeResyncPayload {
+  reason?: string;
+}
+
+/** `veilanon:realtime-message-update` — one row changed (edit/pin/reaction).
+ *  Already persisted by Rust; `content` is null for metadata-only changes. */
+interface RealtimeMessageUpdatePayload {
+  change?: string;
+  channelId?: string;
+  message?: Partial<Message> & { id?: string; channelId?: string };
+}
+
+/** `veilanon:realtime-message-delete` — the row was tombstoned (soft delete on
+ *  the server or a hard DELETE seen through `old_record`). */
+interface RealtimeMessageDeletePayload {
+  change?: string;
+  channelId?: string;
+  messageId?: string;
+  deletedAt?: number | null;
+}
+
 const CACHE_KEY_PREFIX = 'veilanon_msg_cache_';
 const MAX_CACHED_MESSAGES_PER_CHANNEL = 100;
 
@@ -74,9 +97,12 @@ function shortSendError(err: unknown): string {
     .slice(0, 200);
 }
 
-/** Hard client-side cap for one send IPC call. The backend caps its own stages
- *  (8 s MLS + 12 s HTTP), so a UI-level 15 s watchdog is only a safety net. */
-const CLIENT_SEND_TIMEOUT_MS = 15_000;
+/** How long a send may take before the bubble is marked "slow". The backend
+ *  caps its stages at ~20–30 s (8–12 s MLS + 12 s HTTP + repair), so this is a
+ *  HINT only: it must never finalize the send as failed and must never make the
+ *  composer restore a stale draft. The real outcome arrives over IPC or via
+ *  `veilanon:message-status`. */
+const SLOW_SEND_HINT_MS = 15_000;
 
 /** Statuses that exist only locally and must never be dropped by a server merge. */
 const LOCAL_UNCONFIRMED_STATUSES: ReadonlySet<Message['status']> = new Set([
@@ -156,16 +182,21 @@ function mergeMessages(
       }
     }
 
+    // A failed local send must stay failed and retryable. A locked/waiting_key
+    // server placeholder for the same id (the "ghost" bug) must not replace it.
+    const keepLocalFailure =
+      base?.status === 'failed' &&
+      (remote.status === 'locked' || remote.status === 'waiting_key');
     merged.push({
       ...(base ?? {}),
       ...remote,
-      content: remote.content ?? base?.content ?? null,
+      content: keepLocalFailure ? (base?.content ?? remote.content ?? null) : (remote.content ?? base?.content ?? null),
       attachments: remote.attachments && remote.attachments.length > 0
         ? remote.attachments
         : (base?.attachments ?? []),
       isOwn: base?.isOwn ?? (remote.senderId === 'self' || (!!currentUserId && remote.senderId === currentUserId)),
-      sendError: null,
-      status: remote.status,
+      sendError: keepLocalFailure ? (base?.sendError ?? null) : null,
+      status: keepLocalFailure ? 'failed' : remote.status,
       createdAt: remote.createdAt || base?.createdAt || 0,
     });
   }
@@ -206,6 +237,9 @@ function createMessageStore() {
 
   let realtimeUnlisten: (() => void) | null = null;
   let broadcastUnlisten: (() => void) | null = null;
+  let resyncUnlisten: (() => void) | null = null;
+  let messageUpdateUnlisten: (() => void) | null = null;
+  let messageDeleteUnlisten: (() => void) | null = null;
   let mlsSessionUnlisten: (() => void) | null = null;
   let mlsPendingUnlisten: (() => void) | null = null;
   let dmKeyReadyUnlisten: (() => void) | null = null;
@@ -218,6 +252,9 @@ function createMessageStore() {
   const mlsSyncInFlight = new Map<string, Promise<void>>();
   /** One in-flight `syncChannel` per channel (poll + realtime + loadMessages). */
   const syncInFlight = new Map<string, Promise<void>>();
+  /** One in-flight `loadMessages` per channel+page: ChatView can call it twice
+   *  (mount effect + onMount), and racing two IPC loads merged stale pages. */
+  const loadInFlight = new Map<string, Promise<void>>();
 
   function isGroupMlsChannel(channelId: string): boolean {
     try {
@@ -346,6 +383,54 @@ function createMessageStore() {
         // Realtime unavailable (browser preview / no backend) — degrade to polling.
       }
       try {
+        // The socket reconnected (or a channel was re-joined): nothing emitted
+        // while it was down is replayed, so reload current data and drop any
+        // sync/load marker left over from the dead connection before re-running
+        // the cursor sync.
+        resyncUnlisten = await listen<RealtimeResyncPayload>(
+          'veilanon:realtime-resync',
+          (event) => {
+            this.handleRealtimeResync(activeChannel, event.payload?.reason);
+          }
+        );
+      } catch { /* ignored */ }
+      try {
+        // A row changed that the polling cursor will never re-read (edits,
+        // pins, reactions on older messages): Rust already merged it locally,
+        // patch the in-memory bubble so it updates without waiting for a poll.
+        messageUpdateUnlisten = await listen<RealtimeMessageUpdatePayload>(
+          'veilanon:realtime-message-update',
+          (event) => {
+            const payload = event.payload;
+            const row = payload?.message;
+            const channelId = payload?.channelId ?? row?.channelId;
+            const messageId = row?.id;
+            if (!channelId || !messageId || !row) return;
+            const applied = this.applyRealtimeMessageRow(channelId, messageId, row);
+            // The row landed in the local DB but was not in this list (message
+            // older than the loaded page, or an insert we never synced): pull
+            // the channel through the cursor sync so it materialises.
+            if (!applied) void this.syncChannel(channelId);
+          }
+        );
+      } catch { /* ignored */ }
+      try {
+        // A message was deleted (or soft-deleted) on another client: hide the
+        // bubble immediately instead of waiting for the reconcile window.
+        messageDeleteUnlisten = await listen<RealtimeMessageDeletePayload>(
+          'veilanon:realtime-message-delete',
+          (event) => {
+            const { channelId, messageId, deletedAt } = event.payload ?? {};
+            if (!channelId || !messageId) return;
+            this.applyRealtimeDeleted(
+              channelId,
+              messageId,
+              deletedAt ?? Math.floor(Date.now() / 1000)
+            );
+          }
+        );
+      } catch { /* ignored */ }
+      try {
         broadcastUnlisten = await listen<Record<string, unknown>>(
           'veilanon:broadcast',
           (event) => handleBroadcast(event.payload)
@@ -465,7 +550,9 @@ function createMessageStore() {
       const existing = syncInFlight.get(channelId);
       if (existing) return existing;
       const run = this.syncChannelOnce(channelId).finally(() => {
-        syncInFlight.delete(channelId);
+        // Only drop our own marker: a realtime resync may have cleared the map
+        // and a newer sync may already own this channel.
+        if (syncInFlight.get(channelId) === run) syncInFlight.delete(channelId);
       });
       syncInFlight.set(channelId, run);
       return run;
@@ -586,6 +673,124 @@ function createMessageStore() {
     },
 
     /**
+     * Realtime (re)connected — postgres_changes never replays what was missed
+     * while the socket was down. Drop stale in-flight sync/load markers (their
+     * promises may belong to a dead connection and never settle) and re-run the
+     * cursor sync for the active channel plus every channel already rendered.
+     * Channel/DM/space lists are re-pulled too, because their events were lost
+     * the same way.
+     */
+    handleRealtimeResync(activeChannel?: () => string | null, reason?: string) {
+      syncInFlight.clear();
+      loadInFlight.clear();
+      const channels = new Set<string>();
+      try {
+        const active = activeChannel?.();
+        if (active) channels.add(active);
+      } catch { /* activeChannel() may throw during teardown */ }
+      for (const channelId of Object.keys(get({ subscribe }).byChannel)) {
+        if (channels.size >= 20) break;
+        if (channelId) channels.add(channelId);
+      }
+      for (const channelId of channels) {
+        void this.syncChannel(channelId);
+      }
+      // Membership/list changes (new DM, removed channel, space rename) are
+      // not replayed either; refresh them from the backend.
+      try { spaceStore.refreshDms(); } catch { /* ignored */ }
+      try { void spaceStore.loadSpaces(); } catch { /* ignored */ }
+      try {
+        for (const spaceId of Object.keys(get(spaceStore).channelsBySpace)) {
+          void spaceStore.loadChannels(spaceId);
+        }
+      } catch { /* ignored */ }
+      // MLS Welcomes/Commits emitted while the socket was down are gone too:
+      // re-run the group sync so a pending handshake can complete.
+      void mlsApi.syncAll().catch(() => { /* offline: channel open retries */ });
+      console.info(
+        '[messages] realtime resync',
+        reason ?? 'connected',
+        `(${channels.size} channel(s))`
+      );
+    },
+
+    /**
+     * Patch one bubble from a realtime row (edit/pin/reaction/attachment).
+     * Never drops optimistic rows: rows that are absent stay absent and the
+     * caller re-syncs their channel, while unconfirmed local statuses are never
+     * overwritten by a server echo. `content: null` means metadata-only (the
+     * plaintext in memory is still valid). Returns whether a bubble matched.
+     */
+    applyRealtimeMessageRow(channelId: string, messageId: string, row: Partial<Message>): boolean {
+      let found = false;
+      update(s => {
+        const list = s.byChannel[channelId];
+        if (!list || list.length === 0) return s;
+        let changed = false;
+        const nextList = list.map((m: Message) => {
+          if (m.id !== messageId) return m;
+          found = true;
+          const isLocalOnly = LOCAL_UNCONFIRMED_STATUSES.has(m.status);
+          const contentIncluded = row.content !== null && row.content !== undefined;
+          const patched: Message = {
+            ...m,
+            pinned: typeof row.pinned === 'boolean' ? row.pinned : m.pinned,
+            reactions: Array.isArray(row.reactions) ? row.reactions : m.reactions,
+            editedAt: row.editedAt ?? m.editedAt,
+            deletedAt: row.deletedAt ?? m.deletedAt,
+          };
+          // A local-only row (sending/failed/queued/waiting_key) belongs to the
+          // send pipeline: never let a server echo replace its text.
+          if (contentIncluded && !isLocalOnly) {
+            patched.content = row.content ?? null;
+          }
+          if (Array.isArray(row.attachments)) {
+            patched.attachments = row.attachments;
+          }
+          // The only server-driven status transition here is unlocking a
+          // previously undecryptable row once a content-carrying update
+          // arrives — never downgrade sent/read receipts.
+          if (contentIncluded && m.status === 'locked' && row.status) {
+            patched.status = row.status;
+          }
+          changed = true;
+          return patched;
+        });
+        if (!changed) return s;
+        saveChannelCache(channelId, nextList);
+        return {
+          ...s,
+          byChannel: { ...s.byChannel, [channelId]: nextList },
+        };
+      });
+      return found;
+    },
+
+    /**
+     * Hide a bubble deleted on another client. Kept in the list with
+     * `deletedAt` (MessageList filters those) so a stale cache/page cannot
+     * resurrect it, matching what `sync_messages` returns for a tombstone.
+     */
+    applyRealtimeDeleted(channelId: string, messageId: string, deletedAt: number) {
+      update(s => {
+        const list = s.byChannel[channelId];
+        if (!list || list.length === 0) return s;
+        let changed = false;
+        const nextList = list.map((m: Message) => {
+          if (m.id !== messageId || m.deletedAt) return m;
+          changed = true;
+          return { ...m, deletedAt };
+        });
+        if (!changed) return s;
+        saveChannelCache(channelId, nextList);
+        return {
+          ...s,
+          byChannel: { ...s.byChannel, [channelId]: nextList },
+        };
+      });
+    },
+
+    /**
      * Send a message. `existing` lets "Tekrar dene" reuse the same bubble id
      * instead of deleting the row and creating a duplicate.
      */
@@ -660,13 +865,39 @@ function createMessageStore() {
         // MLS sync. Awaiting a serialized, unbounded sync here was what showed
         // a ~60 s spinner before the send even started. A `waiting_key` result
         // is a valid, retryable outcome — the bubble stays.
-        const sent = await withTimeout(
-          invoke<Message>('send_message', {
-            input: { channelId, content, replyToId, attachments, messageId: tempId }
-          }),
-          CLIENT_SEND_TIMEOUT_MS,
-          'Zaman aşımı: sunucu 15 saniye içinde yanıt vermedi.'
-        );
+        //
+        // The slow-send hint below is NOT a timeout: the backend's own budget is
+        // 20–30 s, so rejecting at 15 s made a healthy send look failed and made
+        // MessageInput restore the old draft over text typed in the meantime.
+        // The promise keeps running; a real outcome still arrives here or via
+        // `veilanon:message-status`.
+        const sendPromise = invoke<Message>('send_message', {
+          input: { channelId, content, replyToId, attachments, messageId: tempId }
+        });
+        let slowTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+          update(s => {
+            const nextList = (s.byChannel[channelId] ?? []).map((m: Message) =>
+              m.id === tempId && m.status === 'sending'
+                ? { ...m, sendError: 'Sunucu yanıtı gecikiyor — mesaj hâlâ gönderiliyor…' }
+                : m
+            );
+            return {
+              ...s,
+              byChannel: { ...s.byChannel, [channelId]: nextList },
+            };
+          });
+          toastStore.info('Mesaj gönderimi gecikiyor — sunucu yanıtı bekleniyor…');
+        }, SLOW_SEND_HINT_MS);
+
+        let sent: Message;
+        try {
+          sent = await sendPromise;
+        } finally {
+          if (slowTimer) {
+            clearTimeout(slowTimer);
+            slowTimer = null;
+          }
+        }
 
         // Replace the optimistic bubble with the confirmed server row. The row
         // id is shared now, so this is a direct id match; keep a fallback append
@@ -756,7 +987,23 @@ function createMessageStore() {
       await this.sendMessage(channelId, content, replyToId, attachments, message);
     },
 
+    /** Load a channel page, coalesced per channel+page.
+     *
+     *  ChatView calls this from both its mount `$effect` and `onMount`, so two
+     *  identical IPC loads used to race and merge each other's pages. Callers
+     *  that arrive while a load is in flight now await that same load. */
     async loadMessages(channelId: string, beforeId?: string) {
+      const key = `${channelId}:${beforeId ?? 'first'}`;
+      const existing = loadInFlight.get(key);
+      if (existing) return existing;
+      const run = this.loadMessagesOnce(channelId, beforeId).finally(() => {
+        if (loadInFlight.get(key) === run) loadInFlight.delete(key);
+      });
+      loadInFlight.set(key, run);
+      return run;
+    },
+
+    async loadMessagesOnce(channelId: string, beforeId?: string) {
       // Optimistic cache load: if channel is empty in memory, immediately load from local cache
       const curr = get({ subscribe });
       if (!beforeId && (!curr.byChannel[channelId] || curr.byChannel[channelId].length === 0)) {
@@ -957,6 +1204,23 @@ function createMessageStore() {
         clearInterval(dmSyncTimer);
         dmSyncTimer = null;
       }
+      // Realtime + broadcast listeners must be released too, otherwise
+      // `initRealtime` early-returns on the next login (the old listener remains
+      // bound to a dead window/session) and no realtime message ever arrives.
+      if (realtimeUnlisten) {
+        try { realtimeUnlisten(); } catch { /* ignore */ }
+        realtimeUnlisten = null;
+      }
+      if (broadcastUnlisten) {
+        try { broadcastUnlisten(); } catch { /* ignore */ }
+        broadcastUnlisten = null;
+      }
+      for (const unlisten of [resyncUnlisten, messageUpdateUnlisten, messageDeleteUnlisten]) {
+        try { unlisten?.(); } catch { /* ignore */ }
+      }
+      resyncUnlisten = null;
+      messageUpdateUnlisten = null;
+      messageDeleteUnlisten = null;
       if (mlsSessionUnlisten) {
         try { mlsSessionUnlisten(); } catch { /* ignore */ }
         mlsSessionUnlisten = null;
@@ -972,6 +1236,15 @@ function createMessageStore() {
       keyWaitingUnlisten = null;
       messageFailedUnlisten = null;
       messageStatusUnlisten = null;
+      // Drop every in-flight marker so a stale promise cannot merge into the
+      // next identity's state, and clear pending typing timers.
+      for (const key of Object.keys(typingTimers)) {
+        clearTimeout(typingTimers[key]);
+        delete typingTimers[key];
+      }
+      syncInFlight.clear();
+      loadInFlight.clear();
+      mlsSyncInFlight.clear();
       if (typeof window !== 'undefined') {
         try {
           const keysToRemove: string[] = [];

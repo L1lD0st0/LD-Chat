@@ -9,6 +9,8 @@ use chrono::Utc;
 use tracing::{info, debug, warn, error};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::state::AppState;
@@ -154,6 +156,30 @@ fn channel_is_e2ee(db: &crate::db::Database, channel_id: &uuid::Uuid) -> VeilRes
     Ok(rows.unwrap_or(0) != 0)
 }
 
+/// Serialize every read-modify-write of a DM ratchet session per channel.
+///
+/// Without this, `decrypt_batch` and the send path both load the same
+/// `RatchetState`, each advance their own copy, and the last writer clobbers the
+/// other's `send_count`/`recv_count` — the lost update that made conversations
+/// stuck or replay chain indexes. MLS channels never take this lock (they use
+/// `mls::channel_lock`), so there is no lock-order interaction between the two
+/// subsystems: a DM channel is never also driven through the MLS path.
+fn dm_session_lock(channel_id: &Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    static DM_LOCKS: OnceLock<StdMutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let locks = DM_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .entry(*channel_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// True when `crypto_meta` is a persisted Double-Ratchet header (DM message).
+fn is_dm_header_meta(meta: &str) -> bool {
+    serde_json::from_str::<MessageHeader>(meta).is_ok()
+}
+
 /// Fetch the peer's registered device DH public key from Supabase and cache it
 /// in the local profile. `None` when offline / not registered (best-effort).
 async fn refresh_peer_device_key(
@@ -224,6 +250,12 @@ async fn reset_dm_session(
 /// Load the persisted ratchet session for a DM channel, or establish a fresh
 /// one from the device-level DH agreement. Returns (state, peer_id).
 ///
+/// Load the persisted ratchet session for a DM channel, or establish a fresh
+/// one from the device-level DH agreement. Returns `(state, peer_id,
+/// persisted_updated_at)`; the last value is the compare-and-set version the
+/// caller must hand back to `save_dm_session_checked` so an older in-memory
+/// copy can never overwrite a newer persisted session.
+///
 /// A persisted session is only reused when it passes the fingerprint check:
 /// same session version, established with THIS device's DH key and the peer's
 /// current device DH key. Anything else (a session written by an older build,
@@ -233,7 +265,7 @@ async fn reset_dm_session(
 async fn load_or_create_ratchet(
     state: &AppState,
     channel_id: &uuid::Uuid,
-) -> VeilResult<(RatchetState, uuid::Uuid)> {
+) -> VeilResult<(RatchetState, uuid::Uuid, Option<i64>)> {
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
     let identity = state
         .identity
@@ -258,7 +290,7 @@ async fn load_or_create_ratchet(
         let db = state.db.read().await;
         db.load_dm_session(channel_id, Some(&db_key))?
     };
-    if let Some((peer, json, version)) = loaded {
+    if let Some((peer, json, version, updated_at)) = loaded {
         let version_ok = version == crate::db::Database::DM_SESSION_VERSION;
         match serde_json::from_str::<RatchetState>(&json) {
             Ok(ratchet) if version_ok && ratchet.own_device_public.eq_ignore_ascii_case(&own_dh_public) => {
@@ -272,13 +304,15 @@ async fn load_or_create_ratchet(
                 let matches = |r: &RatchetState, p: &str| r.session_matches(&own_dh_public, p);
                 match peer_pub {
                     // Peer key unknown: cannot verify the remote half — keep it.
-                    None => return Ok((ratchet, peer)),
-                    Some(peer_pub) if matches(&ratchet, &peer_pub) => return Ok((ratchet, peer)),
+                    None => return Ok((ratchet, peer, Some(updated_at))),
+                    Some(peer_pub) if matches(&ratchet, &peer_pub) => {
+                        return Ok((ratchet, peer, Some(updated_at)))
+                    }
                     Some(_) => {
                         // The cached peer key may be the stale one: refresh once.
                         if let Ok(Some(fresh)) = refresh_peer_device_key(state, &peer).await {
                             if matches(&ratchet, &fresh) {
-                                return Ok((ratchet, peer));
+                                return Ok((ratchet, peer, Some(updated_at)));
                             }
                         }
                         reset_dm_session(state, channel_id, "peer_key_changed", false).await;
@@ -395,41 +429,90 @@ async fn load_or_create_ratchet(
     // creating a second one. The "key ready" UI event is emitted by
     // `decrypt_batch` only when a rebuild actually decrypts something — emitting
     // it here on every creation caused a sync ↔ reload feedback loop.
-    {
+    let saved_at = {
         let ratchet_json =
             serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
         let db = state.db.read().await;
         if let Err(e) = db.save_dm_session(channel_id, &peer, &ratchet_json, Some(&db_key)) {
             warn!("Could not persist new DM session for {}: {}", channel_id, e);
         }
+        db.dm_session_updated_at(channel_id).unwrap_or(None)
+    };
+    Ok((ratchet, peer, saved_at))
+}
+
+/// Persist an advanced DM ratchet state without ever clobbering a newer one.
+///
+/// The per-channel async mutex already serializes in-process writers; the
+/// compare-and-set inside `save_dm_session_checked` additionally protects
+/// against a second app instance. A skipped write is not fatal (the ciphertext
+/// was already produced and its message key cached) but it is always logged so
+/// a lost update is diagnosable instead of silent.
+async fn persist_dm_session(
+    state: &AppState,
+    channel_id: &Uuid,
+    peer: &Uuid,
+    ratchet: &RatchetState,
+    loaded_at: Option<i64>,
+    context: &'static str,
+) -> VeilResult<()> {
+    let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
+    let ratchet_json =
+        serde_json::to_string(ratchet).map_err(|_| VeilError::SerializationError)?;
+    let db = state.db.read().await;
+    match db.save_dm_session_checked(channel_id, peer, &ratchet_json, Some(&db_key), loaded_at) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            // The row on disk is newer than the copy we advanced: it was
+            // written by another writer after our load (second app instance).
+            // Keep it — clobbering it would lose that writer's chain progress.
+            let persisted_at = db.dm_session_updated_at(channel_id).unwrap_or(None);
+            warn!(
+                "DM_SESSION_SAVE_SKIPPED channel={} context={} reason=newer_persisted loaded_at={:?} persisted_at={:?} local_send_count={} local_recv_count={}",
+                channel_id, context, loaded_at, persisted_at, ratchet.send_count, ratchet.recv_count
+            );
+            Ok(())
+        }
+        Err(e) => {
+            warn!(
+                "DM_SESSION_SAVE_FAILED channel={} context={} error={}",
+                channel_id, context, e
+            );
+            Err(e)
+        }
     }
-    Ok((ratchet, peer))
 }
 
 /// Encrypt a message with the DM ratchet; returns (ciphertext_b64, iv_b64, header_json).
 /// The send-chain message key is cached for `message_id` so this client can
 /// re-read its own message without pushing it through the receiving chain.
+///
+/// The whole load → encrypt → save cycle sits behind the per-channel DM lock so
+/// a concurrent `decrypt_batch` can never save a stale `recv_count` over the
+/// freshly advanced `send_count` (and vice versa).
 async fn ratchet_encrypt(
     state: &AppState,
     channel_id: &uuid::Uuid,
     message_id: &uuid::Uuid,
     plaintext: &[u8],
 ) -> VeilResult<(String, String, String)> {
-    let (mut ratchet, peer) = load_or_create_ratchet(state, channel_id).await?;
+    let lock = dm_session_lock(channel_id);
+    let _guard = lock.lock().await;
+
+    let (mut ratchet, peer, loaded_at) = load_or_create_ratchet(state, channel_id).await?;
     let (header, ciphertext, nonce, msg_key) = ratchet.encrypt(plaintext)?;
     let header_json =
         serde_json::to_string(&header).map_err(|_| VeilError::SerializationError)?;
     let db_key = state.get_db_key().await;
-    let db = state.db.read().await;
     if let Some(ref key) = db_key {
+        let db = state.db.read().await;
         if let Err(e) = db.save_message_key(message_id, &msg_key, Some(key)) {
             // Non-fatal: the message is still sent; only local history re-read
             // of this message degrades to a "locked" placeholder.
             warn!("Could not cache DM message key for {}: {}", message_id, e);
         }
     }
-    let ratchet_json = serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
-    db.save_dm_session(channel_id, &peer, &ratchet_json, db_key.as_ref())?;
+    persist_dm_session(state, channel_id, &peer, &ratchet, loaded_at, "encrypt").await?;
     Ok((B64.encode(&ciphertext), B64.encode(&nonce), header_json))
 }
 
@@ -488,15 +571,46 @@ fn ratchet_decrypt(
     String::from_utf8(plaintext).map_err(|_| "bad_utf8".to_string())
 }
 
-/// True when a message's ratchet counter is behind the live session's receive
-/// counter — the live chain has already moved past it, so feeding it to
-/// `RatchetState::decrypt` would only advance the chain further without
-/// decrypting. Such messages go through the isolated retry pass instead.
+/// True when a message's ratchet counter sits behind the live session's receive
+/// counter **on the same DH chain**. Returns `(header_count, recv_count)` for
+/// logging. A different `dh_public` is a NEW receive chain — the live decrypt
+/// must (and can) ratchet into it — so it is never "behind". Being behind alone
+/// is not a reason to reset the session either: the message may still decrypt
+/// from the cached `message_keys` row or from `skipped_keys` (checked by
+/// [`dm_key_available`] before any decision is taken).
 fn ratchet_header_behind(
     msg: &Message,
-    ratchet: Option<&(RatchetState, uuid::Uuid)>,
+    ratchet: Option<&(RatchetState, uuid::Uuid, Option<i64>)>,
+) -> Option<(u32, u32)> {
+    let (state, _, _) = ratchet?;
+    let header = msg
+        .crypto_meta
+        .as_deref()
+        .and_then(|meta| serde_json::from_str::<MessageHeader>(meta).ok())?;
+    if header.dh_public != state.remote_dh_public {
+        return None;
+    }
+    if header.message_count >= state.recv_count {
+        return None;
+    }
+    Some((header.message_count, state.recv_count))
+}
+
+/// True when a DM message can be opened without feeding it to the live
+/// receiving chain: a per-message key is cached in `message_keys`, or the
+/// session already derived its key into `skipped_keys` (out-of-order delivery).
+///
+/// The skipped-key format mirrors `crypto::ratchet::skipped_key`
+/// (`"{dh_public}:{message_count}"`), which is private to that module.
+fn dm_key_available(
+    db: &crate::db::Database,
+    db_key: &[u8; 32],
+    msg: &Message,
+    ratchet: Option<&(RatchetState, uuid::Uuid, Option<i64>)>,
 ) -> bool {
-    let Some((state, _)) = ratchet else { return false };
+    if db.get_message_key(&msg.id, Some(db_key)).ok().flatten().is_some() {
+        return true;
+    }
     let Some(header) = msg
         .crypto_meta
         .as_deref()
@@ -504,7 +618,37 @@ fn ratchet_header_behind(
     else {
         return false;
     };
-    header.message_count < state.recv_count
+    let Some((state, _, _)) = ratchet else { return false };
+    state
+        .skipped_keys
+        .contains_key(&format!("{}:{}", header.dh_public, header.message_count))
+}
+
+/// Why one DM message could not be decrypted. Only `Live` failures (a message
+/// that the live chain should have been able to decrypt) justify rebuilding the
+/// session; `Behind` rows simply predate the session and must never reset it.
+#[derive(Debug)]
+enum DmFailureKind {
+    Behind,
+    Live(String),
+}
+
+/// Decide whether a failed DM decrypt justifies dropping and rebuilding the
+/// ratchet session. Resetting is destructive (it restarts both chains from the
+/// device keys), so only a failure the live session was expected to open may
+/// trigger it:
+/// - `same_chain` and not behind: the next in-chain message failed to open.
+/// - `peer_restart`: a device-key first row (count/prev 0), exactly what a
+///   rebuild can match.
+///
+/// Everything else (old/foreign chain history, a counter behind the receive
+/// window, a stale cached key) is not fixable by a rebuild.
+fn dm_failure_needs_rebuild(
+    behind: Option<(u32, u32)>,
+    same_chain: bool,
+    peer_restart: bool,
+) -> bool {
+    behind.is_none() && (same_chain || peer_restart)
 }
 
 fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> MessageResponse {    MessageResponse {
@@ -595,11 +739,44 @@ fn resolve_sender_info(
 /// silently: each one is retried once behind a key refresh and, if it still
 /// fails, returned as a `locked` placeholder — persisted with `status = locked`
 /// so a later sync retries it once the key/session arrives.
+///
+/// Ordering: the batch is decrypted **oldest-first**. `get_messages` returns
+/// DESC (and the sync adds older locked retries after the fresh rows), and
+/// feeding the newest header into a sequential receiving chain first is what
+/// pushed the whole gap into `skipped_keys` and made the session look "reset"
+/// on every channel open.
+///
+/// Failure handling: a row that predates the live chain (`Behind`) or whose key
+/// is already cached in `message_keys`/`skipped_keys` is never a reason to reset
+/// the session. Only a live in-chain authentication failure triggers exactly one
+/// rebuild (after re-fetching the peer device key). Local-only rows
+/// (`failed`/`queued`/`waiting_key`/`sending`) keep their status instead of
+/// being rewritten as `locked`, so a failed send stays visible and retryable.
 async fn decrypt_batch(
     state: &AppState,
     channel_id: &uuid::Uuid,
-    messages: Vec<Message>,
+    mut messages: Vec<Message>,
 ) -> VeilResult<Vec<MessageResponse>> {
+    // Sequential ratchet chains must be fed oldest-first. `created_at` only has
+    // second granularity locally, so same-second rows of one DH chain are
+    // ordered by their ratchet counter instead of by random uuid.
+    let header_of = |msg: &Message| {
+        msg.crypto_meta
+            .as_deref()
+            .and_then(|meta| serde_json::from_str::<MessageHeader>(meta).ok())
+    };
+    messages.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| match (header_of(a), header_of(b)) {
+                (Some(ah), Some(bh)) if ah.dh_public == bh.dh_public => {
+                    ah.message_count.cmp(&bh.message_count)
+                }
+                _ => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
     let identity = state.get_or_restore_identity().await.clone();
     let self_id = identity.as_ref().map(|i| i.id);
@@ -620,7 +797,18 @@ async fn decrypt_batch(
         super::auth::ensure_supabase_session(state).await;
     }
 
-    let mut ratchet: Option<(RatchetState, uuid::Uuid)> = None;
+    // One read-modify-write of the DM ratchet at a time, per channel. Without
+    // this the send path and this decryptor each loaded, advanced and saved
+    // their own copy, so one side's `send_count`/`recv_count` was lost.
+    // MLS channels use `mls::channel_lock` instead and never take this one, so
+    // the two lock families cannot deadlock against each other.
+    let _dm_guard = if is_dm {
+        Some(dm_session_lock(channel_id).lock_owned().await)
+    } else {
+        None
+    };
+
+    let mut ratchet: Option<(RatchetState, uuid::Uuid, Option<i64>)> = None;
     let mut mls_decrypted: Option<std::collections::HashMap<Uuid, String>> = None;
     if is_dm {
         match load_or_create_ratchet(state, channel_id).await {
@@ -637,35 +825,92 @@ async fn decrypt_batch(
         }
     }
 
+    // Peer messages that could not be decrypted, with the reason class. Only
+    // `Live` failures (the live chain should have opened them) may rebuild.
+    let mut dm_failures: Vec<(usize, DmFailureKind)> = Vec::new();
+    let mut ratchet_advanced = false;
     let mut decrypted: Vec<Option<String>> = Vec::with_capacity(messages.len());
     {
         let db_guard = state.db.read().await;
-        for msg in &messages {
+        for (idx, msg) in messages.iter().enumerate() {
             // Own DM messages are read from the cached send key only — pushing
             // them through the ratchet would advance the receiving chain.
             let own = Some(msg.sender_id) == self_id;
-            // A message behind the current receive counter cannot be decrypted by
-            // the live session (its keys were skipped long ago). Route it to the
-            // isolated retry below instead of advancing/desyncing the session.
-            let behind = is_dm && !own && ratchet_header_behind(msg, ratchet.as_ref());
             let content = if is_dm {
                 if own {
                     decrypt_with_cached_key(&db_guard, &db_key, msg)
-                } else if behind {
-                    None
                 } else {
-                    match ratchet.as_mut() {
-                        Some((r, _)) => match ratchet_decrypt(&db_guard, &db_key, r, msg) {
-                            Ok(plaintext) => Some(plaintext),
-                            Err(reason) => {
-                                error!(
-                                    "DM_DECRYPT_FAILED channel={} message={} reason={}",
-                                    channel_id, msg.id, reason
-                                );
-                                None
-                            }
-                        },
-                        None => None,
+                    let behind = ratchet_header_behind(msg, ratchet.as_ref());
+                    let header = header_of(msg);
+                    let same_chain = match (ratchet.as_ref(), &header) {
+                        (Some((state, _, _)), Some(h)) => h.dh_public == state.remote_dh_public,
+                        _ => false,
+                    };
+                    // A peer that re-created its session sends its first row
+                    // with its device key, count 0 and prev 0 — exactly what a
+                    // rebuild from the device keys can match. Any other foreign
+                    // chain is history we cannot derive and must not reset.
+                    let peer_restart = match (ratchet.as_ref(), &header) {
+                        (Some((state, _, _)), Some(h)) => {
+                            h.message_count == 0
+                                && h.prev_chain_count == 0
+                                && h.dh_public.eq_ignore_ascii_case(&state.peer_device_public)
+                        }
+                        _ => false,
+                    };
+                    // A cached per-message key or a derived skipped key makes
+                    // the row readable even when its counter is behind: check
+                    // those BEFORE treating it as un-decryptable.
+                    let key_available =
+                        dm_key_available(&db_guard, &db_key, msg, ratchet.as_ref());
+                    if let (Some((header_count, recv_count)), false) = (behind, key_available) {
+                        // No cached/skipped key and the live chain moved past
+                        // this counter: the row predates the session. Keep the
+                        // session exactly as it is (no reset, no counter bump).
+                        debug!(
+                            "DM_DECRYPT_BEHIND channel={} message={} header_count={} recv_count={} action=keep_session",
+                            channel_id, msg.id, header_count, recv_count
+                        );
+                        dm_failures.push((idx, DmFailureKind::Behind));
+                        None
+                    } else {
+                        match ratchet.as_mut() {
+                            Some((r, _, _)) => match ratchet_decrypt(&db_guard, &db_key, r, msg) {
+                                Ok(plaintext) => {
+                                    // The live chain was actually consumed when
+                                    // no cached/skipped key short-circuited it.
+                                    if !key_available {
+                                        ratchet_advanced = true;
+                                    }
+                                    Some(plaintext)
+                                }
+                                Err(reason) => {
+                                    // Rebuild only when the live session is
+                                    // genuinely expected to open this row:
+                                    // - same DH chain, counter not behind, or
+                                    // - a peer session restart (device-key first
+                                    //   row with count/prev 0).
+                                    // An old/foreign chain or a stale cached key
+                                    // is NOT fixable by a rebuild and must never
+                                    // reset the live session.
+                                    if !dm_failure_needs_rebuild(behind, same_chain, peer_restart) {
+                                        debug!(
+                                            "DM_DECRYPT_BEHIND channel={} message={} reason={} same_chain={} peer_restart={} action=keep_session",
+                                            channel_id, msg.id, reason, same_chain, peer_restart
+                                        );
+                                        dm_failures.push((idx, DmFailureKind::Behind));
+                                    } else {
+                                        error!(
+                                            "DM_DECRYPT_FAILED channel={} message={} reason={}",
+                                            channel_id, msg.id, reason
+                                        );
+                                        dm_failures.push((idx, DmFailureKind::Live(reason)));
+                                    }
+                                    None
+                                }
+                            },
+                            None => None,
+                        }
                     }
                 }
             } else if is_e2ee {
@@ -677,56 +922,80 @@ async fn decrypt_batch(
         }
     }
 
-    // Retry once behind a real key refresh: the DM session is dropped and rebuilt
-    // from the device keys after re-fetching the peer's device key (the old code
-    // re-loaded the same broken row, so the retry could never succeed); for MLS a
-    // fresh handshake sync may consume a Welcome or apply pending Commits that
-    // arrived after the first attempt.
-    let mut session_rebuilt = false;
-    let mut recovered_after_rebuild = 0usize;
     let failed_idx: Vec<usize> = decrypted
         .iter()
         .enumerate()
         .filter(|(_, c)| c.is_none())
         .map(|(i, _)| i)
         .collect();
-    // Only a peer message that failed justifies rebuilding the DM session; our
-    // own unreadable rows just mean their cached send key is gone (DB key
-    // rotation), which a rebuild cannot fix.
-    let peer_failed = failed_idx
-        .iter()
-        .any(|i| Some(messages[*i].sender_id) != self_id);
-    if !failed_idx.is_empty() {
-        if is_dm {
-            let peer_id = ratchet.as_ref().map(|(_, peer)| *peer);
-            if let (Some(peer), true) = (peer_id, peer_failed) {
+
+    // Retry once behind a real key refresh: the DM session is dropped and rebuilt
+    // from the device keys after re-fetching the peer's device key (the old code
+    // re-loaded the same broken row, so the retry could never succeed); for MLS a
+    // fresh handshake sync may consume a Welcome or apply pending Commits that
+    // arrived after the first attempt.
+    let mut session_rebuilt = false;
+    // Set when the persisted session was dropped because it could not decrypt
+    // an in-chain message. If the rebuild then fails, the old in-memory state
+    // must NOT be written back (that would re-poison the conversation).
+    let mut session_reset = false;
+    let mut recovered_after_rebuild = 0usize;
+    if is_dm {
+        let live_failed: Vec<usize> = dm_failures
+            .iter()
+            .filter_map(|(idx, kind)| matches!(kind, DmFailureKind::Live(_)).then_some(*idx))
+            .collect();
+        // Only a live in-chain failure justifies a rebuild; own unreadable rows
+        // (lost send key) and `Behind` rows are not fixed by a rebuild.
+        if !live_failed.is_empty() {
+            if let Some(peer) = ratchet.as_ref().map(|(_, peer, _)| *peer) {
+                let reasons: Vec<&str> = dm_failures
+                    .iter()
+                    .filter_map(|(_, kind)| match kind {
+                        DmFailureKind::Live(reason) => Some(reason.as_str()),
+                        DmFailureKind::Behind => None,
+                    })
+                    .collect();
+                warn!(
+                    "DM_SESSION_REBUILD channel={} peer={} live_failures={} behind_failures={} reasons={:?}",
+                    channel_id,
+                    peer,
+                    live_failed.len(),
+                    dm_failures.len() - live_failed.len(),
+                    reasons
+                );
                 let _ = refresh_peer_device_key(state, &peer).await;
-                reset_dm_session(state, channel_id, "decrypt_failed", false).await;
-                if let Ok((mut fresh, _)) = load_or_create_ratchet(state, channel_id).await {
+                reset_dm_session(state, channel_id, "decrypt_auth_failed", false).await;
+                session_reset = true;
+                if let Ok((mut fresh, _, fresh_at)) = load_or_create_ratchet(state, channel_id).await {
                     session_rebuilt = true;
-                    let db_guard = state.db.read().await;
-                    for idx in &failed_idx {
-                        let msg = &messages[*idx];
-                        if Some(msg.sender_id) == self_id {
-                            continue;
-                        }
-                        match ratchet_decrypt(&db_guard, &db_key, &mut fresh, msg) {
-                            Ok(content) => {
-                                decrypted[*idx] = Some(content);
-                                recovered_after_rebuild += 1;
+                    {
+                        let db_guard = state.db.read().await;
+                        for idx in &live_failed {
+                            let msg = &messages[*idx];
+                            match ratchet_decrypt(&db_guard, &db_key, &mut fresh, msg) {
+                                Ok(content) => {
+                                    decrypted[*idx] = Some(content);
+                                    recovered_after_rebuild += 1;
+                                }
+                                Err(reason) => error!(
+                                    "DM_DECRYPT_FAILED channel={} message={} reason={} attempt=rebuild",
+                                    channel_id, msg.id, reason
+                                ),
                             }
-                            Err(reason) => error!(
-                                "DM_DECRYPT_FAILED channel={} message={} reason={} attempt=rebuild",
-                                channel_id, msg.id, reason
-                            ),
                         }
                     }
                     // Persist the rebuilt session so the retried messages and any
                     // later ones stay readable. Messages that still fail keep
-                    // `status = locked` (handled below) and are retried on the
-                    // next sync.
-                    if let Ok(json) = serde_json::to_string(&fresh) {
-                        let _ = db_guard.save_dm_session(channel_id, &peer, &json, Some(&db_key));
+                    // their retryable status and are retried on the next sync.
+                    if let Err(e) =
+                        persist_dm_session(state, channel_id, &peer, &fresh, fresh_at, "decrypt_rebuild")
+                            .await
+                    {
+                        warn!(
+                            "Could not persist rebuilt DM session for {}: {}",
+                            channel_id, e
+                        );
                     }
                     // Only a real recovery means "the peer key just became
                     // usable": pending DMs can flush and locked rows can be
@@ -749,15 +1018,15 @@ async fn decrypt_batch(
                     }
                 }
             }
-        } else if is_e2ee {
-            if let Err(e) = super::mls::sync_channel_with_timeout(state, channel_id).await {
-                warn!("MLS retry sync failed for channel {}: {}", channel_id, e);
-            }
-            if let Ok(map) = super::mls::decrypt_channel_messages(state, channel_id, &messages).await {
-                for idx in &failed_idx {
-                    if let Some(content) = map.get(&messages[*idx].id) {
-                        decrypted[*idx] = Some(content.clone());
-                    }
+        }
+    } else if is_e2ee && !failed_idx.is_empty() {
+        if let Err(e) = super::mls::sync_channel_with_timeout(state, channel_id).await {
+            warn!("MLS retry sync failed for channel {}: {}", channel_id, e);
+        }
+        if let Ok(map) = super::mls::decrypt_channel_messages(state, channel_id, &messages).await {
+            for idx in &failed_idx {
+                if let Some(content) = map.get(&messages[*idx].id) {
+                    decrypted[*idx] = Some(content.clone());
                 }
             }
         }
@@ -769,20 +1038,32 @@ async fn decrypt_batch(
     for (i, msg) in messages.iter().enumerate() {
         let content_str = decrypted[i].take();
         let locked = content_str.is_none() && msg.attachments.is_empty();
-        // A DM message we could not even encrypt yet keeps its "waiting for the
-        // peer key" state instead of being relabelled as a decrypt failure.
-        let waiting_key = locked && msg.status == MessageStatus::WaitingKey;
+        // Local-only rows must never be rewritten as `locked` placeholders: a
+        // failed send stays failed (retryable) and queued/waiting rows keep
+        // their state. Only server-confirmed rows may become locked.
+        let local_only = matches!(
+            msg.status,
+            MessageStatus::Failed
+                | MessageStatus::Queued
+                | MessageStatus::WaitingKey
+                | MessageStatus::Sending
+        );
         if locked {
-            error!(
-                "Message {} in channel {} could not be decrypted ({}); showing locked placeholder",
-                msg.id,
-                channel_id,
-                if is_dm { "dm-ratchet" } else if is_e2ee { "mls" } else { "channel-key" }
-            );
-            // Persist the marker so `sync_messages` retries this row once the
-            // key/session becomes available instead of skipping it as "already
-            // present".
-            if !waiting_key {
+            if local_only {
+                debug!(
+                    "Message {} in channel {} could not be decrypted but is local-only (status={:?}); keeping it retryable",
+                    msg.id, channel_id, msg.status
+                );
+            } else {
+                error!(
+                    "Message {} in channel {} could not be decrypted ({}); showing locked placeholder",
+                    msg.id,
+                    channel_id,
+                    if is_dm { "dm-ratchet" } else if is_e2ee { "mls" } else { "channel-key" }
+                );
+                // Persist the marker so `sync_messages` retries this row once the
+                // key/session becomes available instead of skipping it as "already
+                // present".
                 let _ = db_guard.update_message_status(&msg.id, &MessageStatus::Locked);
             }
         } else if msg.status == MessageStatus::Locked {
@@ -796,7 +1077,14 @@ async fn decrypt_batch(
             .clone();
         let mut response = response_from_message(msg, content_str.unwrap_or_default(), sender);
         if locked {
-            response.status = if waiting_key { "waiting_key" } else { "locked" }.into();
+            response.status = match msg.status {
+                MessageStatus::Failed => "failed",
+                MessageStatus::Queued => "queued",
+                MessageStatus::WaitingKey => "waiting_key",
+                MessageStatus::Sending => "sending",
+                _ => "locked",
+            }
+            .into();
             response.content = None;
         }
         responses.push(response);
@@ -804,13 +1092,24 @@ async fn decrypt_batch(
     drop(db_guard);
 
     // A rebuilt session is authoritative: saving the pre-reset state over it
-    // would re-poison the conversation.
-    if !session_rebuilt {
-        if let Some((ratchet, peer)) = ratchet {
-            let db = state.db.read().await;
-            let ratchet_json =
-                serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
-            db.save_dm_session(channel_id, &peer, &ratchet_json, Some(&db_key))?;
+    // would re-poison the conversation. A reset whose rebuild failed must not
+    // be written back at all. Otherwise only a session that actually consumed
+    // the live chain needs a write (no-op reads must not bump the CAS version
+    // and starve a concurrent writer).
+    if !session_rebuilt && !session_reset && ratchet_advanced {
+        if let Some((ratchet, peer, loaded_at)) = ratchet.as_ref() {
+            if let Err(e) = persist_dm_session(
+                state,
+                channel_id,
+                peer,
+                ratchet,
+                *loaded_at,
+                "decrypt",
+            )
+            .await
+            {
+                warn!("Could not persist DM session for {}: {}", channel_id, e);
+            }
         }
     }
     Ok(responses)
@@ -882,6 +1181,14 @@ fn is_offline_error(e: &VeilError) -> bool {
         VeilError::NotConfigured(_) => true,
         _ => false,
     }
+}
+
+/// PostgREST answers a duplicate primary key with 409. For a retry of an
+/// already-encrypted message (same bubble id) that means "the first attempt
+/// actually landed", so it must be treated as success, not as a permanent
+/// rejection.
+fn is_duplicate_insert(e: &VeilError) -> bool {
+    matches!(e, VeilError::ServerError { code: 409 })
 }
 
 /// True when the MLS group for this channel cannot encrypt yet (no Welcome
@@ -1358,10 +1665,22 @@ pub async fn send_message(
     }
     drop(db);
 
+    // A retry reuses the bubble id (and therefore the local row). Keep the
+    // original `created_at` so retrying a failed message does not move it to the
+    // bottom of the transcript — the same id must stay in place.
+    let now = Utc::now();
+    let existing_row = {
+        let db = state.db.read().await;
+        db.get_message(&message_id).ok().flatten()
+    };
+    let created_at = existing_row
+        .as_ref()
+        .map(|m| m.created_at)
+        .unwrap_or(now);
+
     // Persist the outbound row BEFORE any network / MLS wait. This is the local
     // truth the UI can retry from even if every remote stage below times out.
     // Ciphertext/iv are filled in right after encryption (same row, same id).
-    let now = Utc::now();
     let disappears_at = input
         .disappear_seconds
         .filter(|&secs| secs > 0)
@@ -1401,7 +1720,7 @@ pub async fn send_message(
         reactions: Vec::new(),
         attachments: input.attachments.clone(),
         edited_at: None,
-        created_at: now,
+        created_at,
         deleted_at: None,
         disappears_at,
         schema_version: 1,
@@ -1570,7 +1889,7 @@ pub async fn send_message(
             &input,
             &message_id,
             "waiting_key",
-            now.timestamp(),
+            created_at.timestamp(),
             disappears_at.map(|dt| dt.timestamp()),
         )
         .await);
@@ -1650,6 +1969,17 @@ pub async fn send_message(
             db.update_message_status(&message_id, &MessageStatus::Sent)?;
             ("sent", None)
         }
+        // The row already exists server-side (the first attempt landed but its
+        // response was lost). A retry with the same id is a success.
+        Err(e) if is_duplicate_insert(&e) => {
+            info!(
+                "SERVER_MESSAGE_INSERT channel={} message={} status=409 already_landed action=sent",
+                channel_id, message_id
+            );
+            let db = state.db.read().await;
+            db.update_message_status(&message_id, &MessageStatus::Sent)?;
+            ("sent", None)
+        }
         Err(e) if classify_send_failure(&e) == SendFailureKind::Queued => {
             let db = state.db.read().await;
             let queued = QueuedMessage {
@@ -1704,7 +2034,7 @@ pub async fn send_message(
         &input,
         &message_id,
         status,
-        now.timestamp(),
+        created_at.timestamp(),
         disappears_at.map(|dt| dt.timestamp()),
     )
     .await)
@@ -1750,10 +2080,10 @@ pub async fn load_messages(
         }
     }
 
-    let mut responses = decrypt_batch(&state, &channel_uuid, messages).await?;
-    // Veritabanı en yeni mesajı ilk sırada (DESC) döndürür. Sohbet akışında mesajların
-    // kronolojik (en eski -> en yeni) dizilmesi için listeyi tersine çeviriyoruz.
-    responses.reverse();
+    let responses = decrypt_batch(&state, &channel_uuid, messages).await?;
+    // `decrypt_batch` sorts oldest-first and returns the same order, which is
+    // what the chat transcript needs. (It used to be reversed here, after the
+    // newest-first page had already been fed to the DM ratchet.)
     Ok(responses)
 }
 
@@ -2143,7 +2473,11 @@ pub async fn get_pinned_messages(
         db.get_pinned_messages(&channel_uuid)?
     };
 
-    decrypt_batch(&state, &channel_uuid, messages).await
+    // Pinned panel renders newest-first (as the DB query returns); decrypt_batch
+    // normalizes to oldest-first for the ratchet.
+    let mut responses = decrypt_batch(&state, &channel_uuid, messages).await?;
+    responses.reverse();
+    Ok(responses)
 }
 
 /// Search messages locally (never sends content to remote)
@@ -2184,7 +2518,10 @@ pub async fn search_messages(
 
     let mut responses = Vec::new();
     for (channel, msgs) in by_channel {
-        let decrypted = decrypt_batch(&state, &channel, msgs).await?;
+        let mut decrypted = decrypt_batch(&state, &channel, msgs).await?;
+        // Newest-first, like the DB query used to deliver before the batch was
+        // normalized for oldest-first ratchet decryption.
+        decrypted.reverse();
         for resp in decrypted {
             let Some(content) = resp.content.as_deref() else { continue };
             if !content.to_lowercase().contains(&needle) {
@@ -2203,6 +2540,490 @@ pub async fn search_messages(
     Ok(responses)
 }
 
+// ── Incremental remote sync ─────────────────────────────────────────────────
+//
+// The old sync pulled `order=client_created_at.asc&limit=200` once and skipped
+// every id it already had. Once a channel held 200 messages the window stopped
+// moving, so new messages never arrived. The cursor below is the per-channel
+// high-water mark of `server_received_at` (immutable, indexed) plus the last
+// full reconcile of the recent window (pins/reactions have no server timestamp
+// column, so they can only be refreshed by re-reading the newest page).
+//
+// One call fetches at most `SYNC_MAX_PAGES * SYNC_PAGE_SIZE` new rows, so a
+// long offline gap cannot stall the UI; the next poll continues from the saved
+// cursor.
+
+/// Page size for one forward/backfill request (server caps at 500).
+const SYNC_PAGE_SIZE: u32 = 200;
+/// Hard cap on pages per sync call; the cursor makes the next call resume.
+const SYNC_MAX_PAGES: u32 = 5;
+/// How often the recent window is re-read for pins/reactions/deletes.
+const SYNC_RECONCILE_INTERVAL_SECS: i64 = 60;
+/// Size of that recent window.
+const SYNC_RECONCILE_WINDOW: u32 = 200;
+
+/// Columns every full-row sync query selects.
+const SYNC_SELECT: &str = "id,channel_id,sender_id,sender_device_id,ciphertext,iv,crypto_meta,\
+message_type,attachments,reactions,schema_version,client_created_at,server_received_at,\
+disappears_at,reply_to_id,pinned,edited_at,deleted_at";
+
+/// Canonical timestamp shape for PostgREST `timestamptz` comparisons.
+fn rfc3339_utc(dt: chrono::DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Move the cursor forward to `ts` (never backwards: a backfill page must not
+/// lower the high-water mark that drives the next forward fetch).
+fn advance_cursor(cursor: &mut Option<String>, ts: &str) {
+    let Some(new_at) = parse_rfc3339(ts) else { return };
+    let replace = cursor
+        .as_deref()
+        .and_then(parse_rfc3339)
+        .map_or(true, |old_at| new_at > old_at);
+    if replace {
+        *cursor = Some(ts.to_string());
+    }
+}
+
+/// Parse one remote `messages` row into the local model. Returns the row and its
+/// `server_received_at` cursor value.
+fn remote_row_to_message(
+    row: &serde_json::Value,
+    channel_uuid: &Uuid,
+) -> Option<(Message, Option<String>)> {
+    let id = row
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let ciphertext = row.get("ciphertext").and_then(|v| v.as_str())?.to_string();
+    let iv = row.get("iv").and_then(|v| v.as_str())?.to_string();
+    let schema_version = row.get("schema_version").and_then(|v| v.as_i64()).unwrap_or(1) as u8;
+    let crypto_meta = row
+        .get("crypto_meta")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let sender_device = row
+        .get("sender_device_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let sender_id = row
+        .get("sender_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .unwrap_or_else(Uuid::nil);
+    let reply_to_id = row
+        .get("reply_to_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let pinned = row.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+    let created_at = row
+        .get("client_created_at")
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339)
+        .unwrap_or_else(Utc::now);
+    let disappears_at = row
+        .get("disappears_at")
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339);
+    let edited_at = row
+        .get("edited_at")
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339);
+    let deleted_at = row
+        .get("deleted_at")
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339);
+    let server_received_at = row
+        .get("server_received_at")
+        .and_then(|v| v.as_str())
+        // Canonicalize to a `...Z` timestamp: the raw PostgREST value carries a
+        // `+00:00` offset, and a literal `+` in a query string decodes as a
+        // space (which would make the next `gte.` cursor invalid).
+        .map(|s| {
+            parse_rfc3339(s)
+                .map(rfc3339_utc)
+                .unwrap_or_else(|| s.to_string())
+        });
+
+    let msg_type = match row
+        .get("message_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("text")
+    {
+        "image" => MessageType::Image,
+        "video" => MessageType::Video,
+        "audio" => MessageType::Audio,
+        "file" => MessageType::File,
+        "system" => MessageType::System,
+        "call" => MessageType::Call,
+        _ => MessageType::Text,
+    };
+
+    let attachments: Vec<AttachmentRef> = row
+        .get("attachments")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let reactions: Vec<Reaction> = row
+        .get("reactions")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    Some((
+        Message {
+            id,
+            channel_id: *channel_uuid,
+            sender_id,
+            sender_device_id: Uuid::parse_str(&sender_device).unwrap_or_default(),
+            content: None,
+            ciphertext,
+            iv,
+            crypto_meta,
+            message_type: msg_type,
+            status: MessageStatus::Sent,
+            reply_to_id,
+            pinned,
+            reactions,
+            attachments,
+            edited_at,
+            created_at,
+            deleted_at,
+            disappears_at,
+            schema_version,
+        },
+        server_received_at,
+    ))
+}
+
+/// Resolve `sender_device_id -> owning user` once, lazily (older rows have no
+/// `sender_id`). Only called when a row actually needs it.
+async fn load_device_owners(state: &AppState) -> HashMap<String, Uuid> {
+    let mut owners = HashMap::new();
+    let network = state.network.read().await;
+    let devices: Vec<serde_json::Value> = network
+        .api
+        .select("devices", "select=id,user_id", None, Some(500))
+        .await
+        .unwrap_or_default();
+    for d in devices {
+        if let (Some(id), Some(uid)) = (
+            d.get("id").and_then(|v| v.as_str()),
+            d.get("user_id").and_then(|v| v.as_str()),
+        ) {
+            if let (Ok(dev), Ok(usr)) = (Uuid::parse_str(id), Uuid::parse_str(uid)) {
+                owners.insert(dev.to_string(), usr);
+            }
+        }
+    }
+    owners
+}
+
+/// Cache a sender profile locally (best effort) so responses can carry a name
+/// and avatar without another round trip.
+async fn ensure_sender_profile(state: &AppState, sender_id: &Uuid) {
+    let has_profile = {
+        let db = state.db.read().await;
+        db.get_profile_by_id(sender_id).ok().flatten().is_some()
+    };
+    if has_profile {
+        return;
+    }
+    let network = state.network.read().await;
+    let filter = format!(
+        "id=eq.{}&select=id,username,display_name,avatar_hash",
+        sender_id
+    );
+    if let Ok(rows) = network
+        .api
+        .select::<serde_json::Value>("users", &filter, None, Some(1))
+        .await
+    {
+        if let Some(u) = rows.first() {
+            let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
+            let disp = u
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let av = u.get("avatar_hash").and_then(|v| v.as_str());
+            let db = state.db.read().await;
+            let _ = db.upsert_profile(sender_id, uname, disp, av, None, None, None, None, None);
+        }
+    }
+}
+
+/// One realtime `messages` row change, already applied to the local store.
+pub(crate) enum RealtimeMessageChange {
+    /// The row was inserted/updated locally. `response` is present when the UI
+    /// should patch (or insert) the bubble immediately; `None` means "nothing
+    /// the UI would render actually changed".
+    Upserted {
+        channel_id: String,
+        response: Option<MessageResponse>,
+    },
+    /// The row was tombstoned; the UI must drop the bubble now.
+    Deleted {
+        channel_id: String,
+        message_id: String,
+        deleted_at: i64,
+    },
+}
+
+/// Read an RFC3339 column (`deleted_at`/`edited_at`) as unix seconds.
+fn row_timestamp(row: &serde_json::Value, key: &str) -> Option<i64> {
+    row.get(key)
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339)
+        .map(|dt| dt.timestamp())
+}
+
+/// Apply one Supabase `postgres_changes` row for `public.messages`.
+///
+/// This is the realtime counterpart of [`sync_messages`]. The poll can only see
+/// rows that moved the immutable `server_received_at` cursor, or an `edited_at`/
+/// `deleted_at` within the reconcile window — an edit, pin or reaction on an
+/// older message (and every hard DELETE) would otherwise stay invisible until a
+/// full reload. Applying the row here also fixes the ordering problem: the UI
+/// gets the decrypted row immediately instead of waiting for the next poll.
+pub(crate) async fn apply_realtime_message_change(
+    state: &AppState,
+    change_type: &str,
+    record: &serde_json::Value,
+    old_record: &serde_json::Value,
+) -> Option<RealtimeMessageChange> {
+    let is_delete = change_type.eq_ignore_ascii_case("delete");
+    // A DELETE carries only `old_record`. The app soft-deletes (UPDATE setting
+    // `deleted_at`), so both shapes are treated as a tombstone.
+    let row = if is_delete { old_record } else { record };
+    if !row.is_object() {
+        debug!(
+            "Realtime message {} without a usable row payload — skipped",
+            change_type
+        );
+        return None;
+    }
+    let id = row
+        .get("id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())?;
+    let existing = {
+        let db = state.db.read().await;
+        db.get_message(&id).ok().flatten()
+    };
+    // `channel_id` can be absent when the server has no REPLICA IDENTITY FULL;
+    // the local row still knows where the message belongs.
+    let channel_id = row
+        .get("channel_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .or_else(|| existing.as_ref().map(|m| m.channel_id))?;
+
+    let deleted_at = if is_delete {
+        // A hard DELETE has no `deleted_at`: tombstone at receipt time so a
+        // stale page fetch can never re-materialise the row.
+        Some(row_timestamp(row, "deleted_at").unwrap_or_else(|| Utc::now().timestamp()))
+    } else {
+        row_timestamp(row, "deleted_at")
+    };
+
+    if let Some(deleted_at) = deleted_at {
+        match {
+            let db = state.db.read().await;
+            db.apply_remote_tombstone(&id, deleted_at)
+        } {
+            Ok(newly_deleted) => info!(
+                "REALTIME_MESSAGE_DELETE channel={} message={} newly_deleted={}",
+                channel_id, id, newly_deleted
+            ),
+            Err(e) => warn!(
+                "Could not apply realtime tombstone {} for channel {}: {}",
+                id, channel_id, e
+            ),
+        }
+        return Some(RealtimeMessageChange::Deleted {
+            channel_id: channel_id.to_string(),
+            message_id: id.to_string(),
+            deleted_at,
+        });
+    }
+
+    let (msg, _server_ts) = remote_row_to_message(row, &channel_id)?;
+    // Only a content (ciphertext) edit needs a decrypt pass. A pin/reaction or
+    // attachment-only change must not be turned into a "locked" placeholder by
+    // a ratchet/MLS retry that has nothing new to decrypt.
+    let ciphertext_changed = existing.as_ref().map_or(true, |prev| {
+        prev.ciphertext != msg.ciphertext
+            || prev.iv != msg.iv
+            || prev.crypto_meta != msg.crypto_meta
+    });
+    let outcome = {
+        let db = state.db.read().await;
+        db.upsert_remote_message(&msg)
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            warn!(
+                "Could not apply realtime message {} for channel {}: {}",
+                id, channel_id, e
+            );
+            return None;
+        }
+    };
+    // A local-only row belongs to the send pipeline: its status must not be
+    // finalised from a server echo (the row itself was refreshed above).
+    if matches!(
+        outcome.local_status,
+        Some(
+            MessageStatus::Failed
+                | MessageStatus::Queued
+                | MessageStatus::WaitingKey
+                | MessageStatus::Sending
+        )
+    ) {
+        debug!(
+            "REALTIME_MESSAGE_LOCAL_ONLY channel={} message={} status={:?} action=keep_local_state",
+            channel_id, id, outcome.local_status
+        );
+        return None;
+    }
+    if !outcome.changed {
+        return None;
+    }
+    if !msg.sender_id.is_nil() {
+        ensure_sender_profile(state, &msg.sender_id).await;
+    }
+
+    if ciphertext_changed {
+        match decrypt_batch(state, &channel_id, vec![msg]).await {
+            Ok(mut responses) => {
+                let response = responses.pop();
+                return Some(RealtimeMessageChange::Upserted {
+                    channel_id: channel_id.to_string(),
+                    response,
+                });
+            }
+            Err(e) => {
+                // The row is already persisted; the next sync retries the
+                // decrypt. Never block the realtime loop on a key problem.
+                warn!(
+                    "Could not decrypt realtime message {} for channel {}: {}",
+                    id, channel_id, e
+                );
+                return None;
+            }
+        }
+    }
+
+    // Metadata-only change: the UI already holds the plaintext, so send the row
+    // with `content: None` and let the store patch pinned/reactions/editedAt.
+    let identity = state.get_or_restore_identity().await;
+    let sender = {
+        let db = state.db.read().await;
+        resolve_sender_info(&db, &channel_id, &msg.sender_id, identity.as_ref())
+    };
+    let mut response = response_from_message(&msg, String::new(), sender);
+    response.content = None;
+    Some(RealtimeMessageChange::Upserted {
+        channel_id: channel_id.to_string(),
+        response: Some(response),
+    })
+}
+
+/// Merge one remote row into the local store. Returns its `server_received_at`
+/// so the caller can advance the cursor.
+///
+/// Locally unconfirmed rows (`failed`/`queued`/`waiting_key`/`sending`) are
+/// upserted (ciphertext/pins/reactions refresh) but kept out of `merged` so the
+/// decrypt pass never rewrites them as `locked`: a failed send must stay failed
+/// and retryable.
+#[allow(clippy::too_many_arguments)]
+async fn merge_remote_row(
+    state: &AppState,
+    channel_uuid: &Uuid,
+    row: &serde_json::Value,
+    owners: &mut HashMap<String, Uuid>,
+    owners_loaded: &mut bool,
+    seen: &mut std::collections::HashSet<Uuid>,
+    merged: &mut Vec<Message>,
+) -> Option<String> {
+    let (mut msg, server_ts) = remote_row_to_message(row, channel_uuid)?;
+    if msg.sender_id.is_nil() {
+        if !*owners_loaded {
+            *owners = load_device_owners(state).await;
+            *owners_loaded = true;
+        }
+        if let Some(owner) = owners.get(&msg.sender_device_id.to_string()) {
+            msg.sender_id = *owner;
+        }
+    }
+    let outcome = {
+        let db = state.db.read().await;
+        db.upsert_remote_message(&msg)
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            warn!(
+                "Could not merge remote message {} for channel {}: {}",
+                msg.id, channel_uuid, e
+            );
+            return server_ts;
+        }
+    };
+    if !seen.insert(msg.id) {
+        return server_ts;
+    }
+    if matches!(
+        outcome.local_status,
+        Some(
+            MessageStatus::Failed
+                | MessageStatus::Queued
+                | MessageStatus::WaitingKey
+                | MessageStatus::Sending
+        )
+    ) {
+        debug!(
+            "SYNC_ROW_LOCAL_ONLY channel={} message={} status={:?} action=keep_local_state",
+            channel_uuid,
+            msg.id,
+            outcome.local_status
+        );
+        return server_ts;
+    }
+    if outcome.changed {
+        if !msg.sender_id.is_nil() {
+            // Only rows that will be rendered need a profile lookup; unchanged
+            // reconcile rows must not cost one query each.
+            ensure_sender_profile(state, &msg.sender_id).await;
+        }
+        merged.push(msg);
+    }
+    server_ts
+}
+
+/// Fetch one page of remote rows. Keeps the network read guard inside the call
+/// so the token-refresh write lock is never held across a page loop.
+async fn fetch_remote_rows(
+    state: &AppState,
+    filter: &str,
+    order: Option<&str>,
+    limit: u32,
+) -> VeilResult<Vec<serde_json::Value>> {
+    let network = state.network.read().await;
+    network
+        .api
+        .select::<serde_json::Value>("messages", filter, order, Some(limit))
+        .await
+}
+
 /// Pull remote ciphertext rows for a channel and merge them into the local
 /// store (idempotent by message id). Returns the freshly inserted rows,
 /// decrypted, so the UI can render them without a full reload.
@@ -2218,6 +3039,9 @@ pub async fn sync_messages(
     if !url_set {
         return Ok(Vec::new());
     }
+    // `State<T>` derefs to `&T`; the sync helpers take the plain reference so
+    // they stay testable and free of Tauri types.
+    let app: &AppState = &state;
 
     // Ensure channel and its members exist locally in SQLite
     {
@@ -2296,177 +3120,362 @@ pub async fn sync_messages(
         }
     }
 
-    let mut fresh: Vec<Message> = Vec::new();
-
-    // Remote rows: ciphertext only — never plaintext crosses the wire.
-    type RemoteRow = serde_json::Value;
-    let rows: Vec<RemoteRow> = {
-        let network = state.network.read().await;
-        let filter = format!("channel_id=eq.{}&deleted_at=is.null&select=id,channel_id,sender_id,sender_device_id,ciphertext,iv,crypto_meta,message_type,attachments,reactions,schema_version,client_created_at,disappears_at,reply_to_id,pinned,deleted_at", channel_uuid);
-        match network.api.select("messages", &filter, Some("client_created_at.asc"), Some(200)).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                error!("Message sync pull failed for channel {}: {}", channel_uuid, e);
-                return Err(e);
-            }
+    // ── Cursor + paging ─────────────────────────────────────────────────────
+    let (local_count, cursor, last_reconcile) = {
+        let db = state.db.read().await;
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![channel_uuid.to_string()],
+            |r| r.get(0),
+        )?;
+        // A wiped/reinstalled local store must not inherit an old high-water
+        // mark, or the whole history would look "already synced".
+        let stored = if count == 0 {
+            None
+        } else {
+            db.load_message_sync_state(&channel_uuid)?
+        };
+        match stored {
+            Some((cursor, reconcile)) => (count, cursor, reconcile),
+            None => (count, None, None),
         }
     };
+    let initial_sync = cursor.is_none();
+    let now_ts = Utc::now().timestamp();
+    let reconcile_due = !initial_sync
+        && last_reconcile.map_or(true, |last| now_ts - last >= SYNC_RECONCILE_INTERVAL_SECS);
 
-    // Resolve device → owning user once, as fallback for older rows
-    let mut device_owners: std::collections::HashMap<String, Uuid> = std::collections::HashMap::new();
-    {
-        let network = state.network.read().await;
-        let devices: Vec<serde_json::Value> = network
-            .api
-            .select("devices", "select=id,user_id", None, Some(500))
+    let mut merged: Vec<Message> = Vec::new();
+    // `seen` keeps one decrypt attempt per row even when a page boundary or the
+    // reconcile window re-reads the same id.
+    let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut new_cursor = cursor.clone();
+    let mut owners: HashMap<String, Uuid> = HashMap::new();
+    let mut owners_loaded = false;
+    let mut tombstones: Vec<(Uuid, i64)> = Vec::new();
+    let mut reconcile_at = last_reconcile;
+    let mut page_capped = false;
+    let mut tombstoned = 0usize;
+
+    if let Some(start) = cursor.clone() {
+        // Forward paging: everything the server received after the newest row
+        // we know. `gte` (not `gt`) re-reads the boundary row, which the id
+        // merge makes harmless and which prevents same-timestamp rows from
+        // being skipped when a page ends between them.
+        let mut page_cursor = start;
+        let mut pages = 0u32;
+        while pages < SYNC_MAX_PAGES {
+            pages += 1;
+            let filter = format!(
+                "channel_id=eq.{channel_uuid}&deleted_at=is.null&server_received_at=gte.{}&select={SYNC_SELECT}",
+                page_cursor
+            );
+            let rows = match fetch_remote_rows(
+                app,
+                &filter,
+                Some("server_received_at.asc,id.asc"),
+                SYNC_PAGE_SIZE,
+            )
             .await
-            .unwrap_or_default();
-        for d in devices {
-            if let (Some(id), Some(uid)) = (
-                d.get("id").and_then(|v| v.as_str()),
-                d.get("user_id").and_then(|v| v.as_str()),
-            ) {
-                if let (Ok(dev), Ok(usr)) = (Uuid::parse_str(id), Uuid::parse_str(uid)) {
-                    device_owners.insert(dev.to_string(), usr);
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    error!("Message sync pull failed for channel {}: {}", channel_uuid, e);
+                    return Err(e);
+                }
+            };
+            let page_len = rows.len();
+            let mut last_ts: Option<String> = None;
+            for row in rows.iter() {
+                if let Some(ts) = merge_remote_row(
+                    app,
+                    &channel_uuid,
+                    row,
+                    &mut owners,
+                    &mut owners_loaded,
+                    &mut seen,
+                    &mut merged,
+                )
+                .await
+                {
+                    advance_cursor(&mut new_cursor, &ts);
+                    last_ts = Some(ts);
                 }
             }
+            if page_len < SYNC_PAGE_SIZE as usize {
+                break;
+            }
+            match last_ts {
+                // Advance to the last row of the page; a full page of identical
+                // timestamps would loop, so bail out instead.
+                Some(ts) if ts != page_cursor => page_cursor = ts,
+                _ => {
+                    debug!(
+                        "SYNC_PAGE_NO_PROGRESS channel={} cursor={}",
+                        channel_uuid, page_cursor
+                    );
+                    break;
+                }
+            }
+            if pages == SYNC_MAX_PAGES {
+                page_capped = true;
+            }
         }
-    }
-
-    for row in rows {
-        let Some(id_str) = row.get("id").and_then(|v| v.as_str()) else { continue };
-        let Ok(id) = Uuid::parse_str(id_str) else { continue };
-        let Some(ciphertext) = row.get("ciphertext").and_then(|v| v.as_str()) else { continue };
-        let Some(iv) = row.get("iv").and_then(|v| v.as_str()) else { continue };
-        let schema_version = row.get("schema_version").and_then(|v| v.as_i64()).unwrap_or(1) as u8;
-        let crypto_meta = row.get("crypto_meta").and_then(|v| v.as_str()).map(str::to_string);
-        let sender_device = row.get("sender_device_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let sender_id = row.get("sender_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .or_else(|| device_owners.get(&sender_device).copied())
-            .unwrap_or_else(Uuid::nil);
-        let reply_to_id = row.get("reply_to_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let pinned = row.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
-        let created_ts = row.get("client_created_at").and_then(|v| v.as_str())
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .unwrap_or_else(chrono::Utc::now);
-        let disappears_ts = row.get("disappears_at").and_then(|v| v.as_str())
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&chrono::Utc));
-
-        let msg_type_str = row.get("message_type").and_then(|v| v.as_str()).unwrap_or("text");
-        let msg_type = match msg_type_str {
-            "image" => MessageType::Image,
-            "video" => MessageType::Video,
-            "audio" => MessageType::Audio,
-            "file" => MessageType::File,
-            "system" => MessageType::System,
-            "call" => MessageType::Call,
-            _ => MessageType::Text,
-        };
-
-        let attachments: Vec<AttachmentRef> = row.get("attachments")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-
-        let reactions: Vec<Reaction> = row.get("reactions")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-
-        // Skip rows we already have locally (idempotent merge).
-        let exists: bool = {
-            let db = state.db.read().await;
-            db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)",
-                rusqlite::params![id.to_string()],
-                |r| r.get(0),
-            )?
-        };
-        if exists {
-            continue;
-        }
-
-        // Cache sender profile if not in SQLite
-        if sender_id != Uuid::nil() {
-            let has_prof = {
-                let db = state.db.read().await;
-                db.get_profile_by_id(&sender_id).ok().flatten().is_some()
+    } else {
+        // First sync for this store: take the newest page, then walk backwards
+        // until the fetched window overlaps history we already have (or the
+        // page cap is hit). This repairs a gap left by the old fixed-200 pull
+        // without downloading an entire channel.
+        let mut older_than: Option<String> = None;
+        let mut pages = 0u32;
+        while pages < SYNC_MAX_PAGES {
+            pages += 1;
+            let filter = match &older_than {
+                Some(ts) => format!(
+                    "channel_id=eq.{channel_uuid}&deleted_at=is.null&server_received_at=lt.{ts}&select={SYNC_SELECT}"
+                ),
+                None => format!(
+                    "channel_id=eq.{channel_uuid}&deleted_at=is.null&select={SYNC_SELECT}"
+                ),
             };
-            if !has_prof {
-                let network = state.network.read().await;
-                let u_filter = format!("id=eq.{}&select=id,username,display_name,avatar_hash", sender_id);
-                if let Ok(u_rows) = network.api.select::<serde_json::Value>("users", &u_filter, None, Some(1)).await {
-                    if let Some(u) = u_rows.first() {
-                        let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
-                        let disp = u.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
-                        let av = u.get("avatar_hash").and_then(|v| v.as_str());
+            let rows = match fetch_remote_rows(
+                app,
+                &filter,
+                Some("server_received_at.desc"),
+                SYNC_PAGE_SIZE,
+            )
+            .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    error!("Message sync pull failed for channel {}: {}", channel_uuid, e);
+                    return Err(e);
+                }
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let page_len = rows.len();
+            let mut bridged = false;
+            let mut oldest: Option<String> = None;
+            for row in rows.iter() {
+                // Overlap with an already-known row means the gap is closed.
+                if let Some(id) = row
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                {
+                    let exists = {
                         let db = state.db.read().await;
-                        let _ = db.upsert_profile(&sender_id, uname, disp, av, None, None, None, None, None);
+                        db.get_message(&id).ok().flatten().is_some()
+                    };
+                    if exists {
+                        bridged = true;
                     }
                 }
+                if let Some(ts) = merge_remote_row(
+                    app,
+                    &channel_uuid,
+                    row,
+                    &mut owners,
+                    &mut owners_loaded,
+                    &mut seen,
+                    &mut merged,
+                )
+                .await
+                {
+                    let older_at = oldest.as_deref().and_then(parse_rfc3339);
+                    let this_at = parse_rfc3339(&ts);
+                    if older_at.map_or(true, |old| this_at.map_or(false, |new| new < old)) {
+                        oldest = Some(ts.clone());
+                    }
+                    advance_cursor(&mut new_cursor, &ts);
+                }
+            }
+            if page_len < SYNC_PAGE_SIZE as usize || bridged {
+                break;
+            }
+            match oldest {
+                Some(ts) if older_than.as_deref() != Some(ts.as_str()) => older_than = Some(ts),
+                _ => break,
             }
         }
+        // The newest window was just read in full; start the reconcile clock.
+        reconcile_at = Some(now_ts);
+    }
 
-        let message = Message {
-            id,
-            channel_id: channel_uuid,
-            sender_id,
-            sender_device_id: Uuid::parse_str(&sender_device).unwrap_or_default(),
-            content: None,
-            ciphertext: ciphertext.to_string(),
-            iv: iv.to_string(),
-            crypto_meta,
-            message_type: msg_type,
-            status: MessageStatus::Sent,
-            reply_to_id,
-            pinned,
-            reactions,
-            attachments,
-            edited_at: None,
-            created_at: created_ts,
-            deleted_at: None,
-            disappears_at: disappears_ts,
-            schema_version,
-        };
-
+    // ── Updates (pins/reactions/edits/tombstones) ───────────────────────────
+    //
+    // Pins and reactions have no server-side timestamp column, so ranges cannot
+    // find them: re-read the recent window and let the id-keyed upsert apply
+    // only real differences. Edits/deletes carry timestamps and are also pulled
+    // by range so an old row is still corrected.
+    if reconcile_due {
+        let recent_filter =
+            format!("channel_id=eq.{channel_uuid}&deleted_at=is.null&select={SYNC_SELECT}");
+        match fetch_remote_rows(
+            app,
+            &recent_filter,
+            Some("server_received_at.desc"),
+            SYNC_RECONCILE_WINDOW,
+        )
+        .await
         {
-            let db = state.db.read().await;
-            if let Err(e) = db.insert_message(&message) {
-                debug!("Sync insert skipped: {}", e);
-                continue;
+            Ok(rows) => {
+                for row in rows.iter() {
+                    let _ = merge_remote_row(
+                        app,
+                        &channel_uuid,
+                        row,
+                        &mut owners,
+                        &mut owners_loaded,
+                        &mut seen,
+                        &mut merged,
+                    )
+                    .await;
+                }
+            }
+            Err(e) => debug!(
+                "SYNC_RECONCILE_WINDOW_FAILED channel={} error={}",
+                channel_uuid, e
+            ),
+        }
+
+        // Five seconds of overlap so a row that lands between the reconcile
+        // clock and the query is not missed.
+        let since = last_reconcile.map(|t| t - 5).unwrap_or(now_ts - 3600);
+        let since_iso =
+            rfc3339_utc(chrono::DateTime::from_timestamp(since, 0).unwrap_or_else(Utc::now));
+
+        let deleted_filter = format!(
+            "channel_id=eq.{channel_uuid}&deleted_at=not.is.null&deleted_at=gte.{since_iso}&select=id,deleted_at"
+        );
+        if let Ok(rows) =
+            fetch_remote_rows(app, &deleted_filter, Some("deleted_at.asc"), SYNC_PAGE_SIZE).await
+        {
+            for row in rows {
+                let Some(id) = row
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                else {
+                    continue;
+                };
+                let Some(deleted_ts) = row
+                    .get("deleted_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| parse_rfc3339(s).map(|dt| dt.timestamp()))
+                else {
+                    continue;
+                };
+                tombstones.push((id, deleted_ts));
             }
         }
-        fresh.push(message);
+
+        let edited_filter = format!(
+            "channel_id=eq.{channel_uuid}&deleted_at=is.null&edited_at=not.is.null&edited_at=gte.{since_iso}&select={SYNC_SELECT}"
+        );
+        if let Ok(rows) =
+            fetch_remote_rows(app, &edited_filter, Some("edited_at.asc"), SYNC_PAGE_SIZE).await
+        {
+            for row in rows.iter() {
+                let _ = merge_remote_row(
+                    app,
+                    &channel_uuid,
+                    row,
+                    &mut owners,
+                    &mut owners_loaded,
+                    &mut seen,
+                    &mut merged,
+                )
+                .await;
+            }
+        }
+
+        reconcile_at = Some(now_ts);
+    }
+
+    // Apply tombstones before decrypting: a deleted row must not be re-decrypted
+    // (its ciphertext is gone) nor returned as a fresh bubble.
+    let mut applied_tombstones: Vec<Uuid> = Vec::new();
+    for (id, deleted_ts) in tombstones {
+        let result = {
+            let db = state.db.read().await;
+            db.apply_remote_tombstone(&id, deleted_ts)
+        };
+        match result {
+            Ok(true) => {
+                merged.retain(|m| m.id != id);
+                applied_tombstones.push(id);
+                tombstoned += 1;
+            }
+            Ok(false) => {}
+            Err(e) => warn!(
+                "Could not apply remote tombstone {} for channel {}: {}",
+                id, channel_uuid, e
+            ),
+        }
     }
 
     // Retry local rows that arrived before their key/session did: they were
-    // written as ciphertext with status `locked` and would otherwise be skipped
-    // forever by the "idempotent merge" above.
+    // written as ciphertext with status `locked` and would otherwise be
+    // skipped forever by the idempotent merge above.
     let mut retry_rows: Vec<Message> = {
         let db = state.db.read().await;
         db.get_messages(&channel_uuid, None, 100)?
             .into_iter()
             .filter(|m| m.status == MessageStatus::Locked)
-            .filter(|m| !fresh.iter().any(|f| f.id == m.id))
+            .filter(|m| !merged.iter().any(|f| f.id == m.id))
             .collect()
     };
     let retried = retry_rows.len();
 
-    let mut to_decrypt = fresh;
+    let mut to_decrypt = merged;
     to_decrypt.append(&mut retry_rows);
 
-    let responses = decrypt_batch(&state, &channel_uuid, to_decrypt).await?;
+    let mut responses = decrypt_batch(&state, &channel_uuid, to_decrypt).await?;
+
+    // Tombstones travel back to the UI so the bubble disappears without a
+    // reload (MessageList drops anything with `deletedAt`).
+    if !applied_tombstones.is_empty() {
+        let identity = state.get_or_restore_identity().await;
+        let db = state.db.read().await;
+        for id in applied_tombstones {
+            if let Ok(Some(msg)) = db.get_message(&id) {
+                let sender =
+                    resolve_sender_info(&db, &channel_uuid, &msg.sender_id, identity.as_ref());
+                let mut response = response_from_message(&msg, String::new(), sender);
+                response.content = None;
+                response.deleted_at = msg.deleted_at.map(|dt| dt.timestamp());
+                responses.push(response);
+            }
+        }
+    }
+
+    // Persist the cursor only after the merge succeeded; a failed page leaves
+    // the old mark in place and is simply re-fetched next poll (idempotent).
+    {
+        let db = state.db.read().await;
+        if let Err(e) = db.save_message_sync_state(
+            &channel_uuid,
+            new_cursor.as_deref(),
+            reconcile_at,
+        ) {
+            warn!(
+                "Could not persist message sync cursor for {}: {}",
+                channel_uuid, e
+            );
+        }
+    }
 
     info!(
-        "Synced {} new message(s) for channel ({} locked retried)",
+        "Synced {} message(s) for channel ({} locked retried, {} tombstoned, local={}, cursor_moved={}, page_cap={})",
         responses.len(),
-        retried
+        retried,
+        tombstoned,
+        local_count,
+        new_cursor != cursor,
+        page_capped
     );
     Ok(responses)
 }
@@ -2519,11 +3528,45 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
         }
 
         for (msg_id, channel_id, content, msg_type_str, reply_to_id, attachments, disappears_at) in pending {
-            match ratchet_encrypt(state, &channel_id, &msg_id, content.as_bytes()).await {
-                Ok((ciphertext_b64, iv_b64, crypto_meta)) => {
+            // A previous flush may already have encrypted this exact message;
+            // its ciphertext and ratchet header are then on the local row. Reuse
+            // them instead of encrypting again — every 20 s retry used to burn a
+            // send-chain index, and once `send_count` passed MAX_SKIP the peer
+            // could no longer decrypt anything in the conversation.
+            let existing = {
+                let db = state.db.read().await;
+                db.get_message(&msg_id).ok().flatten()
+            };
+            let reusable = existing.as_ref().and_then(|m| {
+                let meta = m.crypto_meta.as_deref()?;
+                if !m.ciphertext.is_empty() && is_dm_header_meta(meta) {
+                    Some((m.ciphertext.clone(), m.iv.clone(), meta.to_string(), m.created_at))
+                } else {
+                    None
+                }
+            });
+            let created_at = existing
+                .as_ref()
+                .map(|m| m.created_at)
+                .unwrap_or_else(Utc::now);
+
+            let encrypted = match reusable {
+                Some((ciphertext, iv, meta, created_at)) => {
+                    debug!(
+                        "FLUSH_DM_REUSE_CIPHERTEXT channel={} message={} action=retry_without_ratchet_advance",
+                        channel_id, msg_id
+                    );
+                    Ok((ciphertext, iv, meta, created_at))
+                }
+                None => ratchet_encrypt(state, &channel_id, &msg_id, content.as_bytes())
+                    .await
+                    .map(|(ciphertext, iv, meta)| (ciphertext, iv, meta, created_at)),
+            };
+
+            match encrypted {
+                Ok((ciphertext_b64, iv_b64, crypto_meta, created_at)) => {
                     let reply_uuid = reply_to_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
                     let disappears_dt = disappears_at.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
-                    let now = Utc::now();
                     let msg_type = match msg_type_str.as_str() {
                         "image" => MessageType::Image,
                         "video" => MessageType::Video,
@@ -2550,7 +3593,7 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                         reactions: Vec::new(),
                         attachments: attachments.clone(),
                         edited_at: None,
-                        created_at: now,
+                        created_at,
                         deleted_at: None,
                         disappears_at: disappears_dt,
                         schema_version: 1,
@@ -2558,10 +3601,16 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
 
                     {
                         let db = state.db.read().await;
-                        let _ = db.insert_message(&message);
+                        if let Err(e) = db.insert_message(&message) {
+                            warn!("Could not store flushed DM {} locally: {}", msg_id, e);
+                        }
                     }
 
                     if !config::configured("VEILANON_SUPABASE_URL") {
+                        // No control plane: keep the row retryable and visible as
+                        // "queued" instead of leaving it stuck in `sending`.
+                        let db = state.db.read().await;
+                        let _ = db.update_message_status(&msg_id, &MessageStatus::Queued);
                         debug!("Pending DM {} kept: no control plane configured", msg_id);
                         continue;
                     }
@@ -2586,7 +3635,7 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                         "reply_to_id": reply_uuid.map(|r| r.to_string()),
                         "attachments": attachments,
                         "schema_version": 1,
-                        "client_created_at": now.to_rfc3339(),
+                        "client_created_at": created_at.to_rfc3339(),
                         "disappears_at": disappears_dt.map(|dt| dt.to_rfc3339()),
                     });
                     let payload = match payload {
@@ -2596,13 +3645,37 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                         other => other,
                     };
 
-                    match insert_message_remote(state, &channel_id, &identity.id, &payload).await {
+                    let delivered = match insert_message_remote(state, &channel_id, &identity.id, &payload).await {
+                        Ok(()) => Ok(()),
+                        // Already on the server from an earlier attempt whose
+                        // response was lost: the retry is idempotent.
+                        Err(e) if is_duplicate_insert(&e) => {
+                            info!(
+                                "SERVER_MESSAGE_INSERT channel={} message={} status=409 already_landed flushed=pending_dm",
+                                channel_id, msg_id
+                            );
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    };
+
+                    match delivered {
                         Ok(()) => {
                             {
                                 let db = state.db.read().await;
                                 let _ = db.update_message_status(&msg_id, &MessageStatus::Sent);
                                 let _ = (*db).delete_pending_dm(&msg_id);
                             }
+                            // Explicit status event: the bubble must leave
+                            // `waiting_key`/`queued` even if no reload happens.
+                            let _ = state.app.emit(
+                                "veilanon:message-status",
+                                serde_json::json!({
+                                    "channelId": channel_id.to_string(),
+                                    "messageId": msg_id.to_string(),
+                                    "status": "sent",
+                                }),
+                            );
                             let _ = state.app.emit("veilanon:realtime-message", serde_json::json!({
                                 "channel_id": channel_id.to_string(),
                                 "id": msg_id.to_string(),
@@ -2610,7 +3683,9 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                             info!("Flushed pending DM message for peer {}", peer_id);
                         }
                         Err(e) if is_offline_error(&e) => {
-                            // Keep the pending row so the next flush retries it.
+                            // Keep the pending row so the next flush retries it;
+                            // the already-encrypted ciphertext is reused, so no
+                            // ratchet index is consumed by the retry.
                             let db = state.db.read().await;
                             let _ = db.update_message_status(&msg_id, &MessageStatus::Queued);
                             debug!("Pending DM {} still offline: {}", msg_id, e);
@@ -2743,22 +3818,52 @@ pub(crate) async fn flush_pending_mls_messages(state: &AppState) {
                 };
 
             let ciphertext = B64.encode(&ct);
-            {
-                let db = state.db.read().await;
-                if let Err(e) =
-                    db.update_message_crypto(&msg.id, &ciphertext, MLS_IV_PLACEHOLDER, Some("mls"))
-                {
-                    warn!("Could not store MLS ciphertext for message {}: {}", msg.id, e);
-                }
-            }
+            // Do NOT rewrite the local row before the HTTP insert succeeds.
+            // Swapping `crypto_meta` to `mls` here made a failed flush
+            // ineligible for the next one (the queue query selects
+            // `mls_pending`) and destroyed the channel-key ciphertext used to
+            // re-read the plaintext, turning a retryable message into a
+            // permanent failure.
             let payload = message_payload(&msg, &ciphertext, MLS_IV_PLACEHOLDER, Some("mls"));
 
-            match insert_message_remote(state, &channel_id, &identity.id, &payload).await {
+            let delivered = match insert_message_remote(state, &channel_id, &identity.id, &payload).await {
+                Ok(()) => Ok(()),
+                // It landed on an earlier attempt whose response was lost.
+                Err(e) if is_duplicate_insert(&e) => {
+                    info!(
+                        "SERVER_MESSAGE_INSERT channel={} message={} status=409 already_landed flushed=waiting_key",
+                        channel_id, msg.id
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+
+            match delivered {
                 Ok(()) => {
                     {
                         let db = state.db.read().await;
+                        // Only now is the row really an MLS message.
+                        if let Err(e) = db.update_message_crypto(
+                            &msg.id,
+                            &ciphertext,
+                            MLS_IV_PLACEHOLDER,
+                            Some("mls"),
+                        ) {
+                            warn!("Could not store MLS ciphertext for message {}: {}", msg.id, e);
+                        }
                         let _ = db.update_message_status(&msg.id, &MessageStatus::Sent);
                     }
+                    // Explicit status event: the bubble must leave
+                    // `waiting_key` even if no reload happens.
+                    let _ = state.app.emit(
+                        "veilanon:message-status",
+                        serde_json::json!({
+                            "channelId": channel_id.to_string(),
+                            "messageId": msg.id.to_string(),
+                            "status": "sent",
+                        }),
+                    );
                     // Reuse the realtime bridge event: the UI re-syncs the
                     // channel and replaces the "Anahtar bekleniyor" bubble.
                     let _ = state.app.emit(
@@ -2774,6 +3879,8 @@ pub(crate) async fn flush_pending_mls_messages(state: &AppState) {
                     );
                 }
                 Err(e) if is_offline_error(&e) => {
+                    // Row untouched: still `waiting_key` + `mls_pending`, so the
+                    // next flush re-encrypts and retries it.
                     debug!("MLS flush message {} still offline: {}", msg.id, e);
                 }
                 Err(e) => {
@@ -3012,6 +4119,136 @@ mod tests {
         assert_eq!(reactions.len(), 1);
         assert_eq!(reactions[0].user_ids, vec![actor_b]);
         assert_eq!(reactions[0].count, 1);
+    }
+
+    // ── Incremental sync helpers (#1) ──────────────────────────────────────
+
+    #[test]
+    fn sync_cursor_only_moves_forward() {
+        let mut cursor: Option<String> = None;
+        advance_cursor(&mut cursor, "2026-01-02T00:00:00Z");
+        assert_eq!(cursor.as_deref(), Some("2026-01-02T00:00:00Z"));
+
+        // A backfill page (older timestamp) must not lower the high-water mark.
+        advance_cursor(&mut cursor, "2026-01-01T00:00:00Z");
+        assert_eq!(cursor.as_deref(), Some("2026-01-02T00:00:00Z"));
+
+        advance_cursor(&mut cursor, "not-a-timestamp");
+        assert_eq!(cursor.as_deref(), Some("2026-01-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn remote_row_cursor_is_url_safe_and_edit_is_parsed() {
+        let channel = Uuid::new_v4();
+        let row = serde_json::json!({
+            "id": Uuid::new_v4().to_string(),
+            "channel_id": channel.to_string(),
+            "sender_id": Uuid::new_v4().to_string(),
+            "sender_device_id": Uuid::new_v4().to_string(),
+            "ciphertext": "Y3Q=",
+            "iv": "aXY=",
+            "message_type": "text",
+            "client_created_at": "2026-02-03T04:05:06+00:00",
+            "server_received_at": "2026-02-03T04:05:07.123456+00:00",
+            "edited_at": "2026-02-03T05:00:00+00:00",
+            "deleted_at": null,
+            "pinned": true,
+            "reactions": [],
+            "attachments": [],
+            "schema_version": 1,
+        });
+
+        let (msg, server_ts) = remote_row_to_message(&row, &channel).expect("row must parse");
+        let server_ts = server_ts.expect("server_received_at must be present");
+        // A literal `+` in the query string decodes as a space, so the stored
+        // cursor must be normalized to `...Z`.
+        assert!(server_ts.ends_with('Z'), "cursor must end in Z: {server_ts}");
+        assert!(!server_ts.contains('+'), "cursor must not carry an offset: {server_ts}");
+        assert_eq!(msg.channel_id, channel);
+        assert!(msg.pinned);
+        assert!(msg.edited_at.is_some());
+        assert!(msg.deleted_at.is_none());
+    }
+
+    #[test]
+    fn dm_header_meta_is_distinguished_from_mls_markers() {
+        assert!(is_dm_header_meta(
+            r#"{"dh_public":"ab","prev_chain_count":0,"message_count":3}"#
+        ));
+        assert!(!is_dm_header_meta("mls"));
+        assert!(!is_dm_header_meta(MLS_PENDING_META));
+    }
+
+    #[test]
+    fn rebuild_is_only_justified_for_live_in_chain_failures() {
+        // A counter behind the receive window never resets the session.
+        assert!(!dm_failure_needs_rebuild(Some((3, 9)), true, false));
+        // In-chain, not behind: the real desync case (rebuild).
+        assert!(dm_failure_needs_rebuild(None, true, false));
+        // Old/foreign chain history is not fixable by a rebuild.
+        assert!(!dm_failure_needs_rebuild(None, false, false));
+        // A peer session restart (device-key first row) can be matched.
+        assert!(dm_failure_needs_rebuild(None, false, true));
+    }
+
+    #[test]
+    fn behind_requires_the_same_dh_chain_and_a_cached_key_is_not_implied() {
+        use crate::crypto::identity::DeviceIdentity;
+        let own = DeviceIdentity::from_seeds([11u8; 32], [12u8; 32]);
+        let peer = DeviceIdentity::from_seeds([21u8; 32], [22u8; 32]);
+        let mut ratchet = RatchetState::new(
+            own.dh_private_bytes(),
+            &own.dh_public_hex(),
+            &peer.dh_public_hex(),
+            [7u8; 32],
+        )
+        .unwrap();
+        ratchet.recv_count = 5;
+        let same_chain = ratchet.remote_dh_public.clone();
+        let tuple = (ratchet.clone(), Uuid::new_v4(), None);
+
+        let msg_with = |count: u32, dh: &str| Message {
+            id: Uuid::new_v4(),
+            channel_id: Uuid::new_v4(),
+            sender_id: Uuid::new_v4(),
+            sender_device_id: Uuid::new_v4(),
+            content: None,
+            ciphertext: "Y3Q=".into(),
+            iv: "aXY=".into(),
+            crypto_meta: Some(
+                serde_json::json!({
+                    "dh_public": dh,
+                    "prev_chain_count": 0,
+                    "message_count": count,
+                })
+                .to_string(),
+            ),
+            message_type: MessageType::Text,
+            status: MessageStatus::Sent,
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: Utc::now(),
+            deleted_at: None,
+            disappears_at: None,
+            schema_version: 1,
+        };
+
+        // Old counter on the live chain: behind (classified, never a reset).
+        assert_eq!(
+            ratchet_header_behind(&msg_with(3, &same_chain), Some(&tuple)),
+            Some((3, 5))
+        );
+        // A different DH public starts a NEW receive chain, so its low counter
+        // is not "behind" — the live decrypt must ratchet into it.
+        assert_eq!(ratchet_header_behind(&msg_with(0, "aabb"), Some(&tuple)), None);
+        // In-order or ahead messages are not behind.
+        assert_eq!(
+            ratchet_header_behind(&msg_with(5, &same_chain), Some(&tuple)),
+            None
+        );
     }
 }
 

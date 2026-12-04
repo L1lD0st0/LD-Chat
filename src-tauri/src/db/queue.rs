@@ -17,11 +17,25 @@ impl Database {
         let attachments_json = serde_json::to_string(&msg.message.attachments)
             .map_err(|_| VeilError::SerializationError)?;
 
+        // Upsert, not a plain INSERT: a manual retry reuses the optimistic
+        // bubble id, so re-queueing a message that is already queued (retry
+        // after a failed flush) must not collide with the PRIMARY KEY.
         self.execute(
             r#"INSERT INTO offline_queue
                (id, channel_id, ciphertext, iv, crypto_meta, message_type, reply_to_id,
                 attachments, disappears_at, retry_count, queued_at)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"#,
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+               ON CONFLICT(id) DO UPDATE SET
+                   channel_id = excluded.channel_id,
+                   ciphertext = excluded.ciphertext,
+                   iv = excluded.iv,
+                   crypto_meta = excluded.crypto_meta,
+                   message_type = excluded.message_type,
+                   reply_to_id = excluded.reply_to_id,
+                   attachments = excluded.attachments,
+                   disappears_at = excluded.disappears_at,
+                   retry_count = 0,
+                   next_retry_at = NULL"#,
             params![
                 msg.id.to_string(),
                 msg.message.channel_id.to_string(),
@@ -272,5 +286,22 @@ mod tests {
 
         db.dequeue_message(&id).unwrap();
         assert!(db.get_pending_queue(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn requeue_same_id_resets_backoff_instead_of_colliding() {
+        let db = in_memory_db();
+        let id = Uuid::new_v4();
+        let channel = Uuid::new_v4();
+        db.enqueue_message(&test_queued(id, channel)).unwrap();
+        db.increment_retry_count(&id).unwrap();
+
+        // "Tekrar dene" re-queues the very same bubble id.
+        db.enqueue_message(&test_queued(id, channel)).unwrap();
+
+        let rows = db.get_pending_queue(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].retry_count, 0);
+        assert!(rows[0].next_retry_at.is_none());
     }
 }

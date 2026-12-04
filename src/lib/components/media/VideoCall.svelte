@@ -17,8 +17,10 @@
   import { initSoundboard } from '$lib/stores/soundboard';
   import {
     loadScreenShareQuality,
+    saveScreenShareQuality,
     type ScreenShareQuality,
   } from '$lib/utils/screenShareQuality';
+  import { callStore } from '$lib/stores/call';
   import { settingsApi } from '$lib/api/tauri';
 
   let { hideTopbar = false }: { hideTopbar?: boolean } = $props();
@@ -197,19 +199,28 @@
     fsChromeVisible = true;
     clearFsIdleTimer();
     fsIdleTimer = setTimeout(() => {
-      if (isFullscreen && !audioPopOpen && deviceMenu !== 'screen' && deviceMenu !== 'soundboard') {
+      // Keep the dock/chrome up while a device/menu popover is still open, no
+      // matter which dock button it belongs to.
+      if (isFullscreen && !audioPopOpen && !deviceMenu) {
         fsChromeVisible = false;
       }
     }, 2600);
   }
 
   $effect(() => {
-    if (isFullscreen) {
-      bumpFullscreenChrome();
-    } else {
+    const popoverOpen = !!(deviceMenu || audioPopOpen);
+    if (!isFullscreen) {
       clearFsIdleTimer();
       fsChromeVisible = true;
+      return;
     }
+    if (popoverOpen) {
+      // Opening a popover cancels the idle countdown; closing it restarts it.
+      clearFsIdleTimer();
+      fsChromeVisible = true;
+      return;
+    }
+    bumpFullscreenChrome();
   });
 
   function focusTile(tileId: string) {
@@ -322,9 +333,9 @@
       output: kind === 'audiooutput' ? deviceId : deviceIds.output,
       video: kind === 'videoinput' ? deviceId : deviceIds.video,
     };
-    try {
-      await mediaStore.switchActiveDevice(kind, deviceId);
-    } catch { /* best effort */ }
+    // Persist FIRST: mediaStore.switchActiveDevice re-reads settings through
+    // loadAudioOpts(), so switching before the save made it read the old device
+    // and could unmute/enable fallback capture with the previous constraints.
     try {
       const s = await settingsApi.get();
       const patch =
@@ -336,10 +347,16 @@
       await settingsApi.update({ ...s, ...patch });
       window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
     } catch { /* persistence best effort */ }
+    try {
+      await mediaStore.switchActiveDevice(kind, deviceId);
+    } catch { /* best effort */ }
   }
 
   async function updateScreenQuality(next: ScreenShareQuality) {
     screenQuality = next;
+    // Persist even when not currently sharing: the next share must start with
+    // this preset instead of silently keeping the previous one.
+    saveScreenShareQuality(next);
     if (media.isScreenSharing) await mediaStore.applyScreenShareQuality(next);
   }
 
@@ -709,7 +726,7 @@
       <button
         type="button"
         class="ld-dock-btn end-call"
-        onclick={() => mediaStore.leaveVoice()}
+        onclick={() => callStore.end()}
         title="Aramayı Bitir"
         aria-label="Sesli aramadan ayrıl"
       >

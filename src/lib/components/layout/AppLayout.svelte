@@ -197,6 +197,46 @@
     }
   }, 320);
 
+  type UserUpdatedPayload = {
+    id?: string;
+    userId?: string;
+    user_id?: string;
+    revision?: string;
+    username?: string | null;
+    display_name?: string | null;
+    avatar_hash?: string | null;
+    banner_hash?: string | null;
+    custom_status?: string | null;
+  };
+
+  /**
+   * Canonical revision of the user-visible profile fields.
+   * Mirrors `profile_revision` in `src-tauri/src/commands/social.rs` (same field
+   * order): the backend supplies it on its own emits, and realtime `users` rows
+   * are reduced to it here. Identical revision => nothing the user can see
+   * changed, including the echo of our own `refresh_profile` call.
+   */
+  function profileRevision(p: UserUpdatedPayload): string | null {
+    if (typeof p.revision === 'string' && p.revision.length > 0) return p.revision;
+    const hasFields =
+      p.username !== undefined ||
+      p.display_name !== undefined ||
+      p.avatar_hash !== undefined ||
+      p.banner_hash !== undefined ||
+      p.custom_status !== undefined;
+    if (!hasFields) return null;
+    return JSON.stringify([
+      p.username ?? null,
+      p.display_name ?? null,
+      p.avatar_hash ?? null,
+      p.banner_hash ?? null,
+      p.custom_status ?? null,
+    ]);
+  }
+
+  /** Last `user:updated` revision handled, keyed by user id (echo/no-op dedupe). */
+  let lastUserRevisionKey: string | null = null;
+
   async function syncMlsChannelReactive(channelId?: string | null) {
     if (!channelId) {
       mlsAllSyncer.schedule(120);
@@ -262,10 +302,27 @@
       }
     });
 
-    addRealtimeListener<{ id?: string; avatar_hash?: string | null; banner_hash?: string | null; display_name?: string; username?: string }>('user:updated', (e) => {
+    addRealtimeListener<UserUpdatedPayload>('user:updated', (e) => {
       const payload = e.payload ?? {};
       const self = $authStore.identity;
-      if (self && (!payload.id || payload.id === self.id)) {
+      const eventUserId = payload.id ?? payload.userId ?? payload.user_id ?? null;
+      const isSelf = self !== null && (!eventUserId || eventUserId === self.id);
+
+      // Backend `refresh_profile` now emits only when the payload actually
+      // changed, and always includes a `revision`. Realtime `users` rows are
+      // reduced to the same revision here. An identical revision means the
+      // visible profile did not change (this also catches the echo of our own
+      // refresh), so bail out instead of scheduling another round trip.
+      const revision = profileRevision(payload);
+      if (revision) {
+        const revisionKey = `${eventUserId ?? self?.id ?? 'self'}:${revision}`;
+        if (revisionKey === lastUserRevisionKey) {
+          return;
+        }
+        lastUserRevisionKey = revisionKey;
+      }
+
+      if (isSelf) {
         selfProfileReloader.schedule();
       }
       spacesReloader.schedule();
