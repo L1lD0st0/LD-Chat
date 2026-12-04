@@ -383,7 +383,8 @@
     });
     if (!ok) return;
     try {
-      const updated = await spaceApi.update({ id: spaceId, bannerHash: null });
+      // Explicit clear flag: a missing bannerHash means "keep", never "remove".
+      const updated = await spaceApi.update({ id: spaceId, clearBanner: true });
       if (space?.bannerHash) removeBannerCache(space.bannerHash);
       spaceStore.applySpace(updated);
       toastStore.success('Banner kaldırıldı.');

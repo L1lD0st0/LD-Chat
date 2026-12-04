@@ -98,6 +98,53 @@
 
     return null;
   }
+
+  // ── ldchat://invite davet bağlantıları ──────────────────────────────────
+  const INVITE_LINK_PATTERN = /ldchat:\/\/invite\/([A-Za-z0-9_-]+)\/?/gi;
+  const MAX_INVITE_CARDS = 3;
+
+  interface InviteLinkHit {
+    code: string;
+    start: number;
+    end: number;
+  }
+
+  /**
+   * Metindeki davet bağlantılarını bulur. Kod blokları ve satır içi kod
+   * aynı uzunlukta maskelendiği için içlerindeki bağlantılar yok sayılır.
+   */
+  function findInviteLinks(content: string): InviteLinkHit[] {
+    if (!content || !content.toLowerCase().includes('ldchat://invite')) return [];
+    const masked = content.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => '\u0000'.repeat(m.length));
+    const hits: InviteLinkHit[] = [];
+    for (const match of masked.matchAll(INVITE_LINK_PATTERN)) {
+      const code = match[1];
+      if (!code) continue;
+      hits.push({ code, start: match.index, end: match.index + match[0].length });
+    }
+    return hits;
+  }
+
+  /** Tekrarsız davet kodları (en fazla 3 kart). */
+  function inviteCodesFrom(content: string): string[] {
+    const codes: string[] = [];
+    for (const hit of findInviteLinks(content)) {
+      if (!codes.includes(hit.code)) codes.push(hit.code);
+      if (codes.length >= MAX_INVITE_CARDS) break;
+    }
+    return codes;
+  }
+
+  /** Ham bağlantıyı metinden çıkarır — yerine kart çizilir. */
+  function stripInviteLinks(content: string): string {
+    const hits = findInviteLinks(content);
+    if (hits.length === 0) return content;
+    let out = content;
+    for (let i = hits.length - 1; i >= 0; i--) {
+      out = out.slice(0, hits[i].start) + out.slice(hits[i].end);
+    }
+    return out.trim();
+  }
 </script>
 
 <script lang="ts">
@@ -119,6 +166,7 @@
   import Markdown from '../ui/Markdown.svelte';
   import Avatar from '../ui/Avatar.svelte';
   import MediaAttachment from './MediaAttachment.svelte';
+  import InviteCard from './InviteCard.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
   import { copyText } from '$lib/utils/clipboard';
@@ -496,7 +544,8 @@
   }
 
   const isDeleted = $derived(Boolean(message.deletedAt));
-  const displayContent = $derived(isDeleted ? '[Mesaj silindi]' : (message.content ?? ''));
+  const displayContent = $derived(isDeleted ? '[Mesaj silindi]' : stripInviteLinks(message.content ?? ''));
+  const inviteCodes = $derived(isDeleted ? [] : inviteCodesFrom(message.content ?? ''));
 
   // ── Bot mesajı: yazar rozeti, embed kartı ve etkileşim butonları ────────
   const isBotAuthor = $derived.by(() => {
@@ -876,6 +925,13 @@
         </span>
       {/if}
     </div>
+
+    <!-- ldchat://invite davet kartları (ham bağlantı metinden çıkarılır) -->
+    {#if inviteCodes.length > 0}
+      {#each inviteCodes as code (code)}
+        <InviteCard {code} />
+      {/each}
+    {/if}
 
     <!-- Delivery state for grouped messages (the header above shows it too). -->
     {#if grouped && !isDeleted}

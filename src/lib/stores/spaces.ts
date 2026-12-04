@@ -264,7 +264,11 @@ function createSpaceStore() {
     applySpace(space: SpaceInfo) {
       update(s => ({
         ...s,
-        spaces: s.spaces.map(sp => (sp.id === space.id ? { ...sp, ...space } : sp)),
+        spaces: s.spaces.map(sp => (sp.id === space.id
+          // Partial backend payloads (e.g. an icon/name patch) must never drop
+          // the banner of an already-known space.
+          ? { ...sp, ...space, bannerHash: space.bannerHash !== undefined ? space.bannerHash : (sp.bannerHash ?? null) }
+          : sp)),
       }));
     },
 

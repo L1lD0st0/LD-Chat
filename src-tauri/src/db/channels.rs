@@ -1780,4 +1780,48 @@ mod tests {
             .unwrap();
         assert_eq!(messages, 1);
     }
+
+    fn create_banner_space(db: &Database, banner: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        db.insert_space_full(&id, "Space", None, &me(), Some(banner), None, None, true)
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn update_space_keeps_banner_when_none() {
+        let db = test_db();
+        let id = create_banner_space(&db, "local-banner.png");
+
+        // Renaming must not touch the banner (None = "keep", not "set NULL").
+        db.update_space(&id, Some("Renamed"), None, None, None).unwrap();
+        let row = db.get_space(&id).unwrap().unwrap();
+        assert_eq!(row.name, "Renamed");
+        assert_eq!(row.banner_hash.as_deref(), Some("local-banner.png"));
+
+        // An explicit clear is the only way to drop it.
+        db.update_space(&id, None, None, Some(None), None).unwrap();
+        assert_eq!(db.get_space(&id).unwrap().unwrap().banner_hash, None);
+    }
+
+    #[test]
+    fn sync_without_banner_does_not_clear_the_local_banner() {
+        let db = test_db();
+        let id = create_banner_space(&db, "local-banner.png");
+
+        // A remote sync payload that omits banner_hash must keep the local one.
+        db.insert_space_full(&id, "Space", None, &me(), None, None, None, true)
+            .unwrap();
+        assert_eq!(
+            db.get_space(&id).unwrap().unwrap().banner_hash.as_deref(),
+            Some("local-banner.png"),
+        );
+
+        // The legacy insert path (mls context repair) is equally non-destructive.
+        db.insert_space(&id, "Space", None, &me()).unwrap();
+        assert_eq!(
+            db.get_space(&id).unwrap().unwrap().banner_hash.as_deref(),
+            Some("local-banner.png"),
+        );
+    }
 }

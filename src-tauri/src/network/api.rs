@@ -19,6 +19,24 @@ pub struct ApiClient {
     active_proxy: Option<String>,
 }
 
+/// Content type for a storage object path. `avatars`/`banners` buckets only
+/// accept image MIME types, so uploads that are stored as images must declare
+/// the real one; anything else stays a generic binary blob.
+fn content_type_for_path(path: &str) -> &'static str {
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AuthResponse {
     pub access_token: String,
@@ -367,11 +385,14 @@ impl ApiClient {
     /// never reach the server.
     pub async fn upload_blob(&self, path: &str, bytes: Vec<u8>) -> VeilResult<()> {
         let url = format!("{}/storage/v1/object/{}", self.base_url, path);
+        // The `avatars`/`banners` buckets only accept image/* MIME types, so the
+        // content type must match the file, not the generic octet-stream.
+        let content_type = content_type_for_path(path);
         let resp = self.client
             .post(&url)
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/octet-stream")
+            .header("Content-Type", content_type)
             .header("x-upsert", "true")
             .body(bytes.clone())
             .send()
@@ -381,7 +402,7 @@ impl ApiClient {
                 .put(&url)
                 .header("apikey", &self.anon_key)
                 .header("Authorization", self.auth_header())
-                .header("Content-Type", "application/octet-stream")
+                .header("Content-Type", content_type)
                 .header("x-upsert", "true")
                 .body(bytes)
                 .send()

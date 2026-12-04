@@ -659,7 +659,6 @@
     background: #13171e;
     border: 1px solid #222732;
     border-radius: 12px;
-    overflow: hidden;
     display: flex;
     flex-direction: column;
     transition: border-color 0.12s ease;
@@ -669,8 +668,13 @@
   }
   .veil-community-card-banner {
     position: relative;
+    z-index: 0;
+    isolation: isolate;
     width: 100%;
-    height: 80px;
+    height: 104px;
+    min-height: 104px;
+    overflow: hidden;
+    border-radius: 11px 11px 0 0;
     background: linear-gradient(180deg, #1a202c 0%, #13171e 100%);
     flex-shrink: 0;
   }
@@ -681,33 +685,35 @@
     display: block;
   }
   .veil-community-card-body {
-    padding: 0 16px 16px;
+    padding: 8px 12px 12px;
     display: flex;
     flex-direction: column;
     gap: 8px;
     flex: 1;
+    min-width: 0;
   }
   .veil-community-card-top {
     display: flex;
-    align-items: flex-end;
+    align-items: flex-start;
     gap: 12px;
+    min-width: 0;
   }
   .veil-community-card-avatar-wrap {
+    position: relative;
+    z-index: 10;
     width: 56px;
     height: 56px;
     flex-shrink: 0;
-    margin-top: -28px;
+    margin-top: -32px;
     border: 4px solid #13171e;
-    border-radius: 12px;
+    border-radius: 50%;
     background: #13171e;
     overflow: hidden;
-    position: relative;
-    z-index: 1;
   }
   :global(.veil-community-card-avatar-wrap .veil-avatar) {
     width: 100%;
     height: 100%;
-    border-radius: 8px;
+    border-radius: 50%;
     font-size: 18px;
   }
   .veil-community-card-info {
@@ -719,12 +725,16 @@
     padding-top: 6px;
   }
   .veil-community-name {
+    position: relative;
+    z-index: 1;
+    display: block;
+    min-width: 0;
     font-size: 14px;
     font-weight: 600;
     color: #f3f4f6;
-    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .veil-community-members {
     display: inline-flex;

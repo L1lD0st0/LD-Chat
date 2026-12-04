@@ -17,7 +17,7 @@ use crate::models::channel::ChannelType;
 use crate::models::space::Permissions;
 use crate::state::AppState;
 use crate::config;
-use tauri::{Emitter, Manager, State};
+use tauri::{Emitter, State};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
@@ -518,9 +518,13 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
 
             let mut all_space_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-            let mut sync_performed = false;
-            if let Ok(memberships) = network.api.select::<serde_json::Value>("memberships", &filter, None, Some(100)).await {
-                sync_performed = true;
+            // Deleting local spaces (and with them their local-only banners) is
+            // only safe when BOTH remote lists actually answered: one failed
+            // query must never look like "the server has no spaces".
+            let mut memberships_ok = false;
+            let mut owned_ok = false;
+            if let Ok(memberships) = network.api.select::<serde_json::Value>("memberships", &filter, None, Some(1000)).await {
+                memberships_ok = true;
                 for m in memberships {
                     if let Some(sid) = m.get("space_id").and_then(|v| v.as_str()) {
                         all_space_ids.insert(sid.to_string());
@@ -528,8 +532,8 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
                 }
             }
 
-            if let Ok(owned) = network.api.select::<serde_json::Value>("spaces", &owner_filter, None, Some(100)).await {
-                sync_performed = true;
+            if let Ok(owned) = network.api.select::<serde_json::Value>("spaces", &owner_filter, None, Some(1000)).await {
+                owned_ok = true;
                 for o in owned {
                     if let Some(sid) = o.get("id").and_then(|v| v.as_str()) {
                         all_space_ids.insert(sid.to_string());
@@ -538,7 +542,7 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
             }
 
             // Çift yönlü mutabakat: Sunucudan silinen sunucuları yerel SQLite'tan da sil
-            if sync_performed {
+            if memberships_ok && owned_ok {
                 let db = state.db.read().await;
                 if let Ok(local_spaces) = db.list_spaces() {
                     for ls in local_spaces {
@@ -1007,8 +1011,9 @@ fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilErro
     }
 }
 
-/// Store a banner image for a space (owner only). The image is copied into
-/// the app data dir as a `local-*` hash; the banner never leaves the device.
+/// Store a banner image for a space (owner only). Bytes are written atomically
+/// into the durable app-data `banners/` folder and mirrored to Supabase Storage
+/// so other devices can render the same banner.
 #[tauri::command]
 pub async fn spaces_set_banner(
     space_id: String,
@@ -1027,17 +1032,9 @@ pub async fn spaces_set_banner(
 
     let (bytes, ext) = resolve_image_bytes(&path)?;
 
-    let data_dir = state
-        .app
-        .path()
-        .app_data_dir()
-        .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
-    let avatars_dir = data_dir.join("avatars");
-    std::fs::create_dir_all(&avatars_dir)?;
-
+    let banners_dir = super::auth::media_dir(&state.app, "banners")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
-    let dest = avatars_dir.join(&hash);
-    std::fs::write(&dest, &bytes)?;
+    super::auth::write_blob_atomic(&banners_dir, &hash, &bytes)?;
 
     db.update_space(&space_id, None, None, Some(Some(&hash)), None)?;
     drop(db);
@@ -1045,9 +1042,7 @@ pub async fn spaces_set_banner(
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
         let _ = network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await;
-        let _ = network.api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await;
         let _ = network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await;
-        let _ = network.api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await;
     }
 
     best_effort_update(
@@ -1083,17 +1078,9 @@ pub async fn spaces_set_icon(
 
     let (bytes, ext) = resolve_image_bytes(&path)?;
 
-    let data_dir = state
-        .app
-        .path()
-        .app_data_dir()
-        .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
-    let avatars_dir = data_dir.join("avatars");
-    std::fs::create_dir_all(&avatars_dir)?;
-
+    let avatars_dir = super::auth::media_dir(&state.app, "avatars")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
-    let dest = avatars_dir.join(&hash);
-    std::fs::write(&dest, &bytes)?;
+    super::auth::write_blob_atomic(&avatars_dir, &hash, &bytes)?;
 
     db.update_space(&space_id, None, Some(Some(&hash)), None, None)?;
     drop(db);

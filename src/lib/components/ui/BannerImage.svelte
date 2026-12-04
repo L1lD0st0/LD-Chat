@@ -32,14 +32,36 @@
   } = $props();
 
   let resolvedSrc = $state<string | null>(null);
-  let isLoaded = $state<boolean>(false);
-  let hasError = $state(false);
+  // Only the current <img> failed to decode; the banner hash and last good
+  // image are kept so a transient error can never erase the banner.
+  let imgBroken = $state(false);
+  let lastGoodSrc = $state<string | null>(null);
+  let decodeRetried = $state(false);
   let lastHash = $state<string | null>(null);
   let hoverAnimated = $state(false);
 
   const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
   const isAnimated = $derived(!!resolvedSrc && isAnimatedGifUrl(resolvedSrc));
   const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
+  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : stillSrc);
+
+  /** Current image failed to decode: re-ask the backend once (cache-busted),
+   *  then fall back to the last image that did load. The hash is never cleared. */
+  function handleImgError() {
+    const hash = lastHash;
+    if (hash && !decodeRetried) {
+      decodeRetried = true;
+      bannerMemoryCache.delete(hash);
+      identityApi.getAvatar(hash, true).then((dataUrl) => {
+        if (!dataUrl) return;
+        bannerMemoryCache.set(hash, dataUrl);
+        resolvedSrc = dataUrl;
+        imgBroken = false;
+      }).catch(() => { imgBroken = true; });
+      return;
+    }
+    imgBroken = true;
+  }
 
   $effect(() => {
     const cleanHash = (hash && typeof hash === 'string') ? hash.trim() : null;
@@ -47,48 +69,43 @@
       return;
     }
     lastHash = cleanHash;
+    imgBroken = false;
+    decodeRetried = false;
 
     if (!cleanHash) {
       resolvedSrc = null;
-      isLoaded = false;
-      hasError = false;
       return;
     }
 
     if (cleanHash.startsWith('data:') || cleanHash.startsWith('http://') || cleanHash.startsWith('https://')) {
       resolvedSrc = cleanHash;
-      isLoaded = true;
-      hasError = false;
       return;
     }
 
     const cached = bannerMemoryCache.get(cleanHash);
     if (cached) {
       resolvedSrc = cached;
-      isLoaded = true;
-      hasError = false;
       return;
     }
 
-    // Keep current banner visible while fetching new one — no flicker gap
+    // Keep the current banner visible while fetching the new one — no flicker.
     let cancelled = false;
-    hasError = false;
-    identityApi.getAvatar(cleanHash).then((dataUrl) => {
-      if (cancelled) return;
-      if (dataUrl) {
+    const load = (attempt: number) => {
+      identityApi.getAvatar(cleanHash, attempt > 0).then((dataUrl) => {
+        if (cancelled || !dataUrl) return;
         bannerMemoryCache.set(cleanHash, dataUrl);
         resolvedSrc = dataUrl;
-        isLoaded = true;
-        hasError = false;
-      } else {
-        // Keep previous image on empty response; mark transient error
-        hasError = true;
-      }
-    }).catch(() => {
-      if (!cancelled) {
-        hasError = true;
-      }
-    });
+        imgBroken = false;
+      }).catch(() => {
+        if (cancelled) return;
+        // Transient IPC/network/file error: keep the hash and the previous
+        // image, retry once. It must never clear the banner or its cache.
+        if (attempt === 0) {
+          setTimeout(() => { if (!cancelled) load(1); }, 800);
+        }
+      });
+    };
+    load(0);
     return () => { cancelled = true; };
   });
 </script>
@@ -100,14 +117,14 @@
   onmouseleave={() => { hoverAnimated = false; }}
 >
   <div class="veil-banner-fallback" aria-hidden="true"></div>
-  {#if resolvedSrc && !hasError}
+  {#if displaySrc}
     <img
-      src={stillSrc}
+      src={displaySrc}
       {alt}
       loading="eager"
       class="veil-banner-img loaded"
-      onload={() => { isLoaded = true; hasError = false; }}
-      onerror={() => (hasError = true)}
+      onload={() => { if (!imgBroken) lastGoodSrc = displaySrc; }}
+      onerror={handleImgError}
     />
     {#if showAnimated}
       <img

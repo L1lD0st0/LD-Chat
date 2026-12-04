@@ -2023,6 +2023,9 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
             let rb = u.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
             let rc = u.get("custom_status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
             if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() || rc.is_some() {
+                // Only take the remote banner when this device can actually
+                // render it; a dangling remote hash would blank a working banner.
+                let rb = super::auth::adopt_remote_banner(&state, identity.banner_hash.clone(), rb).await;
                 {
                     let db = state.db.read().await;
                     let _ = db.execute(

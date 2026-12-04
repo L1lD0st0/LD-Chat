@@ -579,7 +579,19 @@ pub async fn login_with_credentials(
     *state.device_identity.write().await = Some(device_identity.clone());
 
     let (final_username, final_display, avatar_hash, banner_hash) = if let Some((u, d, a, b)) = remote_profile {
-        (u, d, a, b)
+        // The remote row can lack the banner (older schema, cleared elsewhere).
+        // Never let that drop a banner whose bytes already exist on this device:
+        // local wins unless the remote hash is actually renderable here.
+        let (local_avatar, local_banner) = {
+            let db = state.db.read().await;
+            db.query_row(
+                "SELECT avatar_hash, banner_hash FROM local_identity LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            ).unwrap_or((None, None))
+        };
+        let banner = adopt_remote_banner(&state, local_banner, b).await;
+        (u, d, a.or(local_avatar), banner)
     } else {
         // Remote profil alınamadıysa yerel DB'de kayıtlı profil korunur;
         // aksi halde avatar/banner yanlışlıkla temizlenir (sync bozulması).
@@ -719,7 +731,7 @@ pub async fn update_profile(
         }
     }
 
-    let (identity_id, old_username, old_avatar, old_banner) = {
+    let (identity_id, old_username, mut old_avatar, mut old_banner) = {
         let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
         (
             identity.id,
@@ -728,6 +740,21 @@ pub async fn update_profile(
             identity.banner_hash.clone(),
         )
     };
+
+    // This command writes avatar/banner unconditionally, so a stale in-memory
+    // identity (or a login that raced a profile edit) must not turn a missing
+    // field into a deletion. Fall back to the durable row first.
+    if old_avatar.is_none() || old_banner.is_none() {
+        let db = state.db.read().await;
+        if let Ok((db_avatar, db_banner)) = db.query_row(
+            "SELECT avatar_hash, banner_hash FROM local_identity WHERE id = ?1",
+            rusqlite::params![identity_id.to_string()],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        ) {
+            old_avatar = old_avatar.or(db_avatar);
+            old_banner = old_banner.or(db_banner);
+        }
+    }
 
     let target_avatar = if input.clear_avatar.unwrap_or(false) {
         None
@@ -1041,7 +1068,9 @@ pub async fn load_identity(
                         let ru = ru.unwrap_or_else(|| username.clone());
                         let rd = rd.unwrap_or_else(|| display_name.clone());
                         let ra = ra.or_else(|| avatar_hash.clone());
-                        let rb = rb.or_else(|| banner_hash.clone());
+                        // A remote banner this device cannot render (bytes missing
+                        // locally and in storage) must not replace a working one.
+                        let rb = adopt_remote_banner(&state, banner_hash.clone(), rb.clone()).await;
                         username = ru;
                         display_name = rd;
                         avatar_hash = ra;
@@ -2065,6 +2094,96 @@ fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilErro
     }
 }
 
+// ── Media blobs (avatars, banners, space icons) ─────────────────────────────
+//
+// Bytes live in the durable app-data dir — never the temp dir — so a restart,
+// reload or OTA update cannot wipe them. Writes are atomic (temp + rename) so a
+// crash never leaves a truncated image that the reader would happily serve.
+
+/// Durable folder for one media kind ("avatars", "banners").
+pub(crate) fn media_dir(
+    app: &tauri::AppHandle,
+    sub: &str,
+) -> Result<std::path::PathBuf, VeilError> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?
+        .join(sub);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Write a blob atomically: sibling temp file, then rename into place.
+pub(crate) fn write_blob_atomic(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), VeilError> {
+    let tmp = dir.join(format!("{name}.tmp-{}", Uuid::new_v4()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, dir.join(name))?;
+    Ok(())
+}
+
+/// Resolve a blob hash from the durable app-data folders, falling back to
+/// Supabase Storage (the shared source of truth for other devices) and caching
+/// whatever it downloads. `None` means this hash cannot be rendered here.
+pub(crate) async fn read_media_blob(state: &AppState, safe_hash: &str) -> Option<Vec<u8>> {
+    let data_dir = state.app.path().app_data_dir().ok()?;
+    for sub in ["banners", "avatars"] {
+        if let Ok(bytes) = std::fs::read(data_dir.join(sub).join(safe_hash)) {
+            return Some(bytes);
+        }
+    }
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return None;
+    }
+    for candidate in [
+        format!("files/banners/{safe_hash}"),
+        format!("files/avatars/{safe_hash}"),
+        format!("banners/{safe_hash}"),
+        format!("avatars/{safe_hash}"),
+    ] {
+        let fetched = state.network.read().await.api.download_blob(&candidate).await;
+        if let Ok(bytes) = fetched {
+            if let Ok(dir) = media_dir(&state.app, "avatars") {
+                let _ = write_blob_atomic(&dir, safe_hash, &bytes);
+            }
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Adopt a banner hash synced from another device only when its bytes are
+/// actually reachable; otherwise keep the local banner instead of storing a
+/// dangling hash that would render as an empty banner.
+pub(crate) async fn adopt_remote_banner(
+    state: &AppState,
+    local: Option<String>,
+    remote: Option<String>,
+) -> Option<String> {
+    let Some(remote) = remote.filter(|s| !s.is_empty()) else {
+        return local;
+    };
+    if local.as_deref() == Some(remote.as_str()) {
+        return Some(remote);
+    }
+    if remote.starts_with("http://") || remote.starts_with("https://") || remote.starts_with("data:") {
+        return Some(remote);
+    }
+    let safe = std::path::Path::new(&remote)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&remote);
+    if read_media_blob(state, safe).await.is_some() {
+        Some(remote)
+    } else {
+        local
+    }
+}
+
 /// Pick an image file (or base64 data URL) and register it as the local user's avatar.
 #[tauri::command]
 pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<String, VeilError> {
@@ -2075,17 +2194,9 @@ pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<Stri
 
     let (bytes, ext) = resolve_image_bytes(&path)?;
 
-    let data_dir = state
-        .app
-        .path()
-        .app_data_dir()
-        .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
-    let avatars_dir = data_dir.join("avatars");
-    std::fs::create_dir_all(&avatars_dir)?;
-
+    let avatars_dir = media_dir(&state.app, "avatars")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
-    let dest = avatars_dir.join(&hash);
-    std::fs::write(&dest, &bytes)?;
+    write_blob_atomic(&avatars_dir, &hash, &bytes)?;
 
     {
         let db = state.db.read().await;
@@ -2133,17 +2244,9 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
 
     let (bytes, ext) = resolve_image_bytes(&path)?;
 
-    let data_dir = state
-        .app
-        .path()
-        .app_data_dir()
-        .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
-    let avatars_dir = data_dir.join("avatars");
-    std::fs::create_dir_all(&avatars_dir)?;
-
+    let banners_dir = media_dir(&state.app, "banners")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
-    let dest = avatars_dir.join(&hash);
-    std::fs::write(&dest, &bytes)?;
+    write_blob_atomic(&banners_dir, &hash, &bytes)?;
 
     {
         let db = state.db.read().await;
@@ -2163,9 +2266,7 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
         let _ = network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await;
-        let _ = network.api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await;
         let _ = network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await;
-        let _ = network.api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await;
         let _ = network
             .api
             .upsert(
@@ -2206,38 +2307,9 @@ pub async fn get_avatar(hash: String, state: State<'_, AppState>) -> Result<Stri
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(clean);
-    let data_dir = state
-        .app
-        .path()
-        .app_data_dir()
-        .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
-    let avatars_dir = data_dir.join("avatars");
-    let path = avatars_dir.join(safe_hash);
-
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(_) => {
-            let mut fetched = None;
-            if config::configured("VEILANON_SUPABASE_URL") {
-                let network = state.network.read().await;
-                for candidate in [
-                    format!("files/banners/{}", safe_hash),
-                    format!("files/avatars/{}", safe_hash),
-                    format!("banners/{}", safe_hash),
-                    format!("avatars/{}", safe_hash),
-                    format!("files/files/avatars/{}", safe_hash),
-                ] {
-                    if let Ok(remote_bytes) = network.api.download_blob(&candidate).await {
-                        let _ = std::fs::create_dir_all(&avatars_dir);
-                        let _ = std::fs::write(&path, &remote_bytes);
-                        fetched = Some(remote_bytes);
-                        break;
-                    }
-                }
-            }
-            fetched.ok_or_else(|| VeilError::InvalidInput("Avatar not found".into()))?
-        }
-    };
+    let bytes = read_media_blob(&state, safe_hash)
+        .await
+        .ok_or_else(|| VeilError::InvalidInput("Avatar not found".into()))?;
 
     let mime = if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         "image/gif"

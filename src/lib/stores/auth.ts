@@ -232,7 +232,16 @@ function createAuthStore() {
 
     updateIdentity(partial: Partial<IdentityInfo>) {
       update(s => {
-        const identity = s.identity ? { ...s.identity, ...partial } : s.identity;
+        // Spread-merge keeps every omitted field; bannerHash is pinned
+        // explicitly so `undefined` in a partial can never drop the banner.
+        const identity = s.identity
+          ? {
+              ...s.identity,
+              ...partial,
+              bannerHash: partial.bannerHash !== undefined ? partial.bannerHash : s.identity.bannerHash,
+              avatarHash: partial.avatarHash !== undefined ? partial.avatarHash : s.identity.avatarHash,
+            }
+          : s.identity;
         const hint = s.identityHint
           ? {
               ...s.identityHint,

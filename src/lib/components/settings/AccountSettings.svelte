@@ -337,7 +337,8 @@
     });
     if (!ok) return;
     try {
-      await identityApi.updateProfile({ displayName: identity.displayName, bannerHash: null });
+      // Explicit clear flag: a missing bannerHash means "keep", never "remove".
+      await identityApi.updateProfile({ displayName: identity.displayName, clearBanner: true });
       removeBannerCache(identity.bannerHash);
       authStore.updateIdentity({ bannerHash: null });
       toastStore.success('Profil bannerı kaldırıldı.');

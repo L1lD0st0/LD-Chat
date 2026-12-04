@@ -372,9 +372,15 @@ export const identityApi = {
   setBanner(path: string) {
     return invoke<string>('set_banner', { path });
   },
-  getAvatar(hash: string): Promise<string> {
+  getAvatar(hash: string, refresh = false): Promise<string> {
     if (!hash || typeof hash !== 'string' || !hash.trim()) {
       return Promise.reject(new Error('Empty avatar hash'));
+    }
+    // Cache-busting retry: drop both the resolved value and any in-flight call
+    // so the backend is asked again instead of replaying a bad result.
+    if (refresh) {
+      avatarCache.delete(hash);
+      avatarInFlight.delete(hash);
     }
     const cached = avatarCache.get(hash);
     if (cached) return Promise.resolve(cached);
