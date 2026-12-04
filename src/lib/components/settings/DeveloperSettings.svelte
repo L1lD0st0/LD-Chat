@@ -6,9 +6,10 @@
   import { onMount } from 'svelte';
   import Icon from '../ui/Icon.svelte';
   import Avatar from '../ui/Avatar.svelte';
+  import BannerImage from '../ui/BannerImage.svelte';
   import Toggle from '../ui/Toggle.svelte';
   import GifPicker from '../chat/GifPicker.svelte';
-  import type { GiphyGif } from '$lib/utils/giphy';
+  import { giphyUrlForQuality, type GiphyGif } from '$lib/utils/giphy';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { permissionsStore } from '$lib/stores/permissions';
@@ -25,6 +26,8 @@
     inviteBot,
     listMyBots,
     resetBotToken,
+    updateBotProfile,
+    type BotProfilePatch,
     type MyBot,
   } from '$lib/bots/api';
 
@@ -41,8 +44,49 @@
   let selectedId = $state<string | null>(null);
   const selected = $derived(bots.find((bot) => bot.id === selectedId) ?? null);
 
-  /** Session-only avatar previews: bot-api stores no avatar column. */
+  /** Session-only avatar preview from the create modal, until it is saved. */
   let botAvatars = $state<Record<string, string>>({});
+
+  // ── Bot Profili (persisted in users.avatar_hash / banner_hash) ────────────
+  // `undefined` means "untouched — show the saved value"; `null` means "clear";
+  // a string is a staged absolute/data URL. This keeps "Kaldır" distinguishable
+  // from "no change" without a second dirty flag per field.
+  let profileName = $state('');
+  let profileDescription = $state('');
+  let profileAvatarDraft = $state<string | null | undefined>(undefined);
+  let profileBannerDraft = $state<string | null | undefined>(undefined);
+  let profileGifTarget = $state<'avatar' | 'banner' | null>(null);
+  let profileSaving = $state(false);
+  let profileUploading = $state<'avatar' | 'banner' | null>(null);
+  let profileError = $state<string | null>(null);
+
+  const profileAvatar = $derived(
+    profileAvatarDraft !== undefined ? profileAvatarDraft : (selected?.avatarHash ?? null),
+  );
+  const profileBanner = $derived(
+    profileBannerDraft !== undefined ? profileBannerDraft : (selected?.bannerHash ?? null),
+  );
+  const profileDirty = $derived(
+    !!selected &&
+      (profileAvatarDraft !== undefined ||
+        profileBannerDraft !== undefined ||
+        profileName.trim() !== (selected.displayName ?? '').trim() ||
+        profileDescription.trim() !== (selected.description ?? '').trim()),
+  );
+
+  // Selecting another bot (or refreshing the list after a save) starts the
+  // editor from the persisted values. A create-time preview carries over so it
+  // can be saved with one click.
+  $effect(() => {
+    const bot = selected;
+    profileName = bot?.displayName ?? '';
+    profileDescription = bot?.description ?? '';
+    profileAvatarDraft = bot ? botAvatars[bot.id] : undefined;
+    profileBannerDraft = undefined;
+    profileGifTarget = null;
+    profileError = null;
+    profileUploading = null;
+  });
 
   // ── Yeni bot ─────────────────────────────────────────────────────────────
   let createOpen = $state(false);
@@ -297,6 +341,207 @@
     const date = new Date(iso);
     return Number.isNaN(date.getTime()) ? 'hiç bağlanmadı' : `son görülme ${date.toLocaleString('tr-TR')}`;
   }
+
+  // ── Bot Profili: görsel hazırlama ─────────────────────────────────────────
+
+  interface ScaleOptions {
+    maxWidth: number;
+    maxHeight: number;
+    quality: number;
+    maxBytes: number;
+  }
+
+  const AVATAR_SCALE: ScaleOptions = { maxWidth: 512, maxHeight: 512, quality: 0.85, maxBytes: 300 * 1024 };
+  const BANNER_SCALE: ScaleOptions = { maxWidth: 1600, maxHeight: 600, quality: 0.85, maxBytes: 400 * 1024 };
+
+  function readFileAsDataUrl(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function loadImageElement(src: string): Promise<HTMLImageElement> {
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Görsel açılamadı — dosya bozuk olabilir.'));
+      image.src = src;
+    });
+  }
+
+  /** `toDataURL` silently falls back to PNG when WebP is unsupported. */
+  function encodeCanvas(canvas: HTMLCanvasElement, type: string, quality: number): string {
+    const encoded = canvas.toDataURL(type, quality);
+    if (encoded.startsWith(`data:${type}`)) return encoded;
+    return canvas.toDataURL('image/jpeg', quality);
+  }
+
+  function dataUrlBytes(dataUrl: string): number {
+    const comma = dataUrl.indexOf(',');
+    const payload = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+    const padding = payload.endsWith('==') ? 2 : payload.endsWith('=') ? 1 : 0;
+    return Math.max(0, Math.floor((payload.length * 3) / 4) - padding);
+  }
+
+  /**
+   * Downscales a picked file on a canvas to fit `maxWidth`×`maxHeight`,
+   * encodes WebP (JPEG fallback) and steps quality down until `maxBytes`.
+   * Resolves with a `data:image/...` URL the edge function accepts.
+   */
+  async function fileToScaledDataUrl(file: File, options: ScaleOptions): Promise<string> {
+    const source = await readFileAsDataUrl(file);
+    const image = await loadImageElement(source);
+    const width0 = image.naturalWidth || image.width;
+    const height0 = image.naturalHeight || image.height;
+    if (!width0 || !height0) throw new Error('Görsel boyutu okunamadı.');
+
+    const scale = Math.min(1, options.maxWidth / width0, options.maxHeight / height0);
+    const width = Math.max(1, Math.round(width0 * scale));
+    const height = Math.max(1, Math.round(height0 * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Görsel işlenemedi.');
+    // JPEG has no alpha channel: a matte keeps transparent PNGs from going black.
+    ctx.fillStyle = '#14181F';
+    ctx.fillRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(image, 0, 0, width, height);
+
+    let dataUrl = encodeCanvas(canvas, 'image/webp', options.quality);
+    if (dataUrlBytes(dataUrl) > options.maxBytes) {
+      dataUrl = encodeCanvas(canvas, 'image/jpeg', options.quality);
+    }
+    for (let quality = options.quality - 0.1; dataUrlBytes(dataUrl) > options.maxBytes && quality >= 0.45; quality -= 0.1) {
+      dataUrl = encodeCanvas(canvas, 'image/jpeg', quality);
+    }
+    if (dataUrlBytes(dataUrl) > options.maxBytes) {
+      throw new Error(
+        `Görsel ${Math.round(options.maxBytes / 1024)} KB sınırına indirilemedi — daha küçük bir dosya seç.`,
+      );
+    }
+    return dataUrl;
+  }
+
+  async function onProfileImageFile(kind: 'avatar' | 'banner', event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = ''; // aynı dosya yeniden seçilebilsin
+    if (!file || profileUploading) return;
+    if (!file.type.startsWith('image/')) {
+      profileError = 'Yalnızca görsel dosyaları seçilebilir.';
+      return;
+    }
+    const targetBotId = selectedId;
+    profileError = null;
+    profileUploading = kind;
+    try {
+      const dataUrl = await fileToScaledDataUrl(file, kind === 'avatar' ? AVATAR_SCALE : BANNER_SCALE);
+      // The user switched bots while the file was being processed.
+      if (selectedId !== targetBotId) return;
+      if (kind === 'avatar') profileAvatarDraft = dataUrl;
+      else profileBannerDraft = dataUrl;
+      profileGifTarget = null;
+    } catch (err) {
+      if (selectedId === targetBotId) {
+        profileError = err instanceof Error ? err.message : 'Görsel işlenemedi.';
+      }
+    } finally {
+      profileUploading = null;
+    }
+  }
+
+  function onProfileGifSelected(gif: GiphyGif) {
+    const target = profileGifTarget ?? 'avatar';
+    profileGifTarget = null;
+    const url = giphyUrlForQuality(gif, target);
+    if (!url) {
+      profileError = 'GIF bağlantısı okunamadı.';
+      return;
+    }
+    if (target === 'avatar') profileAvatarDraft = url;
+    else profileBannerDraft = url;
+    profileError = null;
+  }
+
+  function clearProfileImage(kind: 'avatar' | 'banner') {
+    if (kind === 'avatar') profileAvatarDraft = null;
+    else profileBannerDraft = null;
+    profileError = null;
+  }
+
+  /**
+   * The IPC bridge flattens the edge function's JSON body into a fixed message,
+   * so map the statuses this endpoint can return to actionable Turkish text and
+   * keep any specific transport message instead of hiding it.
+   */
+  function profileErrorMessage(err: unknown): string {
+    if (!(err instanceof BotApiError)) return 'Bot profili kaydedilemedi.';
+    const raw = err.message.trim();
+    if (err.status === 413) {
+      return 'Görsel çok büyük — avatar en fazla 300 KB, banner en fazla 400 KB olabilir.';
+    }
+    if (err.status === 404) return 'Bot bulunamadı ya da bu botun sahibi değilsin.';
+    if (err.status === 401) return 'Oturum doğrulanamadı.';
+    if (err.status === 400 || /Geçersiz istek|invalid/i.test(raw)) {
+      return 'Profil doğrulanamadı — görünen ad 1–64, açıklama en fazla 500 karakter olmalı.';
+    }
+    if (raw && !/^server returned an error|^not authenticated|^permission denied|^rate limit exceeded/i.test(raw)) {
+      return raw;
+    }
+    return botErrorMessage(err);
+  }
+
+  async function saveBotProfile() {
+    if (!selected || profileSaving) return;
+    const bot = selected;
+    const name = profileName.trim();
+    if (name.length < 1 || name.length > 64) {
+      profileError = 'Görünen ad 1–64 karakter olmalı.';
+      return;
+    }
+    const description = profileDescription.trim();
+    if (description.length > 500) {
+      profileError = 'Açıklama en fazla 500 karakter olabilir.';
+      return;
+    }
+
+    const patch: BotProfilePatch = {};
+    if (name !== (bot.displayName ?? '').trim()) patch.displayName = name;
+    if (description !== (bot.description ?? '').trim()) patch.description = description;
+    if (profileAvatarDraft !== undefined) patch.avatarUrl = profileAvatarDraft;
+    if (profileBannerDraft !== undefined) patch.bannerUrl = profileBannerDraft;
+    if (Object.keys(patch).length === 0) {
+      profileError = 'Kaydedilecek değişiklik yok.';
+      return;
+    }
+
+    profileSaving = true;
+    profileError = null;
+    try {
+      const updated = await updateBotProfile(bot.id, patch);
+      // Replace in place: the cards and the detail header re-render immediately.
+      bots = bots.map((entry) => (entry.id === updated.id ? updated : entry));
+      if (botAvatars[updated.id]) {
+        const next = { ...botAvatars };
+        delete next[updated.id];
+        botAvatars = next;
+      }
+      toastStore.success('Bot profili güncellendi.');
+    } catch (err) {
+      const message = profileErrorMessage(err);
+      profileError = message;
+      toastStore.error(message);
+    } finally {
+      profileSaving = false;
+    }
+  }
 </script>
 
 <div class="ds-pane">
@@ -352,7 +597,7 @@
               <Avatar
                 name={bot.displayName || bot.username || 'Bot'}
                 size="sm"
-                src={botAvatars[bot.id] ?? null}
+                hash={bot.avatarHash ?? botAvatars[bot.id] ?? null}
               />
               <span class="ds-bot-card-info">
                 <span class="ds-bot-card-name">
@@ -371,11 +616,16 @@
 
     {#if selected}
       <div class="ds-section ds-detail">
+        {#if selected.bannerHash}
+          <div class="ds-detail-banner">
+            <BannerImage hash={selected.bannerHash} alt="" />
+          </div>
+        {/if}
         <div class="ds-detail-head">
           <Avatar
             name={selected.displayName || selected.username || 'Bot'}
             size="lg"
-            src={botAvatars[selected.id] ?? null}
+            hash={selected.avatarHash ?? botAvatars[selected.id] ?? null}
           />
           <div class="ds-detail-title">
             <div class="ds-detail-name">
@@ -383,6 +633,146 @@
               <span class="ds-bot-badge">BOT</span>
             </div>
             <p>{selected.description || 'Açıklama yok.'}</p>
+          </div>
+        </div>
+
+        <div class="ds-field ds-profile">
+          <div class="ds-field-row ds-field-row-between">
+            <span class="ds-field-label">Bot Profili</span>
+            <span class="ds-profile-status" class:dirty={profileDirty}>
+              {profileSaving ? 'Kaydediliyor…' : profileDirty ? 'Kaydedilmemiş değişiklik' : 'Güncel'}
+            </span>
+          </div>
+
+          <div class="ds-profile-media">
+            <div class="ds-profile-avatar-block">
+              <div class="ds-profile-avatar">
+                <Avatar
+                  name={profileName || selected.username || 'Bot'}
+                  size="2xl"
+                  hash={profileAvatar}
+                />
+              </div>
+              <div class="ds-profile-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  data-gif-toggle
+                  onclick={() => (profileGifTarget = profileGifTarget === 'avatar' ? null : 'avatar')}
+                  disabled={profileSaving}
+                >
+                  <Icon name="film" size={13} />
+                  <span>GIF Seç</span>
+                </button>
+                <label class="btn btn-secondary btn-sm ds-file-btn">
+                  <Icon name="upload" size={13} />
+                  <span>{profileUploading === 'avatar' ? 'İşleniyor…' : 'Dosya Yükle'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    onchange={(e) => void onProfileImageFile('avatar', e)}
+                    disabled={profileSaving || profileUploading !== null}
+                  />
+                </label>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  onclick={() => clearProfileImage('avatar')}
+                  disabled={profileSaving || !profileAvatar}
+                >
+                  <Icon name="trash" size={13} />
+                  <span>Kaldır</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="ds-profile-banner-block">
+              <div class="ds-profile-banner" class:empty={!profileBanner}>
+                {#if profileBanner}
+                  <BannerImage hash={profileBanner} alt="" />
+                {:else}
+                  <span>Banner yok</span>
+                {/if}
+              </div>
+              <div class="ds-profile-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  data-gif-toggle
+                  onclick={() => (profileGifTarget = profileGifTarget === 'banner' ? null : 'banner')}
+                  disabled={profileSaving}
+                >
+                  <Icon name="film" size={13} />
+                  <span>GIF Seç</span>
+                </button>
+                <label class="btn btn-secondary btn-sm ds-file-btn">
+                  <Icon name="upload" size={13} />
+                  <span>{profileUploading === 'banner' ? 'İşleniyor…' : 'Dosya Yükle'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    onchange={(e) => void onProfileImageFile('banner', e)}
+                    disabled={profileSaving || profileUploading !== null}
+                  />
+                </label>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  onclick={() => clearProfileImage('banner')}
+                  disabled={profileSaving || !profileBanner}
+                >
+                  <Icon name="trash" size={13} />
+                  <span>Kaldır</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {#if profileGifTarget}
+            <GifPicker
+              quality={profileGifTarget}
+              onSelect={onProfileGifSelected}
+              onClose={() => (profileGifTarget = null)}
+            />
+          {/if}
+
+          <label class="ds-label" for="ds-profile-name">Görünen Ad</label>
+          <input
+            id="ds-profile-name"
+            class="veil-input"
+            bind:value={profileName}
+            maxlength={64}
+            autocomplete="off"
+            disabled={profileSaving}
+          />
+
+          <div class="ds-field-row ds-field-row-between">
+            <label class="ds-label" for="ds-profile-desc">Açıklama</label>
+            <span class="ds-profile-count">{profileDescription.length}/500</span>
+          </div>
+          <textarea
+            id="ds-profile-desc"
+            class="veil-input ds-textarea"
+            bind:value={profileDescription}
+            maxlength={500}
+            rows={3}
+            disabled={profileSaving}
+          ></textarea>
+
+          {#if profileError}
+            <p class="ds-error" role="alert">{profileError}</p>
+          {/if}
+
+          <div class="ds-profile-save">
+            <button
+              type="button"
+              class="ds-create-btn"
+              onclick={() => void saveBotProfile()}
+              disabled={profileSaving || !profileDirty}
+            >
+              <Icon name="check" size={14} />
+              <span>{profileSaving ? 'Kaydediliyor…' : 'Kaydet'}</span>
+            </button>
           </div>
         </div>
 
@@ -562,7 +952,10 @@
           <GifPicker quality="avatar" onSelect={onGifSelected} onClose={() => (gifOpen = false)} />
         {/if}
       </div>
-      <p class="ds-hint">Avatar bu oturumdaki önizleme içindir — bot-api avatar alanı saklamaz.</p>
+      <p class="ds-hint">
+        Avatar burada yalnızca önizlemedir; bot oluşturulduktan sonra "Bot Profili" bölümünden
+        kaydedilir (GIF veya dosya).
+      </p>
 
       {#if createError}
         <p class="ds-error" role="alert">{createError}</p>
@@ -790,6 +1183,105 @@
     color: var(--veil-text-muted);
   }
 
+  /* Full-bleed banner at the top of the detail card. */
+  .ds-detail-banner {
+    height: 96px;
+    margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-4)) var(--space-3);
+    overflow: hidden;
+    border-radius: 12px 12px 0 0;
+    border-bottom: 1px solid #252b36;
+  }
+  .ds-detail-banner :global(.veil-banner-wrapper) {
+    min-height: 0;
+    height: 100%;
+  }
+
+  /* ── Bot profile editor ────────────────────────────────────────────── */
+  .ds-profile {
+    position: relative; /* GIF picker popover anchors here */
+  }
+  .ds-profile-media {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-3);
+  }
+  .ds-profile-avatar-block,
+  .ds-profile-banner-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .ds-profile-avatar-block {
+    flex: 0 0 auto;
+  }
+  .ds-profile-banner-block {
+    flex: 1 1 220px;
+    max-width: 360px;
+  }
+  .ds-profile-avatar {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    overflow: hidden;
+    background: #14181f;
+    border: 1px solid #252b36;
+  }
+  .ds-profile-avatar :global(.veil-avatar) {
+    width: 64px;
+    height: 64px;
+    font-size: 20px;
+    border-radius: 50%;
+  }
+  .ds-profile-banner {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 6;
+    min-height: 96px;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #14181f;
+    border: 1px solid #252b36;
+    color: var(--veil-text-disabled);
+    font-size: 11.5px;
+    letter-spacing: 0.04em;
+  }
+  .ds-profile-banner.empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ds-profile-banner :global(.veil-banner-wrapper) {
+    min-height: 0;
+    height: 100%;
+  }
+  .ds-profile-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .ds-profile-status {
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--veil-text-disabled);
+  }
+  .ds-profile-status.dirty {
+    color: #fbbf24;
+  }
+  .ds-profile-count {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--veil-text-disabled);
+  }
+  .ds-profile-save {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 2px;
+  }
+
   .ds-field {
     display: flex;
     flex-direction: column;
@@ -972,6 +1464,10 @@
     inset: 0;
     opacity: 0;
     cursor: pointer;
+  }
+  .ds-file-btn:has(input:disabled) {
+    opacity: 0.5;
+    pointer-events: none;
   }
   .ds-modal-actions {
     display: flex;

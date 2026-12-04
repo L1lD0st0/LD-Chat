@@ -98,10 +98,22 @@ export interface MyBot {
   displayName: string;
   description: string | null;
   createdAt: string | null;
+  /** Absolute URL or data URL rendered by `Avatar.svelte`; null = initials. */
+  avatarHash: string | null;
+  /** Absolute URL or data URL rendered by `BannerImage.svelte`; null = no banner. */
+  bannerHash: string | null;
   /** Last time one of this bot's tokens authenticated; null = never connected. */
   lastUsedAt: string | null;
   /** Where `GET /bots/mine` reports this bot installed (with its bitmask). */
   servers?: Array<{ serverId: string; permissions: number }>;
+}
+
+/** Body for `PATCH /bots/:botId/profile` — omitted fields stay untouched. */
+export interface BotProfilePatch {
+  displayName?: string;
+  description?: string;
+  avatarUrl?: string | null;
+  bannerUrl?: string | null;
 }
 
 /** A bot installed on one server. `permissions` is null when unknown. */
@@ -207,6 +219,11 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
 }
 
+function nullableImage(value: unknown): string | null {
+  const out = text(value).trim();
+  return out ? out : null;
+}
+
 export function normalizeMyBot(raw: unknown): MyBot {
   const bot = record(raw);
   const servers = Array.isArray(bot.servers)
@@ -224,8 +241,10 @@ export function normalizeMyBot(raw: unknown): MyBot {
     id: text(bot.id),
     username: text(bot.username),
     displayName: text(bot.displayName ?? bot.display_name) || text(bot.username),
-    description: nullableText(bot.description ?? bot.bot_description),
+    description: nullableText(bot.description ?? bot.botDescription ?? bot.bot_description),
     createdAt: nullableText(bot.createdAt ?? bot.created_at),
+    avatarHash: nullableImage(bot.avatarHash ?? bot.avatar_hash),
+    bannerHash: nullableImage(bot.bannerHash ?? bot.banner_hash),
     lastUsedAt: nullableText(bot.lastUsedAt ?? bot.last_used_at),
     servers,
   };
@@ -247,6 +266,41 @@ export async function createBot(input: { name: string; description: string }): P
 export async function listMyBots(): Promise<MyBot[]> {
   const raw = await request<unknown>('GET', '/bots/mine');
   return listFrom(raw, 'bots').map(normalizeMyBot).filter((bot) => bot.id);
+}
+
+/**
+ * Owner-only: writes the bot's public profile (display name, description,
+ * avatar/banner URL). Omitted fields are left untouched; `avatarUrl` /
+ * `bannerUrl` accept an absolute http(s) or `data:image/...` URL, or `null`
+ * to clear. Resolves with the updated bot so callers can patch their list
+ * state without re-fetching.
+ */
+export async function updateBotProfile(botId: string, patch: BotProfilePatch): Promise<MyBot> {
+  if (!botId) throw new BotApiError('Bot kimliği eksik.', { status: 400 });
+
+  const body: Record<string, unknown> = {};
+  if (patch.displayName !== undefined) body.displayName = patch.displayName;
+  if (patch.description !== undefined) body.description = patch.description;
+  if (patch.avatarUrl !== undefined) body.avatarUrl = patch.avatarUrl;
+  if (patch.bannerUrl !== undefined) body.bannerUrl = patch.bannerUrl;
+
+  const raw = await request<{ bot?: unknown }>(
+    'PATCH',
+    `/bots/${encodeURIComponent(botId)}/profile`,
+    body,
+  );
+  const bot = normalizeMyBot(raw?.bot ?? raw);
+
+  // Keep this session's install cache in sync so a member list opened from the
+  // settings panel already shows the new name/description.
+  for (const perServer of BOT_LOCAL_INSTALLS.values()) {
+    const known = perServer.get(botId);
+    if (!known) continue;
+    known.name = bot.displayName || bot.username || known.name;
+    known.description = bot.description;
+  }
+
+  return bot;
 }
 
 export async function resetBotToken(botId: string): Promise<{ token: string }> {

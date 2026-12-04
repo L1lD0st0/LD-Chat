@@ -68,6 +68,21 @@ const EVENTS_PAGE_DEFAULT = 50;
 const COMMAND_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Bot profile editing (PATCH /bots/:botId/profile). Avatar/banner are stored in
+// `users.avatar_hash` / `users.banner_hash` as absolute URLs (the desktop client
+// renders http(s)/data: values directly — see Avatar.svelte / BannerImage.svelte),
+// exactly like a human profile that was set from a GIF or an uploaded image.
+const MAX_BOT_DISPLAY_NAME = 64;
+const MAX_BOT_DESCRIPTION = 500;
+const MAX_BOT_IMAGE_BYTES = 400 * 1024; // decoded bytes, per image field
+// Both images at the cap is ~1 MB of base64 JSON; reject pathological bodies
+// before req.json() ever buffers them.
+const MAX_PROFILE_BODY_BYTES = 4 * 1024 * 1024;
+
+// Only the exact mime types the client can produce (canvas JPEG/WebP, picked
+// GIFs) and PNG. `data:` payloads are base64 text, never a URL to fetch.
+const DATA_IMAGE_RE = /^data:image\/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]*={0,2})$/i;
+
 // Purge (POST /bot/channels/:channelId/purge). A single call is bounded so one
 // request can never walk a whole channel: batches of PURGE_BATCH_SIZE up to
 // PURGE_MAX_PER_CALL rows. `all` means "keep looping until empty or the cap".
@@ -216,6 +231,101 @@ async function serviceDb(): Promise<Db> {
 }
 
 // ---------------------------------------------------------------------------
+// Bot profile values
+// ---------------------------------------------------------------------------
+/** Decoded byte length of a base64 payload (no atob: payloads can be large). */
+function base64ByteLength(payload: string): number {
+  const clean = payload.replace(/\s+/g, "");
+  if (clean.length === 0) return 0;
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.floor((clean.length * 3) / 4) - padding;
+}
+
+type BotImageField = "avatar" | "banner";
+type BotImageResult =
+  | { ok: true; value: string | null }
+  | { ok: false; error: string; tooLarge: boolean };
+
+/**
+ * Validates an avatar/banner value: `null` (or an empty string) clears it,
+ * otherwise it must be an absolute http(s) URL or a base64 `data:image/...`
+ * URL of an allowed type and at most MAX_BOT_IMAGE_BYTES decoded.
+ */
+function normalizeBotImage(value: unknown, field: BotImageField): BotImageResult {
+  if (value === null) return { ok: true, value: null };
+  if (typeof value !== "string") {
+    return { ok: false, error: `invalid_${field}_url`, tooLarge: false };
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return { ok: true, value: null };
+
+  const dataMatch = DATA_IMAGE_RE.exec(trimmed);
+  if (dataMatch) {
+    const bytes = base64ByteLength(dataMatch[2] ?? "");
+    if (bytes === 0) return { ok: false, error: `invalid_${field}_url`, tooLarge: false };
+    if (bytes > MAX_BOT_IMAGE_BYTES) {
+      return { ok: false, error: "payload_too_large", tooLarge: true };
+    }
+    return { ok: true, value: trimmed };
+  }
+
+  // Everything else must be a plain absolute http(s) URL: no blob:, file:,
+  // relative paths or whitespace, which the renderer could not load anyway.
+  if (!/^https?:\/\//i.test(trimmed) || /\s/.test(trimmed)) {
+    return { ok: false, error: `invalid_${field}_url`, tooLarge: false };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: `invalid_${field}_url`, tooLarge: false };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { ok: false, error: `invalid_${field}_url`, tooLarge: false };
+  }
+  if (trimmed.length > MAX_BOT_IMAGE_BYTES) {
+    return { ok: false, error: "payload_too_large", tooLarge: true };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/** The empty representation used by `users.avatar_hash` / `banner_hash`. */
+function storedImage(value: string | null): string {
+  return value ?? "";
+}
+
+function presentImage(value: unknown): string | null {
+  const raw = asString(value)?.trim() ?? "";
+  return raw.length > 0 ? raw : null;
+}
+
+/**
+ * One bot shape for every human-facing payload (`GET /bots/mine`,
+ * `PATCH /bots/:id/profile`, bot create). Snake_case DB columns are mirrored to
+ * camelCase, so the desktop normalizer and any raw consumer agree.
+ */
+function botProfilePayload(row: Record<string, unknown>): Record<string, unknown> {
+  const description = row.bot_description ?? null;
+  const avatarHash = presentImage(row.avatar_hash);
+  const bannerHash = presentImage(row.banner_hash);
+  return {
+    id: row.id,
+    username: row.username,
+    display_name: row.display_name ?? null,
+    displayName: row.display_name ?? null,
+    bot_description: description,
+    botDescription: description,
+    description,
+    avatar_hash: avatarHash,
+    avatarHash,
+    banner_hash: bannerHash,
+    bannerHash,
+    created_at: row.created_at ?? null,
+    createdAt: row.created_at ?? null,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Auth contexts
 // ---------------------------------------------------------------------------
 interface BotServer {
@@ -228,6 +338,8 @@ interface BotContext {
   username: string;
   display_name: string;
   bot_description: string | null;
+  avatar_hash: string | null;
+  banner_hash: string | null;
   owner_id: string | null;
   token_id: string;
   servers: BotServer[];
@@ -273,7 +385,7 @@ async function authenticateBot(db: Db, req: Request): Promise<BotAuth> {
 
   const { data: userRow, error: userError } = await db
     .from("users")
-    .select("id, username, display_name, bot_description, bot_owner_id, is_bot")
+    .select("id, username, display_name, bot_description, avatar_hash, banner_hash, bot_owner_id, is_bot")
     .eq("id", tokenRow.bot_user_id)
     .maybeSingle();
 
@@ -310,6 +422,8 @@ async function authenticateBot(db: Db, req: Request): Promise<BotAuth> {
       username: userRow.username,
       display_name: userRow.display_name,
       bot_description: userRow.bot_description ?? null,
+      avatar_hash: userRow.avatar_hash ?? null,
+      banner_hash: userRow.banner_hash ?? null,
       owner_id: userRow.bot_owner_id ?? null,
       token_id: tokenRow.id,
       servers: (installs ?? []).map((row) => ({
@@ -676,7 +790,7 @@ async function createBot(db: Db, user: UserContext, req: Request): Promise<Respo
       bot_owner_id: user.id,
       bot_description: description.length > 0 ? description : null,
     })
-    .select("id, username, display_name, bot_description, created_at")
+    .select("id, username, display_name, bot_description, avatar_hash, banner_hash, created_at")
     .single();
 
   if (botError || !botRow) {
@@ -707,14 +821,7 @@ async function createBot(db: Db, user: UserContext, req: Request): Promise<Respo
   // bot_description for the desktop client's normalizer.
   return json(
     {
-      bot: {
-        id: botRow.id,
-        username: botRow.username,
-        display_name: botRow.display_name,
-        description: botRow.bot_description ?? null,
-        bot_description: botRow.bot_description ?? null,
-        created_at: botRow.created_at,
-      },
+      bot: botProfilePayload(botRow as unknown as Record<string, unknown>),
       token: rawToken,
     },
     201,
@@ -725,7 +832,7 @@ async function createBot(db: Db, user: UserContext, req: Request): Promise<Respo
 async function listMyBots(db: Db, user: UserContext, req: Request): Promise<Response> {
   const { data: bots, error } = await db
     .from("users")
-    .select("id, username, display_name, bot_description, created_at")
+    .select("id, username, display_name, bot_description, avatar_hash, banner_hash, created_at")
     .eq("bot_owner_id", user.id)
     .eq("is_bot", true)
     .order("created_at", { ascending: false });
@@ -767,15 +874,125 @@ async function listMyBots(db: Db, user: UserContext, req: Request): Promise<Resp
   return json(
     {
       bots: bots.map((bot) => ({
-        ...bot,
-        description: bot.bot_description ?? null,
+        ...botProfilePayload(bot as unknown as Record<string, unknown>),
         last_used_at: lastSeen.get(bot.id) ?? null,
+        lastUsedAt: lastSeen.get(bot.id) ?? null,
         servers: byBot.get(bot.id) ?? [],
       })),
     },
     200,
     req,
   );
+}
+
+/**
+ * PATCH /bots/:botId/profile — the owner edits a bot's public face.
+ *
+ * Body (all optional, at least one): `displayName` 1–64 trimmed chars,
+ * `description` ≤ 500 chars, `avatarUrl` / `bannerUrl` an absolute http(s) URL
+ * or a base64 data URL (png/jpeg/webp/gif, ≤ 400 KB decoded) — `null` clears.
+ * Only the provided fields are written. Ownership is re-checked on every call;
+ * a bot that is not the caller's is indistinguishable from a missing one (404).
+ */
+async function updateBotProfile(
+  db: Db,
+  user: UserContext,
+  botId: string,
+  req: Request,
+): Promise<Response> {
+  if (!isUuid(botId)) return fail(400, "invalid_bot_id", req);
+
+  const declaredLength = Number(req.headers.get("content-length") ?? "");
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_PROFILE_BODY_BYTES) {
+    return fail(413, "payload_too_large", req);
+  }
+
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+
+  const has = (...keys: string[]): boolean =>
+    keys.some((key) => Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined);
+  const pick = (...keys: string[]): unknown => {
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined) return body[key];
+    }
+    return undefined;
+  };
+
+  const patch: Record<string, unknown> = {};
+  const changed: string[] = [];
+
+  if (has("displayName", "display_name")) {
+    const raw = pick("displayName", "display_name");
+    if (typeof raw !== "string") return fail(400, "invalid_display_name", req);
+    const displayName = raw.trim();
+    if (displayName.length < 1 || displayName.length > MAX_BOT_DISPLAY_NAME) {
+      return fail(400, "invalid_display_name", req);
+    }
+    patch.display_name = displayName;
+    changed.push("display_name");
+  }
+
+  if (has("description", "botDescription", "bot_description")) {
+    const raw = pick("description", "botDescription", "bot_description");
+    if (raw !== null && typeof raw !== "string") return fail(400, "invalid_description", req);
+    const description = (raw ?? "").trim();
+    if (description.length > MAX_BOT_DESCRIPTION) return fail(400, "description_too_long", req);
+    // The column is nullable; an empty description clears it like `null` does.
+    patch.bot_description = description.length > 0 ? description : null;
+    changed.push("description");
+  }
+
+  if (has("avatarUrl", "avatar_url")) {
+    const result = normalizeBotImage(pick("avatarUrl", "avatar_url"), "avatar");
+    if (!result.ok) return fail(result.tooLarge ? 413 : 400, result.error, req);
+    patch.avatar_hash = storedImage(result.value);
+    changed.push("avatar");
+  }
+
+  if (has("bannerUrl", "banner_url")) {
+    const result = normalizeBotImage(pick("bannerUrl", "banner_url"), "banner");
+    if (!result.ok) return fail(result.tooLarge ? 413 : 400, result.error, req);
+    patch.banner_hash = storedImage(result.value);
+    changed.push("banner");
+  }
+
+  if (changed.length === 0) return fail(400, "no_fields", req);
+
+  const { data: botRow, error: lookupError } = await db
+    .from("users")
+    .select("id")
+    .eq("id", botId)
+    .eq("bot_owner_id", user.id)
+    .eq("is_bot", true)
+    .maybeSingle();
+  if (lookupError) {
+    console.error(`[bot-api] bot profile lookup failed code=${lookupError.code ?? "unknown"}`);
+    return fail(500, "bot_lookup_failed", req);
+  }
+  if (!botRow) return fail(404, "bot_not_found", req);
+
+  const { data: updated, error } = await db
+    .from("users")
+    .update(patch)
+    .eq("id", botId)
+    .select("id, username, display_name, bot_description, avatar_hash, banner_hash, created_at")
+    .single();
+
+  if (error || !updated) {
+    console.error(`[bot-api] bot profile update failed code=${error?.code ?? "unknown"}`);
+    return fail(500, "bot_profile_update_failed", req);
+  }
+
+  // Field names only: avatar/banner values can be hundreds of KB of data URL.
+  await emitEvent(db, {
+    bot_user_id: botId,
+    event_type: "BOT_PROFILE_UPDATE",
+    payload: { bot_id: botId, owner_id: user.id, fields: changed },
+  });
+
+  log(`bot profile updated id=${botId} owner=${user.id} fields=${changed.join(",")}`);
+  return json({ bot: botProfilePayload(updated as unknown as Record<string, unknown>) }, 200, req);
 }
 
 async function resetBotToken(db: Db, user: UserContext, botId: string, req: Request): Promise<Response> {
@@ -1298,7 +1515,13 @@ async function botMe(bot: BotContext, req: Request): Promise<Response> {
         id: bot.id,
         username: bot.username,
         display_name: bot.display_name,
+        displayName: bot.display_name,
         description: bot.bot_description,
+        botDescription: bot.bot_description,
+        avatar_hash: bot.avatar_hash,
+        avatarHash: bot.avatar_hash,
+        banner_hash: bot.banner_hash,
+        bannerHash: bot.banner_hash,
         owner_id: bot.owner_id,
       },
       servers: bot.servers,
@@ -1961,6 +2184,10 @@ async function streamEvents(db: Db, bot: BotContext, url: URL, req: Request): Pr
             username: bot.username,
             display_name: bot.display_name,
             description: bot.bot_description,
+            avatar_hash: bot.avatar_hash,
+            avatarHash: bot.avatar_hash,
+            banner_hash: bot.banner_hash,
+            bannerHash: bot.banner_hash,
             owner_id: bot.owner_id,
           },
           servers: bot.servers,
@@ -2204,6 +2431,16 @@ async function handle(req: Request): Promise<Response> {
       const auth = await authenticateUser(req);
       if (!auth.ok) return auth.response;
       return removeBot(db, auth.user, match[1], match[2], req);
+    }
+  }
+
+  // PATCH /bots/:botId/profile  (owner edits name/description/avatar/banner)
+  {
+    const match = /^\/bots\/([^/]+)\/profile$/.exec(path);
+    if (method === "PATCH" && match) {
+      const auth = await authenticateUser(req);
+      if (!auth.ok) return auth.response;
+      return updateBotProfile(db, auth.user, match[1], req);
     }
   }
 
