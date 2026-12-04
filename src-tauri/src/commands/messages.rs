@@ -18,6 +18,15 @@ use crate::models::channel::ChannelType;
 use crate::crypto::{decrypt_aes_gcm, derive_channel_message_key, derive_message_key, encrypt_aes_gcm};
 use crate::crypto::ratchet::{MessageHeader, RatchetState};
 
+/// `messages.iv` is `NOT NULL CHECK (iv <> '')` on Supabase. MLS keeps its
+/// nonce inside the ciphertext, so a fixed non-empty placeholder is stored
+/// instead of an empty string (which the server rejects with a 400).
+pub(crate) const MLS_IV_PLACEHOLDER: &str = "mls";
+
+/// Local-only marker: the row holds plaintext encrypted with the deterministic
+/// channel key and is waiting for its MLS group before the real send.
+const MLS_PENDING_META: &str = "mls_pending";
+
 // ── DM ratchet helpers ──────────────────────────────────────────────────────
 
 /// Deterministic root key for a 1:1 DM: HKDF over the identity-level X25519
@@ -579,6 +588,67 @@ fn is_offline_error(e: &VeilError) -> bool {
     }
 }
 
+/// True when the MLS group for this channel cannot encrypt yet (no Welcome
+/// consumed / channel not initialized). That is a "wait", not a "fail".
+fn is_mls_pending(e: &VeilError) -> bool {
+    matches!(e, VeilError::InvalidInput(message) if message == super::mls::MLS_PENDING_HANDSHAKE_MSG)
+}
+
+/// HTTP status a send failure maps to, for the permanent insert log line.
+fn http_status_of(e: &VeilError) -> u16 {
+    match e {
+        VeilError::InvalidInput(_) => 400,
+        VeilError::Unauthenticated => 401,
+        VeilError::PermissionDenied => 403,
+        VeilError::RateLimitError => 429,
+        VeilError::ServerError { code } => *code,
+        _ => 0,
+    }
+}
+
+/// Wire payload for the `messages` table. `ciphertext`/`iv`/`crypto_meta` are
+/// parameters so the waiting-key flush can send the re-encrypted values without
+/// mutating the in-memory row.
+fn message_payload(
+    message: &Message,
+    ciphertext: &str,
+    iv: &str,
+    crypto_meta: Option<&str>,
+) -> serde_json::Value {
+    let payload = serde_json::json!({
+        "id": message.id.to_string(),
+        "channel_id": message.channel_id.to_string(),
+        "sender_id": message.sender_id.to_string(),
+        "sender_device_id": message.sender_device_id.to_string(),
+        "ciphertext": ciphertext,
+        "iv": iv,
+        "crypto_meta": crypto_meta,
+        "message_type": match &message.message_type {
+            MessageType::File => "file",
+            MessageType::Image => "image",
+            MessageType::Video => "video",
+            MessageType::Audio => "audio",
+            MessageType::System => "system",
+            MessageType::Call => "call",
+            MessageType::Text => "text",
+        },
+        "reply_to_id": message.reply_to_id.map(|r| r.to_string()),
+        "pinned": message.pinned,
+        "attachments": message.attachments,
+        "schema_version": 1,
+        "client_created_at": message.created_at.to_rfc3339(),
+        "disappears_at": message.disappears_at.map(|dt| dt.to_rfc3339()),
+    });
+    // Supabase columns are NOT NULL with defaults; JSON null is rejected with
+    // 400, so drop nulls and let the DB default apply.
+    match payload {
+        serde_json::Value::Object(map) => {
+            serde_json::Value::Object(map.into_iter().filter(|(_, v)| !v.is_null()).collect())
+        }
+        other => other,
+    }
+}
+
 /// Remember the sender as a channel member so Supabase Realtime keeps delivering
 /// this channel's rows to them.
 async fn remember_sender_membership(
@@ -799,6 +869,7 @@ pub async fn send_message(
         super::auth::ensure_supabase_session(&state).await;
     }
 
+    let mut mls_waiting = false;
     let (ciphertext_b64, iv_b64, crypto_meta) = if is_dm {
         match ratchet_encrypt(&state, &channel_id, &message_id, input.content.as_bytes()).await {
             Ok((ct, nonce, meta)) => (ct, nonce, Some(meta)),
@@ -896,8 +967,34 @@ pub async fn send_message(
             Err(e) => return Err(e),
         }
     } else if is_e2ee {
-        let ct = super::mls::encrypt_channel_message(&state, &channel_id, &message_id, &input.content).await?;
-        (B64.encode(&ct), String::new(), Some("mls".to_string()))
+        match super::mls::encrypt_channel_message(&state, &channel_id, &message_id, &input.content)
+            .await
+        {
+            Ok(ct) => (B64.encode(&ct), MLS_IV_PLACEHOLDER.to_string(), Some("mls".to_string())),
+            // No MLS group yet: keep the message locally (channel-key ciphertext,
+            // flushable) and report `waiting_key` instead of a hard failure.
+            Err(e) if is_mls_pending(&e) => {
+                warn!(
+                    "MLS_PENDING_SEND channel={} message={} action=queued_local",
+                    channel_id, message_id
+                );
+                let msg_key = derive_channel_message_key(&channel_id, &message_id)?;
+                let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
+                mls_waiting = true;
+                (
+                    B64.encode(&ct),
+                    B64.encode(&nonce),
+                    Some(MLS_PENDING_META.to_string()),
+                )
+            }
+            Err(e) => {
+                error!(
+                    "MLS_ENCRYPT_FAILED channel={} message={} stage=encrypt error={}",
+                    channel_id, message_id, e
+                );
+                return Err(e);
+            }
+        }
     } else {
         let msg_key = derive_channel_message_key(&channel_id, &message_id)?;
         let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
@@ -955,38 +1052,62 @@ pub async fn send_message(
         db.insert_message(&message)?;
     }
 
-    let payload = serde_json::json!({
-        "id": message_id.to_string(),
-        "channel_id": channel_id.to_string(),
-        "sender_id": identity.id.to_string(),
-        "sender_device_id": identity.device_id.to_string(),
-        "ciphertext": message.ciphertext,
-        "iv": message.iv,
-        "crypto_meta": message.crypto_meta,
-        "message_type": match message.message_type {
-            MessageType::File => "file",
-            MessageType::Image => "image",
-            MessageType::Video => "video",
-            MessageType::Audio => "audio",
-            MessageType::System => "system",
-            MessageType::Call => "call",
-            MessageType::Text => "text",
-        },
-        "reply_to_id": message.reply_to_id.map(|r| r.to_string()),
-        "pinned": message.pinned,
-        "attachments": message.attachments,
-        "schema_version": 1,
-        "client_created_at": message.created_at.to_rfc3339(),
-        "disappears_at": message.disappears_at.map(|dt| dt.to_rfc3339()),
-    });
-    // Supabase columns are NOT NULL with defaults; JSON null is rejected with
-    // 400, so drop nulls and let the DB default apply.
-    let payload = match payload {
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter().filter(|(_, v)| !v.is_null()).collect(),
-        ),
-        other => other,
-    };
+    // The MLS group is not ready yet: keep the row as `waiting_key` and let the
+    // background flush send it as soon as the handshake completes. UI shows
+    // "Anahtar bekleniyor" instead of "Gönderilemedi".
+    if mls_waiting {
+        {
+            let db = state.db.read().await;
+            if let Err(e) = db.update_message_status(&message_id, &MessageStatus::WaitingKey) {
+                warn!(
+                    "Could not mark message {} as waiting_key locally: {}",
+                    message_id, e
+                );
+            }
+        }
+        let _ = state.app.emit(
+            "veilanon:message-key-waiting",
+            serde_json::json!({
+                "channelId": channel_id.to_string(),
+                "messageId": message_id.to_string(),
+                "reason": "mls_group_not_ready",
+            }),
+        );
+        warn!(
+            "SERVER_MESSAGE_QUEUED channel={} message={} reason=mls_group_not_ready (auto-flush on group ready)",
+            channel_id, message_id
+        );
+        let sender = {
+            let db = state.db.read().await;
+            resolve_sender_info(&db, &channel_id, &identity.id, Some(&identity))
+        };
+        return Ok(MessageResponse {
+            id: message_id.to_string(),
+            channel_id: input.channel_id,
+            sender_id: identity.id.to_string(),
+            sender_name: sender.name,
+            sender_avatar_hash: sender.avatar_hash,
+            sender_role_color: sender.role_color,
+            content: Some(input.content),
+            message_type: "text".into(),
+            status: "waiting_key".into(),
+            reply_to_id: input.reply_to_id,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: input.attachments,
+            edited_at: None,
+            created_at: now.timestamp(),
+            deleted_at: None,
+            disappears_at: disappears_at.map(|dt| dt.timestamp()),
+        });
+    }
+
+    let payload = message_payload(
+        &message,
+        &message.ciphertext,
+        &message.iv,
+        message.crypto_meta.as_deref(),
+    );
 
     // Only a transport outage is queued for retry. A server rejection (auth,
     // RLS, FK, validation, 0 rows written) fails the message loudly: local
@@ -996,6 +1117,23 @@ pub async fn send_message(
     } else {
         Err(VeilError::NotConfigured("Sunucu bağlantısı yapılandırılmamış.".into()))
     };
+
+    // Permanent proof line: confirms the real row-count/verdict of the insert.
+    match &delivery {
+        Ok(()) => info!(
+            "SERVER_MESSAGE_INSERT channel={} message={} status=201 rows=1 crypto_meta={}",
+            channel_id,
+            message_id,
+            message.crypto_meta.as_deref().unwrap_or("none")
+        ),
+        Err(e) => warn!(
+            "SERVER_MESSAGE_INSERT channel={} message={} status={} error={}",
+            channel_id,
+            message_id,
+            http_status_of(e),
+            e
+        ),
+    }
 
     let (status, send_error) = match delivery {
         Ok(()) => {
@@ -1180,7 +1318,7 @@ pub async fn edit_message(
         (ct, nonce, Some(meta))
     } else if is_e2ee {
         let ct = super::mls::encrypt_channel_message(&state, &msg.channel_id, &msg_uuid, &new_content).await?;
-        (B64.encode(&ct), String::new(), Some("mls".to_string()))
+        (B64.encode(&ct), MLS_IV_PLACEHOLDER.to_string(), Some("mls".to_string()))
     } else {
         let msg_key = derive_channel_message_key(&msg.channel_id, &msg_uuid)?;
         let (ct, nonce) = encrypt_aes_gcm(&msg_key, new_content.as_bytes())?;
@@ -2003,9 +2141,214 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
     }
 }
 
+/// Send messages that were queued because their MLS group was not ready yet.
+/// The local row carries `mls_pending` plus a channel-key ciphertext, so it can
+/// be re-encrypted for MLS and delivered as soon as the handshake completes.
+pub(crate) async fn flush_pending_mls_messages(state: &AppState) {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return;
+    }
+    let Some(identity) = state.get_or_restore_identity().await else {
+        return;
+    };
+    let Some(db_key) = state.get_db_key().await else {
+        return;
+    };
+
+    let channel_ids: Vec<Uuid> = {
+        let db = state.db.read().await;
+        db.query_map(
+            "SELECT DISTINCT channel_id FROM messages WHERE status = 'waiting_key' AND crypto_meta = ?1",
+            rusqlite::params![MLS_PENDING_META],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| Uuid::parse_str(&id).ok())
+        .collect()
+    };
+
+    for channel_id in channel_ids {
+        match super::mls::sync_channel_inner(state, &channel_id).await {
+            Ok(status) if status.ready => {}
+            Ok(status) => {
+                debug!(
+                    "MLS flush: channel {} not ready yet (epoch {})",
+                    channel_id, status.epoch
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!("MLS flush sync failed for channel {}: {}", channel_id, e);
+                continue;
+            }
+        }
+
+        let pending: Vec<Message> = {
+            let db = state.db.read().await;
+            db.get_messages(&channel_id, None, 100)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| {
+                    m.status == MessageStatus::WaitingKey
+                        && m.crypto_meta.as_deref() == Some(MLS_PENDING_META)
+                })
+                .collect()
+        };
+
+        for msg in pending {
+            let Some(plain) = decrypt_message_content(&db_key, &msg) else {
+                warn!(
+                    "Queued MLS message {} in channel {} cannot be re-read locally; marking failed",
+                    msg.id, channel_id
+                );
+                {
+                    let db = state.db.read().await;
+                    let _ = db.update_message_status(&msg.id, &MessageStatus::Failed);
+                }
+                let _ = state.app.emit(
+                    "veilanon:message-failed",
+                    serde_json::json!({
+                        "channelId": channel_id.to_string(),
+                        "messageId": msg.id.to_string(),
+                        "error": "queued message could not be re-encrypted",
+                    }),
+                );
+                continue;
+            };
+
+            let ct =
+                match super::mls::encrypt_channel_message(state, &channel_id, &msg.id, &plain).await {
+                    Ok(ct) => ct,
+                    Err(e) if is_mls_pending(&e) => {
+                        debug!(
+                            "MLS flush: channel {} still pending, message {} stays queued",
+                            channel_id, msg.id
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "MLS flush encrypt failed for message {} (channel {}): {}",
+                            msg.id, channel_id, e
+                        );
+                        continue;
+                    }
+                };
+
+            let ciphertext = B64.encode(&ct);
+            {
+                let db = state.db.read().await;
+                if let Err(e) =
+                    db.update_message_crypto(&msg.id, &ciphertext, MLS_IV_PLACEHOLDER, Some("mls"))
+                {
+                    warn!("Could not store MLS ciphertext for message {}: {}", msg.id, e);
+                }
+            }
+            let payload = message_payload(&msg, &ciphertext, MLS_IV_PLACEHOLDER, Some("mls"));
+
+            match insert_message_remote(state, &channel_id, &identity.id, &payload).await {
+                Ok(()) => {
+                    {
+                        let db = state.db.read().await;
+                        let _ = db.update_message_status(&msg.id, &MessageStatus::Sent);
+                    }
+                    // Reuse the realtime bridge event: the UI re-syncs the
+                    // channel and replaces the "Anahtar bekleniyor" bubble.
+                    let _ = state.app.emit(
+                        "veilanon:realtime-message",
+                        serde_json::json!({
+                            "channel_id": channel_id.to_string(),
+                            "id": msg.id.to_string(),
+                        }),
+                    );
+                    info!(
+                        "SERVER_MESSAGE_INSERT channel={} message={} status=201 rows=1 flushed=waiting_key",
+                        channel_id, msg.id
+                    );
+                }
+                Err(e) if is_offline_error(&e) => {
+                    debug!("MLS flush message {} still offline: {}", msg.id, e);
+                }
+                Err(e) => {
+                    error!(
+                        "SERVER_MESSAGE_INSERT channel={} message={} status={} error={} (queued MLS message rejected)",
+                        channel_id, msg.id, http_status_of(&e), e
+                    );
+                    {
+                        let db = state.db.read().await;
+                        let _ = db.update_message_status(&msg.id, &MessageStatus::Failed);
+                    }
+                    let _ = state.app.emit(
+                        "veilanon:message-failed",
+                        serde_json::json!({
+                            "channelId": channel_id.to_string(),
+                            "messageId": msg.id.to_string(),
+                            "error": e.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mls_payload_never_sends_empty_iv() {
+        // Regression: `messages.iv` has CHECK (iv <> ''), so an MLS row with an
+        // empty iv is rejected by PostgREST with 400 and the message is lost.
+        let message = Message {
+            id: Uuid::new_v4(),
+            channel_id: Uuid::new_v4(),
+            sender_id: Uuid::new_v4(),
+            sender_device_id: Uuid::new_v4(),
+            content: Some("merhaba".into()),
+            ciphertext: B64.encode(b"mls-ciphertext"),
+            iv: MLS_IV_PLACEHOLDER.to_string(),
+            crypto_meta: Some("mls".into()),
+            message_type: MessageType::Text,
+            status: MessageStatus::Sending,
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: Utc::now(),
+            deleted_at: None,
+            disappears_at: None,
+            schema_version: 1,
+        };
+
+        let payload = message_payload(
+            &message,
+            &message.ciphertext,
+            &message.iv,
+            message.crypto_meta.as_deref(),
+        );
+
+        assert_eq!(payload["crypto_meta"], "mls");
+        assert_eq!(payload["iv"], MLS_IV_PLACEHOLDER);
+        assert!(!payload["iv"].as_str().unwrap_or_default().is_empty());
+        assert!(!payload["ciphertext"].as_str().unwrap_or_default().is_empty());
+        assert_eq!(payload["sender_id"], message.sender_id.to_string());
+        assert!(payload["sender_device_id"].is_string());
+        assert!(payload["client_created_at"].is_string());
+        // Nulls are dropped so the DB defaults apply instead of 400ing.
+        assert!(payload.get("reply_to_id").is_none());
+        assert!(payload.get("disappears_at").is_none());
+    }
+
+    #[test]
+    fn mls_pending_errors_are_detected() {
+        assert!(is_mls_pending(&VeilError::InvalidInput(
+            super::super::mls::MLS_PENDING_HANDSHAKE_MSG.into()
+        )));
+        assert!(!is_mls_pending(&VeilError::PermissionDenied));
+    }
 
     #[test]
     fn dm_root_key_is_symmetric() {

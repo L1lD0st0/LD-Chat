@@ -28,6 +28,8 @@ export interface Message {
   disappearsAt: number | null;
   // Local ephemeral state
   isOwn?: boolean;
+  /** Real rejection reason for a failed send, shown in the retry tooltip. */
+  sendError?: string | null;
   senderName?: string;
   senderAvatarHash?: string | null;
   senderRoleColor?: string | null;
@@ -60,6 +62,16 @@ function saveChannelCache(channelId: string, msgs: Message[]) {
     const toSave = msgs.slice(-MAX_CACHED_MESSAGES_PER_CHANNEL);
     localStorage.setItem(`${CACHE_KEY_PREFIX}${channelId}`, JSON.stringify(toSave));
   } catch { /* quota full or private mode */ }
+}
+
+/** One-line, length-capped reason from a send failure for the retry tooltip. */
+function shortSendError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/^Error:\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
 }
 
 function loadChannelCache(channelId: string): Message[] {
@@ -205,6 +217,10 @@ function createMessageStore() {
      *  `activeChannel` returns the currently open channel (if any). */
     async initRealtime(activeChannel: () => string | null) {
       if (realtimeUnlisten || !('__TAURI_INTERNALS__' in window)) return;
+      // App start / login: create the MLS group for E2EE channels we own and
+      // consume any Welcome waiting for us, so sending never starts from
+      // "handshake pending" when the group could exist already.
+      void mlsApi.syncAll().catch(() => { /* offline: channel open syncs again */ });
       try {
         realtimeUnlisten = await listen<{ channel_id?: string; id?: string }>(
           'veilanon:realtime-message',
@@ -284,12 +300,13 @@ function createMessageStore() {
         );
       } catch { /* ignored */ }
       try {
-        messageFailedUnlisten = await listen<{ channelId?: string; messageId?: string }>(
+        messageFailedUnlisten = await listen<{ channelId?: string; messageId?: string; error?: string }>(
           'veilanon:message-failed',
           (event) => {
-            const { channelId, messageId } = event.payload ?? {};
+            const { channelId, messageId, error } = event.payload ?? {};
             if (channelId && messageId) {
-              this.patchMessage(channelId, messageId, { status: 'failed' });
+              const sendError = error ? shortSendError(error) : null;
+              this.patchMessage(channelId, messageId, { status: 'failed', sendError });
             }
           }
         );
@@ -544,6 +561,7 @@ function createMessageStore() {
         });
       } catch (err) {
         const errMsg = String(err);
+        const sendError = shortSendError(err);
         if (errMsg.includes('el sıkışması bekleniyor')) {
           setMlsPendingState(channelId, errMsg.replace(/^Error:\s*/, ''));
           // Drop failed optimistic bubble instead of leaving a broken message while waiting for handshake.
@@ -561,10 +579,10 @@ function createMessageStore() {
           toastStore.info('Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda mesaj gönderebilirsiniz.');
           return;
         }
-        // Mark as failed
+        // Mark as failed, keeping the real reason for the retry tooltip.
         update(s => {
           const nextList: Message[] = (s.byChannel[channelId] ?? []).map((m: Message) =>
-            m.id === tempId ? { ...m, status: 'failed' as const } : m
+            m.id === tempId ? { ...m, status: 'failed' as const, sendError } : m
           );
           saveChannelCache(channelId, nextList);
           return {

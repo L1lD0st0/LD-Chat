@@ -281,7 +281,6 @@ export const toastStore = {
    */
   async notifyMessage(params: MessageNotificationParams) {
     const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
     const desktopEnabled = settings?.desktopNotifications ?? true;
     const mentionOnly = settings?.mentionOnly ?? false;
     const preview: NotificationPreview = settings?.notificationPreview ?? 'full';
@@ -290,15 +289,8 @@ export const toastStore = {
     const isMention = !!params.isMention;
     const isDm = !!params.isDm;
 
-    // Check specific sound categories
-    const soundAllowed = isMention
-      ? (settings?.soundMentions ?? true)
-      : (settings?.soundMessages ?? true);
-
-    // 1. Audio cue (if not DND and sound enabled)
-    if (soundMasterEnabled && soundAllowed && !isDnd) {
-      playSound('message', { volume: computeVolume(settings, isMention || isDm ? 1.2 : 1) });
-    }
+    // 1. Audio cue — only the SFX engine's own enable flag / volume may gate it.
+    playSound('message', { volume: computeVolume(settings, isMention || isDm ? 1.2 : 1) });
 
     // 2. Add to Notification Center history
     const historyTitle = isMention
@@ -361,14 +353,11 @@ export const toastStore = {
    */
   async notifyFriendRequest(params: FriendRequestNotificationParams) {
     const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const friendSoundEnabled = settings?.soundFriends ?? true;
     const desktopEnabled = settings?.desktopNotifications ?? true;
     const isDnd = isDndActive(settings);
 
-    if (soundMasterEnabled && friendSoundEnabled && !isDnd) {
-      playSound('streamStart', { volume: computeVolume(settings, 1) });
-    }
+    // Audio cue first: a DND / desktop-notification setting must not swallow it.
+    playSound('streamStart', { volume: computeVolume(settings, 1) });
 
     const name = params.displayName || params.username;
     addToast('info', `@${params.username} sana arkadaşlık isteği gönderdi! 🎉`, 6000);
@@ -402,12 +391,8 @@ export const toastStore = {
    */
   async notifySpaceInvite(params: SpaceInviteNotificationParams) {
     const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const isDnd = isDndActive(settings);
 
-    if (soundMasterEnabled && !isDnd) {
-      playSound('message', { volume: computeVolume(settings, 1) });
-    }
+    playSound('message', { volume: computeVolume(settings, 1) });
 
     const title = params.inviterName
       ? `${params.inviterName} seni davet etti`
@@ -429,21 +414,11 @@ export const toastStore = {
    * Sound cues for voice call actions
    */
   async notifyCallJoin() {
-    const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const callSoundEnabled = settings?.soundCalls ?? true;
-    if (soundMasterEnabled && callSoundEnabled) {
-      playSound('join', { volume: computeVolume(settings, 1) });
-    }
+    playSound('join');
   },
 
   async notifyCallLeave() {
-    const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const callSoundEnabled = settings?.soundCalls ?? true;
-    if (soundMasterEnabled && callSoundEnabled) {
-      playSound('leave', { volume: computeVolume(settings, 1) });
-    }
+    playSound('leave');
   },
 
   /**

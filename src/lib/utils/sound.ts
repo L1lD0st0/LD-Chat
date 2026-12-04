@@ -5,23 +5,14 @@
  * `notifyCallJoin` / `notifyCallLeave`), but every one of them now delegates to
  * the soft, warm {@link soundEngine}. No harsh beeps are synthesized here any
  * more, and the engine's own enable flag / volume / output-device routing apply.
+ *
+ * Nothing else may suppress these cues: streamer mode and DND used to swallow
+ * them before the engine was ever reached, which made SFX look dead.
  */
 
-import { get } from 'svelte/store';
-import { streamerMode } from '$lib/stores/streamerMode';
 import { playSound, type SoundEvent } from '$lib/utils/soundEngine';
 
-function isAudioSuppressed(): boolean {
-  try {
-    const s = get(streamerMode);
-    return s.enabled && s.suppressAudioAlerts;
-  } catch {
-    return false;
-  }
-}
-
 function delegate(event: SoundEvent, volume: number) {
-  if (isAudioSuppressed()) return;
   playSound(event, { volume });
 }
 

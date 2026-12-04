@@ -22,7 +22,7 @@ use base64::Engine;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::config;
@@ -1422,6 +1422,60 @@ pub(crate) async fn sync_all_inner(state: &AppState) -> VeilResult<Vec<MlsChanne
 
 // ── Message encrypt / decrypt helpers (used by commands/messages.rs) ────────
 
+/// Permanent failure log for "this channel has no usable MLS group yet".
+/// Names everything an operator needs: whether the group exists locally, its
+/// epoch, who is missing from it, and which missing members have no published
+/// KeyPackage to add them with.
+async fn log_channel_not_ready(state: &AppState, channel_id: &Uuid) {
+    let session = load_session_optional(state, channel_id).await.ok().flatten();
+    let (has_group, epoch, group_members) = match &session {
+        Some(session) => (true, session.epoch(), session.member_identities()),
+        None => (false, 0u64, Vec::new()),
+    };
+
+    let all_members = match resolve_channel_context(state, channel_id).await {
+        Ok(Some(ctx)) => resolve_channel_members(state, channel_id, &ctx).await,
+        _ => Vec::new(),
+    };
+    let missing: Vec<Uuid> = all_members
+        .iter()
+        .copied()
+        .filter(|member| !group_members.iter().any(|m| m == &member.to_string()))
+        .collect();
+
+    let mut without_key_package: Vec<Uuid> = Vec::new();
+    if config::configured("VEILANON_SUPABASE_URL") {
+        for member in &missing {
+            let filter = format!(
+                "user_id=eq.{}&consumed=eq.false&select=id",
+                member
+            );
+            let rows = {
+                let network = state.network.read().await;
+                network
+                    .api
+                    .select::<serde_json::Value>("mls_key_packages", &filter, None, Some(1))
+                    .await
+                    .unwrap_or_default()
+            };
+            if rows.is_empty() {
+                without_key_package.push(*member);
+            }
+        }
+    }
+
+    warn!(
+        "MLS_CHANNEL_NOT_READY channel={} has_local_group={} epoch={} group_members={} channel_members={} missing_members={:?} peers_without_key_package={:?} action=waiting_for_handshake",
+        channel_id,
+        has_group,
+        epoch,
+        group_members.len(),
+        all_members.len(),
+        missing,
+        without_key_package,
+    );
+}
+
 /// Encrypt a channel message using OpenMLS, auto-syncing epoch/welcome first and
 /// caching the encrypted plaintext locally with `db_key` so reloads and own-message reads work.
 pub(crate) async fn encrypt_channel_message(
@@ -1433,8 +1487,18 @@ pub(crate) async fn encrypt_channel_message(
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
 
     // Ensure session is initialized / welcomes & commits applied before encrypting.
-    let status = sync_channel_inner(state, channel_id).await?;
+    let status = match sync_channel_inner(state, channel_id).await {
+        Ok(status) => status,
+        Err(e) => {
+            error!(
+                "MLS_ENCRYPT_FAILED channel={} message={} stage=sync error={}",
+                channel_id, message_id, e
+            );
+            return Err(e);
+        }
+    };
     if !status.ready {
+        log_channel_not_ready(state, channel_id).await;
         return Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()));
     }
 

@@ -13,6 +13,7 @@
     setSoundEnabled,
     setSoundSink,
     setSoundVolume,
+    unlockAudio,
     type SoundEvent,
   } from '$lib/utils/soundEngine';
   import {
@@ -169,6 +170,12 @@
   function applySfxEnabled(value: boolean) {
     sfxEnabled = value;
     setSoundEnabled(value);
+  }
+
+  /** Test buttons: unlock the AudioContext inside the click gesture, then play. */
+  async function playTestCue(event: SoundEvent) {
+    await unlockAudio();
+    playSound(event);
   }
 
   function applySfxVolume(percent: number) {
@@ -545,7 +552,7 @@
               type="button"
               class="veil-sfx-btn"
               title={cue.title}
-              onclick={() => playSound(cue.event)}
+              onclick={() => void playTestCue(cue.event)}
               disabled={!sfxEnabled}
             >
               {cue.label}

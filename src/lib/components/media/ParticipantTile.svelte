@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
-  import type { Participant, Room, Track as TrackType } from 'livekit-client';
+  import type { Participant, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
@@ -41,16 +41,25 @@
   let volumePopOpen = $state(false);
   let userVolume = $state(100);
   let isMirrored = $state(true);
-
-  let isTrackAttached = $state(false);
   let remoteVideoActive = $state(false);
   let remoteMicActive = $state(true);
   let remoteSpeaking = $state(false);
 
-  // Track currently attached to `videoEl` (non-reactive refs to prevent reactive effect loops / re-attach churn)
+  // Track currently attached to `videoEl` (non-reactive refs: mutating them must
+  // never re-trigger the sync effect and cause attach/detach churn).
   let attachedTrack: TrackType | null = null;
   let attachedNode: HTMLVideoElement | null = null;
-  let attachedState = false;
+  let attachedSid: string | null = null;
+  let loggedPubSid: string | null = null;
+  let subscribeRequestedSid: string | null = null;
+  let subscribeRetry: { sid: string; timer: ReturnType<typeof setTimeout> } | null = null;
+
+  function clearSubscribeRetry() {
+    if (subscribeRetry) {
+      clearTimeout(subscribeRetry.timer);
+      subscribeRetry = null;
+    }
+  }
 
   // Click / double-click disambiguation timer (only needed when both onSelect and onDoubleClick are supplied)
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -79,6 +88,7 @@
 
   onDestroy(() => {
     clearClickTimer();
+    clearSubscribeRetry();
     if (attachedTrack && attachedNode) {
       try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
     }
@@ -89,7 +99,9 @@
     attachedNode = null;
   });
 
-  const isVideoOn = $derived(isLocal ? media.isCameraOn : remoteVideoActive);
+  // Driven by the real camera publication (see syncVideoAttachment), never by the
+  // store flag alone: a failed publish must not paint an empty black box.
+  const isVideoOn = $derived(isLocal ? (media.isCameraOn && remoteVideoActive) : remoteVideoActive);
   const isMicOn = $derived(isLocal ? !media.isMuted : remoteMicActive);
   const isSpeaking = $derived(
     isLocal
@@ -116,6 +128,14 @@
 
   const avatarSize = $derived(compact ? 'md' : '2xl');
 
+  function cameraPublication(p: Participant, currentRoom: Room | null): TrackPublication | undefined {
+    const target = (isLocal ? (currentRoom?.localParticipant ?? p) : p) as
+      | (Participant & { getTrackPublication?: (s: Track.Source) => unknown })
+      | null;
+    if (!target || typeof target.getTrackPublication !== 'function') return undefined;
+    return target.getTrackPublication(Track.Source.Camera) as TrackPublication | undefined;
+  }
+
   function detachCurrent(node: HTMLVideoElement | null) {
     if (attachedTrack && node) {
       try { attachedTrack.detach(node); } catch { /* best effort */ }
@@ -125,107 +145,100 @@
     }
     attachedTrack = null;
     attachedNode = null;
-    attachedState = false;
-    isTrackAttached = false;
+    attachedSid = null;
   }
 
-  function syncVideoAttachment(
-    node: HTMLVideoElement | null,
-    currentRoom: Room | null,
-    p: Participant,
-    local: boolean,
-    localCamOn: boolean,
-  ) {
-    if (!node) return;
+  function syncVideoAttachment(node: HTMLVideoElement | null, currentRoom: Room | null, p: Participant) {
+    if (!node || !p) return;
 
-    if (local) {
-      if (!localCamOn) {
-        if (attachedTrack || attachedState) {
-          detachCurrent(node);
-        }
-        return;
-      }
-
-      const lp =
-        currentRoom?.localParticipant ??
-        (typeof (p as unknown as { getTrackPublication?: unknown })?.getTrackPublication === 'function' ? p : null);
-      const pub = lp?.getTrackPublication?.(Track.Source.Camera);
-      const track = (pub?.track ?? (pub as unknown as { videoTrack?: TrackType })?.videoTrack) as TrackType | undefined;
-
-      if (track && track.kind === Track.Kind.Video) {
-        if (attachedTrack !== track || attachedNode !== node || !attachedState) {
-          if (attachedTrack && attachedNode) {
-            try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
-          }
-          attachedTrack = track;
-          attachedNode = node;
-          try {
-            track.attach(node);
-          } catch {
-            if (track.mediaStreamTrack) {
-              node.srcObject = new MediaStream([track.mediaStreamTrack]);
-            }
-          }
-        }
-        node.muted = true;
-        node.autoplay = true;
-        node.playsInline = true;
-        if (node.paused) {
-          void node.play().catch(() => {});
-        }
-        attachedState = true;
-        isTrackAttached = true;
-      } else if (attachedTrack || attachedState) {
-        detachCurrent(node);
-      }
+    const pub = cameraPublication(p, currentRoom);
+    if (!pub) {
+      remoteVideoActive = false;
+      if (attachedTrack) detachCurrent(node);
       return;
     }
 
-    // Remote participant
-    if (!p) return;
-    const camPub = typeof p.getTrackPublication === 'function'
-      ? p.getTrackPublication(Track.Source.Camera)
-      : undefined;
-    // Camera must keep flowing while someone screen-shares: adaptive-stream can
-    // report the publication as not "enabled" until its element is visible, and
-    // an unsubscribed publication never delivers the track. Request it directly.
-    if (camPub && !camPub.isSubscribed) {
-      (camPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+    // A tile mounted before the publisher's camera appeared never gets a
+    // TrackSubscribed event for it: request the subscription ourselves, once per
+    // SID, and retry once in case the publication was mid-negotiation.
+    if (!isLocal && !pub.isSubscribed && !pub.isMuted && pub.trackSid !== subscribeRequestedSid) {
+      subscribeRequestedSid = pub.trackSid;
+      (pub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+      console.debug('[camera] remote publication', pub.trackSid, p.identity, 'subscription requested');
+      clearSubscribeRetry();
+      const retryPub = pub;
+      subscribeRetry = {
+        sid: pub.trackSid,
+        timer: setTimeout(() => {
+          subscribeRetry = null;
+          if (!retryPub.isSubscribed && !retryPub.isMuted) {
+            (retryPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+            console.debug('[camera] remote publication', retryPub.trackSid, 'subscription retried');
+          }
+        }, 1500),
+      };
     }
-    const isSubbed = Boolean(
-      camPub?.track &&
-      camPub.track.kind === Track.Kind.Video &&
-      !camPub.isMuted
-    );
-    remoteVideoActive = isSubbed;
+
+    const track = (pub.track ?? (pub as unknown as { videoTrack?: TrackType })?.videoTrack) as
+      | TrackType
+      | undefined;
+
+    if (loggedPubSid !== pub.trackSid) {
+      loggedPubSid = pub.trackSid;
+      console.debug(
+        '[camera] remote publication',
+        pub.trackSid,
+        isLocal ? 'local' : p.identity,
+        'track:', Boolean(track),
+        'subscribed:', pub.isSubscribed,
+        'muted:', pub.isMuted,
+      );
+    }
+
+    // Enabled publication ⇒ show the video box even before frames arrive: a
+    // display:none element also keeps adaptiveStream from resuming the stream.
+    remoteVideoActive = !pub.isMuted;
     remoteMicActive = p.isMicrophoneEnabled;
     remoteSpeaking = p.isSpeaking;
 
-    if (isSubbed && camPub?.track) {
-      if (attachedTrack !== camPub.track || attachedNode !== node || !attachedState) {
-        if (attachedTrack && attachedNode) {
-          try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
-        }
-        attachedTrack = camPub.track;
-        attachedNode = node;
-        try {
-          camPub.track.attach(node);
-        } catch {
-          if (camPub.track.mediaStreamTrack) {
-            node.srcObject = new MediaStream([camPub.track.mediaStreamTrack]);
-          }
+    if (!track || track.kind !== Track.Kind.Video || pub.isMuted) {
+      if (attachedTrack) detachCurrent(node);
+      return;
+    }
+
+    // Attach only when the track SID changes, so participant updates never
+    // detach → re-attach (black frame).
+    const sid = track.sid ?? track.mediaStreamTrack?.id ?? null;
+    if (attachedTrack !== track || attachedNode !== node || attachedSid !== sid) {
+      if (attachedTrack && attachedNode) {
+        try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
+      }
+      attachedTrack = track;
+      attachedNode = node;
+      attachedSid = sid;
+      try {
+        track.attach(node);
+      } catch {
+        if (track.mediaStreamTrack) {
+          node.srcObject = new MediaStream([track.mediaStreamTrack]);
         }
       }
-      node.muted = true;
-      node.autoplay = true;
-      node.playsInline = true;
-      if (node.paused) {
+      console.debug('[camera] attach', sid, isLocal ? 'local' : p.identity);
+    }
+
+    // Only the local preview is muted (feedback). A remote camera carries no
+    // audio — remote audio plays through the store's own <audio> elements — and
+    // muting the remote <video> is what can keep frames from being rendered.
+    node.muted = isLocal;
+    node.autoplay = true;
+    node.playsInline = true;
+    if (node.paused) {
+      void node.play().catch(() => {
+        // Strict autoplay policy fallback: a camera stream carries no audio, so
+        // muting the element cannot lose sound.
+        node.muted = true;
         void node.play().catch(() => {});
-      }
-      attachedState = true;
-      isTrackAttached = true;
-    } else if (attachedTrack || attachedState) {
-      detachCurrent(node);
+      });
     }
   }
 
@@ -234,18 +247,20 @@
     const node = videoEl;
     const currentRoom = room;
     const p = participant;
-    const local = isLocal;
-    const localCamOn = media.isCameraOn;
-    // Also react when media.participants updates (e.g. mute/speaking/video changes from mediaStore)
+    // React to the store's camera flag (local preview) and to participant
+    // updates (mute/speaking/video changes pushed by mediaStore).
+    void media.isCameraOn;
     void media.participants;
 
     if (!node) return;
 
-    const runSync = () => syncVideoAttachment(node, currentRoom, p, local, localCamOn);
+    const runSync = () => syncVideoAttachment(node, currentRoom, p);
     runSync();
 
     const pHasEvents = p && typeof p.on === 'function' && typeof p.off === 'function';
     if (pHasEvents) {
+      p.on(ParticipantEvent.TrackPublished, runSync);
+      p.on(ParticipantEvent.TrackUnpublished, runSync);
       p.on(ParticipantEvent.TrackSubscribed, runSync);
       p.on(ParticipantEvent.TrackUnsubscribed, runSync);
       p.on(ParticipantEvent.TrackMuted, runSync);
@@ -257,16 +272,21 @@
 
     const rHasEvents = currentRoom && typeof currentRoom.on === 'function' && typeof currentRoom.off === 'function';
     if (rHasEvents) {
+      currentRoom.on(RoomEvent.TrackPublished, runSync);
+      currentRoom.on(RoomEvent.TrackUnpublished, runSync);
       currentRoom.on(RoomEvent.LocalTrackPublished, runSync);
       currentRoom.on(RoomEvent.LocalTrackUnpublished, runSync);
       currentRoom.on(RoomEvent.TrackSubscribed, runSync);
       currentRoom.on(RoomEvent.TrackUnsubscribed, runSync);
       currentRoom.on(RoomEvent.TrackMuted, runSync);
       currentRoom.on(RoomEvent.TrackUnmuted, runSync);
+      currentRoom.on(RoomEvent.TrackStreamStateChanged, runSync);
     }
 
     return () => {
       if (pHasEvents) {
+        p.off(ParticipantEvent.TrackPublished, runSync);
+        p.off(ParticipantEvent.TrackUnpublished, runSync);
         p.off(ParticipantEvent.TrackSubscribed, runSync);
         p.off(ParticipantEvent.TrackUnsubscribed, runSync);
         p.off(ParticipantEvent.TrackMuted, runSync);
@@ -276,12 +296,15 @@
         p.off(ParticipantEvent.IsSpeakingChanged, runSync);
       }
       if (rHasEvents) {
+        currentRoom.off(RoomEvent.TrackPublished, runSync);
+        currentRoom.off(RoomEvent.TrackUnpublished, runSync);
         currentRoom.off(RoomEvent.LocalTrackPublished, runSync);
         currentRoom.off(RoomEvent.LocalTrackUnpublished, runSync);
         currentRoom.off(RoomEvent.TrackSubscribed, runSync);
         currentRoom.off(RoomEvent.TrackUnsubscribed, runSync);
         currentRoom.off(RoomEvent.TrackMuted, runSync);
         currentRoom.off(RoomEvent.TrackUnmuted, runSync);
+        currentRoom.off(RoomEvent.TrackStreamStateChanged, runSync);
       }
     };
   });
@@ -447,7 +470,7 @@
 <div
   class="veil-participant-tile"
   class:speaking={isSpeaking}
-  class:video-on={isVideoOn && isTrackAttached}
+  class:video-on={isVideoOn}
   class:compact
   class:focused
   class:clickable={!!onSelect}
@@ -464,7 +487,7 @@
     class:mirrored={isLocal && isMirrored}
     class:contain={focused}
     bind:this={videoEl}
-    muted
+    muted={isLocal}
     autoplay
     playsinline
     aria-hidden="true"

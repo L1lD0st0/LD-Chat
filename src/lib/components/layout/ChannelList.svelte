@@ -582,8 +582,12 @@
   }
 
   function onChannelPointerDown(event: PointerEvent, ch: Channel) {
+    console.debug('[channel-reorder] pointerdown', { channel: ch.name, canReorder: canReorderChannels, button: event.button });
     if (!canReorderChannels || event.button !== 0) return;
     if ((event.target as Element | null)?.closest('[data-no-drag]')) return;
+    if ((event.target as Element | null)?.closest('.veil-drag-handle')) {
+      event.preventDefault();
+    }
     cleanupPointer();
     resetDrag();
     dragChannelId = ch.id;
@@ -591,14 +595,17 @@
 
     const move = (e: PointerEvent) => onWindowPointerMove(e);
     const up = (e: PointerEvent) => onWindowPointerUp();
+    const blur = () => onWindowPointerUp();
     pointerCleanup = () => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
+      window.removeEventListener('blur', blur);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up, { once: true });
     window.addEventListener('pointercancel', up, { once: true });
+    window.addEventListener('blur', blur, { once: true });
   }
 
   function onWindowPointerMove(event: PointerEvent) {
@@ -608,6 +615,7 @@
     if (!dragActive) {
       if (dx < 5 && dy < 5) return; // a plain click, let it through
       dragActive = true;
+      console.debug('[channel-reorder] drag start', { channel: dragChannelId });
       if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
     }
 
@@ -634,6 +642,9 @@
         overAfter = event.clientY > mid;
       }
     }
+    if (overId !== dragOverId) {
+      console.debug('[channel-reorder] target', { overId, overAfter });
+    }
     dragOverId = overId;
     dragOverAfter = overAfter;
   }
@@ -648,7 +659,9 @@
     if (!wasActive) return; // normal click continues
     suppressNextClick = true;
     window.setTimeout(() => { suppressNextClick = false; }, 300);
+    console.debug('[channel-reorder] drop', { draggedId, targetId, after });
     if (draggedId && targetId) void applyChannelReorder(draggedId, targetId, after);
+    else console.debug('[channel-reorder] no target, keeping order');
   }
 
   function handleChannelClick(ch: Channel) {
@@ -690,9 +703,11 @@
     reorderBusy = true;
     try {
       const updated = await channelApi.reorder({ spaceId, channelIds: orderedIds });
+      console.debug('[channel-reorder] saved', { spaceId, count: orderedIds.length });
       spaceStore.setChannels(spaceId, updated);
     } catch (err) {
       spaceStore.setChannels(spaceId, previous);
+      console.error('[channel-reorder] failed', err);
       toastStore.error(`Kanal sırası kaydedilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
     } finally {
       reorderBusy = false;
@@ -827,6 +842,9 @@
             onclick={() => handleChannelClick(ch)}
             oncontextmenu={(e) => openChannelMenu(e, ch)}
           >
+            {#if canReorderChannels}
+              <span class="veil-drag-handle" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+            {/if}
             <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={20} /></span>
             <span class="veil-channel-name">{ch.name}</span>
             <span class="veil-channel-badges">
@@ -1246,6 +1264,32 @@
   .veil-channel-item.reorderable {
     cursor: grab;
     touch-action: none;
+  }
+  .veil-drag-handle {
+    display: inline-grid;
+    grid-template-columns: repeat(2, 3px);
+    grid-template-rows: repeat(3, 3px);
+    gap: 2px;
+    width: 8px;
+    flex-shrink: 0;
+    margin-right: -2px;
+    cursor: grab;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+  .veil-channel-item:hover .veil-drag-handle,
+  .veil-channel-item.grabbing .veil-drag-handle {
+    opacity: 1;
+  }
+  .veil-drag-handle i {
+    display: block;
+    width: 3px;
+    height: 3px;
+    border-radius: 50%;
+    background: #64748b;
+  }
+  .veil-channel-item.grabbing .veil-drag-handle i {
+    background: #10b981;
   }
   .veil-channel-item.grabbing {
     cursor: grabbing;

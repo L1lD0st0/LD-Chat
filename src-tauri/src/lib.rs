@@ -213,9 +213,9 @@ pub fn run() {
                     let Some(state) = flush_handle.try_state::<AppState>() else {
                         continue;
                     };
-                    let Some(device_id) = ({
+                    let Some((device_id, sender_id)) = ({
                         let identity = state.get_or_restore_identity().await;
-                        identity.as_ref().map(|i| i.device_id)
+                        identity.as_ref().map(|i| (i.device_id, i.id))
                     }) else {
                         continue;
                     };
@@ -225,11 +225,12 @@ pub fn run() {
                         (db, network)
                     };
                     // Lock order: identity → db → network (matches commands).
-                    let _ = network.flush_offline_queue(&db, device_id).await;
+                    let _ = network.flush_offline_queue(&db, device_id, sender_id).await;
                     drop(network);
                     drop(db);
                     messages::purge_expired(&state).await;
                     messages::flush_pending_dm_messages(&state).await;
+                    messages::flush_pending_mls_messages(&state).await;
                 }
             });
 

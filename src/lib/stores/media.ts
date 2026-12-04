@@ -16,6 +16,7 @@ import {
   ExternalE2EEKeyProvider,
   type E2EEOptions,
   type LocalAudioTrack,
+  type LocalTrackPublication,
   type RemoteParticipant,
   type RemoteTrack,
   type RemoteTrackPublication,
@@ -247,16 +248,12 @@ function createMediaStore() {
   /**
    * Soft UI cue. Lazy import keeps the audio engine out of this store's import
    * cycle, and a broken/blocked audio stack must never break a voice action.
+   * Only the SFX engine's own enable flag gates this — never `soundCalls`.
    */
   function playSfx(event: SoundEvent) {
     void import('$lib/utils/soundEngine')
       .then((m) => m.playSound(event))
       .catch(() => {});
-  }
-
-  /** The `soundCalls` app setting, as last read by this store. */
-  function callSoundsEnabled(): boolean {
-    return (currentMicSettings as { soundCalls?: boolean }).soundCalls !== false;
   }
 
   function getParticipantVolumeInternal(participantId: string): number {
@@ -748,6 +745,82 @@ function createMediaStore() {
     }
   }
 
+  const CAMERA_RESOLUTION = { width: 1280, height: 720, frameRate: 30 };
+
+  function cameraCaptureOptions(deviceId: string | null): VideoCaptureOptions {
+    const opts: VideoCaptureOptions = { resolution: { ...CAMERA_RESOLUTION } };
+    // `{ ideal: 'default' }` is required, not cosmetic: Room.switchActiveDevice
+    // writes the chosen id into videoCaptureDefaults, and mergeDefaultOptions
+    // re-applies it to every later capture that does not set deviceId explicitly.
+    opts.deviceId = deviceId ? { exact: deviceId } : { ideal: 'default' };
+    return opts;
+  }
+
+  function cameraErrorText(err: unknown): string {
+    const name = (err as { name?: string } | null)?.name;
+    if (name === 'OverconstrainedError' || name === 'NotFoundError') {
+      return 'kayıtlı kamera bulunamadı, varsayılan kamera denendi';
+    }
+    if (name === 'NotReadableError') return 'kamera başka bir uygulama tarafından kullanılıyor';
+    if (name === 'NotAllowedError') return 'kamera izni verilmedi';
+    return String(err).replace(/^Error:\s*/, '');
+  }
+
+  /**
+   * Publish Track.Source.Camera on the active room and prove the result is a
+   * live track. A stale/unplugged saved deviceId (OverconstrainedError,
+   * NotFoundError, NotReadableError) is retried once with the default camera —
+   * otherwise the call silently stays without video. Never swallows an error.
+   */
+  async function enableCamera(preferredDeviceId?: string | null): Promise<LocalTrackPublication> {
+    const activeRoom = room;
+    if (!activeRoom) throw new Error('Ses odasına bağlı değilsiniz.');
+    const lp = activeRoom.localParticipant;
+
+    let deviceId: string | null = preferredDeviceId ?? null;
+    if (preferredDeviceId === undefined) {
+      try {
+        deviceId = (await settingsApi.get()).videoDeviceId ?? null;
+      } catch { /* fall back to the default camera */ }
+    }
+
+    const dropCameraPublication = async () => {
+      const pub = lp.getTrackPublication(Track.Source.Camera);
+      if (pub?.track) await lp.unpublishTrack(pub.track).catch(() => {});
+    };
+
+    const publish = async (id: string | null): Promise<LocalTrackPublication> => {
+      const pub =
+        (await lp.setCameraEnabled(true, cameraCaptureOptions(id))) ??
+        lp.getTrackPublication(Track.Source.Camera);
+      const msTrack = pub?.track?.mediaStreamTrack;
+      if (!pub?.track || msTrack?.readyState !== 'live') {
+        throw new Error('Kamera yayını oluştu ama canlı video track yok');
+      }
+      const activeId = (msTrack.getSettings?.() as MediaTrackSettings | undefined)?.deviceId;
+      console.info('[camera] published local', pub.trackSid, pub.source, activeId ?? id ?? 'default');
+      return pub;
+    };
+
+    let firstError: unknown;
+    if (deviceId) {
+      try {
+        return await publish(deviceId);
+      } catch (err) {
+        firstError = err;
+        console.warn('[camera] saved deviceId failed, retrying with default camera:', err);
+        // Unpublish (not mute): unmute would re-capture with the same stale
+        // constraints that just failed.
+        await dropCameraPublication();
+      }
+    }
+    try {
+      return await publish(null);
+    } catch (err) {
+      throw firstError ?? err;
+    }
+  }
+
   function startLatencyProbe() {
     stopLatencyProbe();
     latencyTimer = setInterval(async () => {
@@ -869,8 +942,12 @@ function createMediaStore() {
     async joinVoice(channelId: string, withCamera = false, withScreen = false, forceDirect = false) {
       const current = get({ subscribe });
       if (current.isInCall && current.channelId === channelId && room) {
-        if (withCamera && !current.isCameraOn) {
-          await this.toggleCamera().catch(() => {});
+        if (withCamera && !room.localParticipant.isCameraEnabled) {
+          await enableCamera().catch((err) => {
+            console.warn('[camera] enable failed:', err);
+            toastStore.error(`Kamera açılamadı: ${cameraErrorText(err)}`);
+          });
+          syncLocalState();
         }
         return;
       }
@@ -1273,10 +1350,12 @@ function createMediaStore() {
         }
 
         if (withCamera && r.localParticipant) {
-          // Camera is independent of ScreenShare: toggleCamera publishes its own
-          // Track.Source.Camera publication and surfaces real failures.
-          await this.toggleCamera().catch((err) => {
+          // Publish explicitly instead of going through toggleCamera(): the
+          // pre-join preview also sets `isCameraOn`, so a state flip there left
+          // "camera on" published as nothing at all.
+          await enableCamera().catch((err) => {
             console.warn('[camera] auto-enable failed:', err);
+            toastStore.error(`Kamera açılamadı: ${cameraErrorText(err)}`);
           });
         }
         if (withScreen && r.localParticipant) {
@@ -1292,7 +1371,9 @@ function createMediaStore() {
           e2eeScope: effectiveE2eeScope,
           isMuted: pttActive ? true : previousMuted,
           isDeafened: previousDeafened,
-          isCameraOn: withCamera,
+          // From the room's real state, never from the requested flag: a failed
+          // camera publish must not be reported as "camera on".
+          isCameraOn: r.localParticipant?.isCameraEnabled ?? false,
         }));
         if (previousDeafened) {
           applyAudioVolumesForRoom(r);
@@ -1300,7 +1381,7 @@ function createMediaStore() {
         syncLocalState();
         updateParticipants();
         startLatencyProbe();
-        if (callSoundsEnabled()) playSfx('join');
+        playSfx('join');
       } catch (err) {
         console.error('Voice join failed:', err);
         if (targetRoom) {
@@ -1358,7 +1439,7 @@ function createMediaStore() {
       const r = room;
       room = null;
       resetState();
-      if (callSoundsEnabled()) playSfx('leave');
+      playSfx('leave');
       if (r) {
         try {
           await r.disconnect();
@@ -1562,72 +1643,58 @@ function createMediaStore() {
     },
 
     async toggleCamera() {
-      const current = get({ subscribe });
-      const nextCamera = !current.isCameraOn;
-
       if (!room) {
-        if (nextCamera) {
+        // Pre-join preview only: this must never be mistaken for a published
+        // camera, so callers that join with video publish explicitly.
+        const previewOn = Boolean(previewStream);
+        if (!previewOn) {
           try {
             const s = await settingsApi.get().catch(() => null);
-            let constraints: MediaStreamConstraints = { video: { width: 1280, height: 720, frameRate: 30 } as any, audio: false };
-            if (s?.videoDeviceId) constraints.video = { deviceId: { exact: s.videoDeviceId } } as any;
-            previewStream = await navigator.mediaDevices.getUserMedia(constraints);
+            const constraints: MediaStreamConstraints = {
+              video: s?.videoDeviceId ? { deviceId: { exact: s.videoDeviceId } } : { ...CAMERA_RESOLUTION },
+              audio: false,
+            };
+            try {
+              previewStream = await navigator.mediaDevices.getUserMedia(constraints);
+            } catch (err) {
+              // Same stale-device fallback as the in-call publish path.
+              if (!s?.videoDeviceId) throw err;
+              console.warn('[camera] preview deviceId failed, retrying with default camera:', err);
+              previewStream = await navigator.mediaDevices.getUserMedia({
+                video: { ...CAMERA_RESOLUTION },
+                audio: false,
+              });
+            }
             update(st => ({ ...st, isCameraOn: true }));
           } catch (e) {
             update(st => ({ ...st, isCameraOn: false }));
-            toastStore.error(`Kamera açılamadı: ${String(e).replace(/^Error:\s*/, '')}`);
-            return;
+            toastStore.error(`Kamera açılamadı: ${cameraErrorText(e)}`);
           }
         } else {
-          if (previewStream) {
-            previewStream.getTracks().forEach(t => t.stop());
-            previewStream = null;
-          }
+          previewStream?.getTracks().forEach(t => t.stop());
+          previewStream = null;
           update(s => ({ ...s, isCameraOn: false }));
         }
         return;
       }
 
+      // LiveKit stops the camera sensor itself when a camera track is muted
+      // (LocalVideoTrack.mute), and unmute() re-captures. Stopping the
+      // MediaStreamTrack by hand here left a muted publication whose track could
+      // never come back live, so the camera stayed black after off → on.
+      const lp = room.localParticipant;
       try {
-        if (!nextCamera) {
-          // Explicitly stop hardware stream tracks to release device sensor
-          const lp = room.localParticipant;
-          for (const pub of lp.videoTrackPublications.values()) {
-            if (pub.source === Track.Source.Camera && pub.videoTrack?.mediaStreamTrack) {
-              try {
-                pub.videoTrack.mediaStreamTrack.stop();
-              } catch { /* best effort */ }
-            }
-          }
-          await room.localParticipant.setCameraEnabled(false);
-          update(s => ({ ...s, isCameraOn: false }));
+        if (lp.isCameraEnabled) {
+          const sid = lp.getTrackPublication(Track.Source.Camera)?.trackSid;
+          await lp.setCameraEnabled(false);
+          console.info('[camera] unpublished local', sid);
         } else {
-          // Load camera deviceId from settings if configured
-          let videoOpts: VideoCaptureOptions = {
-            resolution: { width: 1280, height: 720, frameRate: 30 },
-          };
-          try {
-            const s = await settingsApi.get();
-            if (s.videoDeviceId) {
-              videoOpts.deviceId = { exact: s.videoDeviceId };
-            }
-          } catch { /* defaults */ }
-          // Publishes its own Track.Source.Camera publication on its own
-          // transceiver — the screen-share track is never muted or unpublished.
-          const published = await room.localParticipant.setCameraEnabled(true, videoOpts);
-          const cameraPub =
-            published ?? room.localParticipant.getTrackPublication(Track.Source.Camera);
-          if (!cameraPub?.track) {
-            throw new Error('Kamera yayını oluşmadı (track yok)');
-          }
-          console.debug('[camera] published', cameraPub.trackSid, cameraPub.source, Boolean(cameraPub.track));
-          update(s => ({ ...s, isCameraOn: true }));
+          await enableCamera();
         }
       } catch (err) {
-        toastStore.error(`Kamera değiştirilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        console.error('[camera] toggle failed:', err);
+        toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(err)}`);
       } finally {
-        // Let LiveKit publish the track before syncing local state
-        await new Promise(r => setTimeout(r, 100));
         syncLocalState();
       }
     },
@@ -1857,8 +1924,14 @@ function createMediaStore() {
             await syncMicrophoneNoiseProcessor(room, currentMicSettings);
             startLocalVad();
           } else if (kind === 'videoinput') {
-            await lp.setCameraEnabled(false).catch(() => {});
-            await lp.setCameraEnabled(true, { deviceId: { exact: deviceId } } as any);
+            // Real re-capture with the new device: unmuting an existing camera
+            // publication restarts it with the OLD constraints, so drop it first.
+            const camPub = lp.getTrackPublication(Track.Source.Camera);
+            if (camPub?.track) await lp.unpublishTrack(camPub.track).catch(() => {});
+            await enableCamera(deviceId).catch((cameraErr) => {
+              console.warn('[camera] device switch failed:', cameraErr);
+              toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(cameraErr)}`);
+            });
             syncLocalState();
           }
         } catch (fallbackErr) {

@@ -7,7 +7,7 @@
 
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use crate::error::{VeilError, VeilResult};
 use crate::config;
 
@@ -283,8 +283,16 @@ impl ApiClient {
             .send()
             .await?;
 
-        self.check_status(resp.status())?;
+        // Read the body even on failure: PostgREST's `message`/`details` name
+        // the real cause (e.g. `new row violates check constraint
+        // "messages_iv_check"`), which the generic status mapping hides.
+        let status = resp.status();
         let body = resp.text().await?;
+        if !status.is_success() {
+            let reason = postgrest_reason(&body);
+            warn!("POST {} rejected with {}: {}", table, status, reason);
+            return Err(status_error(status.as_u16(), &reason));
+        }
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
         Ok(rows.len())
     }
@@ -639,5 +647,40 @@ impl ApiClient {
                 Err(VeilError::ServerError { code: s })
             }
         }
+    }
+}
+
+/// Short reason extracted from a PostgREST error body
+/// (`{"code":"23514","message":"...","details":"..."}`).
+///
+/// `details` is deliberately dropped: for a check violation PostgREST echoes
+/// the whole failing row, which contains ciphertext — logs must never carry it.
+fn postgrest_reason(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return String::new();
+    };
+    let part = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let (code, message) = (part("code"), part("message"));
+    let mut out = String::new();
+    if !code.is_empty() {
+        out.push_str(code);
+        out.push_str(": ");
+    }
+    out.push_str(message);
+    out.chars().take(200).collect()
+}
+
+/// Same mapping as [`ApiClient::check_status`], but carries the server's own
+/// explanation into the 400 (validation/constraint) case.
+fn status_error(status: u16, reason: &str) -> VeilError {
+    match status {
+        400 if !reason.is_empty() => {
+            VeilError::InvalidInput(format!("Sunucu isteği reddetti (400): {reason}"))
+        }
+        400 => VeilError::InvalidInput("Geçersiz istek veya hatalı giriş bilgileri.".into()),
+        401 => VeilError::Unauthenticated,
+        403 => VeilError::PermissionDenied,
+        429 => VeilError::RateLimitError,
+        s => VeilError::ServerError { code: s },
     }
 }

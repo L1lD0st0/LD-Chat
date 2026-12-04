@@ -159,6 +159,22 @@ impl Database {
         Ok(())
     }
 
+    /// Replace the stored ciphertext when a queued message is re-encrypted for
+    /// its MLS group (flush path). Same columns, no edit timestamp.
+    pub fn update_message_crypto(
+        &self,
+        id: &Uuid,
+        ciphertext: &str,
+        iv: &str,
+        crypto_meta: Option<&str>,
+    ) -> VeilResult<()> {
+        self.execute(
+            "UPDATE messages SET ciphertext = ?1, iv = ?2, crypto_meta = ?3 WHERE id = ?4",
+            params![ciphertext, iv, crypto_meta, id.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Persist the full reactions list for a message
     pub fn update_message_reactions(&self, id: &Uuid, reactions: &[Reaction]) -> VeilResult<()> {
         let reactions_json = serde_json::to_string(reactions)

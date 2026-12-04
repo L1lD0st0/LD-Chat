@@ -828,7 +828,12 @@
                 <Icon name="clock" size={11} /> Sırada
               </span>
             {:else if message.status === 'failed'}
-              <button type="button" class="veil-status-retry" onclick={retryFailed} title="Tekrar dene">
+              <button
+                type="button"
+                class="veil-status-retry"
+                onclick={retryFailed}
+                title={message.sendError ? `Tekrar dene\n${message.sendError}` : 'Tekrar dene'}
+              >
                 Gönderilemedi • Tekrar dene
               </button>
             {:else if message.status === 'read'}
@@ -938,7 +943,14 @@
       {#if message.status === 'failed'}
         <div class="veil-message-delivery veil-delivery-failed">
           <span>Gönderilemedi</span>
-          <button type="button" onclick={retryFailed}>Tekrar dene</button>
+          <button
+            type="button"
+            onclick={retryFailed}
+            title={message.sendError ? `Tekrar dene\n${message.sendError}` : 'Tekrar dene'}
+          >Tekrar dene</button>
+          {#if message.sendError}
+            <span class="veil-delivery-reason">{message.sendError}</span>
+          {/if}
         </div>
       {:else if message.status === 'waiting_key'}
         <div class="veil-message-delivery veil-delivery-waiting">
@@ -1284,6 +1296,14 @@
     text-decoration: underline dotted;
   }
   .veil-delivery-waiting { color: var(--veil-warning); }
+  .veil-delivery-reason {
+    font-weight: 400;
+    opacity: 0.85;
+    max-width: 60ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .veil-status-read { color: var(--veil-info); display: inline-flex; }
   .veil-status-delivered { display: inline-flex; }
   .veil-reply-flip { display: inline-flex; transform: scaleX(-1); }
