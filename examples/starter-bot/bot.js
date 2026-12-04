@@ -173,8 +173,14 @@ async function handleSlashCommand(event) {
     });
     const deleted = Number(result?.deleted ?? 0);
     console.log(`[bot] /clear ${count} → ${deleted} mesaj silindi (${channelId})`);
-    // Short confirmation; it deletes itself, so the channel stays clean.
-    await sendAutoDeleted(channelId, { content: `🧹 ${deleted} mesaj temizlendi` }, 3000);
+    // Short confirmation; it deletes itself, so the channel stays clean. The
+    // count can be 0 when the server already ran its guaranteed fallback purge
+    // before this event reached us — still confirm instead of saying "0".
+    await sendAutoDeleted(
+      channelId,
+      { content: deleted > 0 ? `🧹 ${deleted} mesaj temizlendi` : '🧹 Kanal temizlendi' },
+      3000,
+    );
   } catch (err) {
     console.warn('[bot] /clear hatası:', err.message);
     // Never fail silently: the user must see *why* nothing was deleted.

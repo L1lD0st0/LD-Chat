@@ -120,6 +120,9 @@ const LOCAL_UNCONFIRMED_STATUSES: ReadonlySet<Message['status']> = new Set([
   'waiting_key',
 ]);
 
+/** Commands whose server side must purge messages (mirrors bot-api). */
+const DESTRUCTIVE_SLASH_COMMANDS: ReadonlySet<string> = new Set(['clear', 'purge', 'nuke']);
+
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(message)), ms);
@@ -195,16 +198,28 @@ function mergeMessages(
     const keepLocalFailure =
       base?.status === 'failed' &&
       (remote.status === 'locked' || remote.status === 'waiting_key');
+    // Bots are plaintext by design: a bot row must never be downgraded to
+    // locked/waiting_key, and its text lives in `content` (never ciphertext).
+    const botRow =
+      remote.authorIsBot === true ||
+      remote.isBot === true ||
+      base?.authorIsBot === true ||
+      base?.isBot === true;
+    const keepBotPlaintext =
+      botRow && (remote.status === 'locked' || remote.status === 'waiting_key');
     merged.push({
       ...(base ?? {}),
       ...remote,
-      content: keepLocalFailure ? (base?.content ?? remote.content ?? null) : (remote.content ?? base?.content ?? null),
+      content: keepLocalFailure
+        ? (base?.content ?? remote.content ?? null)
+        : (remote.content ?? base?.content ?? null),
       attachments: remote.attachments && remote.attachments.length > 0
         ? remote.attachments
         : (base?.attachments ?? []),
       isOwn: base?.isOwn ?? (remote.senderId === 'self' || (!!currentUserId && remote.senderId === currentUserId)),
       sendError: keepLocalFailure ? (base?.sendError ?? null) : null,
-      status: keepLocalFailure ? 'failed' : remote.status,
+      status: keepLocalFailure ? 'failed' : (keepBotPlaintext ? 'sent' : remote.status),
+      authorIsBot: botRow,
       createdAt: remote.createdAt || base?.createdAt || 0,
     });
   }
@@ -260,10 +275,10 @@ async function dispatchSlashCommand(
   channelId: string,
   content: string,
   messageId: string,
-): Promise<void> {
-  if (!content.trim().startsWith('/')) return;
+): Promise<{ delivered: number; purged?: number; destructive: boolean } | null> {
+  if (!content.trim().startsWith('/')) return null;
   const serverId = serverIdForChannel(channelId);
-  if (!serverId) return;
+  if (!serverId) return null;
 
   let commands: BotCommand[] = [];
   try {
@@ -283,30 +298,47 @@ async function dispatchSlashCommand(
       parsed = parseSlashCommand(content, commands);
     } catch { /* keep parsed === null */ }
   }
-  if (!parsed) return;
+  if (!parsed) return null;
 
+  const destructive = DESTRUCTIVE_SLASH_COMMANDS.has(parsed.command);
   try {
-    const { delivered } = await dispatchBotCommand({
+    // bot-api now reports the synchronous fallback purge count. The older
+    // return type predates it, so widen it locally (no wire change needed).
+    const delivery = (await dispatchBotCommand({
       serverId,
       channelId,
       command: parsed.command,
       args: parsed.args,
       messageId,
-    });
-    if (delivered === 0) {
+    })) as { delivered: number; purged?: number };
+    if (delivery.delivered === 0) {
       toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
     }
+    return {
+      delivered: delivery.delivered,
+      purged: typeof delivery.purged === 'number' ? delivery.purged : undefined,
+      destructive,
+    };
   } catch (err) {
     if (err instanceof BotApiError && err.status === 404) {
       toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
-      return;
+      return null;
+    }
+    if (destructive) {
+      // The user asked to delete data: never hide why it did not happen.
+      const reason = err instanceof BotApiError && err.unavailable
+        ? botErrorMessage(err)
+        : shortSendError(err);
+      toastStore.error(reason || `/${parsed.command} uygulanamadı.`);
+      return null;
     }
     if (err instanceof BotApiError && (err.status === 403 || err.unavailable)) {
       toastStore.info(botErrorMessage(err));
-      return;
+      return null;
     }
     // Anything else (transport hiccup, timeout) stays out of the user's way.
     console.warn('[messages] bot komutu gönderilemedi:', err);
+    return null;
   }
 }
 
@@ -449,162 +481,190 @@ function createMessageStore() {
     /** Wire the Supabase realtime bridge + polling fallback (Tauri only).
      *  `activeChannel` returns the currently open channel (if any). */
     async initRealtime(activeChannel: () => string | null) {
-      if (realtimeUnlisten || !('__TAURI_INTERNALS__' in window)) return;
+      if (!('__TAURI_INTERNALS__' in window)) return;
+      // Every listener is installed independently: a partial/failed first init
+      // (or a socket that connected late) must not permanently leave the
+      // delete/update listeners unbound, because those are the only fast path
+      // that removes a `/clear`-ed bubble.
       // App start / login: create the MLS group for E2EE channels we own and
       // consume any Welcome waiting for us, so sending never starts from
       // "handshake pending" when the group could exist already.
       void mlsApi.syncAll().catch(() => { /* offline: channel open syncs again */ });
-      try {
-        realtimeUnlisten = await listen<{ channel_id?: string; id?: string }>(
-          'veilanon:realtime-message',
-          (event) => {
-            const channelId = event.payload?.channel_id;
-            if (!channelId) return;
-            void this.syncChannel(channelId);
-          }
-        );
-      } catch {
-        // Realtime unavailable (browser preview / no backend) — degrade to polling.
+      if (!realtimeUnlisten) {
+        try {
+          realtimeUnlisten = await listen<{ channel_id?: string; id?: string }>(
+            'veilanon:realtime-message',
+            (event) => {
+              const channelId = event.payload?.channel_id;
+              if (!channelId) return;
+              void this.syncChannel(channelId);
+            }
+          );
+        } catch {
+          // Realtime unavailable (browser preview / no backend) — degrade to polling.
+        }
       }
-      try {
-        // The socket reconnected (or a channel was re-joined): nothing emitted
-        // while it was down is replayed, so reload current data and drop any
-        // sync/load marker left over from the dead connection before re-running
-        // the cursor sync.
-        resyncUnlisten = await listen<RealtimeResyncPayload>(
-          'veilanon:realtime-resync',
-          (event) => {
-            this.handleRealtimeResync(activeChannel, event.payload?.reason);
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        // A row changed that the polling cursor will never re-read (edits,
-        // pins, reactions on older messages): Rust already merged it locally,
-        // patch the in-memory bubble so it updates without waiting for a poll.
-        messageUpdateUnlisten = await listen<RealtimeMessageUpdatePayload>(
-          'veilanon:realtime-message-update',
-          (event) => {
-            const payload = event.payload;
-            const row = payload?.message;
-            const channelId = payload?.channelId ?? row?.channelId;
-            const messageId = row?.id;
-            if (!channelId || !messageId || !row) return;
-            const applied = this.applyRealtimeMessageRow(channelId, messageId, row);
-            // The row landed in the local DB but was not in this list (message
-            // older than the loaded page, or an insert we never synced): pull
-            // the channel through the cursor sync so it materialises.
-            if (!applied) void this.syncChannel(channelId);
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        // A message was deleted (or soft-deleted) on another client: hide the
-        // bubble immediately instead of waiting for the reconcile window.
-        messageDeleteUnlisten = await listen<RealtimeMessageDeletePayload>(
-          'veilanon:realtime-message-delete',
-          (event) => {
-            const { channelId, messageId, deletedAt } = event.payload ?? {};
-            if (!channelId || !messageId) return;
-            this.applyRealtimeDeleted(
-              channelId,
-              messageId,
-              deletedAt ?? Math.floor(Date.now() / 1000)
-            );
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        broadcastUnlisten = await listen<Record<string, unknown>>(
-          'veilanon:broadcast',
-          (event) => handleBroadcast(event.payload)
-        );
-      } catch {
-        // Broadcasts are ephemeral; skipping them is safe.
+      if (!resyncUnlisten) {
+        try {
+          // The socket reconnected (or a channel was re-joined): nothing emitted
+          // while it was down is replayed, so reload current data and drop any
+          // sync/load marker left over from the dead connection before re-running
+          // the cursor sync.
+          resyncUnlisten = await listen<RealtimeResyncPayload>(
+            'veilanon:realtime-resync',
+            (event) => {
+              this.handleRealtimeResync(activeChannel, event.payload?.reason);
+            }
+          );
+        } catch { /* ignored */ }
       }
-      try {
-        mlsSessionUnlisten = await listen<{ channelId?: string; ready?: boolean; consumedWelcome?: boolean }>(
-          'mls:session-updated',
-          (event) => {
-            const channelId = event.payload?.channelId;
-            if (!channelId) return;
-            const wasPending = Boolean(get({ subscribe }).mlsPending[channelId]);
-            setMlsPendingState(channelId, null);
-            if (wasPending || activeChannel() === channelId) {
-              if (wasPending && event.payload?.consumedWelcome) {
-                toastStore.success('Şifreli kanal oturumu hazır.');
+      if (!messageUpdateUnlisten) {
+        try {
+          // A row changed that the polling cursor will never re-read (edits,
+          // pins, reactions on older messages): Rust already merged it locally,
+          // patch the in-memory bubble so it updates without waiting for a poll.
+          messageUpdateUnlisten = await listen<RealtimeMessageUpdatePayload>(
+            'veilanon:realtime-message-update',
+            (event) => {
+              const payload = event.payload;
+              const row = payload?.message;
+              const channelId = payload?.channelId ?? row?.channelId;
+              const messageId = row?.id;
+              if (!channelId || !messageId || !row) return;
+              const applied = this.applyRealtimeMessageRow(channelId, messageId, row);
+              // The row landed in the local DB but was not in this list (message
+              // older than the loaded page, or an insert we never synced): pull
+              // the channel through the cursor sync so it materialises.
+              if (!applied) void this.syncChannel(channelId);
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!messageDeleteUnlisten) {
+        try {
+          // A message was deleted (or soft-deleted) on another client: hide the
+          // bubble immediately instead of waiting for the reconcile window.
+          messageDeleteUnlisten = await listen<RealtimeMessageDeletePayload>(
+            'veilanon:realtime-message-delete',
+            (event) => {
+              const { channelId, messageId, deletedAt } = event.payload ?? {};
+              if (!channelId || !messageId) return;
+              this.applyRealtimeDeleted(
+                channelId,
+                messageId,
+                deletedAt ?? Math.floor(Date.now() / 1000)
+              );
+              // If the bubble was not loaded yet, the periodic sync (which now
+              // always reconciles tombstones) materialises the removal.
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!broadcastUnlisten) {
+        try {
+          broadcastUnlisten = await listen<Record<string, unknown>>(
+            'veilanon:broadcast',
+            (event) => handleBroadcast(event.payload)
+          );
+        } catch {
+          // Broadcasts are ephemeral; skipping them is safe.
+        }
+      }
+      if (!mlsSessionUnlisten) {
+        try {
+          mlsSessionUnlisten = await listen<{ channelId?: string; ready?: boolean; consumedWelcome?: boolean }>(
+            'mls:session-updated',
+            (event) => {
+              const channelId = event.payload?.channelId;
+              if (!channelId) return;
+              const wasPending = Boolean(get({ subscribe }).mlsPending[channelId]);
+              setMlsPendingState(channelId, null);
+              if (wasPending || activeChannel() === channelId) {
+                if (wasPending && event.payload?.consumedWelcome) {
+                  toastStore.success('Şifreli kanal oturumu hazır.');
+                }
+                void this.loadMessages(channelId);
               }
-              void this.loadMessages(channelId);
             }
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        mlsPendingUnlisten = await listen<{ channelId?: string; message?: string }>(
-          'mls:handshake-pending',
-          (event) => {
-            const channelId = event.payload?.channelId;
-            if (!channelId) return;
-            setMlsPendingState(
-              channelId,
-              event.payload?.message ||
-                'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda kanal otomatik olarak açılacak.'
-            );
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        // The backend just established a DM ratchet session (peer key arrived):
-        // pending messages flush on their own, and "locked"/waiting rows here can
-        // be retried immediately.
-        dmKeyReadyUnlisten = await listen<{ channelId?: string }>(
-          'veilanon:dm-key-ready',
-          (event) => {
-            const channelId = event.payload?.channelId;
-            if (!channelId) return;
-            const ui = get(uiStore);
-            const isActive = ui.activeChannelId === channelId || ui.activeDmId === channelId;
-            void this.syncChannel(channelId);
-            if (isActive) void this.loadMessages(channelId);
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        keyWaitingUnlisten = await listen<{ channelId?: string; messageId?: string }>(
-          'veilanon:message-key-waiting',
-          (event) => {
-            const { channelId, messageId } = event.payload ?? {};
-            if (channelId && messageId) {
-              this.patchMessage(channelId, messageId, { status: 'waiting_key' });
+          );
+        } catch { /* ignored */ }
+      }
+      if (!mlsPendingUnlisten) {
+        try {
+          mlsPendingUnlisten = await listen<{ channelId?: string; message?: string }>(
+            'mls:handshake-pending',
+            (event) => {
+              const channelId = event.payload?.channelId;
+              if (!channelId) return;
+              setMlsPendingState(
+                channelId,
+                event.payload?.message ||
+                  'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda kanal otomatik olarak açılacak.'
+              );
             }
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        messageFailedUnlisten = await listen<{ channelId?: string; messageId?: string; error?: string }>(
-          'veilanon:message-failed',
-          (event) => {
-            const { channelId, messageId, error } = event.payload ?? {};
-            if (channelId && messageId) {
-              const sendError = error ? shortSendError(error) : null;
-              this.patchMessage(channelId, messageId, { status: 'failed', sendError });
+          );
+        } catch { /* ignored */ }
+      }
+      if (!dmKeyReadyUnlisten) {
+        try {
+          // The backend just established a DM ratchet session (peer key arrived):
+          // pending messages flush on their own, and "locked"/waiting rows here can
+          // be retried immediately.
+          dmKeyReadyUnlisten = await listen<{ channelId?: string }>(
+            'veilanon:dm-key-ready',
+            (event) => {
+              const channelId = event.payload?.channelId;
+              if (!channelId) return;
+              const ui = get(uiStore);
+              const isActive = ui.activeChannelId === channelId || ui.activeDmId === channelId;
+              void this.syncChannel(channelId);
+              if (isActive) void this.loadMessages(channelId);
             }
-          }
-        );
-      } catch { /* ignored */ }
-      try {
-        // Backend confirmed a send after the UI watchdog already gave up:
-        // reconcile the same bubble by id instead of leaving it failed.
-        messageStatusUnlisten = await listen<{ channelId?: string; messageId?: string; status?: Message['status'] }>(
-          'veilanon:message-status',
-          (event) => {
-            const { channelId, messageId, status } = event.payload ?? {};
-            if (channelId && messageId && status) {
-              this.patchMessage(channelId, messageId, { status, sendError: null });
+          );
+        } catch { /* ignored */ }
+      }
+      if (!keyWaitingUnlisten) {
+        try {
+          keyWaitingUnlisten = await listen<{ channelId?: string; messageId?: string }>(
+            'veilanon:message-key-waiting',
+            (event) => {
+              const { channelId, messageId } = event.payload ?? {};
+              if (channelId && messageId) {
+                this.patchMessage(channelId, messageId, { status: 'waiting_key' });
+              }
             }
-          }
-        );
-      } catch { /* ignored */ }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!messageFailedUnlisten) {
+        try {
+          messageFailedUnlisten = await listen<{ channelId?: string; messageId?: string; error?: string }>(
+            'veilanon:message-failed',
+            (event) => {
+              const { channelId, messageId, error } = event.payload ?? {};
+              if (channelId && messageId) {
+                const sendError = error ? shortSendError(error) : null;
+                this.patchMessage(channelId, messageId, { status: 'failed', sendError });
+              }
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!messageStatusUnlisten) {
+        try {
+          // Backend confirmed a send after the UI watchdog already gave up:
+          // reconcile the same bubble by id instead of leaving it failed.
+          messageStatusUnlisten = await listen<{ channelId?: string; messageId?: string; status?: Message['status'] }>(
+            'veilanon:message-status',
+            (event) => {
+              const { channelId, messageId, status } = event.payload ?? {};
+              if (channelId && messageId && status) {
+                this.patchMessage(channelId, messageId, { status, sendError: null });
+              }
+            }
+          );
+        } catch { /* ignored */ }
+      }
       if (!pollTimer) {
         pollTimer = setInterval(() => {
           try {
@@ -677,6 +737,20 @@ function createMessageStore() {
           keepAllLocal: true,
           currentUserId,
         });
+
+        // `sync_messages` returns tombstones as rows with `deletedAt`; apply
+        // them explicitly as well as through the merge so a bubble is removed
+        // even if a future merge tweak drops the field. MessageList filters
+        // anything with `deletedAt`.
+        for (const row of fresh) {
+          if (!row.deletedAt) continue;
+          const idx = merged.findIndex((m) => m.id === row.id);
+          if (idx >= 0) {
+            merged[idx] = { ...merged[idx], deletedAt: row.deletedAt, authorIsBot: merged[idx].authorIsBot ?? row.authorIsBot };
+          } else {
+            merged.push({ ...row, status: 'sent' });
+          }
+        }
 
         const changed =
           merged.length !== existing.length ||
@@ -814,7 +888,15 @@ function createMessageStore() {
         const nextList = list.map((m: Message) => {
           if (m.id !== messageId) return m;
           found = true;
-          const isLocalOnly = LOCAL_UNCONFIRMED_STATUSES.has(m.status);
+          const botRow =
+            m.authorIsBot === true ||
+            m.isBot === true ||
+            row.authorIsBot === true ||
+            row.isBot === true;
+          // Bot rows are plaintext: never let the send-pipeline protection
+          // freeze them at `waiting_key`/`failed`, and never replace their
+          // content with null.
+          const isLocalOnly = !botRow && LOCAL_UNCONFIRMED_STATUSES.has(m.status);
           const contentIncluded = row.content !== null && row.content !== undefined;
           const patched: Message = {
             ...m,
@@ -822,6 +904,7 @@ function createMessageStore() {
             reactions: Array.isArray(row.reactions) ? row.reactions : m.reactions,
             editedAt: row.editedAt ?? m.editedAt,
             deletedAt: row.deletedAt ?? m.deletedAt,
+            authorIsBot: botRow,
           };
           // A local-only row (sending/failed/queued/waiting_key) belongs to the
           // send pipeline: never let a server echo replace its text.
@@ -831,10 +914,15 @@ function createMessageStore() {
           if (Array.isArray(row.attachments)) {
             patched.attachments = row.attachments;
           }
+          if (row.embed !== undefined) patched.embed = row.embed;
+          if (row.components !== undefined) patched.components = row.components;
           // The only server-driven status transition here is unlocking a
           // previously undecryptable row once a content-carrying update
-          // arrives — never downgrade sent/read receipts.
-          if (contentIncluded && m.status === 'locked' && row.status) {
+          // arrives — never downgrade sent/read receipts. Bot rows always end
+          // up `sent`: they have no local send pipeline to protect.
+          if (botRow) {
+            patched.status = 'sent';
+          } else if (contentIncluded && m.status === 'locked' && row.status) {
             patched.status = row.status;
           }
           changed = true;
@@ -1024,7 +1112,16 @@ function createMessageStore() {
         // the server cannot parse it — dispatch the parsed command to installed
         // bots now, fire-and-forget, after the send has fully resolved.
         if (content.trim().startsWith('/')) {
-          void dispatchSlashCommand(channelId, content, sent.id);
+          void dispatchSlashCommand(channelId, content, sent.id).then((result) => {
+            if (!result || typeof result.purged !== 'number') return;
+            // The server fallback already tombstoned the rows. Refresh now so
+            // the bubbles disappear immediately even if realtime lagged. A
+            // poll may have won the `syncInFlight` slot before the purge, so
+            // run one more pass after it settles (idempotent, tombstone query
+            // now runs on every sync).
+            toastStore.success(`${result.purged} mesaj temizlendi`);
+            void this.syncChannel(channelId).then(() => this.syncChannel(channelId));
+          });
         }
       } catch (err) {
         const errMsg = shortSendError(err);

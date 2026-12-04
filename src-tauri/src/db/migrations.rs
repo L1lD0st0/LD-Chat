@@ -3,8 +3,9 @@
 //! Each migration is a SQL string applied in order.
 //! Migrations are tracked in the `schema_version` user_version PRAGMA.
 //! 
-//! SECURITY INVARIANT: No plaintext message content is ever stored.
-//! Only `ciphertext` (AES-256-GCM encrypted) and routing metadata.
+//! SECURITY INVARIANT: no plaintext message content is stored for user
+//! messages. The only exception is `messages.content` (migration 0020), which
+//! holds bot-api plaintext rows because bots have no E2EE key.
 
 use rusqlite::Connection;
 use tracing::info;
@@ -29,6 +30,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0017_spaces_is_public", MIGRATION_0017),
     ("0018_dm_pairs", MIGRATION_0018),
     ("0019_dm_session_version", MIGRATION_0019),
+    ("0020_message_plaintext_column", MIGRATION_0020),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -51,7 +53,26 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
         if !already_applied {
             info!("Applying migration: {}", name);
             let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
+            if *name == "0020_message_plaintext_column" {
+                // Idempotent on databases that already gained any of these
+                // columns (a partial/rolled-back run or a dev build): ALTER
+                // TABLE ADD COLUMN has no IF NOT EXISTS in SQLite.
+                for column in ["content", "embed", "components"] {
+                    let has_column: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1)",
+                        [column],
+                        |row| row.get(0),
+                    )?;
+                    if !has_column {
+                        tx.execute(
+                            &format!("ALTER TABLE messages ADD COLUMN {column} TEXT"),
+                            [],
+                        )?;
+                    }
+                }
+            } else {
+                tx.execute_batch(sql)?;
+            }
             tx.execute(
                 "INSERT INTO _schema_migrations (name) VALUES (?1)",
                 [name],
@@ -498,5 +519,18 @@ GROUP BY c.id;
 // (see `commands::messages::load_or_create_ratchet`).
 const MIGRATION_0019: &str = r#"
 ALTER TABLE dm_sessions ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;
+"#;
+
+// ── Migration 0020: Plaintext + bot payloads for bot messages ───────────────
+// Bots have no E2EE key, so bot-api stores their text in `messages.content`
+// (server-side) and writes the `bot-plaintext` sentinel into ciphertext/iv. The
+// local mirror needs the same columns so those rows can render without ever
+// going through a decryptor. User E2EE rows leave them NULL.
+//
+// Applied column-by-column in `run` (SQLite has no ADD COLUMN IF NOT EXISTS).
+const MIGRATION_0020: &str = r#"
+ALTER TABLE messages ADD COLUMN content TEXT;
+ALTER TABLE messages ADD COLUMN embed TEXT;
+ALTER TABLE messages ADD COLUMN components TEXT;
 "#;
 

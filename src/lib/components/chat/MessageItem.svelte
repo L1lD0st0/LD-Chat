@@ -924,7 +924,7 @@
         </div>
       {:else if message.content}
         <Markdown content={displayContent} />
-      {:else if message.status === 'locked'}
+      {:else if message.status === 'locked' && !isBotAuthor}
         <span class="veil-message-locked">
           <Icon name="lock" size={12} /> Şifreli mesaj — anahtar bekleniyor
         </span>
@@ -952,7 +952,7 @@
             <span class="veil-delivery-reason">{message.sendError}</span>
           {/if}
         </div>
-      {:else if message.status === 'waiting_key'}
+      {:else if message.status === 'waiting_key' && !isBotAuthor}
         <div class="veil-message-delivery veil-delivery-waiting">
           <Icon name="key" size={11} /> Anahtar bekleniyor
         </div>

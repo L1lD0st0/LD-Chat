@@ -18,6 +18,7 @@ use crate::config;
 use crate::error::{VeilError, VeilResult};
 use crate::models::message::{Message, MessageType, MessageStatus, Reaction, AttachmentRef, QueuedMessage};
 use crate::models::channel::ChannelType;
+use crate::db::messages::{is_plaintext_message, is_plaintext_wire_row, BOT_PLAINTEXT_SENTINEL};
 use crate::crypto::{decrypt_aes_gcm, derive_channel_message_key, derive_message_key, encrypt_aes_gcm};
 use crate::crypto::ratchet::{MessageHeader, RatchetState};
 
@@ -658,7 +659,10 @@ fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> 
         sender_name: sender.name,
         sender_avatar_hash: sender.avatar_hash,
         sender_role_color: sender.role_color,
+        author_is_bot: sender.is_bot,
         content: Some(content),
+        embed: None,
+        components: None,
         message_type: format!("{:?}", msg.message_type).to_lowercase(),
         status: format!("{:?}", msg.status).to_lowercase(),
         reply_to_id: msg.reply_to_id.map(|id| id.to_string()),
@@ -679,6 +683,8 @@ pub struct SenderInfo {
     pub name: Option<String>,
     pub avatar_hash: Option<String>,
     pub role_color: Option<String>,
+    /// Cached `users.is_bot` state: the UI renders the BOT badge/embed with it.
+    pub is_bot: bool,
 }
 
 /// Resolve a sender's display name, avatar and (in space channels) their
@@ -691,6 +697,7 @@ fn resolve_sender_info(
     identity: Option<&crate::models::user::Identity>,
 ) -> SenderInfo {
     let mut info = SenderInfo::default();
+    info.is_bot = db.profile_is_bot(sender_id);
     if let Some(identity) = identity {
         if identity.id == *sender_id {
             info.name = Some(identity.display_name.clone());
@@ -830,9 +837,35 @@ async fn decrypt_batch(
     let mut dm_failures: Vec<(usize, DmFailureKind)> = Vec::new();
     let mut ratchet_advanced = false;
     let mut decrypted: Vec<Option<String>> = Vec::with_capacity(messages.len());
+    // Parallel to `decrypted`: a bot/plaintext row must never be treated as a
+    // decrypt failure (no `locked`/`waiting_key`), even when its text is empty
+    // and only an embed will be rendered.
+    let mut plaintext_rows: Vec<bool> = Vec::with_capacity(messages.len());
+    let mut bot_cache: HashMap<Uuid, bool> = HashMap::new();
     {
         let db_guard = state.db.read().await;
         for (idx, msg) in messages.iter().enumerate() {
+            let sender_is_bot = *bot_cache
+                .entry(msg.sender_id)
+                .or_insert_with(|| db_guard.profile_is_bot(&msg.sender_id));
+            let plaintext = is_plaintext_message(msg, sender_is_bot);
+            plaintext_rows.push(plaintext);
+            if plaintext {
+                // A bot row is terminal `sent`: fix a stale locked/waiting row
+                // persisted by an older build before it can reach the UI.
+                if matches!(
+                    msg.status,
+                    MessageStatus::Locked
+                        | MessageStatus::WaitingKey
+                        | MessageStatus::Sending
+                        | MessageStatus::Queued
+                        | MessageStatus::Failed
+                ) {
+                    let _ = db_guard.update_message_status(&msg.id, &MessageStatus::Sent);
+                }
+                decrypted.push(msg.content.clone());
+                continue;
+            }
             // Own DM messages are read from the cached send key only — pushing
             // them through the ratchet would advance the receiving chain.
             let own = Some(msg.sender_id) == self_id;
@@ -1037,7 +1070,8 @@ async fn decrypt_batch(
     let mut sender_cache: std::collections::HashMap<Uuid, SenderInfo> = std::collections::HashMap::new();
     for (i, msg) in messages.iter().enumerate() {
         let content_str = decrypted[i].take();
-        let locked = content_str.is_none() && msg.attachments.is_empty();
+        let is_plaintext = plaintext_rows.get(i).copied().unwrap_or(false);
+        let locked = !is_plaintext && content_str.is_none() && msg.attachments.is_empty();
         // Local-only rows must never be rewritten as `locked` placeholders: a
         // failed send stays failed (retryable) and queued/waiting rows keep
         // their state. Only server-confirmed rows may become locked.
@@ -1047,8 +1081,13 @@ async fn decrypt_batch(
                 | MessageStatus::Queued
                 | MessageStatus::WaitingKey
                 | MessageStatus::Sending
-        );
-        if locked {
+        ) && !is_plaintext;
+        if is_plaintext {
+            debug!(
+                "MESSAGE_PLAINTEXT channel={} message={} sender={} action=render_content_without_decrypt",
+                channel_id, msg.id, msg.sender_id
+            );
+        } else if locked {
             if local_only {
                 debug!(
                     "Message {} in channel {} could not be decrypted but is local-only (status={:?}); keeping it retryable",
@@ -1075,8 +1114,21 @@ async fn decrypt_batch(
                 resolve_sender_info(&db_guard, channel_id, &msg.sender_id, identity.as_ref())
             })
             .clone();
-        let mut response = response_from_message(msg, content_str.unwrap_or_default(), sender);
-        if locked {
+        let mut response = response_from_message(msg, content_str.clone().unwrap_or_default(), sender);
+        if is_plaintext {
+            // Never expose `locked`/`waiting_key` for a bot/plaintext row; the
+            // text is the `content` column and the status is terminal. An
+            // embed-only bot row carries its card/buttons in the payload
+            // columns, so `MessageItem` can render the card with no text.
+            let (embed, components) = db_guard
+                .get_message_bot_payload(&msg.id)
+                .unwrap_or((None, None));
+            response.status = "sent".to_string();
+            response.author_is_bot = true;
+            response.content = content_str;
+            response.embed = parse_stored_json(embed);
+            response.components = parse_stored_json(components);
+        } else if locked {
             response.status = match msg.status {
                 MessageStatus::Failed => "failed",
                 MessageStatus::Queued => "queued",
@@ -1153,7 +1205,12 @@ pub struct MessageResponse {
     pub sender_name: Option<String>,
     pub sender_avatar_hash: Option<String>,
     pub sender_role_color: Option<String>,
+    /// True when the sender is a bot account (BOT badge / plaintext rendering).
+    pub author_is_bot: bool,
     pub content: Option<String>,  // Decrypted content — only in IPC response
+    /// Bot payloads (opaque JSON) — only present for bot/plaintext rows.
+    pub embed: Option<serde_json::Value>,
+    pub components: Option<serde_json::Value>,
     pub message_type: String,
     pub status: String,
     pub reply_to_id: Option<String>,
@@ -1593,7 +1650,10 @@ async fn build_send_response(
         sender_name: sender.name,
         sender_avatar_hash: sender.avatar_hash,
         sender_role_color: sender.role_color,
+        author_is_bot: false,
         content: Some(input.content.clone()),
+        embed: None,
+        components: None,
         message_type: "text".into(),
         status: status.into(),
         reply_to_id: input.reply_to_id.clone(),
@@ -2040,6 +2100,88 @@ pub async fn send_message(
     .await)
 }
 
+/// Backfill `messages.content` for bot rows that were cached before migration
+/// 0020 (their local ciphertext is the `bot-plaintext` sentinel, but the text
+/// column did not exist yet). Bot rows are plaintext by design, so this is the
+/// only remote plaintext read the client performs for messages.
+async fn backfill_plaintext_content(state: &AppState, messages: &mut [Message]) {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return;
+    }
+    let stale: Vec<(usize, Uuid)> = {
+        let db = state.db.read().await;
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| msg.content.is_none())
+            .filter(|(_, msg)| {
+                msg.ciphertext == BOT_PLAINTEXT_SENTINEL
+                    || msg.iv == BOT_PLAINTEXT_SENTINEL
+                    || db.profile_is_bot(&msg.sender_id)
+            })
+            .filter(|(_, msg)| {
+                // The payload columns are the only local copy of an embed-only
+                // bot row; only re-fetch when both text and payload are absent.
+                let (embed, components) = db
+                    .get_message_bot_payload(&msg.id)
+                    .unwrap_or((None, None));
+                embed.is_none() && components.is_none()
+            })
+            .map(|(idx, msg)| (idx, msg.id))
+            .take(100)
+            .collect()
+    };
+    if stale.is_empty() {
+        return;
+    }
+    let id_list = stale
+        .iter()
+        .map(|(_, id)| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let filter = format!("id=in.({id_list})&select=id,content,embed,components");
+    let rows = {
+        let network = state.network.read().await;
+        network
+            .api
+            .select::<serde_json::Value>("messages", &filter, None, Some(stale.len() as u32))
+            .await
+            .unwrap_or_default()
+    };
+    for row in rows {
+        let Some(id) = row
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            continue;
+        };
+        let content = row.get("content").and_then(|v| v.as_str());
+        let embed = row_json_text(&row, "embed");
+        let components = row_json_text(&row, "components");
+        {
+            let db = state.db.read().await;
+            if let Err(e) = db.update_message_plaintext_content(&id, content) {
+                warn!("Could not backfill plaintext for bot message {}: {}", id, e);
+            }
+            if let Err(e) = db.update_bot_message_payload(
+                &id,
+                content,
+                embed.as_deref(),
+                components.as_deref(),
+            ) {
+                warn!("Could not backfill bot payload for message {}: {}", id, e);
+            }
+        }
+        if let Some((idx, _)) = stale.iter().find(|(_, mid)| *mid == id) {
+            if let Some(msg) = messages.get_mut(*idx) {
+                msg.content = content.map(str::to_string);
+                msg.status = MessageStatus::Sent;
+            }
+        }
+    }
+}
+
 /// Load messages for a channel (decrypted)
 #[tauri::command]
 pub async fn load_messages(
@@ -2079,6 +2221,10 @@ pub async fn load_messages(
             }
         }
     }
+
+    // Rows cached before migration 0020 have no text locally; bot rows are
+    // plaintext on the server, so fetch just those contents before decrypting.
+    backfill_plaintext_content(&state, &mut messages).await;
 
     let responses = decrypt_batch(&state, &channel_uuid, messages).await?;
     // `decrypt_batch` sorts oldest-first and returns the same order, which is
@@ -2205,7 +2351,10 @@ pub async fn edit_message(
         sender_name: sender.name,
         sender_avatar_hash: sender.avatar_hash,
         sender_role_color: sender.role_color,
+        author_is_bot: sender.is_bot,
         content: Some(new_content),
+        embed: None,
+        components: None,
         message_type: format!("{:?}", msg.message_type).to_lowercase(),
         status: format!("{:?}", msg.status).to_lowercase(),
         reply_to_id: msg.reply_to_id.map(|id| id.to_string()),
@@ -2565,7 +2714,7 @@ const SYNC_RECONCILE_WINDOW: u32 = 200;
 /// Columns every full-row sync query selects.
 const SYNC_SELECT: &str = "id,channel_id,sender_id,sender_device_id,ciphertext,iv,crypto_meta,\
 message_type,attachments,reactions,schema_version,client_created_at,server_received_at,\
-disappears_at,reply_to_id,pinned,edited_at,deleted_at";
+disappears_at,reply_to_id,pinned,edited_at,deleted_at,content,embed,components";
 
 /// Canonical timestamp shape for PostgREST `timestamptz` comparisons.
 fn rfc3339_utc(dt: chrono::DateTime<Utc>) -> String {
@@ -2591,6 +2740,38 @@ fn advance_cursor(cursor: &mut Option<String>, ts: &str) {
     }
 }
 
+/// Read an optional string column from a PostgREST row.
+fn row_string(row: &serde_json::Value, key: &str) -> Option<String> {
+    row.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Serialize an opaque JSON column (`embed`/`components`) for local storage.
+fn row_json_text(row: &serde_json::Value, key: &str) -> Option<String> {
+    row.get(key)
+        .filter(|value| !value.is_null())
+        .map(|value| value.to_string())
+}
+
+/// Parse a stored bot payload back into the JSON the UI expects.
+fn parse_stored_json(value: Option<String>) -> Option<serde_json::Value> {
+    value.and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+/// `messages.author_is_bot` from the wire (the bot-api always sets it on rows it
+/// writes, and the column exists on the control plane).
+fn row_author_is_bot(row: &serde_json::Value) -> bool {
+    row.get("author_is_bot")
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            row.get("author_is_bot")
+                .and_then(|v| v.as_i64())
+                .map(|v| v != 0)
+        })
+        .unwrap_or(false)
+}
+
 /// Parse one remote `messages` row into the local model. Returns the row and its
 /// `server_received_at` cursor value.
 fn remote_row_to_message(
@@ -2608,6 +2789,15 @@ fn remote_row_to_message(
         .get("crypto_meta")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    // Bot rows are plaintext: bot-api writes the text here and uses the
+    // `bot-plaintext` sentinel for the NOT NULL ciphertext/iv columns.
+    let content = row_string(row, "content");
+    let plaintext = is_plaintext_wire_row(
+        &ciphertext,
+        &iv,
+        crypto_meta.as_deref(),
+        content.as_deref(),
+    ) || row_author_is_bot(row);
     let sender_device = row
         .get("sender_device_id")
         .and_then(|v| v.as_str())
@@ -2683,11 +2873,12 @@ fn remote_row_to_message(
             channel_id: *channel_uuid,
             sender_id,
             sender_device_id: Uuid::parse_str(&sender_device).unwrap_or_default(),
-            content: None,
+            content: if plaintext { content } else { None },
             ciphertext,
             iv,
             crypto_meta,
             message_type: msg_type,
+            // A plaintext bot row is already final on the server.
             status: MessageStatus::Sent,
             reply_to_id,
             pinned,
@@ -2727,7 +2918,9 @@ async fn load_device_owners(state: &AppState) -> HashMap<String, Uuid> {
 }
 
 /// Cache a sender profile locally (best effort) so responses can carry a name
-/// and avatar without another round trip.
+/// and avatar without another round trip. Bot accounts also get their local
+/// `is_bot` flag set, which is what makes later plaintext classification work
+/// even after the wire `author_is_bot` flag is gone.
 async fn ensure_sender_profile(state: &AppState, sender_id: &Uuid) {
     let has_profile = {
         let db = state.db.read().await;
@@ -2738,7 +2931,7 @@ async fn ensure_sender_profile(state: &AppState, sender_id: &Uuid) {
     }
     let network = state.network.read().await;
     let filter = format!(
-        "id=eq.{}&select=id,username,display_name,avatar_hash",
+        "id=eq.{}&select=id,username,display_name,avatar_hash,is_bot",
         sender_id
     );
     if let Ok(rows) = network
@@ -2753,9 +2946,26 @@ async fn ensure_sender_profile(state: &AppState, sender_id: &Uuid) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let av = u.get("avatar_hash").and_then(|v| v.as_str());
+            let is_bot = u.get("is_bot").and_then(|v| v.as_bool()).unwrap_or(false);
             let db = state.db.read().await;
             let _ = db.upsert_profile(sender_id, uname, disp, av, None, None, None, None, None);
+            if is_bot {
+                let _ = db.set_profile_bot(sender_id, true);
+            }
         }
+    }
+}
+
+/// Mark a sender as a bot when the wire row says so. This runs before the row
+/// is merged so the local profile cache and `stores_plaintext_content` agree
+/// even on the very first row of a bot.
+async fn mark_sender_bot_if_needed(state: &AppState, row: &serde_json::Value, sender_id: &Uuid) {
+    if sender_id.is_nil() || !row_author_is_bot(row) {
+        return;
+    }
+    let db = state.db.read().await;
+    if !db.profile_is_bot(sender_id) {
+        let _ = db.set_profile_bot(sender_id, true);
     }
 }
 
@@ -2855,6 +3065,11 @@ pub(crate) async fn apply_realtime_message_change(
     }
 
     let (msg, _server_ts) = remote_row_to_message(row, &channel_id)?;
+    mark_sender_bot_if_needed(state, row, &msg.sender_id).await;
+    let plaintext = {
+        let db = state.db.read().await;
+        is_plaintext_message(&msg, db.profile_is_bot(&msg.sender_id))
+    };
     // Only a content (ciphertext) edit needs a decrypt pass. A pin/reaction or
     // attachment-only change must not be turned into a "locked" placeholder by
     // a ratchet/MLS retry that has nothing new to decrypt.
@@ -2862,6 +3077,7 @@ pub(crate) async fn apply_realtime_message_change(
         prev.ciphertext != msg.ciphertext
             || prev.iv != msg.iv
             || prev.crypto_meta != msg.crypto_meta
+            || prev.content != msg.content
     });
     let outcome = {
         let db = state.db.read().await;
@@ -2877,8 +3093,23 @@ pub(crate) async fn apply_realtime_message_change(
             return None;
         }
     };
+    if plaintext {
+        let embed = row_json_text(row, "embed");
+        let components = row_json_text(row, "components");
+        let db = state.db.read().await;
+        if let Err(e) = db.update_bot_message_payload(
+            &msg.id,
+            msg.content.as_deref(),
+            embed.as_deref(),
+            components.as_deref(),
+        ) {
+            warn!("Could not store realtime bot payload for message {}: {}", id, e);
+        }
+    }
     // A local-only row belongs to the send pipeline: its status must not be
-    // finalised from a server echo (the row itself was refreshed above).
+    // finalised from a server echo (the row itself was refreshed above). Bot
+    // plaintext is the exception — it is never a local send, and a stale
+    // `locked`/`waiting_key` status must be normalised back to `sent`.
     if matches!(
         outcome.local_status,
         Some(
@@ -2887,21 +3118,22 @@ pub(crate) async fn apply_realtime_message_change(
                 | MessageStatus::WaitingKey
                 | MessageStatus::Sending
         )
-    ) {
+    ) && !plaintext
+    {
         debug!(
             "REALTIME_MESSAGE_LOCAL_ONLY channel={} message={} status={:?} action=keep_local_state",
             channel_id, id, outcome.local_status
         );
         return None;
     }
-    if !outcome.changed {
+    if !outcome.changed && !plaintext {
         return None;
     }
     if !msg.sender_id.is_nil() {
         ensure_sender_profile(state, &msg.sender_id).await;
     }
 
-    if ciphertext_changed {
+    if ciphertext_changed || plaintext {
         match decrypt_batch(state, &channel_id, vec![msg]).await {
             Ok(mut responses) => {
                 let response = responses.pop();
@@ -2930,6 +3162,10 @@ pub(crate) async fn apply_realtime_message_change(
         resolve_sender_info(&db, &channel_id, &msg.sender_id, identity.as_ref())
     };
     let mut response = response_from_message(&msg, String::new(), sender);
+    if plaintext {
+        response.author_is_bot = true;
+        response.status = "sent".to_string();
+    }
     response.content = None;
     Some(RealtimeMessageChange::Upserted {
         channel_id: channel_id.to_string(),
@@ -2964,6 +3200,11 @@ async fn merge_remote_row(
             msg.sender_id = *owner;
         }
     }
+    mark_sender_bot_if_needed(state, row, &msg.sender_id).await;
+    let plaintext = {
+        let db = state.db.read().await;
+        is_plaintext_message(&msg, db.profile_is_bot(&msg.sender_id))
+    };
     let outcome = {
         let db = state.db.read().await;
         db.upsert_remote_message(&msg)
@@ -2978,6 +3219,19 @@ async fn merge_remote_row(
             return server_ts;
         }
     };
+    if plaintext {
+        let embed = row_json_text(row, "embed");
+        let components = row_json_text(row, "components");
+        let db = state.db.read().await;
+        if let Err(e) = db.update_bot_message_payload(
+            &msg.id,
+            msg.content.as_deref(),
+            embed.as_deref(),
+            components.as_deref(),
+        ) {
+            warn!("Could not store bot payload for message {}: {}", msg.id, e);
+        }
+    }
     if !seen.insert(msg.id) {
         return server_ts;
     }
@@ -2989,7 +3243,8 @@ async fn merge_remote_row(
                 | MessageStatus::WaitingKey
                 | MessageStatus::Sending
         )
-    ) {
+    ) && !plaintext
+    {
         debug!(
             "SYNC_ROW_LOCAL_ONLY channel={} message={} status={:?} action=keep_local_state",
             channel_uuid,
@@ -2998,7 +3253,7 @@ async fn merge_remote_row(
         );
         return server_ts;
     }
-    if outcome.changed {
+    if outcome.changed || (plaintext && outcome.local_status != Some(MessageStatus::Sent)) {
         if !msg.sender_id.is_nil() {
             // Only rows that will be rendered need a profile lookup; unchanged
             // reconcile rows must not cost one query each.
@@ -3347,31 +3602,6 @@ pub async fn sync_messages(
         let since_iso =
             rfc3339_utc(chrono::DateTime::from_timestamp(since, 0).unwrap_or_else(Utc::now));
 
-        let deleted_filter = format!(
-            "channel_id=eq.{channel_uuid}&deleted_at=not.is.null&deleted_at=gte.{since_iso}&select=id,deleted_at"
-        );
-        if let Ok(rows) =
-            fetch_remote_rows(app, &deleted_filter, Some("deleted_at.asc"), SYNC_PAGE_SIZE).await
-        {
-            for row in rows {
-                let Some(id) = row
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                else {
-                    continue;
-                };
-                let Some(deleted_ts) = row
-                    .get("deleted_at")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_rfc3339(s).map(|dt| dt.timestamp()))
-                else {
-                    continue;
-                };
-                tombstones.push((id, deleted_ts));
-            }
-        }
-
         let edited_filter = format!(
             "channel_id=eq.{channel_uuid}&deleted_at=is.null&edited_at=not.is.null&edited_at=gte.{since_iso}&select={SYNC_SELECT}"
         );
@@ -3395,10 +3625,45 @@ pub async fn sync_messages(
         reconcile_at = Some(now_ts);
     }
 
+    // Tombstones are cheap, idempotent and the only way a `/clear` survives a
+    // missed realtime UPDATE: re-read the newest deleted rows on EVERY sync (not
+    // just when the 60 s reconcile window opens), so the immediate post-purge
+    // refresh sees `deleted_at` even when the socket lagged.
+    let deleted_filter = format!(
+        "channel_id=eq.{channel_uuid}&deleted_at=not.is.null&select=id,deleted_at"
+    );
+    if let Ok(rows) =
+        fetch_remote_rows(app, &deleted_filter, Some("deleted_at.desc"), SYNC_PAGE_SIZE).await
+    {
+        for row in rows {
+            let Some(id) = row
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let Some(deleted_ts) = row
+                .get("deleted_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| parse_rfc3339(s).map(|dt| dt.timestamp()))
+            else {
+                continue;
+            };
+            tombstones.push((id, deleted_ts));
+        }
+    }
+
     // Apply tombstones before decrypting: a deleted row must not be re-decrypted
-    // (its ciphertext is gone) nor returned as a fresh bubble.
-    let mut applied_tombstones: Vec<Uuid> = Vec::new();
+    // (its ciphertext is gone) nor returned as a fresh bubble. Every fetched
+    // tombstone also travels back to the UI (even when the local row was
+    // already deleted) so an in-memory bubble from a stale cache disappears.
+    let mut tombstone_ui: Vec<(Uuid, i64)> = Vec::new();
+    let mut tombstone_seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     for (id, deleted_ts) in tombstones {
+        if !tombstone_seen.insert(id) {
+            continue;
+        }
         let result = {
             let db = state.db.read().await;
             db.apply_remote_tombstone(&id, deleted_ts)
@@ -3406,7 +3671,6 @@ pub async fn sync_messages(
         match result {
             Ok(true) => {
                 merged.retain(|m| m.id != id);
-                applied_tombstones.push(id);
                 tombstoned += 1;
             }
             Ok(false) => {}
@@ -3415,6 +3679,7 @@ pub async fn sync_messages(
                 id, channel_uuid, e
             ),
         }
+        tombstone_ui.push((id, deleted_ts));
     }
 
     // Retry local rows that arrived before their key/session did: they were
@@ -3436,18 +3701,42 @@ pub async fn sync_messages(
     let mut responses = decrypt_batch(&state, &channel_uuid, to_decrypt).await?;
 
     // Tombstones travel back to the UI so the bubble disappears without a
-    // reload (MessageList drops anything with `deletedAt`).
-    if !applied_tombstones.is_empty() {
+    // reload (MessageList drops anything with `deletedAt`), even when the local
+    // row was already gone or never existed.
+    if !tombstone_ui.is_empty() {
         let identity = state.get_or_restore_identity().await;
         let db = state.db.read().await;
-        for id in applied_tombstones {
+        for (id, deleted_ts) in tombstone_ui {
             if let Ok(Some(msg)) = db.get_message(&id) {
                 let sender =
                     resolve_sender_info(&db, &channel_uuid, &msg.sender_id, identity.as_ref());
                 let mut response = response_from_message(&msg, String::new(), sender);
                 response.content = None;
-                response.deleted_at = msg.deleted_at.map(|dt| dt.timestamp());
+                response.deleted_at = Some(msg.deleted_at.map(|dt| dt.timestamp()).unwrap_or(deleted_ts));
                 responses.push(response);
+            } else {
+                responses.push(MessageResponse {
+                    id: id.to_string(),
+                    channel_id: channel_uuid.to_string(),
+                    sender_id: Uuid::nil().to_string(),
+                    sender_name: None,
+                    sender_avatar_hash: None,
+                    sender_role_color: None,
+                    author_is_bot: false,
+                    content: None,
+                    embed: None,
+                    components: None,
+                    message_type: "text".into(),
+                    status: "sent".into(),
+                    reply_to_id: None,
+                    pinned: false,
+                    reactions: Vec::new(),
+                    attachments: Vec::new(),
+                    edited_at: None,
+                    created_at: deleted_ts,
+                    deleted_at: Some(deleted_ts),
+                    disappears_at: None,
+                });
             }
         }
     }
@@ -4168,6 +4457,48 @@ mod tests {
         assert!(msg.pinned);
         assert!(msg.edited_at.is_some());
         assert!(msg.deleted_at.is_none());
+    }
+
+    #[test]
+    fn remote_bot_row_is_plaintext_and_never_enters_a_decryptor() {
+        let channel = Uuid::new_v4();
+        let bot_id = Uuid::new_v4();
+        let row = serde_json::json!({
+            "id": Uuid::new_v4().to_string(),
+            "channel_id": channel.to_string(),
+            "sender_id": bot_id.to_string(),
+            "sender_device_id": format!("bot:{bot_id}"),
+            "ciphertext": BOT_PLAINTEXT_SENTINEL,
+            "iv": BOT_PLAINTEXT_SENTINEL,
+            "crypto_meta": null,
+            "content": "bot merhaba",
+            "author_is_bot": true,
+            "message_type": "text",
+            "client_created_at": "2026-02-03T04:05:06+00:00",
+            "server_received_at": "2026-02-03T04:05:07+00:00",
+            "deleted_at": null,
+            "pinned": false,
+            "reactions": [],
+            "attachments": [],
+            "schema_version": 1,
+        });
+
+        let (msg, _) = remote_row_to_message(&row, &channel).expect("bot row must parse");
+        assert_eq!(msg.content.as_deref(), Some("bot merhaba"));
+        assert_eq!(msg.status, MessageStatus::Sent);
+        assert!(is_plaintext_message(&msg, row_author_is_bot(&row)));
+
+        // A normal user row carries real E2EE ciphertext and no plaintext, even
+        // if a rogue `content` value is present on the wire.
+        let mut user_row = row.clone();
+        user_row["ciphertext"] = serde_json::json!("Y3Q=");
+        user_row["iv"] = serde_json::json!("aXY=");
+        user_row["crypto_meta"] = serde_json::json!("mls");
+        user_row["author_is_bot"] = serde_json::json!(false);
+        let (user_msg, _) =
+            remote_row_to_message(&user_row, &channel).expect("user row must parse");
+        assert_eq!(user_msg.content, None);
+        assert!(!is_plaintext_message(&user_msg, false));
     }
 
     #[test]

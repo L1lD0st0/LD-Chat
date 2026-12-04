@@ -189,6 +189,40 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
+/**
+ * `/clear 20` arrives as `args` from the client: named options
+ * (`{ adet: 20 }`), a bare number/string, an array, or free text. The server
+ * fallback purge must be bounded exactly like the Bot-token endpoint.
+ */
+function slashPurgeCount(value: unknown): number {
+  const asCount = (candidate: unknown): number | null => {
+    if (candidate === undefined || candidate === null || candidate === "") return null;
+    const n = typeof candidate === "number" ? candidate : Number(candidate);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  };
+  const direct = asCount(value);
+  if (direct !== null) return Math.min(PURGE_MAX_PER_CALL, Math.max(1, direct));
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const n = asCount(entry);
+      if (n !== null) return Math.min(PURGE_MAX_PER_CALL, Math.max(1, n));
+    }
+    return PURGE_DEFAULT_COUNT;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    for (const key of ["adet", "count", "amount", "limit", "number"]) {
+      const n = asCount(record[key]);
+      if (n !== null) return Math.min(PURGE_MAX_PER_CALL, Math.max(1, n));
+    }
+    for (const entry of Object.values(record)) {
+      const n = asCount(entry);
+      if (n !== null) return Math.min(PURGE_MAX_PER_CALL, Math.max(1, n));
+    }
+  }
+  return PURGE_DEFAULT_COUNT;
+}
+
 // JSON blob guard: must be an object/array, serializable, under the size cap.
 function parseJsonBlob(value: unknown): { ok: true; value: unknown } | { ok: false } {
   if (value === undefined || value === null) return { ok: true, value: null };
@@ -1332,9 +1366,14 @@ async function dispatchBotCommand(db: Db, user: UserContext, req: Request): Prom
   }
 
   const eligibleBots = new Set<string>();
+  const manageBots = new Set<string>();
   for (const install of installs ?? []) {
-    if ((Number(install.permissions ?? 0) & BOT_PERMISSIONS.USE_SLASH_COMMANDS) !== 0) {
+    const permissions = Number(install.permissions ?? 0);
+    if ((permissions & BOT_PERMISSIONS.USE_SLASH_COMMANDS) !== 0) {
       eligibleBots.add(install.bot_user_id);
+    }
+    if ((permissions & BOT_PERMISSIONS.MANAGE_MESSAGES) !== 0) {
+      manageBots.add(install.bot_user_id);
     }
   }
   if (eligibleBots.size === 0) return fail(404, "no_bot_command", req, { message: noBotMessage });
@@ -1400,8 +1439,44 @@ async function dispatchBotCommand(db: Db, user: UserContext, req: Request): Prom
     return fail(500, "event_insert_failed", req);
   }
 
+  // Guaranteed fallback for destructive commands: a bot process may be old,
+  // offline or racing the event stream, so the purge must not depend on it.
+  // The caller already passed admin/manage_messages; the executing bot must be
+  // one of the command targets AND hold MANAGE_MESSAGES, exactly like the
+  // Bot-token purge endpoint. The SLASH_COMMAND event stays for confirmation.
+  let purged: number | null = null;
+  if (command === "clear" || command === "purge") {
+    // Always report a count for destructive commands; 0 means "no eligible
+    // bot with MANAGE_MESSAGES was found, so the server could not purge".
+    purged = 0;
+    const purgeBot = [...targets.keys()].find((botId) => manageBots.has(botId));
+    if (purgeBot) {
+      const requested = slashPurgeCount(args.value ?? {});
+      const result = await purgeMessages(db, purgeBot, channelId, requested, null);
+      if (result.error) {
+        console.error(
+          `[bot-api] slash fallback purge failed server=${serverId} channel=${channelId} error=${result.error}`,
+        );
+        return fail(500, result.error, req, { delivered });
+      }
+      purged = result.deleted;
+      log(
+        `slash fallback purge server=${serverId} channel=${channelId} bot=${purgeBot} deleted=${purged}`,
+      );
+    }
+  }
+
   log(`slash command dispatched server=${serverId} channel=${channelId} command=${command} bots=${delivered}`);
-  return json({ delivered, command, channel_id: channelId }, 200, req);
+  return json(
+    {
+      delivered,
+      command,
+      channel_id: channelId,
+      ...(purged !== null ? { purged } : {}),
+    },
+    200,
+    req,
+  );
 }
 
 async function createInteraction(db: Db, user: UserContext, req: Request): Promise<Response> {
@@ -1671,6 +1746,68 @@ async function deleteChannelMessage(
 }
 
 /**
+ * Tombstone up to `count` non-deleted channel messages (`beforeIso` optional).
+ *
+ * Shared by the Bot-token purge endpoint and the JWT `/bot-command` fallback:
+ * permission/install checks stay in the callers, this only performs the bounded
+ * batch loop. It never hard-deletes — clients filter on `deleted_at`, so an
+ * UPDATE propagates through Realtime to every open client.
+ */
+async function purgeMessages(
+  db: Db,
+  botId: string,
+  channelId: string,
+  count: number,
+  beforeIso: string | null,
+): Promise<{ deleted: number; error: string | null }> {
+  const target = clampInt(count, PURGE_DEFAULT_COUNT, 1, PURGE_MAX_PER_CALL);
+  let deleted = 0;
+
+  while (deleted < target) {
+    const batch = Math.min(PURGE_BATCH_SIZE, target - deleted);
+
+    let selectQuery = db
+      .from("messages")
+      .select("id")
+      .eq("channel_id", channelId)
+      .is("deleted_at", null)
+      .order("server_received_at", { ascending: false })
+      .limit(batch);
+    if (beforeIso !== null) selectQuery = selectQuery.lt("server_received_at", beforeIso);
+
+    const { data: rows, error: selectError } = await selectQuery;
+    if (selectError) {
+      console.error(`[bot-api] purge lookup failed ch=${channelId} code=${selectError.code ?? "unknown"}`);
+      return { deleted, error: "purge_lookup_failed" };
+    }
+    const ids = (rows ?? [])
+      .map((row) => asString(row.id))
+      .filter((id): id is string => id !== null);
+    if (ids.length === 0) break;
+
+    // Same tombstone shape the single-message delete writes: clients filter on
+    // `deleted_at`, so a realtime UPDATE is enough (no hard DELETE needed).
+    const { data: updated, error: updateError } = await db
+      .from("messages")
+      .update({ deleted_at: nowIso(), content: null, embed: null, components: null })
+      .in("id", ids)
+      .is("deleted_at", null)
+      .select("id");
+    if (updateError) {
+      console.error(`[bot-api] purge update failed ch=${channelId} code=${updateError.code ?? "unknown"}`);
+      return { deleted, error: "purge_failed" };
+    }
+
+    // A row deleted by a concurrent request simply does not come back.
+    deleted += (updated ?? []).length;
+    if (ids.length < batch) break;
+  }
+
+  log(`purge ch=${channelId} bot=${botId} deleted=${deleted} requested=${target}`);
+  return { deleted, error: null };
+}
+
+/**
  * POST /bot/channels/:channelId/purge — bulk delete (Bot token).
  *
  * Body: { count?: number, before?: string, all?: boolean }
@@ -1742,50 +1879,9 @@ async function purgeChannelMessages(
   }
 
   const target = all ? PURGE_MAX_PER_CALL : count;
-  let deleted = 0;
-
-  while (deleted < target) {
-    const batch = Math.min(PURGE_BATCH_SIZE, target - deleted);
-
-    let selectQuery = db
-      .from("messages")
-      .select("id")
-      .eq("channel_id", channelId)
-      .is("deleted_at", null)
-      .order("server_received_at", { ascending: false })
-      .limit(batch);
-    if (beforeIso !== null) selectQuery = selectQuery.lt("server_received_at", beforeIso);
-
-    const { data: rows, error: selectError } = await selectQuery;
-    if (selectError) {
-      console.error(`[bot-api] purge lookup failed ch=${channelId} code=${selectError.code ?? "unknown"}`);
-      return fail(500, "purge_lookup_failed", req);
-    }
-    const ids = (rows ?? [])
-      .map((row) => asString(row.id))
-      .filter((id): id is string => id !== null);
-    if (ids.length === 0) break;
-
-    // Same tombstone shape the single-message delete writes: clients filter on
-    // `deleted_at`, so a realtime UPDATE is enough (no hard DELETE needed).
-    const { data: updated, error: updateError } = await db
-      .from("messages")
-      .update({ deleted_at: nowIso(), content: null, embed: null, components: null })
-      .in("id", ids)
-      .is("deleted_at", null)
-      .select("id");
-    if (updateError) {
-      console.error(`[bot-api] purge update failed ch=${channelId} code=${updateError.code ?? "unknown"}`);
-      return fail(500, "purge_failed", req);
-    }
-
-    // A row deleted by a concurrent request simply does not come back.
-    deleted += (updated ?? []).length;
-    if (ids.length < batch) break;
-  }
-
-  log(`purge ch=${channelId} bot=${bot.id} deleted=${deleted} requested=${all ? "all" : count}`);
-  return json({ deleted, channelId }, 200, req);
+  const result = await purgeMessages(db, bot.id, channelId, target, beforeIso);
+  if (result.error) return fail(500, result.error, req);
+  return json({ deleted: result.deleted, channelId }, 200, req);
 }
 
 async function channelServerId(db: Db, channelId: string): Promise<string | null> {

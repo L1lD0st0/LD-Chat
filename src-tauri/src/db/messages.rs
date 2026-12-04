@@ -1,11 +1,48 @@
 //! Message database operations
-//! All queries return encrypted data — decryption happens in the command layer.
+//! User message content stays encrypted at rest; only bot/plaintext rows use
+//! the `content` column (see migration 0020). Decryption happens in the command
+//! layer.
 
 use rusqlite::params;
 use uuid::Uuid;
 use crate::error::{VeilError, VeilResult};
 use crate::db::{cipher, Database};
 use crate::models::message::{Message, MessageStatus, MessageType, Reaction, AttachmentRef};
+
+/// Sentinel `ciphertext`/`iv` value the bot platform writes instead of a real
+/// E2EE payload. The plaintext lives in `messages.content`.
+pub const BOT_PLAINTEXT_SENTINEL: &str = "bot-plaintext";
+
+/// True when a wire row is plaintext that must never be fed to a decryptor.
+///
+/// Bots have no E2EE keys, so the bot-api writes `content` and fills the
+/// NOT NULL ciphertext/iv columns with [`BOT_PLAINTEXT_SENTINEL`]. Older bot
+/// rows (and any plaintext local row) instead show up with an empty
+/// `crypto_meta` plus a non-null `content`.
+pub fn is_plaintext_wire_row(
+    ciphertext: &str,
+    iv: &str,
+    crypto_meta: Option<&str>,
+    content: Option<&str>,
+) -> bool {
+    ciphertext == BOT_PLAINTEXT_SENTINEL
+        || iv == BOT_PLAINTEXT_SENTINEL
+        || (content.is_some()
+            && crypto_meta.map_or(true, |meta| meta.trim().is_empty()))
+}
+
+/// Classify a stored/in-memory message as plaintext. `sender_is_bot` comes from
+/// the local `user_profiles.is_bot` cache (or the wire `author_is_bot` flag) and
+/// covers bot rows whose text was already persisted without the sentinel.
+pub fn is_plaintext_message(msg: &Message, sender_is_bot: bool) -> bool {
+    sender_is_bot
+        || is_plaintext_wire_row(
+            &msg.ciphertext,
+            &msg.iv,
+            msg.crypto_meta.as_deref(),
+            msg.content.as_deref(),
+        )
+}
 
 /// Outcome of merging one remote row into the local store.
 /// `local_status` is the status the row had *before* the merge (`None` when the
@@ -24,19 +61,49 @@ fn same_json<T: serde::Serialize>(a: &T, b: &T) -> bool {
 }
 
 impl Database {
-    /// Insert a message (ciphertext only — never plaintext)
+    /// Plaintext `messages.content` is persisted for exactly two shapes:
+    /// bot/plaintext rows (sentinel) and senders already flagged as bots. User
+    /// E2EE rows keep content in memory only — `content` is never written.
+    fn stores_plaintext_content(&self, msg: &Message) -> bool {
+        msg.content.is_some()
+            && (msg.ciphertext == BOT_PLAINTEXT_SENTINEL
+                || msg.iv == BOT_PLAINTEXT_SENTINEL
+                || self.profile_is_bot(&msg.sender_id))
+    }
+
+    /// `user_profiles.is_bot` cached from the control plane. The column is added
+    /// lazily by the member-list sync (`ensure_profile_bot_column`), so a
+    /// database that predates it simply reports "not a bot" instead of failing
+    /// the message path.
+    pub fn profile_is_bot(&self, user_id: &Uuid) -> bool {
+        self.query_row(
+            "SELECT COALESCE(is_bot, 0) FROM user_profiles WHERE id = ?1",
+            params![user_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false)
+    }
+
+    /// Insert a message (ciphertext only — never plaintext for user messages)
     pub fn insert_message(&self, msg: &Message) -> VeilResult<()> {
         let reactions_json = serde_json::to_string(&msg.reactions)
             .map_err(|_| VeilError::SerializationError)?;
         let attachments_json = serde_json::to_string(&msg.attachments)
             .map_err(|_| VeilError::SerializationError)?;
+        let stored_content: Option<&str> = if self.stores_plaintext_content(msg) {
+            msg.content.as_deref()
+        } else {
+            None
+        };
 
         self.execute(
             r#"INSERT OR REPLACE INTO messages
                (id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                 message_type, status, reply_to_id, pinned, reactions, attachments,
-                edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"#,
+                edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta,
+                content)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"#,
             params![
                 msg.id.to_string(),
                 msg.channel_id.to_string(),
@@ -56,6 +123,7 @@ impl Database {
                 msg.disappears_at.map(|dt| dt.timestamp()),
                 msg.schema_version as i32,
                 msg.crypto_meta,
+                stored_content,
             ],
         )?;
         Ok(())
@@ -79,9 +147,11 @@ impl Database {
         let changed = match &existing {
             None => true,
             Some(prev) => {
+                let next_plaintext = is_plaintext_message(msg, self.profile_is_bot(&msg.sender_id));
                 prev.ciphertext != msg.ciphertext
                     || prev.iv != msg.iv
                     || prev.crypto_meta != msg.crypto_meta
+                    || prev.content != msg.content
                     || prev.message_type != msg.message_type
                     || prev.reply_to_id != msg.reply_to_id
                     || prev.pinned != msg.pinned
@@ -91,6 +161,18 @@ impl Database {
                     || prev.schema_version != msg.schema_version
                     || !same_json(&prev.reactions, &msg.reactions)
                     || !same_json(&prev.attachments, &msg.attachments)
+                    // A bot/plaintext row is always terminal `sent`: a stale
+                    // `locked`/`waiting_key` local row must be reported as a
+                    // change so the merge path re-runs and normalises it.
+                    || (next_plaintext
+                        && matches!(
+                            prev.status,
+                            MessageStatus::Locked
+                                | MessageStatus::WaitingKey
+                                | MessageStatus::Sending
+                                | MessageStatus::Queued
+                                | MessageStatus::Failed
+                        ))
             }
         };
         if !changed {
@@ -101,18 +183,28 @@ impl Database {
             serde_json::to_string(&msg.reactions).map_err(|_| VeilError::SerializationError)?;
         let attachments_json =
             serde_json::to_string(&msg.attachments).map_err(|_| VeilError::SerializationError)?;
+        let stored_content: Option<&str> = if self.stores_plaintext_content(msg) {
+            msg.content.as_deref()
+        } else {
+            None
+        };
         self.execute(
             r#"INSERT INTO messages
                (id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                 message_type, status, reply_to_id, pinned, reactions, attachments,
-                edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+                edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta,
+                content)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                ON CONFLICT(id) DO UPDATE SET
                    ciphertext = CASE WHEN excluded.ciphertext = '' THEN messages.ciphertext
                                      ELSE excluded.ciphertext END,
                    iv = CASE WHEN excluded.ciphertext = '' THEN messages.iv
                              ELSE excluded.iv END,
                    crypto_meta = COALESCE(excluded.crypto_meta, messages.crypto_meta),
+                   content = CASE
+                       WHEN excluded.ciphertext = 'bot-plaintext' OR excluded.iv = 'bot-plaintext'
+                       THEN excluded.content
+                       ELSE COALESCE(excluded.content, messages.content) END,
                    message_type = excluded.message_type,
                    reply_to_id = COALESCE(excluded.reply_to_id, messages.reply_to_id),
                    pinned = excluded.pinned,
@@ -123,6 +215,11 @@ impl Database {
                    disappears_at = COALESCE(excluded.disappears_at, messages.disappears_at),
                    schema_version = excluded.schema_version,
                    status = CASE
+                       WHEN excluded.ciphertext = 'bot-plaintext' OR excluded.iv = 'bot-plaintext'
+                       THEN 'sent'
+                       WHEN excluded.content IS NOT NULL
+                            AND COALESCE(excluded.crypto_meta, '') = ''
+                       THEN 'sent'
                        WHEN messages.status IN ('sending','failed','queued','waiting_key')
                        THEN messages.status ELSE excluded.status END"#,
             params![
@@ -144,6 +241,7 @@ impl Database {
                 msg.disappears_at.map(|dt| dt.timestamp()),
                 msg.schema_version as i32,
                 msg.crypto_meta,
+                stored_content,
             ],
         )?;
         Ok(RemoteMergeOutcome { changed: true, local_status })
@@ -154,7 +252,8 @@ impl Database {
     /// the UI to drop the bubble).
     pub fn apply_remote_tombstone(&self, id: &Uuid, deleted_at: i64) -> VeilResult<bool> {
         let updated = self.execute(
-            r#"UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = ''
+            r#"UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '', content = NULL,
+                      embed = NULL, components = NULL
                WHERE id = ?2 AND (deleted_at IS NULL OR deleted_at < ?1)"#,
             params![deleted_at, id.to_string()],
         )?;
@@ -181,7 +280,7 @@ impl Database {
                 return self.query_map(
                     r#"SELECT id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                                   message_type, status, reply_to_id, pinned, reactions, attachments,
-                                  edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta
+                                  edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                            FROM messages
                            WHERE channel_id = ?1 AND deleted_at IS NULL AND (created_at < ?2 OR (created_at = ?2 AND id < ?3))
                            ORDER BY created_at DESC, id DESC LIMIT ?4"#,
@@ -192,7 +291,7 @@ impl Database {
             return self.query_map(
                 r#"SELECT id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                                  message_type, status, reply_to_id, pinned, reactions, attachments,
-                                 edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta
+                                 edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                           FROM messages
                           WHERE channel_id = ?1 AND deleted_at IS NULL AND id < ?2
                           ORDER BY created_at DESC LIMIT ?3"#,
@@ -204,7 +303,7 @@ impl Database {
         self.query_map(
             r#"SELECT id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                               message_type, status, reply_to_id, pinned, reactions, attachments,
-                              edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta
+                              edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                        FROM messages
                        WHERE channel_id = ?1 AND deleted_at IS NULL
                        ORDER BY created_at DESC LIMIT ?2"#,
@@ -217,7 +316,7 @@ impl Database {
     pub fn soft_delete_message(&self, message_id: &Uuid) -> VeilResult<()> {
         use chrono::Utc;
         self.execute(
-            "UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '' WHERE id = ?2",
+            "UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '', content = NULL, embed = NULL, components = NULL WHERE id = ?2",
             params![Utc::now().timestamp(), message_id.to_string()],
         )?;
         Ok(())
@@ -227,7 +326,7 @@ impl Database {
     pub fn clear_channel_messages(&self, channel_id: &Uuid) -> VeilResult<()> {
         use chrono::Utc;
         self.execute(
-            "UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '' WHERE channel_id = ?2",
+            "UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '', content = NULL, embed = NULL, components = NULL WHERE channel_id = ?2",
             params![Utc::now().timestamp(), channel_id.to_string()],
         )?;
         Ok(())
@@ -238,7 +337,7 @@ impl Database {
         self.query_map(
             r#"SELECT id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                       message_type, status, reply_to_id, pinned, reactions, attachments,
-                      edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta
+                      edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                FROM messages
                WHERE channel_id = ?1 AND pinned = 1 AND deleted_at IS NULL
                ORDER BY created_at DESC"#,
@@ -252,7 +351,7 @@ impl Database {
         let rows = self.query_map(
             r#"SELECT id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                       message_type, status, reply_to_id, pinned, reactions, attachments,
-                      edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta
+                      edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                FROM messages WHERE id = ?1"#,
             params![id.to_string()],
             row_to_message,
@@ -291,6 +390,53 @@ impl Database {
         Ok(())
     }
 
+    /// Persist plaintext for a bot row (backfilled from the server when a local
+    /// row predates the `content` column). Only bot/plaintext rows may call it.
+    pub fn update_message_plaintext_content(
+        &self,
+        id: &Uuid,
+        content: Option<&str>,
+    ) -> VeilResult<()> {
+        self.execute(
+            "UPDATE messages SET content = ?1, status = 'sent' WHERE id = ?2",
+            params![content, id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the opaque bot payloads (`embed` / `components`) for a bot row.
+    /// They are stored as JSON text and never interpreted here.
+    pub fn update_bot_message_payload(
+        &self,
+        id: &Uuid,
+        content: Option<&str>,
+        embed: Option<&str>,
+        components: Option<&str>,
+    ) -> VeilResult<()> {
+        self.execute(
+            r#"UPDATE messages SET
+                   content = COALESCE(?1, content),
+                   embed = ?2,
+                   components = ?3
+               WHERE id = ?4"#,
+            params![content, embed, components, id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Read the stored bot payloads for one message: `(embed_json, components_json)`.
+    pub fn get_message_bot_payload(
+        &self,
+        id: &Uuid,
+    ) -> VeilResult<(Option<String>, Option<String>)> {
+        let rows = self.query_map(
+            "SELECT embed, components FROM messages WHERE id = ?1",
+            params![id.to_string()],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+        )?;
+        Ok(rows.into_iter().next().unwrap_or((None, None)))
+    }
+
     /// Persist the full reactions list for a message
     pub fn update_message_reactions(&self, id: &Uuid, reactions: &[Reaction]) -> VeilResult<()> {
         let reactions_json = serde_json::to_string(reactions)
@@ -309,7 +455,7 @@ impl Database {
         self.query_map(
             r#"SELECT id, channel_id, sender_id, sender_device_id, ciphertext, iv,
                       message_type, status, reply_to_id, pinned, reactions, attachments,
-                      edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta
+                      edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                FROM messages
                WHERE deleted_at IS NULL
                ORDER BY created_at DESC LIMIT ?1"#,
@@ -545,7 +691,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         channel_id: parse_uuid(&row.get::<_, String>(1)?).unwrap_or_else(|_| Uuid::nil()),
         sender_id: parse_uuid(&row.get::<_, String>(2)?).unwrap_or_else(|_| Uuid::nil()),
         sender_device_id: parse_uuid(&row.get::<_, String>(3)?).unwrap_or_else(|_| Uuid::nil()),
-        content: None,
+        content: row.get(18)?,
         ciphertext: row.get(4)?,
         iv: row.get(5)?,
         crypto_meta: row.get(17)?,
@@ -1032,6 +1178,90 @@ mod tests {
         let kept = db.get_message(&msg.id).unwrap().unwrap();
         assert!(kept.deleted_at.is_some());
         assert_eq!(kept.ciphertext, "");
+        assert!(db.get_messages(&channel, None, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bot_plaintext_row_persists_content_and_never_stays_locked() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+        let bot_id = Uuid::new_v4();
+
+        let mut bot_msg = encrypted_message(&DB_KEY, Uuid::new_v4(), channel, "unused");
+        bot_msg.sender_id = bot_id;
+        bot_msg.ciphertext = BOT_PLAINTEXT_SENTINEL.to_string();
+        bot_msg.iv = BOT_PLAINTEXT_SENTINEL.to_string();
+        bot_msg.crypto_meta = None;
+        bot_msg.content = Some("bot merhaba".to_string());
+        bot_msg.status = MessageStatus::Locked;
+
+        db.insert_message(&bot_msg).unwrap();
+        let stored = db.get_message(&bot_msg.id).unwrap().unwrap();
+        assert_eq!(stored.content.as_deref(), Some("bot merhaba"));
+        // The sentinel alone is enough; the wire `author_is_bot` flag is also
+        // accepted for a sender with no usable local profile row.
+        assert!(is_plaintext_message(&stored, false));
+        assert!(is_plaintext_message(&stored, true));
+
+        // A remote refresh of the same bot row must update the text and force
+        // the terminal status back to `sent` even from a stale locked row.
+        let mut refreshed = stored.clone();
+        refreshed.content = Some("bot düzenlendi".to_string());
+        refreshed.status = MessageStatus::Sent;
+        let outcome = db.upsert_remote_message(&refreshed).unwrap();
+        assert!(outcome.changed);
+        let merged = db.get_message(&bot_msg.id).unwrap().unwrap();
+        assert_eq!(merged.content.as_deref(), Some("bot düzenlendi"));
+        assert_eq!(merged.status, MessageStatus::Sent);
+
+        // Embed-only bot rows keep their card/buttons in the payload columns.
+        db.update_bot_message_payload(
+            &bot_msg.id,
+            None,
+            Some(r#"{"title":"rank"}"#),
+            Some(r#"[{"buttons":[]}]"#),
+        )
+        .unwrap();
+        let (embed, components) = db.get_message_bot_payload(&bot_msg.id).unwrap();
+        assert!(embed.unwrap().contains("rank"));
+        assert!(components.unwrap().contains("buttons"));
+    }
+
+    #[test]
+    fn user_e2ee_message_never_persists_plaintext_content() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+
+        let mut msg = encrypted_message(&DB_KEY, Uuid::new_v4(), channel, "gizli");
+        // The send pipeline keeps the plaintext on the in-memory model only.
+        msg.content = Some("gizli".to_string());
+        db.insert_message(&msg).unwrap();
+
+        let stored = db.get_message(&msg.id).unwrap().unwrap();
+        assert_eq!(stored.content, None, "E2EE plaintext must never hit the DB");
+    }
+
+    #[test]
+    fn plaintext_bot_tombstone_clears_its_content() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+        let bot_id = Uuid::new_v4();
+
+        let mut bot_msg = encrypted_message(&DB_KEY, Uuid::new_v4(), channel, "unused");
+        bot_msg.sender_id = bot_id;
+        bot_msg.ciphertext = BOT_PLAINTEXT_SENTINEL.to_string();
+        bot_msg.iv = BOT_PLAINTEXT_SENTINEL.to_string();
+        bot_msg.crypto_meta = None;
+        bot_msg.content = Some("silinecek bot metni".to_string());
+        db.insert_message(&bot_msg).unwrap();
+
+        assert!(db.apply_remote_tombstone(&bot_msg.id, 1_700_000_000).unwrap());
+        let kept = db.get_message(&bot_msg.id).unwrap().unwrap();
+        assert!(kept.deleted_at.is_some());
+        assert_eq!(kept.content, None, "a tombstone must not keep bot plaintext");
         assert!(db.get_messages(&channel, None, 50).unwrap().is_empty());
     }
 
