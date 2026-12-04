@@ -181,7 +181,7 @@
       <div class="veil-settings-row-info">
         <div class="veil-settings-row-label">Açılışta otomatik güncelleme denetimi</div>
         <div class="veil-settings-row-desc">
-          Uygulama açıldığında yeni sürüm olup olmadığını arka planda sessizce kontrol et.
+          Uygulama açıldığında ve 6 saatte bir arka planda kontrol eder; yeni sürüm varsa <strong>sessizce indirip kurar</strong> (hiçbir kurulum penceresi açılmaz). Sesli görüşmedeysen yeniden başlatmayı görüşme bitene kadar bekletir.
         </div>
       </div>
       <Toggle

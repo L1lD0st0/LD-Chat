@@ -140,7 +140,7 @@
         aria-pressed={!media.isMuted}
         onclick={() => mediaStore.toggleMute()}
       >
-        <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={18} />
+        <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={20} />
       </button>
       <button
         class="btn-icon veil-panel-btn"
@@ -150,7 +150,7 @@
         aria-pressed={!media.isDeafened}
         onclick={() => mediaStore.toggleDeafen()}
       >
-        <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={18} />
+        <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={20} />
       </button>
       <button
         class="btn-icon veil-panel-btn"
@@ -158,7 +158,7 @@
         aria-label="Ayarlar"
         onclick={() => uiStore.openModal('settings')}
       >
-        <Icon name="settings" size={18} />
+        <Icon name="settings" size={20} />
       </button>
     </div>
   </div>
@@ -168,7 +168,7 @@
   /* Floating dock spanning the rail + channel list columns */
   .veil-bottom-bar {
     grid-area: bottom-user;
-    width: 316px;
+    width: 340px;
     max-width: calc(100% - 16px);
     margin: 0 8px 8px;
     display: flex;
@@ -236,7 +236,7 @@
     align-items: baseline;
     gap: 4px;
     min-width: 0;
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.2;
     color: #9ca3af;
   }
@@ -312,16 +312,16 @@
     gap: 8px;
   }
   .veil-user-panel :global(.veil-status-trigger .veil-avatar-md) {
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
   }
   .veil-user-panel :global(.veil-status-trigger-label .veil-user-name) {
-    font-size: 14px;
+    font-size: 15px;
     font-weight: 600;
     line-height: 1.25;
   }
   .veil-user-panel :global(.veil-status-trigger-sub) {
-    font-size: 12px;
+    font-size: 13px;
     line-height: 1.25;
   }
 </style>

@@ -517,8 +517,8 @@
     display: flex;
     align-items: center;
     padding: 0 var(--space-4);
-    font-size: var(--text-xs);
-    font-weight: 700;
+    font-size: 12.5px;
+    font-weight: 600;
     text-transform: uppercase;
     letter-spacing: var(--tracking-wider);
     color: var(--veil-text-muted);
@@ -533,8 +533,8 @@
     flex-direction: column;
   }
   .veil-member-category {
-    font-size: var(--text-xs);
-    font-weight: 700;
+    font-size: 12.5px;
+    font-weight: 600;
     text-transform: uppercase;
     letter-spacing: var(--tracking-wider);
     color: var(--veil-text-muted);
@@ -543,8 +543,8 @@
   .veil-member-row {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-1) var(--space-2);
+    gap: 10px;
+    padding: 5px var(--space-2);
     border: none;
     background: transparent;
     border-radius: var(--radius-md);
@@ -553,9 +553,15 @@
     text-align: left;
     transition: background var(--t-fast), color var(--t-fast);
   }
+  .veil-member-row :global(.veil-avatar) {
+    width: 36px;
+    height: 36px;
+    font-size: 14px;
+    flex-shrink: 0;
+  }
   .veil-member-row:hover { background: var(--veil-channel-hover); color: var(--veil-text-primary); }
   .veil-member-name {
-    font-size: 14px;
+    font-size: 15.5px;
     font-weight: 500;
     white-space: nowrap;
     overflow: hidden;

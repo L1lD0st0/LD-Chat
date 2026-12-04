@@ -218,9 +218,9 @@ html[data-amoled="true"] {
   --radius-full: 9999px;
 
   /* Layout */
-  --sidebar-width:            72px;
-  --channel-list-width:       260px;
-  --member-list-width:        252px;
+  --sidebar-width:            76px;
+  --channel-list-width:       280px;
+  --member-list-width:        272px;
   --header-height:            48px;
   --input-area-min:           64px;
   /* Total sidebar offset = icon rail + channel list. Used by VoiceBar and other

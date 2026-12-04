@@ -577,7 +577,7 @@
               }
             }}
           >
-            <Icon name="cog" size={18} />
+            <Icon name="cog" size={20} />
           </button>
         {:else}
           {#if currentSpace.iconHash}
@@ -658,7 +658,7 @@
             onclick={() => uiStore.navigate(ui.activeSpaceId, ch.id)}
             oncontextmenu={(e) => openChannelMenu(e, ch)}
           >
-            <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={18} /></span>
+            <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={20} /></span>
             <span class="veil-channel-name">{ch.name}</span>
             <span class="veil-channel-badges">
               {#if ch.mentioned}
@@ -720,7 +720,7 @@
                   {#if joiningChannelId === ch.id}
                     <div class="veil-spinner veil-spinner-sm"></div>
                   {:else}
-                    <Icon name="volume" size={18} />
+                    <Icon name="volume" size={20} />
                   {/if}
                 </span>
                 <span class="veil-channel-name">{ch.name}</span>
@@ -1016,7 +1016,7 @@
     gap: 8px;
     background: transparent;
     border: none;
-    font-size: 15px;
+    font-size: 17px;
     font-weight: 600;
     letter-spacing: -0.01em;
     color: var(--veil-text-primary);
@@ -1029,7 +1029,7 @@
   .veil-space-header-name {
     flex: 1;
     min-width: 0;
-    font-size: 15px;
+    font-size: 17px;
     font-weight: 600;
     letter-spacing: -0.01em;
     white-space: nowrap;
@@ -1039,7 +1039,7 @@
   .veil-category {
     padding: 0 8px;
     margin: 16px 8px 4px;
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 600;
     letter-spacing: 0.025em;
     text-transform: uppercase;
@@ -1047,14 +1047,14 @@
   }
   .veil-category-left { gap: 4px; }
   .veil-channel-item {
-    height: 34px;
-    min-height: 34px;
-    padding: 6px 10px;
+    height: 38px;
+    min-height: 38px;
+    padding: 7px 10px;
     margin: 0 8px;
     border-radius: 6px;
     gap: 8px;
     color: #9ca3af;
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 500;
   }
   .veil-channel-item:hover {
@@ -1067,7 +1067,7 @@
     font-weight: 500;
   }
   .veil-channel-name {
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 500;
   }
   .veil-channel-scroll {
@@ -1107,15 +1107,21 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding: 4px 6px;
+    padding: 5px 6px;
     border-radius: var(--radius-md);
     min-width: 0;
+  }
+  .veil-voice-member :global(.veil-avatar) {
+    width: 28px;
+    height: 28px;
+    font-size: 12px;
+    flex-shrink: 0;
   }
   .veil-voice-member:hover { background: var(--veil-channel-hover); }
   .veil-voice-member-name {
     flex: 1;
     min-width: 0;
-    font-size: 14px;
+    font-size: 15px;
     font-weight: 500;
     color: var(--veil-text-secondary);
     white-space: nowrap;

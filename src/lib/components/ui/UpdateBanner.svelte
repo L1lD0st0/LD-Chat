@@ -25,46 +25,44 @@
           v{updater.updateInfo.version} hazır
         </span>
         <span class="ld-update-banner-sub">
-          {busy
-            ? `Kuruluyor… %${updater.progress.percentage}`
-            : 'Tek tıkla indir ve kur — yeniden başlatınca aktif olur'}
+          {#if updater.status === 'ready'}
+            Güncelleme hazır — sesli görüşme bitince otomatik yeniden başlar
+          {:else if busy}
+            Sessizce indiriliyor… %{updater.progress.percentage}
+          {:else}
+            Arka planda hazırlanıyor…
+          {/if}
         </span>
       </span>
     </button>
 
     <div class="ld-update-banner-actions">
-      {#if busy}
-        <span class="ld-update-banner-progress" aria-hidden="true">
-          <span class="ld-update-banner-progress-fill" style:width="{updater.progress.percentage}%"></span>
-        </span>
-      {:else}
+      {#if updater.status === 'ready'}
         <button
           type="button"
           class="ld-update-banner-btn"
-          onclick={() => updaterStore.startInstall()}
+          onclick={() => updaterStore.restartNow()}
         >
-          <span>Güncelle</span>
-          <Icon name="arrow-right" size={13} />
+          <span>Yeniden Başlat</span>
+          <Icon name="refresh-cw" size={13} />
         </button>
-        <button
-          type="button"
-          class="ld-update-banner-later"
-          onclick={() => updaterStore.snoozeBanner()}
-          title="24 saat hatırlatma"
-        >
-          Sonra
-        </button>
+      {:else if busy}
+        <span class="ld-update-banner-progress" aria-hidden="true">
+          <span class="ld-update-banner-progress-fill" style:width="{updater.progress.percentage}%"></span>
+        </span>
       {/if}
 
-      <button
-        type="button"
-        class="ld-update-banner-close"
-        onclick={() => updaterStore.dismissBanner()}
-        title="24 saat gizle"
-        aria-label="Güncelleme bildirimini 24 saat gizle"
-      >
-        <Icon name="x" size={14} />
-      </button>
+      {#if !busy}
+        <button
+          type="button"
+          class="ld-update-banner-close"
+          onclick={() => updaterStore.dismissBanner()}
+          title="24 saat gizle"
+          aria-label="Güncelleme bildirimini 24 saat gizle"
+        >
+          <Icon name="x" size={14} />
+        </button>
+      {/if}
     </div>
   </div>
 {/if}
@@ -174,21 +172,7 @@
     border-color: #059669;
   }
 
-  .ld-update-banner-later {
-    padding: 5px 10px;
-    border-radius: 6px;
-    background: transparent;
-    border: 1px solid #262c36;
-    color: #9ca3af;
-    font-size: 12px;
-    transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
-  }
 
-  .ld-update-banner-later:hover {
-    background: #1a1f28;
-    border-color: #2f3743;
-    color: #e5e7eb;
-  }
 
   .ld-update-banner-close {
     width: 26px;

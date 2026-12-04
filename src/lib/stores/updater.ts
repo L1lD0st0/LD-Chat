@@ -10,6 +10,7 @@ import {
   type UpdateProgress,
 } from '$lib/utils/updater';
 import { toastStore } from '$lib/stores/notifications';
+import { mediaStore } from '$lib/stores/media';
 
 export type UpdaterStatus =
   | 'idle'
@@ -84,6 +85,25 @@ function createUpdaterStore() {
 
   const { subscribe, update } = store;
   let inFlight = false;
+  let autoInstalledVersion: string | null = null;
+  let readyWatchStarted = false;
+
+  /** In a voice/video call the update is installed quietly and waits for the call to end. */
+  function inCall(): boolean {
+    return Boolean(get(mediaStore).isInCall);
+  }
+
+  function watchCallEnd() {
+    if (readyWatchStarted) return;
+    readyWatchStarted = true;
+    const unsubscribe = mediaStore.subscribe((media) => {
+      if (!media.isInCall && get(store).status === 'ready') {
+        unsubscribe();
+        readyWatchStarted = false;
+        void restartApplication().catch(() => {});
+      }
+    });
+  }
 
   function autoCheckEnabled(): boolean {
     return readStorage(AUTO_CHECK_KEY) !== 'false';
@@ -104,6 +124,67 @@ function createUpdaterStore() {
       return version;
     } catch {
       return get(store).currentVersion;
+    }
+  }
+
+  async function startInstallImpl(): Promise<void> {
+    const state = get(store);
+    if (!state.updateInfo) return;
+    if (
+      state.status === 'downloading' ||
+      state.status === 'installing' ||
+      state.status === 'ready'
+    ) {
+      return;
+    }
+
+    update((s) => ({
+      ...s,
+      status: 'downloading',
+      errorMessage: null,
+      isModalOpen: false,
+      isBannerVisible: true,
+      progress: { ...initialProgress, status: 'downloading' },
+    }));
+
+    try {
+      await downloadAndApplyUpdate((progress) => {
+        update((s) => ({
+          ...s,
+          status:
+            progress.status === 'idle' || progress.status === 'error'
+              ? s.status
+              : progress.status,
+          progress,
+          errorMessage: progress.errorMessage ?? null,
+        }));
+      });
+
+      update((s) => ({
+        ...s,
+        status: 'ready',
+        progress: { ...s.progress, status: 'ready', percentage: 100 },
+        isBannerVisible: true,
+        isModalOpen: false,
+      }));
+
+      if (inCall()) {
+        // Do not cut an active call: a single "restart" strip waits for the call to end.
+        watchCallEnd();
+      } else {
+        setTimeout(() => {
+          void restartApplication().catch(() => {});
+        }, 800);
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err ?? '');
+      update((s) => ({
+        ...s,
+        status: 'error',
+        errorMessage: message || 'Güncelleme indirilemedi.',
+        isBannerVisible: false,
+        isModalOpen: false,
+      }));
     }
   }
 
@@ -172,6 +253,15 @@ function createUpdaterStore() {
             toastStore.info(`Yeni sürüm mevcut: v${version}`);
           }
         }
+
+        // Zero-prompt OTA: download and install quietly right away. The banner is
+        // only a status strip; nothing asks the user for confirmation.
+        if (!skipped && autoInstalledVersion !== version) {
+          autoInstalledVersion = version;
+          setTimeout(() => {
+            void startInstallImpl();
+          }, 400);
+        }
         return info;
       } catch (err: unknown) {
         const message =
@@ -197,51 +287,7 @@ function createUpdaterStore() {
     },
 
     async startInstall(): Promise<void> {
-      const state = get(store);
-      if (!state.updateInfo) return;
-      if (
-        state.status === 'downloading' ||
-        state.status === 'installing' ||
-        state.status === 'ready'
-      ) {
-        return;
-      }
-
-      update((s) => ({
-        ...s,
-        status: 'downloading',
-        errorMessage: null,
-        isModalOpen: true,
-        isBannerVisible: false,
-        progress: { ...initialProgress, status: 'downloading' },
-      }));
-
-      try {
-        await downloadAndApplyUpdate((progress) => {
-          update((s) => ({
-            ...s,
-            status:
-              progress.status === 'idle' || progress.status === 'error'
-                ? s.status
-                : progress.status,
-            progress,
-            errorMessage: progress.errorMessage ?? null,
-          }));
-        });
-
-        update((s) => ({ ...s, status: 'ready', progress: { ...s.progress, status: 'ready' } }));
-        toastStore.success('Güncelleme kuruldu. Yeniden başlatınca aktif olacak.');
-        void this.restartNow(true);
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err ?? '');
-        update((s) => ({
-          ...s,
-          status: 'error',
-          errorMessage: message || 'Güncelleme indirilemedi.',
-          isModalOpen: true,
-        }));
-        toastStore.error(`Güncelleme başarısız: ${message || 'bilinmeyen hata'}`);
-      }
+      await startInstallImpl();
     },
 
     /** Relaunch into the freshly installed build. */

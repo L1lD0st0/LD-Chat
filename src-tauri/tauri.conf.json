@@ -51,7 +51,7 @@
       "timestampUrl": "",
       "nsis": {
         "installMode": "currentUser",
-        "displayLanguageSelector": true,
+        "displayLanguageSelector": false,
         "languages": ["English", "Turkish"],
         "startMenuFolder": "LD Chat",
         "compression": "lzma",
@@ -72,7 +72,7 @@
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENCODI3RjdCNkJBOEQ3MDUKUldRRjE2aHJlMytDeTU0QmE4VWRmWHJFMjVDaGM0dkwwYjFVTnFWUlVUV2dwankwNGlTbUxHN2kK",
       "endpoints": ["https://ttmadethat.shop/updates/ld-chat/latest.json"],
       "windows": {
-        "installMode": "passive"
+        "installMode": "quiet"
       }
     }
   }

@@ -165,6 +165,7 @@ function createMediaStore() {
   let localAudioCtx: AudioContext | null = null;
   let localAnalyser: AnalyserNode | null = null;
   let localVadTimer: ReturnType<typeof setInterval> | null = null;
+  let vadTrackCleanup: (() => void) | null = null;
   /** Last time each participant was reported as an active speaker (ms). */
   const speakingSeenAt = new Map<string, number>();
   let speakingWatchdog: ReturnType<typeof setInterval> | null = null;
@@ -485,55 +486,104 @@ function createMediaStore() {
         localAudioTrack?.getProcessor()?.processedTrack ?? localAudioTrack?.mediaStreamTrack;
       if (!mediaStreamTrack) return;
 
+      // Safety reset: a dead/ended/muted track must never leave the ring lit.
+      const onTrackGone = () => {
+        if (get({ subscribe }).isSpeaking) {
+          update((s) => ({ ...s, isSpeaking: false }));
+        }
+      };
+      mediaStreamTrack.addEventListener('ended', onTrackGone);
+      mediaStreamTrack.addEventListener('mute', onTrackGone);
+      vadTrackCleanup = () => {
+        mediaStreamTrack.removeEventListener('ended', onTrackGone);
+        mediaStreamTrack.removeEventListener('mute', onTrackGone);
+      };
+
       const stream = new MediaStream([mediaStreamTrack]);
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (!AudioCtx) return;
-      localAudioCtx = new AudioCtx();
-      const source = localAudioCtx.createMediaStreamSource(stream);
-      localAnalyser = localAudioCtx.createAnalyser();
-      localAnalyser.fftSize = 512;
-      localAnalyser.smoothingTimeConstant = 0.4;
-      source.connect(localAnalyser);
+      const ctx = new AudioCtx();
+      localAudioCtx = ctx;
+      // A suspended context yields silence, which used to keep the ring off.
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0;
+      source.connect(analyser);
+      localAnalyser = analyser;
 
-      const buffer = new Uint8Array(localAnalyser.frequencyBinCount);
-      let speakingDecay = 0;
+      // Hysteresis VAD: attack above -48 dB, release below -54 dB, 280 ms hold.
+      const ATTACK_DB = -48;
+      const RELEASE_DB = -54;
+      const HOLD_MS = 280;
+      const TICK_MS = 50;
+      const floatBuf = new Float32Array(analyser.fftSize);
+      const byteBuf = new Uint8Array(analyser.fftSize);
+      let holdUntil = 0;
+      let lastFrameAt = Date.now();
+
+      const readLevelDb = (): number | null => {
+        if (typeof analyser.getFloatTimeDomainData === 'function') {
+          analyser.getFloatTimeDomainData(floatBuf);
+          let sum = 0;
+          for (let i = 0; i < floatBuf.length; i++) sum += floatBuf[i] * floatBuf[i];
+          const rms = Math.sqrt(sum / floatBuf.length);
+          if (!Number.isFinite(rms) || rms <= 0) return null;
+          return 20 * Math.log10(rms);
+        }
+        analyser.getByteTimeDomainData(byteBuf);
+        let sum = 0;
+        for (let i = 0; i < byteBuf.length; i++) {
+          const v = (byteBuf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / byteBuf.length);
+        if (!Number.isFinite(rms) || rms <= 0) return null;
+        return 20 * Math.log10(rms);
+      };
 
       localVadTimer = setInterval(() => {
         if (!room || !localAnalyser) return;
         const current = get({ subscribe });
         if (current.isMuted || current.isDeafened) {
-          speakingDecay = 0;
-          if (current.isSpeaking) {
-            update(s => ({ ...s, isSpeaking: false }));
+          holdUntil = 0;
+          if (current.isSpeaking) update((s) => ({ ...s, isSpeaking: false }));
+          return;
+        }
+        if (localAudioCtx?.state === 'suspended') {
+          void localAudioCtx.resume().catch(() => {});
+        }
+
+        const level = readLevelDb();
+        const now = Date.now();
+        if (level === null) {
+          // No usable frames: bail out instead of holding a stale state.
+          if (now - lastFrameAt > 400 && current.isSpeaking) {
+            holdUntil = 0;
+            update((s) => ({ ...s, isSpeaking: false }));
+          }
+          return;
+        }
+        lastFrameAt = now;
+
+        if (level >= ATTACK_DB) {
+          holdUntil = now + HOLD_MS;
+          if (!current.isSpeaking) update((s) => ({ ...s, isSpeaking: true }));
+          return;
+        }
+
+        if (level < RELEASE_DB) {
+          if (holdUntil !== 0 && now >= holdUntil && current.isSpeaking) {
+            holdUntil = 0;
+            update((s) => ({ ...s, isSpeaking: false }));
           }
           return;
         }
 
-        localAnalyser.getByteTimeDomainData(buffer);
-        let maxDelta = 0;
-        let sumSquares = 0;
-        for (let i = 0; i < buffer.length; i++) {
-          const delta = Math.abs(buffer[i] - 128);
-          if (delta > maxDelta) maxDelta = delta;
-          sumSquares += delta * delta;
-        }
-        const rms = Math.sqrt(sumSquares / buffer.length);
-        // Calibrated speech threshold: real human speech gives RMS > 14 and peak > 30.
-        // Ambient background noise (RMS 3-10, peak 8-20) will no longer trigger false speaking state.
-        const isVoiceDetected = maxDelta > 30 && rms > 14;
-
-        if (isVoiceDetected) {
-          speakingDecay = 8; // ~240ms hold time
-          if (!current.isSpeaking) {
-            update(s => ({ ...s, isSpeaking: true }));
-          }
-        } else if (speakingDecay > 0) {
-          speakingDecay--;
-          if (speakingDecay === 0 && current.isSpeaking) {
-            update(s => ({ ...s, isSpeaking: false }));
-          }
-        }
-      }, 30);
+        // Between release and attack: keep the current state (hysteresis band).
+        if (current.isSpeaking) holdUntil = now + HOLD_MS;
+      }, TICK_MS);
     } catch {
       // Local VAD is best-effort
     }
@@ -544,11 +594,16 @@ function createMediaStore() {
       clearInterval(localVadTimer);
       localVadTimer = null;
     }
+    vadTrackCleanup?.();
+    vadTrackCleanup = null;
     if (localAudioCtx) {
       localAudioCtx.close().catch(() => {});
       localAudioCtx = null;
     }
     localAnalyser = null;
+    if (get({ subscribe }).isSpeaking) {
+      update((s) => ({ ...s, isSpeaking: false }));
+    }
   }
 
   /**

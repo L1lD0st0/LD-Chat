@@ -130,7 +130,7 @@
     border-radius: inherit;
   }
   .veil-avatar.speaking {
-    box-shadow: 0 0 0 2px var(--veil-bg-channel, var(--veil-bg-base)), 0 0 0 4px var(--speaking-color, var(--veil-brand));
+    box-shadow: 0 0 0 2px #10b981;
   }
   .veil-sr-only {
     position: absolute;
