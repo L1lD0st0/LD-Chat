@@ -18,7 +18,7 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
 
-  /** Mobile overlay state â€” controlled by AppLayout */
+  /** Mobile overlay state — controlled by AppLayout */
   let { open = false }: { open?: boolean } = $props();
 
   const ui = $derived($uiStore);
@@ -112,7 +112,7 @@
     } catch (err) {
       const msg = String(err);
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
-        toastStore.error(`Arama baÅŸlatÄ±lamadÄ±: ${msg.replace(/^Error:\s*/, '')}`);
+        toastStore.error(`Arama başlatılamadı: ${msg.replace(/^Error:\s*/, '')}`);
       }
     }
   }
@@ -130,8 +130,8 @@
   const channelName = $derived(
     (function() {
       const name = channelNameFor(spaces.channelsBySpace, spaces.dmChannels, ui.activeSpaceId, media.channelId);
-      if (name && name.length === 36 && name.includes('-')) return 'Ses KanalÄ±';
-      return name || 'Ses KanalÄ±';
+      if (name && name.length === 36 && name.includes('-')) return 'Ses Kanalı';
+      return name || 'Ses Kanalı';
     })()
   );
 
@@ -170,7 +170,7 @@
       if (p?.type === 'voice_presence') {
         const cid = p.channel_id;
         const uid = p.user_id;
-        const name = p.display_name || p.username || 'KullanÄ±cÄ±';
+        const name = p.display_name || p.username || 'Kullanıcı';
         const avatarHash = p.avatar_hash || null;
         if (!uid) return;
         if ((p.action === 'join' || p.action === 'state') && cid) {
@@ -269,8 +269,8 @@
 
   async function deleteChannel(ch: { id: string; name: string }) {
     const ok = await uiStore.confirm(
-      `"${ch.name}" kanalÄ±nÄ± ve tÃ¼m iÃ§eriklerini silmek istediÄŸine emin misin?`,
-      { title: 'KanalÄ± Sil', confirmLabel: 'Sil', danger: true }
+      `"${ch.name}" kanalını ve tüm içeriklerini silmek istediğine emin misin?`,
+      { title: 'Kanalı Sil', confirmLabel: 'Sil', danger: true }
     );
     if (!ok) return;
     try {
@@ -292,7 +292,7 @@
 
     const items: ContextMenuItem[] = [
       {
-        label: ch.channelType === 'voice' ? 'Sese BaÄŸlan' : 'KanalÄ± AÃ§',
+        label: ch.channelType === 'voice' ? 'Sese Bağlan' : 'Kanalı Aç',
         icon: ch.channelType === 'voice' ? 'volume' : 'chat',
         onClick: () => {
           if (ch.channelType === 'voice') {
@@ -306,7 +306,7 @@
 
     if (canManageChannel) {
       items.push({
-        label: 'KanalÄ± DÃ¼zenle & Ä°zinler',
+        label: 'Kanalı Düzenle & İzinler',
         icon: 'settings',
         onClick: () => {
           uiStore.openModal('channel-edit', { spaceId: currentSpace?.id, channelId: ch.id });
@@ -317,11 +317,11 @@
     items.push(
       { label: '', separator: true },
       {
-        label: 'Kanal BaÄŸlantÄ±sÄ±nÄ± Kopyala',
+        label: 'Kanal Bağlantısını Kopyala',
         icon: 'link',
         onClick: async () => {
           await copyText(`https://ttmadethat.shop/channel/${ch.id}`);
-          toastStore.success('Kanal baÄŸlantÄ±sÄ± kopyalandÄ±.');
+          toastStore.success('Kanal bağlantısı kopyalandı.');
         },
       },
       {
@@ -329,7 +329,7 @@
         icon: 'copy',
         onClick: async () => {
           await copyText(ch.id);
-          toastStore.success('Kanal ID\'si kopyalandÄ±.');
+          toastStore.success('Kanal ID\'si kopyalandı.');
         },
       },
     );
@@ -338,7 +338,7 @@
       items.push(
         { label: '', separator: true },
         {
-          label: media.isInCall && media.channelId === ch.id ? 'Kanaldan AyrÄ±l' : 'Sese KatÄ±l',
+          label: media.isInCall && media.channelId === ch.id ? 'Kanaldan Ayrıl' : 'Sese Katıl',
           icon: media.isInCall && media.channelId === ch.id ? 'phone-off' : 'volume',
           onClick: () => {
             if (media.isInCall && media.channelId === ch.id) {
@@ -355,7 +355,7 @@
       items.push(
         { label: '', separator: true },
         {
-          label: 'KanalÄ± Sil',
+          label: 'Kanalı Sil',
           icon: 'x',
           danger: true,
           onClick: () => void deleteChannel(ch),
@@ -375,7 +375,7 @@
     const meta = resolveDmMeta(dm);
     const items: ContextMenuItem[] = [
       {
-        label: 'Sohbeti AÃ§',
+        label: 'Sohbeti Aç',
         icon: 'chat',
         onClick: () => uiStore.navigateDm(dm.id),
       },
@@ -385,7 +385,7 @@
         onClick: () => void startCallInDm(dm.id, false),
       },
       {
-        label: 'GÃ¶rÃ¼ntÃ¼lÃ¼ Ara',
+        label: 'Görüntülü Ara',
         icon: 'video',
         onClick: () => void startCallInDm(dm.id, true),
       },
@@ -393,7 +393,7 @@
 
     if (!meta.isGroup && meta.peerId) {
       items.push({
-        label: 'Profili GÃ¶r',
+        label: 'Profili Gör',
         icon: 'user',
         onClick: () => {
           uiStore.openModal('user-profile', {
@@ -415,11 +415,11 @@
         onClick: () => hideDmChannel(dm.id),
       },
       {
-        label: 'DM BaÄŸlantÄ±sÄ±nÄ± Kopyala',
+        label: 'DM Bağlantısını Kopyala',
         icon: 'link',
         onClick: async () => {
           await copyText(`https://ttmadethat.shop/dm/${dm.id}`);
-          toastStore.success('DM baÄŸlantÄ±sÄ± kopyalandÄ±.');
+          toastStore.success('DM bağlantısı kopyalandı.');
         },
       },
       {
@@ -427,7 +427,7 @@
         icon: 'copy',
         onClick: async () => {
           await copyText(dm.id);
-          toastStore.success('ID kopyalandÄ±.');
+          toastStore.success('ID kopyalandı.');
         },
       },
     );
@@ -454,7 +454,7 @@
     let currentVol = Math.round(mediaStore.getParticipantVolume(p.id) * 100);
     menuItems = [
       {
-        label: 'KullanÄ±cÄ± Sesi',
+        label: 'Kullanıcı Sesi',
         icon: 'volume',
         isSlider: true,
         sliderValue: currentVol,
@@ -466,7 +466,7 @@
         },
       },
       {
-        label: currentVol === 0 ? 'Sesi AÃ§' : 'KullanÄ±cÄ±yÄ± Sustur',
+        label: currentVol === 0 ? 'Sesi Aç' : 'Kullanıcıyı Sustur',
         icon: currentVol === 0 ? 'volume' : 'volume-x',
         onClick: () => {
           const next = currentVol === 0 ? 100 : 0;
@@ -476,7 +476,7 @@
       },
       { label: '', separator: true },
       {
-        label: 'Profili GÃ¶r',
+        label: 'Profili Gör',
         icon: 'user',
         onClick: () => {
           uiStore.openModal('user-profile', {
@@ -488,11 +488,11 @@
         },
       },
       {
-        label: 'KullanÄ±cÄ± AdÄ±nÄ± Kopyala',
+        label: 'Kullanıcı Adını Kopyala',
         icon: 'copy',
         onClick: async () => {
           await copyText(`@${p.name}`);
-          toastStore.success('KullanÄ±cÄ± adÄ± kopyalandÄ±.');
+          toastStore.success('Kullanıcı adı kopyalandı.');
         },
       },
     ];
@@ -506,23 +506,23 @@
     e.stopPropagation();
     menuItems = [
       {
-        label: media.isMuted ? 'Mikrofonu AÃ§' : 'Mikrofonu Kapat',
+        label: media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat',
         icon: media.isMuted ? 'mic-off' : 'mic',
         onClick: () => void mediaStore.toggleMute(),
       },
       {
-        label: media.isDeafened ? 'KulaklÄ±ÄŸÄ± AÃ§' : 'KulaklÄ±ÄŸÄ± Kapat',
+        label: media.isDeafened ? 'Kulaklığı Aç' : 'Kulaklığı Kapat',
         icon: media.isDeafened ? 'volume-x' : 'volume',
         onClick: () => void mediaStore.toggleDeafen(),
       },
       {
-        label: media.isCameraOn ? 'KamerayÄ± Kapat' : 'KamerayÄ± AÃ§',
+        label: media.isCameraOn ? 'Kamerayı Kapat' : 'Kamerayı Aç',
         icon: media.isCameraOn ? 'camera' : 'video-off',
         onClick: () => void mediaStore.toggleCamera(),
       },
       { label: '', separator: true },
       {
-        label: 'Ses AyarlarÄ±',
+        label: 'Ses Ayarları',
         icon: 'settings',
         onClick: () => uiStore.openModal('settings'),
       },
@@ -559,7 +559,7 @@
                 uiStore.openModal('channel-settings', { spaceId: currentSpace.id });
               }
             }}
-            title="Topluluk AyarlarÄ±"
+            title="Topluluk Ayarları"
           >
             {#if currentSpace.iconHash}
               <Avatar hash={currentSpace.iconHash} name={currentSpace.name} size="sm" />
@@ -569,8 +569,8 @@
           <button
             type="button"
             class="btn-icon veil-space-settings-btn"
-            title="Topluluk AyarlarÄ±"
-            aria-label="Topluluk ayarlarÄ±"
+            title="Topluluk Ayarları"
+            aria-label="Topluluk ayarları"
             onclick={() => {
               if (currentSpace) {
                 uiStore.openModal('channel-settings', { spaceId: currentSpace.id });
@@ -604,7 +604,7 @@
             type="button"
             class="veil-dm-search-clear"
             title="Temizle"
-            aria-label="AramayÄ± temizle"
+            aria-label="Aramayı temizle"
             onclick={() => (dmFilter = '')}
           >
             <Icon name="x" size={12} />
@@ -629,14 +629,14 @@
           <span class="veil-category-caret" class:expanded={!collapsedCategories['text']} aria-hidden="true">
             <Icon name="arrow-right" size={11} />
           </span>
-          <span>Metin KanallarÄ±</span>
+          <span>Metin Kanalları</span>
         </div>
         {#if $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
           <button
             type="button"
             class="veil-category-action"
-            title="Kanal OluÅŸtur"
-            aria-label="Metin KanalÄ± OluÅŸtur"
+            title="Kanal Oluştur"
+            aria-label="Metin Kanalı Oluştur"
             onclick={(e) => {
               e.stopPropagation();
               uiStore.openModal('create-channel', { spaceId: currentSpace?.id, defaultType: 'text' });
@@ -686,14 +686,14 @@
             <span class="veil-category-caret" class:expanded={!collapsedCategories['voice']} aria-hidden="true">
               <Icon name="arrow-right" size={11} />
             </span>
-            <span>Ses KanallarÄ±</span>
+            <span>Ses Kanalları</span>
           </div>
           {#if $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
             <button
               type="button"
               class="veil-category-action"
-              title="Ses KanalÄ± OluÅŸtur"
-              aria-label="Ses KanalÄ± OluÅŸtur"
+              title="Ses Kanalı Oluştur"
+              aria-label="Ses Kanalı Oluştur"
               onclick={(e) => {
                 e.stopPropagation();
                 uiStore.openModal('create-channel', { spaceId: currentSpace?.id, defaultType: 'voice' });
@@ -725,11 +725,11 @@
                 </span>
                 <span class="veil-channel-name">{ch.name}</span>
                 {#if media.isInCall && media.channelId === ch.id}
-                  <span class="veil-live-badge" title="BaÄŸlÄ±sÄ±n" aria-label="BaÄŸlÄ±sÄ±n"><span class="veil-live-dot" aria-hidden="true"></span></span>
+                  <span class="veil-live-badge" title="Bağlısın" aria-label="Bağlısın"><span class="veil-live-dot" aria-hidden="true"></span></span>
                 {/if}
               </button>
               {#if media.isInCall && media.channelId === ch.id}
-                <div class="veil-voice-members" role="list" aria-label="Ses kanalÄ±ndakiler">
+                <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each media.participants as p (p.id)}
                     <div
                       class="veil-voice-member"
@@ -741,16 +741,16 @@
                       <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
                       <div class="veil-voice-badges">
                         {#if p.isMuted}
-                          <span class="veil-voice-status-icon muted" title="Mikrofon KapalÄ±"><Icon name="mic-off" size={12} /></span>
+                          <span class="veil-voice-status-icon muted" title="Mikrofon Kapalı"><Icon name="mic-off" size={12} /></span>
                         {/if}
                         {#if p.isDeafened}
-                          <span class="veil-voice-status-icon deafened" title="KulaklÄ±k KapalÄ±"><Icon name="volume-x" size={12} /></span>
+                          <span class="veil-voice-status-icon deafened" title="Kulaklık Kapalı"><Icon name="volume-x" size={12} /></span>
                         {/if}
                         {#if p.isVideoOn}
-                          <span class="veil-voice-status-icon camera" title="Kamera AÃ§Ä±k"><Icon name="camera" size={12} /></span>
+                          <span class="veil-voice-status-icon camera" title="Kamera Açık"><Icon name="camera" size={12} /></span>
                         {/if}
                         {#if p.isScreenSharing}
-                          <span class="veil-voice-status-icon screen" title="Ekran PaylaÅŸÄ±yor"><Icon name="broadcast" size={12} /></span>
+                          <span class="veil-voice-status-icon screen" title="Ekran Paylaşıyor"><Icon name="broadcast" size={12} /></span>
                         {/if}
                       </div>
                     </div>
@@ -771,22 +771,22 @@
                     </span>
                     <div class="veil-voice-badges">
                       {#if media.isMuted}
-                        <span class="veil-voice-status-icon muted" title="Mikrofon KapalÄ±"><Icon name="mic-off" size={12} /></span>
+                        <span class="veil-voice-status-icon muted" title="Mikrofon Kapalı"><Icon name="mic-off" size={12} /></span>
                       {/if}
                       {#if media.isDeafened}
-                        <span class="veil-voice-status-icon deafened" title="KulaklÄ±k KapalÄ±"><Icon name="volume-x" size={12} /></span>
+                        <span class="veil-voice-status-icon deafened" title="Kulaklık Kapalı"><Icon name="volume-x" size={12} /></span>
                       {/if}
                       {#if media.isCameraOn}
-                        <span class="veil-voice-status-icon camera" title="Kamera AÃ§Ä±k"><Icon name="camera" size={12} /></span>
+                        <span class="veil-voice-status-icon camera" title="Kamera Açık"><Icon name="camera" size={12} /></span>
                       {/if}
                       {#if media.isScreenSharing}
-                        <span class="veil-voice-status-icon screen" title="Ekran PaylaÅŸÄ±yor"><Icon name="broadcast" size={12} /></span>
+                        <span class="veil-voice-status-icon screen" title="Ekran Paylaşıyor"><Icon name="broadcast" size={12} /></span>
                       {/if}
                     </div>
                   </div>
                 </div>
               {:else if (remoteVoiceUsers[ch.id]?.length ?? 0) > 0}
-                <div class="veil-voice-members" role="list" aria-label="Ses kanalÄ±ndakiler">
+                <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each remoteVoiceUsers[ch.id] as user (user.id)}
                     <div
                       class="veil-voice-member"
@@ -798,16 +798,16 @@
                       <span class="veil-voice-member-name" class:speaking={user.isSpeaking}>{user.name}</span>
                       <div class="veil-voice-badges">
                         {#if user.isMuted}
-                          <span class="veil-voice-status-icon muted" title="Mikrofon KapalÄ±"><Icon name="mic-off" size={12} /></span>
+                          <span class="veil-voice-status-icon muted" title="Mikrofon Kapalı"><Icon name="mic-off" size={12} /></span>
                         {/if}
                         {#if user.isDeafened}
-                          <span class="veil-voice-status-icon deafened" title="KulaklÄ±k KapalÄ±"><Icon name="volume-x" size={12} /></span>
+                          <span class="veil-voice-status-icon deafened" title="Kulaklık Kapalı"><Icon name="volume-x" size={12} /></span>
                         {/if}
                         {#if user.isVideoOn}
-                          <span class="veil-voice-status-icon camera" title="Kamera AÃ§Ä±k"><Icon name="camera" size={12} /></span>
+                          <span class="veil-voice-status-icon camera" title="Kamera Açık"><Icon name="camera" size={12} /></span>
                         {/if}
                         {#if user.isScreenSharing}
-                          <span class="veil-voice-status-icon screen" title="Ekran PaylaÅŸÄ±yor"><Icon name="broadcast" size={12} /></span>
+                          <span class="veil-voice-status-icon screen" title="Ekran Paylaşıyor"><Icon name="broadcast" size={12} /></span>
                         {/if}
                       </div>
                     </div>
@@ -830,7 +830,7 @@
           <span class="veil-home-nav-icon" aria-hidden="true">
             <Icon name="users" size={18} />
           </span>
-          <span class="veil-home-nav-label">ArkadaÅŸlar</span>
+          <span class="veil-home-nav-label">Arkadaşlar</span>
           {#if pendingIncomingCount > 0}
             <span class="veil-badge veil-home-nav-badge" aria-label="{pendingIncomingCount} bekleyen istek">
               {pendingIncomingCount > 99 ? '99+' : pendingIncomingCount}
@@ -847,18 +847,18 @@
           <span class="veil-home-nav-icon" aria-hidden="true">
             <Icon name="compass" size={18} />
           </span>
-          <span class="veil-home-nav-label">TopluluklarÄ± KeÅŸfet</span>
+          <span class="veil-home-nav-label">Toplulukları Keşfet</span>
         </button>
       </nav>
 
       <!-- Direct Messages section header -->
       <div class="veil-dm-section-header">
-        <span class="veil-dm-section-title">DÄ°REKT MESAJLAR</span>
+        <span class="veil-dm-section-title">DİREKT MESAJLAR</span>
         <button
           type="button"
           class="veil-dm-create-group-btn"
-          title="Grup DM OluÅŸtur"
-          aria-label="Grup DM OluÅŸtur"
+          title="Grup DM Oluştur"
+          aria-label="Grup DM Oluştur"
           onclick={() => uiStore.openModal('create-group-dm')}
         >
           <Icon name="plus" size={14} />
@@ -869,9 +869,9 @@
       {#if visibleDms.length === 0}
         <div class="veil-dm-sidebar-empty">
           {#if dmFilter.trim()}
-            <span>EÅŸleÅŸen sohbet bulunamadÄ±.</span>
+            <span>Eşleşen sohbet bulunamadı.</span>
           {:else}
-            <span>HenÃ¼z aÃ§Ä±k sohbet yok. Bir arkadaÅŸÄ±na tÄ±klayÄ±p mesaj yaz.</span>
+            <span>Henüz açık sohbet yok. Bir arkadaşına tıklayıp mesaj yaz.</span>
           {/if}
         </div>
       {:else}
@@ -1148,18 +1148,19 @@
     width: 100%;
     padding: 8px 10px;
     border-radius: var(--radius-md);
-    color: var(--veil-text-secondary);
+    background: transparent;
+    color: #9ca3af;
     font-size: var(--text-base);
     font-weight: 500;
     transition: background var(--t-fast), color var(--t-fast);
   }
   .veil-home-nav-btn:hover {
-    background: var(--veil-channel-hover);
-    color: var(--veil-text-primary);
+    background: #14181f;
+    color: #e5e7eb;
   }
   .veil-home-nav-btn.active {
-    background: var(--veil-channel-active);
-    color: var(--veil-text-primary);
+    background: #1a1f28;
+    color: #ffffff;
     font-weight: 600;
   }
   .veil-home-nav-icon {
@@ -1168,11 +1169,13 @@
     justify-content: center;
     width: 22px;
     flex-shrink: 0;
-    color: var(--veil-text-muted);
+    color: #9ca3af;
   }
-  .veil-home-nav-btn:hover .veil-home-nav-icon,
+  .veil-home-nav-btn:hover .veil-home-nav-icon {
+    color: #e5e7eb;
+  }
   .veil-home-nav-btn.active .veil-home-nav-icon {
-    color: var(--veil-text-primary);
+    color: #ffffff;
   }
   .veil-home-nav-label {
     flex: 1;

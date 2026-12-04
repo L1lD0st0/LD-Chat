@@ -1,14 +1,14 @@
 /**
- * veilanon deep-link ve web baÄŸlantÄ±sÄ± iÅŸleme motoru.
+ * veilanon deep-link ve web bağlantısı işleme motoru.
  *
- * Desteklenen URL biÃ§imleri (hem `veilanon://` protokolÃ¼ hem `https://ttmadethat.shop` vb. alan adlarÄ±):
- *   veilanon://invite/CODE veya /join/KOD veya /c/KOD â†’ topluluk daveti / katÄ±lma
- *   veilanon://u/USERNAME veya /user/KULLANICI veya /profile/KULLANICI â†’ kullanÄ±cÄ± profili
- *   veilanon://friend/USERNAME veya /friend-request/KULLANICI veya /add-friend/KULLANICI â†’ arkadaÅŸlÄ±k
- *   veilanon://server/SPACE_ID veya /space/SPACE_ID veya /spaces/SPACE_ID â†’ topluluÄŸa git
- *   veilanon://channel/CHANNEL_ID veya /channels/SPACE_ID/CHANNEL_ID â†’ kanala git
- *   veilanon://message/CH/ID veya /channels/SPACE_ID/CH/MSG â†’ belirli mesaja git ve odaklan
- *   veilanon://dm/DM_ID veya /direct/DM_ID â†’ direkt mesaja git
+ * Desteklenen URL biçimleri (hem `veilanon://` protokolü hem `https://ttmadethat.shop` vb. alan adları):
+ *   veilanon://invite/CODE veya /join/KOD veya /c/KOD → topluluk daveti / katılma
+ *   veilanon://u/USERNAME veya /user/KULLANICI veya /profile/KULLANICI → kullanıcı profili
+ *   veilanon://friend/USERNAME veya /friend-request/KULLANICI veya /add-friend/KULLANICI → arkadaşlık
+ *   veilanon://server/SPACE_ID veya /space/SPACE_ID veya /spaces/SPACE_ID → topluluğa git
+ *   veilanon://channel/CHANNEL_ID veya /channels/SPACE_ID/CHANNEL_ID → kanala git
+ *   veilanon://message/CH/ID veya /channels/SPACE_ID/CH/MSG → belirli mesaja git ve odaklan
+ *   veilanon://dm/DM_ID veya /direct/DM_ID → direkt mesaja git
  */
 import { get } from 'svelte/store';
 import { uiStore } from '$lib/stores/ui';
@@ -53,7 +53,7 @@ export function parseDeepLink(raw: string): DeepLinkAction {
   const fromWeb = clean.startsWith('http://') || clean.startsWith('https://');
   const stripped = fromWeb ? stripAppHost(clean) : clean;
 
-  // Query parametresi varsa Ã¶nce kontrol et (Ã¶rn: /invite?code=ABC123DEF veya ?uri=veilanon://...)
+  // Query parametresi varsa önce kontrol et (örn: /invite?code=ABC123DEF veya ?uri=veilanon://...)
   if (stripped.includes('?')) {
     try {
       const qIndex = stripped.indexOf('?');
@@ -83,7 +83,7 @@ export function parseDeepLink(raw: string): DeepLinkAction {
   const second = segs[2] ? decodeURIComponent(segs[2]) : '';
   const third = segs[3] ? decodeURIComponent(segs[3]) : '';
 
-  // 1. Davet / KatÄ±lma
+  // 1. Davet / Katılma
   if ((root === 'invite' || root === 'join' || root === 'c') && first) {
     return { kind: 'invite', code: first };
   }
@@ -93,7 +93,7 @@ export function parseDeepLink(raw: string): DeepLinkAction {
     return { kind: 'profile', username: first.replace(/^@/, '') };
   }
 
-  // 3. ArkadaÅŸlÄ±k
+  // 3. Arkadaşlık
   if ((root === 'friend' || root === 'friend-request' || root === 'add-friend') && first) {
     return { kind: 'friend', username: first.replace(/^@/, '') };
   }
@@ -129,7 +129,7 @@ export function parseDeepLink(raw: string): DeepLinkAction {
     return { kind: 'dm', dmId: first };
   }
 
-  // 9. DoÄŸrudan tek segment @username desteÄŸi
+  // 9. Doğrudan tek segment @username desteği
   if (root.startsWith('@') && root.length > 1) {
     return { kind: 'profile', username: root.replace(/^@/, '') };
   }
@@ -155,17 +155,17 @@ export async function handleDeepLink(raw: string): Promise<void> {
       try {
         let space;
         try {
-          // Ã–nce standart davet kodu olarak Ã§Ã¶z
+          // Önce standart davet kodu olarak çöz
           space = await spaceStore.redeem(action.code);
         } catch {
-          // BaÅŸarÄ±sÄ±z olursa Ã¶zel kÄ±sa baÄŸlantÄ± / vanity link veya aÃ§Ä±k topluluk olarak katÄ±lmayÄ± dene
+          // Başarısız olursa özel kısa bağlantı / vanity link veya açık topluluk olarak katılmayı dene
           space = await spaceStore.joinPublic(action.code);
         }
-        toastStore.success(`TopluluÄŸa katÄ±ldÄ±n: ${space.name}`);
+        toastStore.success(`Topluluğa katıldın: ${space.name}`);
         uiStore.navigate(space.id, null);
         await spaceStore.loadChannels(space.id);
       } catch {
-        toastStore.error('Davet veya topluluk baÄŸlantÄ±sÄ± geÃ§ersiz ya da sÃ¼resi dolmuÅŸ.');
+        toastStore.error('Davet veya topluluk bağlantısı geçersiz ya da süresi dolmuş.');
       }
       break;
     }
@@ -181,7 +181,7 @@ export async function handleDeepLink(raw: string): Promise<void> {
           onlineStatus: p.onlineStatus,
         });
       } catch {
-        toastStore.error(`@${action.username} kullanÄ±cÄ±sÄ± bulunamadÄ±.`);
+        toastStore.error(`@${action.username} kullanıcısı bulunamadı.`);
       }
       break;
     }
@@ -192,7 +192,7 @@ export async function handleDeepLink(raw: string): Promise<void> {
         uiStore.navigate(space.id, null);
         await spaceStore.loadChannels(space.id);
       } else {
-        // KullanÄ±cÄ± henÃ¼z Ã¼ye deÄŸilse, katÄ±lmayÄ± dene
+        // Kullanıcı henüz üye değilse, katılmayı dene
         try {
           let joined;
           try {
@@ -200,11 +200,11 @@ export async function handleDeepLink(raw: string): Promise<void> {
           } catch {
             joined = await spaceStore.redeem(action.spaceId);
           }
-          toastStore.success(`TopluluÄŸa katÄ±ldÄ±n: ${joined.name}`);
+          toastStore.success(`Topluluğa katıldın: ${joined.name}`);
           uiStore.navigate(joined.id, null);
           await spaceStore.loadChannels(joined.id);
         } catch {
-          toastStore.error('Topluluk bulunamadÄ± veya Ã¼ye deÄŸilsin.');
+          toastStore.error('Topluluk bulunamadı veya üye değilsin.');
         }
       }
       break;
@@ -214,7 +214,7 @@ export async function handleDeepLink(raw: string): Promise<void> {
       await Promise.all(get(spaceStore).spaces.map(s => spaceStore.loadChannels(s.id)));
       const state = get(spaceStore);
 
-      // EÄŸer spaceId biliniyorsa doÄŸrudan oraya git
+      // Eğer spaceId biliniyorsa doğrudan oraya git
       if (action.spaceId && state.channelsBySpace[action.spaceId]) {
         const ch = state.channelsBySpace[action.spaceId].find(c => c.id === action.channelId);
         if (ch) {
@@ -223,7 +223,7 @@ export async function handleDeepLink(raw: string): Promise<void> {
         }
       }
 
-      // DeÄŸilse tÃ¼m kanallarda ara
+      // Değilse tüm kanallarda ara
       for (const spaceId of Object.keys(state.channelsBySpace)) {
         const ch = state.channelsBySpace[spaceId].find(c => c.id === action.channelId);
         if (ch) {
@@ -231,7 +231,7 @@ export async function handleDeepLink(raw: string): Promise<void> {
           return;
         }
       }
-      toastStore.error('Kanal bulunamadÄ±.');
+      toastStore.error('Kanal bulunamadı.');
       break;
     }
     case 'message': {
@@ -266,7 +266,7 @@ export async function handleDeepLink(raw: string): Promise<void> {
         return;
       }
 
-      toastStore.error('Kanal veya mesaj bulunamadÄ±.');
+      toastStore.error('Kanal veya mesaj bulunamadı.');
       break;
     }
     case 'dm': {
@@ -276,12 +276,12 @@ export async function handleDeepLink(raw: string): Promise<void> {
       if (dm) {
         uiStore.navigateDm(dm.id);
       } else {
-        // ID doÄŸrudan kanal ID'si olarak aÃ§Ä±lmayÄ± denensin
+        // ID doğrudan kanal ID'si olarak açılmayı denensin
         uiStore.navigateDm(action.dmId);
       }
       break;
     }
     default:
-      toastStore.info('Bu baÄŸlantÄ± tanÄ±nmadÄ±.');
+      toastStore.info('Bu bağlantı tanınmadı.');
   }
 }

@@ -1,6 +1,6 @@
 <script lang="ts">
   /**
-   * Home â€” Discord-style main surface:
+   * Home — Discord-style main surface:
    * - 'friends' (default): unified Friends bar & list with instant 1:1 DM & calling
    * - 'discover': Community discovery, user's communities, and invite redemption
    */
@@ -25,7 +25,7 @@
   let inviteCode = $state('');
   let redeeming = $state(false);
 
-  // AÃ§Ä±k TopluluklarÄ± KeÅŸfet
+  // Açık Toplulukları Keşfet
   let discoverSearch = $state('');
   let discoverSpaces = $state<SpaceInfo[]>([]);
   let searchingPublic = $state(false);
@@ -85,10 +85,10 @@
     joiningSpaceId = sp.id;
     try {
       const space = await spaceStore.joinPublic(sp.customLink || sp.id);
-      toastStore.success(`TopluluÄŸa katÄ±ldÄ±n: ${space.name}`);
+      toastStore.success(`Topluluğa katıldın: ${space.name}`);
       void uiStore.navigateSpace(space.id);
     } catch (err) {
-      toastStore.error(`TopluluÄŸa katÄ±lÄ±namadÄ±: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(`Topluluğa katılınamadı: ${String(err).replace(/^Error:\s*/, '')}`);
     } finally {
       joiningSpaceId = null;
     }
@@ -116,11 +116,11 @@
       }
       code = code.trim().replace(/^@/, '');
       const space = await spaceStore.redeem(code);
-      toastStore.success(`TopluluÄŸa katÄ±ldÄ±n: ${space.name}`);
+      toastStore.success(`Topluluğa katıldın: ${space.name}`);
       inviteCode = '';
       void uiStore.navigateSpace(space.id);
     } catch {
-      toastStore.error('Davet kodu veya baÄŸlantÄ±sÄ± geÃ§ersiz ya da sÃ¼resi dolmuÅŸ.');
+      toastStore.error('Davet kodu veya bağlantısı geçersiz ya da süresi dolmuş.');
     } finally {
       redeeming = false;
     }
@@ -141,7 +141,7 @@
         <span class="veil-discover-header-icon" aria-hidden="true">
           <Icon name="compass" size={18} />
         </span>
-        <h2 class="veil-discover-header-title">TopluluklarÄ± KeÅŸfet</h2>
+        <h2 class="veil-discover-header-title">Toplulukları Keşfet</h2>
         <div class="veil-discover-sep" aria-hidden="true"></div>
         <button
           type="button"
@@ -149,22 +149,22 @@
           onclick={() => spaceStore.setHomeView('friends')}
         >
           <Icon name="users" size={14} />
-          <span>ArkadaÅŸlar</span>
+          <span>Arkadaşlar</span>
         </button>
       </div>
 
       <div class="veil-discover-header-right">
         <button
           type="button"
-          class="btn btn-primary btn-sm"
+          class="veil-create-btn"
           onclick={() => uiStore.openModal('create-space')}
         >
           <Icon name="plus" size={14} />
-          <span>Topluluk OluÅŸtur</span>
+          <span>Topluluk Oluştur</span>
         </button>
         <button
           type="button"
-          class="btn-icon veil-home-notif-btn"
+          class="veil-home-notif-btn"
           title="Bildirimler"
           aria-label="Bildirimler"
           aria-expanded={notifOpen}
@@ -183,16 +183,16 @@
     <div class="veil-discover-scroll">
       <div class="veil-discover-inner">
         <!-- Invite Join Strip -->
-        <section class="veil-discover-card" aria-label="Davet kodu ile katÄ±l">
+        <section class="veil-discover-card" aria-label="Davet kodu ile katıl">
           <div class="veil-discover-card-head">
-            <h3>Davet Linki veya Kodu ile KatÄ±l</h3>
-            <p>Bir arkadaÅŸÄ±nÄ±n paylaÅŸtÄ±ÄŸÄ± sunucu davet baÄŸlantÄ±sÄ±nÄ± veya kodunu yapÄ±ÅŸtÄ±rarak anÄ±nda katÄ±l.</p>
+            <h3>Davet Linki veya Kodu ile Katıl</h3>
+            <p>Bir arkadaşının paylaştığı sunucu davet bağlantısını veya kodunu yapıştırarak anında katıl.</p>
           </div>
           <div class="veil-invite-row">
             <input
-              class="veil-input veil-mono-input"
+              class="veil-invite-input"
               bind:value={inviteCode}
-              placeholder="ttmadethat.shop/join/â€¦ veya davet kodu"
+              placeholder="ttmadethat.shop/join/… veya davet kodu"
               aria-label="Davet linki veya kodu"
               maxlength={120}
               autocomplete="off"
@@ -200,20 +200,20 @@
             />
             <button
               type="button"
-              class="btn btn-primary"
+              class="veil-join-btn"
               onclick={() => void redeemInvite()}
               disabled={!inviteCode.trim() || redeeming}
             >
-              {redeeming ? 'KatÄ±lÄ±yorâ€¦' : 'Sunucuya KatÄ±l'}
+              {redeeming ? 'Katılıyor…' : 'Sunucuya Katıl'}
             </button>
           </div>
         </section>
 
         <!-- User's Spaces -->
         {#if spaces.spaces.length > 0}
-          <section class="veil-discover-section" aria-label="TopluluklarÄ±n">
+          <section class="veil-discover-section" aria-label="Toplulukların">
             <div class="veil-discover-section-head">
-              <h3>TopluluklarÄ±n ({spaces.spaces.length})</h3>
+              <h3>Toplulukların ({spaces.spaces.length})</h3>
             </div>
             <div class="veil-my-spaces-grid">
               {#each spaces.spaces as space (space.id)}
@@ -228,7 +228,7 @@
                   <span class="veil-space-row-info">
                     <span class="veil-space-row-name">{space.name}</span>
                     <span class="veil-space-row-meta">
-                      {space.memberCount} Ã¼ye{space.isOwner ? ' Â· Sahip' : ''}
+                      {space.memberCount} üye{space.isOwner ? ' · Sahip' : ''}
                     </span>
                   </span>
                   <Icon name="arrow-right" size={14} />
@@ -239,18 +239,18 @@
         {/if}
 
         <!-- Public Communities -->
-        <section class="veil-discover-section" aria-label="AÃ§Ä±k topluluklar">
+        <section class="veil-discover-section" aria-label="Açık topluluklar">
           <div class="veil-discover-section-head">
             <div class="veil-discover-section-title">
               <Icon name="compass" size={16} />
-              <h3>AÃ§Ä±k Topluluklar</h3>
+              <h3>Açık Topluluklar</h3>
             </div>
             <div class="veil-discover-search-box">
               <Icon name="search" size={14} />
               <input
                 type="search"
                 class="veil-discover-search-input"
-                placeholder="Topluluk araâ€¦"
+                placeholder="Topluluk ara…"
                 bind:value={discoverSearch}
                 oninput={debouncedSearch}
               />
@@ -260,13 +260,13 @@
           {#if searchingPublic}
             <div class="veil-home-loading">
               <div class="veil-spinner"></div>
-              <span>AÃ§Ä±k topluluklar taranÄ±yorâ€¦</span>
+              <span>Açık topluluklar taranıyor…</span>
             </div>
           {:else if discoverSpaces.length === 0}
             <div class="veil-home-empty">
               <div class="veil-home-empty-icon"><Icon name="compass" size={38} /></div>
-              <p>AÃ§Ä±k topluluk bulunamadÄ±</p>
-              <span>Topluluk ayarlarÄ±ndan kendi topluluÄŸunu herkese aÃ§Ä±k hale getirebilirsin.</span>
+              <p>Açık topluluk bulunamadı</p>
+              <span>Topluluk ayarlarından kendi topluluğunu herkese açık hale getirebilirsin.</span>
             </div>
           {:else}
             <div class="veil-communities-grid">
@@ -282,47 +282,44 @@
                   <div class="veil-community-card-body">
                     <div class="veil-community-card-top">
                       <div class="veil-community-card-avatar-wrap">
-                        <Avatar name={sp.name} hash={sp.iconHash} size="md" />
+                        <Avatar name={sp.name} hash={sp.iconHash} size="2xl" />
                       </div>
                       <div class="veil-community-card-info">
                         <span class="veil-community-name">{sp.name}</span>
                         <span class="veil-community-members">
-                          <span class="veil-online-dot"></span>
-                          {sp.memberCount || 1} Ã¼ye
+                          • {sp.memberCount || 1} üye
                         </span>
                       </div>
-                    </div>
-
-                    <p class="veil-community-desc">
-                      {sp.description || 'Bu topluluk gizlilik odaklÄ± sohbet ve paylaÅŸÄ±mlar iÃ§in aÃ§Ä±lmÄ±ÅŸtÄ±r.'}
-                    </p>
-
-                    <div class="veil-community-card-footer">
-                      {#if sp.customLink}
-                        <span class="veil-community-link-tag">/{sp.customLink}</span>
-                      {:else}
-                        <span></span>
-                      {/if}
                       {#if isJoined}
                         <button
                           type="button"
-                          class="btn btn-secondary btn-sm"
+                          class="veil-card-btn"
                           onclick={() => void uiStore.navigateSpace(sp.id)}
                         >
                           <Icon name="check" size={13} />
-                          <span>GÃ¶rÃ¼ntÃ¼le</span>
+                          <span>Görüntüle</span>
                         </button>
                       {:else}
                         <button
                           type="button"
-                          class="btn btn-primary btn-sm"
+                          class="veil-card-btn"
                           onclick={() => void joinPublicSpace(sp)}
                           disabled={joiningSpaceId === sp.id}
                         >
-                          {joiningSpaceId === sp.id ? 'KatÄ±lÄ±yorâ€¦' : 'KatÄ±l'}
+                          {joiningSpaceId === sp.id ? 'Katılıyor…' : 'Katıl'}
                         </button>
                       {/if}
                     </div>
+
+                    <p class="veil-community-desc">
+                      {sp.description || 'Bu topluluk gizlilik odaklı sohbet ve paylaşımlar için açılmıştır.'}
+                    </p>
+
+                    {#if sp.customLink}
+                      <div class="veil-community-card-footer">
+                        <span class="veil-community-link-tag">/{sp.customLink}</span>
+                      </div>
+                    {/if}
                   </div>
                 </div>
               {/each}
@@ -344,172 +341,253 @@
     height: 100%;
     display: flex;
     flex-direction: column;
-    background: var(--veil-bg-base);
+    background: #0b0d11;
     overflow: hidden;
   }
 
+  /* ---------- 48px discover top bar ---------- */
   .veil-discover-header {
-    height: var(--header-height);
-    min-height: var(--header-height);
+    height: 48px;
+    min-height: 48px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 var(--space-4);
-    border-bottom: 1px solid var(--veil-border-subtle);
-    background: var(--veil-bg-base);
+    padding: 0 16px;
+    border-bottom: 1px solid #1e232d;
+    background: #0b0d11;
     flex-shrink: 0;
-    gap: var(--space-3);
+    gap: 12px;
   }
   .veil-discover-header-left {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: 8px;
     min-width: 0;
   }
   .veil-discover-header-icon {
     display: inline-flex;
     align-items: center;
-    color: var(--veil-text-muted);
+    color: #9ca3af;
   }
   .veil-discover-header-title {
-    font-size: var(--text-md);
-    font-weight: 700;
-    color: var(--veil-text-primary);
+    font-size: 15px;
+    font-weight: 600;
+    color: #f3f4f6;
     margin: 0;
     white-space: nowrap;
   }
   .veil-discover-sep {
     width: 1px;
     height: 18px;
-    background: var(--veil-border);
-    margin: 0 var(--space-1);
+    background: #222732;
+    margin: 0 4px;
   }
   .veil-discover-back-btn {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     padding: 5px 10px;
-    border-radius: var(--radius-md);
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--veil-text-secondary);
-    transition: background var(--t-fast), color var(--t-fast);
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    font-size: 13px;
+    font-weight: 500;
+    color: #9ca3af;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
   }
   .veil-discover-back-btn:hover {
-    background: var(--veil-bg-overlay);
-    color: var(--veil-text-primary);
+    background: #14181f;
+    color: #e5e7eb;
   }
   .veil-discover-header-right {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: 8px;
+  }
+
+  .veil-create-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: #10b981;
+    color: #050807;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease;
+  }
+  .veil-create-btn:hover {
+    background: #059669;
   }
 
   .veil-home-notif-btn {
     position: relative;
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: transparent;
+    border: none;
+    color: #9ca3af;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .veil-home-notif-btn:hover {
+    background: #1d222b;
+    color: #f3f4f6;
   }
   .veil-home-notif-badge {
     position: absolute;
-    top: 2px;
-    right: 2px;
-    min-width: 16px;
-    height: 16px;
+    top: 1px;
+    right: 1px;
+    min-width: 15px;
+    height: 15px;
     padding: 0 4px;
-    border-radius: var(--radius-full);
-    background: var(--veil-danger);
-    color: #fff;
+    border-radius: 8px;
+    background: #10b981;
+    color: #050807;
     font-size: 10px;
     font-weight: 700;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: 2px solid var(--veil-bg-base);
+    border: 2px solid #0b0d11;
   }
 
+  /* ---------- scroll area ---------- */
   .veil-discover-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: var(--space-5) var(--space-6);
+    padding: 20px 24px;
   }
   .veil-discover-inner {
     display: flex;
     flex-direction: column;
-    gap: var(--space-6);
+    gap: 24px;
     max-width: 1080px;
     width: 100%;
     margin: 0 auto;
   }
 
+  /* ---------- invite card ---------- */
   .veil-discover-card {
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-xl);
-    padding: var(--space-4) var(--space-5);
+    background: #13171e;
+    border: 1px solid #222732;
+    border-radius: 12px;
+    padding: 20px;
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
+    gap: 12px;
   }
   .veil-discover-card-head h3 {
-    font-size: var(--text-md);
-    font-weight: 700;
-    color: var(--veil-text-primary);
-    margin: 0 0 2px;
+    font-size: 14px;
+    font-weight: 600;
+    color: #f3f4f6;
+    margin: 0 0 4px;
   }
   .veil-discover-card-head p {
-    font-size: var(--text-sm);
-    color: var(--veil-text-muted);
+    font-size: 13px;
+    color: #9ca3af;
     margin: 0;
   }
   .veil-invite-row {
     display: flex;
-    gap: var(--space-2);
+    gap: 8px;
     align-items: center;
   }
-  .veil-invite-row .veil-input {
+  .veil-invite-input {
     flex: 1;
     min-width: 0;
+    height: 40px;
+    background: #0b0d11;
+    border: 1px solid #1e232d;
+    border-radius: 8px;
+    padding: 0 12px;
+    color: #e5e7eb;
+    font-size: 13px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    outline: none;
+    transition: border-color 0.12s ease;
+  }
+  .veil-invite-input::placeholder {
+    color: #6b7280;
+    font-family: inherit;
+  }
+  .veil-invite-input:focus {
+    border-color: #10b981;
+  }
+  .veil-join-btn {
+    height: 40px;
+    padding: 0 16px;
+    background: #10b981;
+    color: #050807;
+    border: none;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease;
+  }
+  .veil-join-btn:hover:not(:disabled) {
+    background: #059669;
+  }
+  .veil-join-btn:disabled {
+    background: rgba(16, 185, 129, 0.2);
+    color: rgba(16, 185, 129, 0.6);
+    cursor: not-allowed;
   }
 
+  /* ---------- sections ---------- */
   .veil-discover-section {
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
+    gap: 12px;
   }
   .veil-discover-section-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-3);
+    gap: 12px;
     flex-wrap: wrap;
   }
   .veil-discover-section-title {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-2);
-    color: var(--veil-text-primary);
+    gap: 8px;
+    color: #9ca3af;
   }
   .veil-discover-section-head h3 {
-    font-size: var(--text-sm);
-    font-weight: 700;
+    font-size: 11px;
+    font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
+    letter-spacing: 0.08em;
+    color: #9ca3af;
     margin: 0;
   }
   .veil-discover-search-box {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border);
-    border-radius: var(--radius-md);
-    padding: 6px 10px;
-    color: var(--veil-text-muted);
+    gap: 8px;
+    background: #0b0d11;
+    border: 1px solid #1e232d;
+    border-radius: 8px;
+    height: 34px;
+    padding: 0 10px;
+    color: #6b7280;
     min-width: 240px;
+    transition: border-color 0.12s ease;
   }
   .veil-discover-search-box:focus-within {
-    border-color: var(--veil-border-focus);
+    border-color: #10b981;
   }
   .veil-discover-search-input {
     flex: 1;
@@ -517,32 +595,36 @@
     background: transparent;
     border: none;
     outline: none;
-    color: var(--veil-text-primary);
-    font-size: var(--text-sm);
+    color: #e5e7eb;
+    font-size: 13px;
+  }
+  .veil-discover-search-input::placeholder {
+    color: #6b7280;
   }
 
+  /* ---------- user's communities ---------- */
   .veil-my-spaces-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-    gap: var(--space-2);
+    gap: 8px;
   }
   .veil-space-row {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
-    padding: var(--space-2) var(--space-3);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
+    gap: 12px;
+    padding: 8px 12px;
+    background: #13171e;
+    border: 1px solid #222732;
+    border-radius: 8px;
     cursor: pointer;
-    color: var(--veil-text-secondary);
-    transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+    color: #9ca3af;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
     text-align: left;
   }
   .veil-space-row:hover {
-    background: var(--veil-bg-overlay);
-    border-color: var(--veil-border);
-    color: var(--veil-text-primary);
+    background: #1a1f28;
+    border-color: #2b3240;
+    color: #e5e7eb;
   }
   .veil-space-row-icon {
     flex-shrink: 0;
@@ -555,41 +637,42 @@
     flex-direction: column;
   }
   .veil-space-row-name {
-    font-size: var(--text-sm);
+    font-size: 13px;
     font-weight: 600;
-    color: var(--veil-text-primary);
+    color: #e5e7eb;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-space-row-meta {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
+    font-size: 11px;
+    color: #9ca3af;
   }
 
+  /* ---------- public community cards ---------- */
   .veil-communities-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: var(--space-3);
+    gap: 16px;
   }
   .veil-community-card {
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-xl);
+    background: #13171e;
+    border: 1px solid #222732;
+    border-radius: 12px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    transition: border-color var(--t-fast), transform var(--t-fast);
+    transition: border-color 0.12s ease;
   }
   .veil-community-card:hover {
-    border-color: var(--veil-border);
-    transform: translateY(-2px);
+    border-color: #2b3240;
   }
   .veil-community-card-banner {
     position: relative;
     width: 100%;
-    height: 76px;
-    background: linear-gradient(135deg, var(--veil-bg-surface), var(--veil-bg-void));
+    height: 80px;
+    background: linear-gradient(180deg, #1a202c 0%, #13171e 100%);
+    flex-shrink: 0;
   }
   :global(.veil-community-banner-img) {
     width: 100%;
@@ -598,29 +681,47 @@
     display: block;
   }
   .veil-community-card-body {
-    padding: var(--space-3);
+    padding: 0 16px 16px;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: 8px;
     flex: 1;
   }
   .veil-community-card-top {
     display: flex;
-    align-items: center;
-    gap: var(--space-2);
+    align-items: flex-end;
+    gap: 12px;
   }
   .veil-community-card-avatar-wrap {
+    width: 56px;
+    height: 56px;
     flex-shrink: 0;
+    margin-top: -28px;
+    border: 4px solid #13171e;
+    border-radius: 12px;
+    background: #13171e;
+    overflow: hidden;
+    position: relative;
+    z-index: 1;
+  }
+  :global(.veil-community-card-avatar-wrap .veil-avatar) {
+    width: 100%;
+    height: 100%;
+    border-radius: 8px;
+    font-size: 18px;
   }
   .veil-community-card-info {
     display: flex;
     flex-direction: column;
     min-width: 0;
+    gap: 2px;
+    flex: 1;
+    padding-top: 6px;
   }
   .veil-community-name {
-    font-size: var(--text-sm);
-    font-weight: 700;
-    color: var(--veil-text-primary);
+    font-size: 14px;
+    font-weight: 600;
+    color: #f3f4f6;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -628,21 +729,37 @@
   .veil-community-members {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
+    font-size: 12px;
+    color: #9ca3af;
   }
-  .veil-online-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--veil-online);
-    display: inline-block;
+  .veil-card-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: #1d222b;
+    color: #e5e7eb;
+    border: none;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    margin-bottom: 2px;
+    transition: background 0.12s ease;
+  }
+  .veil-card-btn:hover:not(:disabled) {
+    background: #262c38;
+  }
+  .veil-card-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
   .veil-community-desc {
-    font-size: var(--text-xs);
-    color: var(--veil-text-secondary);
-    line-height: var(--leading-relaxed);
+    font-size: 12px;
+    color: #9ca3af;
+    line-height: 1.5;
     margin: 0;
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -655,53 +772,56 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--veil-border-subtle);
+    gap: 8px;
     margin-top: auto;
+    padding-top: 8px;
   }
   .veil-community-link-tag {
     font-size: 11px;
-    font-family: var(--font-mono);
-    color: var(--veil-brand);
-    background: var(--veil-brand-subtle);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: #9ca3af;
+    background: #0b0d11;
+    border: 1px solid #1e232d;
     padding: 2px 7px;
-    border-radius: var(--radius-sm);
-    max-width: 110px;
+    border-radius: 4px;
+    max-width: 160px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
+  /* ---------- loading / empty ---------- */
   .veil-home-loading {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: var(--space-3);
-    padding: var(--space-8);
-    color: var(--veil-text-muted);
-    font-size: var(--text-sm);
+    gap: 12px;
+    padding: 32px;
+    color: #9ca3af;
+    font-size: 13px;
   }
   .veil-home-empty {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: var(--space-1);
-    padding: var(--space-8) var(--space-4);
+    gap: 6px;
+    padding: 48px 16px;
     text-align: center;
-    color: var(--veil-text-muted);
+    color: #9ca3af;
   }
   .veil-home-empty-icon {
-    color: var(--veil-text-disabled);
-    margin-bottom: var(--space-1);
+    color: #4b5563;
+    margin-bottom: 4px;
   }
   .veil-home-empty p {
+    font-size: 14px;
     font-weight: 600;
-    color: var(--veil-text-secondary);
+    color: #e5e7eb;
+    margin: 0;
   }
   .veil-home-empty span {
-    font-size: var(--text-sm);
+    font-size: 12px;
     max-width: 40ch;
-    line-height: var(--leading-relaxed);
+    line-height: 1.5;
   }
 </style>

@@ -115,7 +115,7 @@
     } catch (err) {
       const msg = String(err);
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
-        toastStore.error(`Arama baÅŸlatÄ±lamadÄ±: ${msg.replace(/^Error:\s*/, '')}`);
+        toastStore.error(`Arama başlatılamadı: ${msg.replace(/^Error:\s*/, '')}`);
       }
     }
   }
@@ -133,7 +133,7 @@
     const meta = resolveDmMeta(dm);
     const items: ContextMenuItem[] = [
       {
-        label: 'Sohbeti AÃ§',
+        label: 'Sohbeti Aç',
         icon: 'chat',
         onClick: () => uiStore.navigateDm(dm.id),
       },
@@ -143,7 +143,7 @@
         onClick: () => void startCallInDm(dm.id, false),
       },
       {
-        label: 'GÃ¶rÃ¼ntÃ¼lÃ¼ Ara',
+        label: 'Görüntülü Ara',
         icon: 'video',
         onClick: () => void startCallInDm(dm.id, true),
       },
@@ -151,7 +151,7 @@
 
     if (!meta.isGroup && meta.peerId) {
       items.push({
-        label: 'Profili GÃ¶r',
+        label: 'Profili Gör',
         icon: 'user',
         onClick: () => {
           uiStore.openModal('user-profile', {
@@ -173,11 +173,11 @@
         onClick: () => hideDm(dm.id),
       },
       {
-        label: 'DM BaÄŸlantÄ±sÄ±nÄ± Kopyala',
+        label: 'DM Bağlantısını Kopyala',
         icon: 'link',
         onClick: async () => {
           await copyText(`https://ttmadethat.shop/dm/${dm.id}`);
-          toastStore.success('DM baÄŸlantÄ±sÄ± kopyalandÄ±.');
+          toastStore.success('DM bağlantısı kopyalandı.');
         },
       },
       {
@@ -185,7 +185,7 @@
         icon: 'copy',
         onClick: async () => {
           await copyText(dm.id);
-          toastStore.success('ID kopyalandÄ±.');
+          toastStore.success('ID kopyalandı.');
         },
       },
     );
@@ -202,7 +202,7 @@
   <input
     class="veil-dm-search-input"
     bind:value={search}
-    placeholder="Ara â€” DM veya grup adÄ±"
+    placeholder="Ara — DM veya grup adı"
     maxlength={40}
     aria-label="Direkt mesajlarda ara"
   />
@@ -213,7 +213,7 @@
       style="width:20px;height:20px;"
       onclick={() => (search = '')}
       title="Temizle"
-      aria-label="AramayÄ± temizle"
+      aria-label="Aramayı temizle"
     >
       <Icon name="x" size={12} />
     </button>
@@ -226,8 +226,8 @@
       <div class="veil-dm-empty-icon" aria-hidden="true">
         <Icon name="chat" size={32} />
       </div>
-      <p class="veil-dm-empty-title">HenÃ¼z aÃ§Ä±k sohbet yok</p>
-      <p class="veil-dm-empty-hint">ArkadaÅŸlar sekmesinden birine tÄ±klayarak 1:1 Ã¶zel sohbet veya arama baÅŸlatabilirsin.</p>
+      <p class="veil-dm-empty-title">Henüz açık sohbet yok</p>
+      <p class="veil-dm-empty-hint">Arkadaşlar sekmesinden birine tıklayarak 1:1 özel sohbet veya arama başlatabilirsin.</p>
     </div>
   {:else}
     {#each dms as dm (dm.id)}
@@ -262,7 +262,7 @@
             {/if}
           </div>
           {#if dm.isE2ee}
-            <span class="veil-dm-lock" title="UÃ§tan uca ÅŸifreli"><Icon name="lock" size={11} /></span>
+            <span class="veil-dm-lock" title="Uçtan uca şifreli"><Icon name="lock" size={11} /></span>
           {/if}
         </button>
         <button

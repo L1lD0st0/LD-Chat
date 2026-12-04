@@ -24,16 +24,16 @@
   function formatError(err: unknown): string {
     const msg = String(err).replace(/^Error:\s*/, '');
     if (msg.includes('not authenticated') || msg.includes('Unauthenticated')) {
-      return 'Oturum bilgisi doÄŸrulanamadÄ±. LÃ¼tfen uygulamayÄ± yeniden baÅŸlatÄ±n veya kimliÄŸinizi aÃ§Ä±n.';
+      return 'Oturum bilgisi doğrulanamadı. Lütfen uygulamayı yeniden başlatın veya kimliğinizi açın.';
     }
     if (msg.includes('Space name must be')) {
-      return 'Topluluk adÄ± 1-64 karakter arasÄ±nda olmalÄ±dÄ±r.';
+      return 'Topluluk adı 1-64 karakter arasında olmalıdır.';
     }
     if (msg.includes('PermissionDenied') || msg.includes('permission denied')) {
-      return 'Bu iÅŸlem iÃ§in yetkiniz yok veya topluluktan yasaklandÄ±nÄ±z.';
+      return 'Bu işlem için yetkiniz yok veya topluluktan yasaklandınız.';
     }
-    if (msg.includes('Topluluk bulunamadÄ±') || msg.includes('baÄŸlantÄ± geÃ§ersiz')) {
-      return 'Topluluk bulunamadÄ± veya davet baÄŸlantÄ±sÄ± geÃ§ersiz.';
+    if (msg.includes('Topluluk bulunamadı') || msg.includes('bağlantı geçersiz')) {
+      return 'Topluluk bulunamadı veya davet bağlantısı geçersiz.';
     }
     return msg;
   }
@@ -45,7 +45,7 @@
     error = null;
     try {
       const space = await spaceStore.createSpace(trimmed, undefined, isPublic);
-      toastStore.success('Topluluk oluÅŸturuldu.');
+      toastStore.success('Topluluk oluşturuldu.');
       await spaceStore.loadSpaces();
       uiStore.navigate(space.id, null);
       uiStore.closeModal();
@@ -76,7 +76,7 @@
     try {
       const space = await invoke<{ id: string; name: string }>('spaces_join_public', { spaceIdOrLink: trimmed });
       await spaceStore.loadSpaces();
-      toastStore.success(`${space.name} topluluÄŸuna katÄ±ldÄ±n!`);
+      toastStore.success(`${space.name} topluluğuna katıldın!`);
       uiStore.navigate(space.id, null);
       uiStore.closeModal();
     } catch (err) {
@@ -101,7 +101,7 @@
       onclick={() => { mode = 'create'; error = null; }}
     >
       <Icon name="plus" size={15} />
-      <span>Topluluk OluÅŸtur</span>
+      <span>Topluluk Oluştur</span>
     </button>
     <button
       type="button"
@@ -110,7 +110,7 @@
       onclick={() => { mode = 'join'; error = null; searchSpaces(); }}
     >
       <Icon name="search" size={15} />
-      <span>TopluluÄŸa KatÄ±l & KeÅŸfet</span>
+      <span>Topluluğa Katıl & Keşfet</span>
     </button>
   </div>
 
@@ -120,28 +120,28 @@
 
   {#if mode === 'create'}
     <div class="veil-tab-content">
-      <h2 class="veil-settings-title">Yeni Bir Topluluk BaÅŸlat</h2>
+      <h2 class="veil-settings-title">Yeni Bir Topluluk Başlat</h2>
       <p class="veil-create-desc">
-        Topluluk; arkadaÅŸlarÄ±nla metin ve ses kanallarÄ± Ã¼zerinden uÃ§tan uca ÅŸifreli olarak iletiÅŸim kurabileceÄŸin baÄŸÄ±msÄ±z bir alandÄ±r.
+        Topluluk; arkadaşlarınla metin ve ses kanalları üzerinden uçtan uca şifreli olarak iletişim kurabileceğin bağımsız bir alandır.
       </p>
 
       <div class="veil-form-group">
-        <label class="veil-form-label" for="space-name">Topluluk AdÄ±</label>
+        <label class="veil-form-label" for="space-name">Topluluk Adı</label>
         <input
           id="space-name"
           class="veil-input"
           bind:value={name}
-          placeholder="Ã¶rn: Siber GÃ¼venlik TopluluÄŸu"
+          placeholder="örn: Siber Güvenlik Topluluğu"
           maxlength={64}
           autocomplete="off"
           onkeydown={(e) => { if (e.key === 'Enter') create(); }}
         />
-        <span class="veil-form-desc">1-64 karakter arasÄ±. Ä°smi daha sonra deÄŸiÅŸtirebilirsin.</span>
+        <span class="veil-form-desc">1-64 karakter arası. İsmi daha sonra değiştirebilirsin.</span>
       </div>
 
       <div class="veil-form-group">
-        <span class="veil-form-label">KatÄ±lÄ±m ve GÃ¶rÃ¼nÃ¼rlÃ¼k</span>
-        <div class="ld-vis-grid" role="radiogroup" aria-label="Topluluk gÃ¶rÃ¼nÃ¼rlÃ¼ÄŸÃ¼">
+        <span class="veil-form-label">Katılım ve Görünürlük</span>
+        <div class="ld-vis-grid" role="radiogroup" aria-label="Topluluk görünürlüğü">
           <button
             type="button"
             class="ld-vis-option"
@@ -152,9 +152,9 @@
           >
             <div class="ld-vis-head">
               <Icon name="globe" size={15} />
-              <span>Herkese AÃ§Ä±k</span>
+              <span>Herkese Açık</span>
             </div>
-            <span class="ld-vis-sub">AÃ§Ä±k Topluluklar / KeÅŸfet listesinde gÃ¶rÃ¼nÃ¼r ve aranabilir.</span>
+            <span class="ld-vis-sub">Açık Topluluklar / Keşfet listesinde görünür ve aranabilir.</span>
           </button>
 
           <button
@@ -169,33 +169,33 @@
               <Icon name="lock" size={15} />
               <span>Sadece Davetle</span>
             </div>
-            <span class="ld-vis-sub">AÃ§Ä±k topluluklarda gÃ¶rÃ¼nmez; yalnÄ±zca davet linkiyle katÄ±lÄ±nÄ±r.</span>
+            <span class="ld-vis-sub">Açık topluluklarda görünmez; yalnızca davet linkiyle katılınır.</span>
           </button>
         </div>
       </div>
 
       <div class="veil-modal-actions">
-        <button class="btn btn-secondary" onclick={() => uiStore.closeModal()}>VazgeÃ§</button>
+        <button class="btn btn-secondary" onclick={() => uiStore.closeModal()}>Vazgeç</button>
         <button class="btn btn-primary" onclick={create} disabled={name.trim().length < 2 || creating}>
-          {creating ? 'OluÅŸturuluyorâ€¦' : 'OluÅŸtur'}
+          {creating ? 'Oluşturuluyor…' : 'Oluştur'}
         </button>
       </div>
     </div>
   {:else}
     <div class="veil-tab-content">
-      <h2 class="veil-settings-title">Topluluk Ara veya BaÄŸlantÄ±yla KatÄ±l</h2>
+      <h2 class="veil-settings-title">Topluluk Ara veya Bağlantıyla Katıl</h2>
       <p class="veil-create-desc">
-        Bir davet baÄŸlantÄ±sÄ± gir veya mevcut aÃ§Ä±k topluluklarÄ± arayarak katÄ±l.
+        Bir davet bağlantısı gir veya mevcut açık toplulukları arayarak katıl.
       </p>
 
       <div class="veil-form-group">
-        <label class="veil-form-label" for="join-input">Davet Kodu / Ã–zel Link veya Arama</label>
+        <label class="veil-form-label" for="join-input">Davet Kodu / Özel Link veya Arama</label>
         <div class="veil-search-join-row">
           <input
             id="join-input"
             class="veil-input"
             bind:value={joinQuery}
-            placeholder="Ã¶rn: https://ttmadethat.shop/join/kod veya topluluk adÄ±"
+            placeholder="örn: https://ttmadethat.shop/join/kod veya topluluk adı"
             autocomplete="off"
             oninput={() => searchSpaces()}
             onkeydown={(e) => { if (e.key === 'Enter') joinSpace(joinQuery); }}
@@ -205,13 +205,13 @@
             onclick={() => joinSpace(joinQuery)}
             disabled={!joinQuery.trim() || joining}
           >
-            {joining ? 'KatÄ±lÄ±nÄ±yorâ€¦' : 'KatÄ±l'}
+            {joining ? 'Katılınıyor…' : 'Katıl'}
           </button>
         </div>
       </div>
 
       <div class="veil-public-spaces-header">
-        <span>KeÅŸfet & AÃ§Ä±k Topluluklar</span>
+        <span>Keşfet & Açık Topluluklar</span>
         {#if searching}
           <div class="veil-spinner veil-spinner-xs"></div>
         {/if}
@@ -229,7 +229,7 @@
                 {#if space.description}
                   <span class="veil-space-desc">{space.description}</span>
                 {/if}
-                <span class="veil-space-count">{space.memberCount || 1} Ã¼ye</span>
+                <span class="veil-space-count">{space.memberCount || 1} üye</span>
               </div>
             </div>
             <button
@@ -237,14 +237,14 @@
               onclick={() => joinSpace(space.id)}
               disabled={joining}
             >
-              KatÄ±l
+              Katıl
             </button>
           </div>
         {/each}
 
         {#if publicSpaces.length === 0 && !searching}
           <div class="veil-no-spaces">
-            AramanÄ±za uygun aÃ§Ä±k topluluk bulunamadÄ±. Davet kodunu doÄŸrudan yukarÄ±ya yapÄ±ÅŸtÄ±rabilirsiniz.
+            Aramanıza uygun açık topluluk bulunamadı. Davet kodunu doğrudan yukarıya yapıştırabilirsiniz.
           </div>
         {/if}
       </div>

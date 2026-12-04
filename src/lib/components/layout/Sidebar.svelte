@@ -104,10 +104,10 @@
   }
 
   async function createFolderForSpace(sp: SpaceInfo) {
-    const name = await uiStore.promptInput('KlasÃ¶r AdÄ±:', {
-      title: 'Sunucu KlasÃ¶rÃ¼ OluÅŸtur',
-      placeholder: 'Ã–rn: Topluluklar, Oyunlar',
-      confirmLabel: 'OluÅŸtur',
+    const name = await uiStore.promptInput('Klasör Adı:', {
+      title: 'Sunucu Klasörü Oluştur',
+      placeholder: 'Örn: Topluluklar, Oyunlar',
+      confirmLabel: 'Oluştur',
     });
     if (!name) return;
     const newFolder: ServerFolder = {
@@ -118,7 +118,7 @@
       expanded: true,
     };
     saveFolders([...folders, newFolder]);
-    toastStore.success(`"${sp.name}" yeni klasÃ¶re eklendi.`);
+    toastStore.success(`"${sp.name}" yeni klasöre eklendi.`);
   }
 
   function addSpaceToFolder(sp: SpaceInfo, folderId: string) {
@@ -128,7 +128,7 @@
       }
       return { ...f, spaceIds: f.spaceIds.filter(id => id !== sp.id) };
     }));
-    toastStore.success(`"${sp.name}" klasÃ¶re taÅŸÄ±ndÄ±.`);
+    toastStore.success(`"${sp.name}" klasöre taşındı.`);
   }
 
   function removeSpaceFromFolder(sp: SpaceInfo) {
@@ -138,14 +138,14 @@
         spaceIds: f.spaceIds.filter(id => id !== sp.id),
       })).filter(f => f.spaceIds.length > 0)
     );
-    toastStore.success(`"${sp.name}" klasÃ¶rden Ã§Ä±karÄ±ldÄ±.`);
+    toastStore.success(`"${sp.name}" klasörden çıkarıldı.`);
   }
 
   async function leaveOrDeleteSpace(sp: SpaceInfo) {
     if (sp.isOwner) {
       const ok = await uiStore.confirm(
-        `"${sp.name}" topluluÄŸunu kalÄ±cÄ± olarak silmek istediÄŸine emin misin? Bu iÅŸlem tÃ¼m kanallarÄ± ve mesajlarÄ± yok eder.`,
-        { title: 'TopluluÄŸu Sil', confirmLabel: 'Sil', danger: true }
+        `"${sp.name}" topluluğunu kalıcı olarak silmek istediğine emin misin? Bu işlem tüm kanalları ve mesajları yok eder.`,
+        { title: 'Topluluğu Sil', confirmLabel: 'Sil', danger: true }
       );
       if (!ok) return;
       try {
@@ -158,17 +158,17 @@
       }
     } else {
       const ok = await uiStore.confirm(
-        `"${sp.name}" topluluÄŸundan ayrÄ±lmak istediÄŸine emin misin?`,
-        { title: 'Topluluktan AyrÄ±l', confirmLabel: 'AyrÄ±l', danger: true }
+        `"${sp.name}" topluluğundan ayrılmak istediğine emin misin?`,
+        { title: 'Topluluktan Ayrıl', confirmLabel: 'Ayrıl', danger: true }
       );
       if (!ok) return;
       try {
         await spaceApi.leave(sp.id);
         await spaceStore.loadSpaces();
         uiStore.navigate(null, null);
-        toastStore.success('Topluluktan ayrÄ±ldÄ±n.');
+        toastStore.success('Topluluktan ayrıldın.');
       } catch (err) {
-        toastStore.error(`AyrÄ±lamadÄ±: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(`Ayrılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
       }
     }
   }
@@ -184,12 +184,12 @@
     if (canManage) {
       items.push(
         {
-          label: 'Sunucu AyarlarÄ±',
+          label: 'Sunucu Ayarları',
           icon: 'settings',
           onClick: () => uiStore.openModal('channel-settings', { spaceId: sp.id }),
         },
         {
-          label: 'Kanal OluÅŸtur',
+          label: 'Kanal Oluştur',
           icon: 'plus',
           onClick: () => uiStore.openModal('create-channel', { spaceId: sp.id }),
         },
@@ -198,16 +198,16 @@
 
     items.push(
       {
-        label: 'Davet BaÄŸlantÄ±sÄ±',
+        label: 'Davet Bağlantısı',
         icon: 'link',
         onClick: () => uiStore.openModal('invite', { spaceId: sp.id }),
       },
       {
-        label: 'Sunucu BaÄŸlantÄ±sÄ±nÄ± Kopyala',
+        label: 'Sunucu Bağlantısını Kopyala',
         icon: 'link',
         onClick: async () => {
           await copyText(`https://ttmadethat.shop/server/${sp.id}`);
-          toastStore.success('Sunucu baÄŸlantÄ±sÄ± kopyalandÄ±.');
+          toastStore.success('Sunucu bağlantısı kopyalandı.');
         },
       },
       {
@@ -215,7 +215,7 @@
         icon: 'copy',
         onClick: async () => {
           await copyText(sp.id);
-          toastStore.success('Sunucu ID\'si kopyalandÄ±.');
+          toastStore.success('Sunucu ID\'si kopyalandı.');
         },
       },
       { label: '', separator: true },
@@ -223,20 +223,20 @@
 
     if (currentFolderId) {
       items.push({
-        label: 'KlasÃ¶rden Ã‡Ä±kar',
+        label: 'Klasörden Çıkar',
         icon: 'x',
         onClick: () => removeSpaceFromFolder(sp),
       });
     } else {
       items.push({
-        label: 'Yeni KlasÃ¶r OluÅŸtur',
+        label: 'Yeni Klasör Oluştur',
         icon: 'plus',
         onClick: () => void createFolderForSpace(sp),
       });
       if (folders.length > 0) {
         for (const f of folders) {
           items.push({
-            label: `"${f.name}" KlasÃ¶rÃ¼ne Ekle`,
+            label: `"${f.name}" Klasörüne Ekle`,
             icon: 'shield',
             onClick: () => addSpaceToFolder(sp, f.id),
           });
@@ -247,7 +247,7 @@
     items.push(
       { label: '', separator: true },
       {
-        label: sp.isOwner ? 'Sunucuyu Sil' : 'Sunucudan AyrÄ±l',
+        label: sp.isOwner ? 'Sunucuyu Sil' : 'Sunucudan Ayrıl',
         icon: 'logout',
         danger: true,
         onClick: () => void leaveOrDeleteSpace(sp),
@@ -266,41 +266,41 @@
     hideTooltip();
     menuItems = [
       {
-        label: 'KlasÃ¶r AdÄ±nÄ± DeÄŸiÅŸtir',
+        label: 'Klasör Adını Değiştir',
         icon: 'edit',
         onClick: async () => {
-          const name = await uiStore.promptInput('KlasÃ¶r AdÄ±:', {
-            title: 'KlasÃ¶rÃ¼ Yeniden AdlandÄ±r',
+          const name = await uiStore.promptInput('Klasör Adı:', {
+            title: 'Klasörü Yeniden Adlandır',
             defaultValue: f.name,
           });
           if (name?.trim()) {
             saveFolders(folders.map(fold => fold.id === f.id ? { ...fold, name: name.trim() } : fold));
-            toastStore.success('KlasÃ¶r adÄ± gÃ¼ncellendi.');
+            toastStore.success('Klasör adı güncellendi.');
           }
         },
       },
       {
-        label: 'KlasÃ¶r Rengini DeÄŸiÅŸtir',
+        label: 'Klasör Rengini Değiştir',
         icon: 'sparkle',
         onClick: async () => {
           const color = await uiStore.promptInput('Renk Kodu (HEX):', {
-            title: 'KlasÃ¶r Rengi',
+            title: 'Klasör Rengi',
             defaultValue: f.color || '#2589c8',
           });
           if (color?.trim()) {
             saveFolders(folders.map(fold => fold.id === f.id ? { ...fold, color: color.trim() } : fold));
-            toastStore.success('KlasÃ¶r rengi gÃ¼ncellendi.');
+            toastStore.success('Klasör rengi güncellendi.');
           }
         },
       },
       { label: '', separator: true },
       {
-        label: 'KlasÃ¶rÃ¼ DaÄŸÄ±t',
+        label: 'Klasörü Dağıt',
         icon: 'trash',
         danger: true,
         onClick: () => {
           saveFolders(folders.filter(fold => fold.id !== f.id));
-          toastStore.success(`"${f.name}" klasÃ¶rÃ¼ daÄŸÄ±tÄ±ldÄ±.`);
+          toastStore.success(`"${f.name}" klasörü dağıtıldı.`);
         },
       },
     ];
@@ -322,12 +322,12 @@
       type="button"
       class="veil-sidebar-logo"
       class:active={isHomeActive}
-      aria-label="Ana MenÃ¼"
+      aria-label="Ana Menü"
       aria-pressed={isHomeActive}
       onclick={() => uiStore.navigate(null, null)}
-      onmouseenter={(e) => showTooltip(e, 'Ana MenÃ¼')}
+      onmouseenter={(e) => showTooltip(e, 'Ana Menü')}
       onmouseleave={hideTooltip}
-      onfocus={(e) => showTooltip(e, 'Ana MenÃ¼')}
+      onfocus={(e) => showTooltip(e, 'Ana Menü')}
       onblur={hideTooltip}
     >
       <Icon name="home" size={21} strokeWidth={1.9} />
@@ -339,11 +339,11 @@
       <button
         type="button"
         class="veil-sidebar-friends-badge"
-        aria-label="{pendingCount} bekleyen arkadaÅŸlÄ±k isteÄŸi"
+        aria-label="{pendingCount} bekleyen arkadaşlık isteği"
         onclick={() => uiStore.navigate(null, null)}
-        onmouseenter={(e) => showTooltip(e, `${pendingCount} bekleyen arkadaÅŸlÄ±k isteÄŸi`)}
+        onmouseenter={(e) => showTooltip(e, `${pendingCount} bekleyen arkadaşlık isteği`)}
         onmouseleave={hideTooltip}
-        onfocus={(e) => showTooltip(e, `${pendingCount} bekleyen arkadaÅŸlÄ±k isteÄŸi`)}
+        onfocus={(e) => showTooltip(e, `${pendingCount} bekleyen arkadaşlık isteği`)}
         onblur={hideTooltip}
       >
         <Icon name="users" size={18} />
@@ -365,7 +365,7 @@
             class="veil-folder-icon"
             class:expanded={folder.expanded}
             style="--folder-bg: {folder.color};"
-            aria-label="{folder.name} klasÃ¶rÃ¼"
+            aria-label="{folder.name} klasörü"
             aria-expanded={folder.expanded}
             onclick={() => toggleFolder(folder.id)}
             oncontextmenu={(e) => openFolderMenu(e, folder)}
@@ -443,11 +443,11 @@
     <button
       type="button"
       class="veil-space-icon veil-space-icon-add"
-      aria-label="Yeni sunucu oluÅŸtur"
+      aria-label="Yeni sunucu oluştur"
       onclick={() => uiStore.openModal('create-space')}
-      onmouseenter={(e) => showTooltip(e, 'Yeni Sunucu OluÅŸtur')}
+      onmouseenter={(e) => showTooltip(e, 'Yeni Sunucu Oluştur')}
       onmouseleave={hideTooltip}
-      onfocus={(e) => showTooltip(e, 'Yeni Sunucu OluÅŸtur')}
+      onfocus={(e) => showTooltip(e, 'Yeni Sunucu Oluştur')}
       onblur={hideTooltip}
     >
       <Icon name="plus" size={22} />

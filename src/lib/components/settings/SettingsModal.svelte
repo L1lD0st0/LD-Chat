@@ -279,8 +279,10 @@
           <NotificationSettings />
         {:else if ui.settingsTab === 'security'}
           <SecuritySettings />
-        {:else}
+        {:else if ui.settingsTab === 'about'}
           <AboutSettings />
+        {:else}
+          <AccountSettings />
         {/if}
       </div>
     </div>

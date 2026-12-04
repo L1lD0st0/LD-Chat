@@ -21,7 +21,7 @@
   let cropSrc = $state<string | null>(null);
   let avatarCropSrc = $state<string | null>(null);
 
-  let deviceName = $state('â€¦');
+  let deviceName = $state('…');
   let deviceOs = $state('');
   let fingerprint = $state('');
   let fingerprintError = $state<string | null>(null);
@@ -64,7 +64,7 @@
     try {
       fingerprint = await cryptoApi.fingerprint();
     } catch {
-      fingerprintError = 'Parmak izi alÄ±namadÄ±.';
+      fingerprintError = 'Parmak izi alınamadı.';
     }
     try {
       autoUnlock = await identityApi.hasAutoUnlock();
@@ -75,8 +75,8 @@
     if (autoUnlockBusy) return;
     autoUnlockBusy = true;
     if (enabled) {
-      const pass = await uiStore.promptInput('AÃ§Ä±lÄ±ÅŸta oturumu hatÄ±rlamak iÃ§in parolanÄ± doÄŸrula:', {
-        title: 'Beni HatÄ±rla',
+      const pass = await uiStore.promptInput('Açılışta oturumu hatırlamak için parolanı doğrula:', {
+        title: 'Beni Hatırla',
         secret: true,
         confirmLabel: 'Kaydet',
       });
@@ -87,10 +87,10 @@
       try {
         await identityApi.setAutoUnlock(true, pass);
         autoUnlock = true;
-        toastStore.success('AÃ§Ä±lÄ±ÅŸta otomatik kilit aÃ§ma etkinleÅŸtirildi.');
+        toastStore.success('Açılışta otomatik kilit açma etkinleştirildi.');
       } catch {
         autoUnlock = false;
-        toastStore.error('Parola doÄŸrulanamadÄ±.');
+        toastStore.error('Parola doğrulanamadı.');
       } finally {
         autoUnlockBusy = false;
       }
@@ -98,9 +98,9 @@
       try {
         await identityApi.setAutoUnlock(false);
         autoUnlock = false;
-        toastStore.success('AÃ§Ä±lÄ±ÅŸta otomatik kilit aÃ§ma kapatÄ±ldÄ±.');
+        toastStore.success('Açılışta otomatik kilit açma kapatıldı.');
       } catch {
-        toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+        toastStore.error('İşlem başarısız.');
       } finally {
         autoUnlockBusy = false;
       }
@@ -123,11 +123,11 @@
   async function saveDisplayName() {
     nameError = null;
     if (!trimmedName) {
-      nameError = 'GÃ¶rÃ¼nen ad boÅŸ olamaz.';
+      nameError = 'Görünen ad boş olamaz.';
       return;
     }
     if (Array.from(trimmedName).length > 32) {
-      nameError = 'GÃ¶rÃ¼nen ad en fazla 32 karakter olabilir.';
+      nameError = 'Görünen ad en fazla 32 karakter olabilir.';
       return;
     }
     savingName = true;
@@ -136,9 +136,9 @@
       authStore.updateIdentity({ displayName: trimmedName });
       committedName = trimmedName;
       nameDraft = trimmedName;
-      toastStore.success('GÃ¶rÃ¼nen ad gÃ¼ncellendi.');
+      toastStore.success('Görünen ad güncellendi.');
     } catch (err) {
-      nameError = `GÃ¼ncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`;
+      nameError = `Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`;
     } finally {
       savingName = false;
     }
@@ -174,19 +174,19 @@
   async function saveUsername() {
     usernameError = null;
     if (!trimmedUsername) {
-      usernameError = 'KullanÄ±cÄ± adÄ± boÅŸ olamaz.';
+      usernameError = 'Kullanıcı adı boş olamaz.';
       return;
     }
     if (trimmedUsername.length < 3 || trimmedUsername.length > 32) {
-      usernameError = 'KullanÄ±cÄ± adÄ± 3-32 karakter arasÄ±nda olmalÄ±dÄ±r.';
+      usernameError = 'Kullanıcı adı 3-32 karakter arasında olmalıdır.';
       return;
     }
     if (!/^[a-z0-9_-]+$/.test(trimmedUsername)) {
-      usernameError = 'KullanÄ±cÄ± adÄ± yalnÄ±zca kÃ¼Ã§Ã¼k harf, rakam, alt Ã§izgi (_) ve tire (-) iÃ§erebilir.';
+      usernameError = 'Kullanıcı adı yalnızca küçük harf, rakam, alt çizgi (_) ve tire (-) içerebilir.';
       return;
     }
     if (usernameAvailable === false) {
-      usernameError = 'Bu kullanÄ±cÄ± adÄ± baÅŸka birisi tarafÄ±ndan kullanÄ±lÄ±yor.';
+      usernameError = 'Bu kullanıcı adı başka birisi tarafından kullanılıyor.';
       return;
     }
     savingUsername = true;
@@ -199,9 +199,9 @@
       committedUsername = trimmedUsername;
       usernameDraft = trimmedUsername;
       usernameAvailable = null;
-      toastStore.success('KullanÄ±cÄ± adÄ± gÃ¼ncellendi.');
+      toastStore.success('Kullanıcı adı güncellendi.');
     } catch (err) {
-      usernameError = `GÃ¼ncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`;
+      usernameError = `Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`;
     } finally {
       savingUsername = false;
     }
@@ -214,9 +214,9 @@
       const bio = bioDraft.trim();
       await identityApi.updateProfile({ displayName: identity.displayName, bio: bio || null });
       committedBio = bio;
-      toastStore.success('HakkÄ±nda gÃ¼ncellendi.');
+      toastStore.success('Hakkında güncellendi.');
     } catch {
-      toastStore.error('HakkÄ±nda kaydedilemedi.');
+      toastStore.error('Hakkında kaydedilemedi.');
     } finally {
       savingBio = false;
     }
@@ -225,9 +225,9 @@
   async function changeAvatar() {
     if (avatarBusy) return;
     const selected = await open({
-      title: 'Profil fotoÄŸrafÄ± seÃ§',
+      title: 'Profil fotoğrafı seç',
       multiple: false,
-      filters: [{ name: 'GÃ¶rseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      filters: [{ name: 'Görseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
     });
     if (!selected || typeof selected !== 'string') return;
     avatarCropSrc = await readLocalImageAsDataUrl(selected);
@@ -240,9 +240,9 @@
       const hash = await identityApi.setAvatar(croppedDataUrl);
       cacheAvatar(hash, croppedDataUrl);
       authStore.updateIdentity({ avatarHash: hash });
-      toastStore.success('Profil fotoÄŸrafÄ± gÃ¼ncellendi.');
+      toastStore.success('Profil fotoğrafı güncellendi.');
     } catch {
-      toastStore.error('Profil fotoÄŸrafÄ± yÃ¼klenemedi.');
+      toastStore.error('Profil fotoğrafı yüklenemedi.');
     } finally {
       avatarBusy = false;
     }
@@ -250,27 +250,27 @@
 
   async function removeAvatar() {
     if (!identity?.avatarHash) return;
-    const ok = await uiStore.confirm('Profil fotoÄŸrafÄ±nÄ± kaldÄ±rmak istiyor musun?', {
-      title: 'FotoÄŸrafÄ± KaldÄ±r',
-      confirmLabel: 'KaldÄ±r',
+    const ok = await uiStore.confirm('Profil fotoğrafını kaldırmak istiyor musun?', {
+      title: 'Fotoğrafı Kaldır',
+      confirmLabel: 'Kaldır',
       danger: true,
     });
     if (!ok) return;
     try {
       await identityApi.updateProfile({ displayName: identity.displayName, avatarHash: null });
       authStore.updateIdentity({ avatarHash: null });
-      toastStore.success('Profil fotoÄŸrafÄ± kaldÄ±rÄ±ldÄ±.');
+      toastStore.success('Profil fotoğrafı kaldırıldı.');
     } catch {
-      toastStore.error('FotoÄŸraf kaldÄ±rÄ±lamadÄ±.');
+      toastStore.error('Fotoğraf kaldırılamadı.');
     }
   }
 
   async function changeBanner() {
     if (avatarBusy) return;
     const selected = await open({
-      title: 'Profil bannerÄ± seÃ§',
+      title: 'Profil bannerı seç',
       multiple: false,
-      filters: [{ name: 'GÃ¶rseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      filters: [{ name: 'Görseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
     });
     if (!selected || typeof selected !== 'string') return;
     cropSrc = await readLocalImageAsDataUrl(selected);
@@ -283,9 +283,9 @@
       const hash = await identityApi.setBanner(croppedDataUrl);
       cacheBanner(hash, croppedDataUrl);
       authStore.updateIdentity({ bannerHash: hash });
-      toastStore.success('Profil bannerÄ± gÃ¼ncellendi.');
+      toastStore.success('Profil bannerı güncellendi.');
     } catch {
-      toastStore.error('Banner yÃ¼klenemedi.');
+      toastStore.error('Banner yüklenemedi.');
     } finally {
       avatarBusy = false;
     }
@@ -293,9 +293,9 @@
 
   async function removeBanner() {
     if (!identity?.bannerHash) return;
-    const ok = await uiStore.confirm('Profil bannerÄ±nÄ± kaldÄ±rmak istiyor musun?', {
-      title: 'BannerÄ± KaldÄ±r',
-      confirmLabel: 'KaldÄ±r',
+    const ok = await uiStore.confirm('Profil bannerını kaldırmak istiyor musun?', {
+      title: 'Bannerı Kaldır',
+      confirmLabel: 'Kaldır',
       danger: true,
     });
     if (!ok) return;
@@ -303,9 +303,9 @@
       await identityApi.updateProfile({ displayName: identity.displayName, bannerHash: null });
       removeBannerCache(identity.bannerHash);
       authStore.updateIdentity({ bannerHash: null });
-      toastStore.success('Profil bannerÄ± kaldÄ±rÄ±ldÄ±.');
+      toastStore.success('Profil bannerı kaldırıldı.');
     } catch {
-      toastStore.error('Banner kaldÄ±rÄ±lamadÄ±.');
+      toastStore.error('Banner kaldırılamadı.');
     }
   }
 
@@ -317,25 +317,25 @@
   async function copyText(text: string, label: string) {
     const success = await copyToClipboard(text);
     if (success) {
-      toastStore.success(`${label} kopyalandÄ±.`);
+      toastStore.success(`${label} kopyalandı.`);
     } else {
-      toastStore.error(`${label} kopyalanamadÄ±.`);
+      toastStore.error(`${label} kopyalanamadı.`);
     }
   }
 
   async function signOut() {
     const ok = await uiStore.confirm(
-      'Bu cihazda oturumu kapatmak istediÄŸine emin misin? MesajlarÄ±n cihazÄ±nda ÅŸifreli kalÄ±r.',
+      'Bu cihazda oturumu kapatmak istediğine emin misin? Mesajların cihazında şifreli kalır.',
       { title: 'Oturumu Kapat', confirmLabel: 'Kapat', danger: true }
     );
     if (!ok) return;
     signingOut = true;
     try {
       await authStore.signOut();
-      toastStore.success('Oturum kapatÄ±ldÄ±.');
+      toastStore.success('Oturum kapatıldı.');
     } catch {
       signingOut = false;
-      toastStore.error('Oturum kapatÄ±lamadÄ±.');
+      toastStore.error('Oturum kapatılamadı.');
     }
   }
 </script>
@@ -349,11 +349,11 @@
       <div class="veil-banner-actions-overlay">
         <button class="btn btn-secondary btn-sm veil-banner-action-btn" type="button" onclick={changeBanner} disabled={avatarBusy}>
           <Icon name="image" size={13} />
-          <span>{identity?.bannerHash ? 'BannerÄ± DeÄŸiÅŸtir' : 'Banner Ekle'}</span>
+          <span>{identity?.bannerHash ? 'Bannerı Değiştir' : 'Banner Ekle'}</span>
         </button>
         {#if identity?.bannerHash}
           <button class="btn btn-ghost btn-sm veil-banner-action-btn" type="button" onclick={removeBanner} disabled={avatarBusy}>
-            KaldÄ±r
+            Kaldır
           </button>
         {/if}
       </div>
@@ -361,12 +361,12 @@
 
     <div class="veil-profile-hero-body">
       <div class="veil-profile-hero-top">
-        <div class="veil-avatar-edit" title="Profil fotoÄŸrafÄ±nÄ± deÄŸiÅŸtir">
-          <Avatar name={identity?.displayName ?? 'â€¦'} size="xl" hash={identity?.avatarHash} />
+        <div class="veil-avatar-edit" title="Profil fotoğrafını değiştir">
+          <Avatar name={identity?.displayName ?? '…'} size="xl" hash={identity?.avatarHash} />
           <button
             class="veil-avatar-edit-btn"
             type="button"
-            aria-label="Profil fotoÄŸrafÄ±nÄ± deÄŸiÅŸtir"
+            aria-label="Profil fotoğrafını değiştir"
             onclick={changeAvatar}
             disabled={avatarBusy}
           >
@@ -381,19 +381,19 @@
         <div class="veil-avatar-actions">
           <button class="btn btn-secondary btn-sm" type="button" onclick={changeAvatar} disabled={avatarBusy}>
             <Icon name="user" size={13} />
-            FotoÄŸraf DeÄŸiÅŸtir
+            Fotoğraf Değiştir
           </button>
           {#if identity?.avatarHash}
             <button class="btn btn-ghost btn-sm" type="button" onclick={removeAvatar} disabled={avatarBusy}>
-              KaldÄ±r
+              Kaldır
             </button>
           {/if}
         </div>
       </div>
 
       <div class="veil-profile-info">
-        <div class="veil-profile-name">{identity?.displayName ?? 'â€”'}</div>
-        <div class="veil-profile-username">@{identity?.username ?? 'â€¦'}</div>
+        <div class="veil-profile-name">{identity?.displayName ?? '—'}</div>
+        <div class="veil-profile-username">@{identity?.username ?? '…'}</div>
       </div>
     </div>
   </div>
@@ -402,8 +402,8 @@
     <div class="veil-settings-group-label">Profil</div>
     <div class="veil-settings-row veil-settings-row-stack">
       <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="display-name-input">GÃ¶rÃ¼nen Ad</label>
-        <p class="veil-settings-row-desc">BaÅŸkalarÄ±nÄ±n senin iÃ§in gÃ¶rdÃ¼ÄŸÃ¼ ad.</p>
+        <label class="veil-settings-row-label" for="display-name-input">Görünen Ad</label>
+        <p class="veil-settings-row-desc">Başkalarının senin için gördüğü ad.</p>
       </div>
       <form class="veil-displayname-form" onsubmit={handleSubmit}>
         <input
@@ -412,7 +412,7 @@
           class:error={!!nameError}
           type="text"
           bind:value={nameDraft}
-          placeholder="GÃ¶rÃ¼nen ad"
+          placeholder="Görünen ad"
           maxlength={32}
           autocomplete="off"
           required
@@ -423,15 +423,15 @@
           type="submit"
           disabled={!identity || savingName || nameUnchanged}
         >
-          {savingName ? 'Kaydediliyorâ€¦' : 'Kaydet'}
+          {savingName ? 'Kaydediliyor…' : 'Kaydet'}
         </button>
       </form>
       {#if nameError}<p class="veil-form-error" role="alert">{nameError}</p>{/if}
     </div>
     <div class="veil-settings-row veil-settings-row-stack">
       <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="username-input">Benzersiz KullanÄ±cÄ± AdÄ± (@kullaniciadi)</label>
-        <p class="veil-settings-row-desc">Benzersiz kimlik adÄ±n (arkadaÅŸ ekleme ve etiketlemeler iÃ§in kullanÄ±lÄ±r).</p>
+        <label class="veil-settings-row-label" for="username-input">Benzersiz Kullanıcı Adı (@kullaniciadi)</label>
+        <p class="veil-settings-row-desc">Benzersiz kimlik adın (arkadaş ekleme ve etiketlemeler için kullanılır).</p>
       </div>
       <form class="veil-displayname-form" onsubmit={(e) => { e.preventDefault(); saveUsername(); }}>
         <input
@@ -441,7 +441,7 @@
           class:success={usernameAvailable === true && !usernameUnchanged}
           type="text"
           bind:value={usernameDraft}
-          placeholder="KullanÄ±cÄ± adÄ± (Ã¶r. aegis)"
+          placeholder="Kullanıcı adı (ör. aegis)"
           minlength={3}
           maxlength={32}
           autocomplete="off"
@@ -453,28 +453,28 @@
           type="submit"
           disabled={!identity || savingUsername || usernameUnchanged || usernameAvailable === false || checkingUsername}
         >
-          {savingUsername ? 'Kaydediliyorâ€¦' : 'Kaydet'}
+          {savingUsername ? 'Kaydediliyor…' : 'Kaydet'}
         </button>
       </form>
       {#if checkingUsername}
-        <p class="veil-form-hint veil-checking"><span class="veil-spinner veil-spinner-xs"></span> KullanÄ±cÄ± adÄ± kontrol ediliyorâ€¦</p>
+        <p class="veil-form-hint veil-checking"><span class="veil-spinner veil-spinner-xs"></span> Kullanıcı adı kontrol ediliyor…</p>
       {:else if usernameAvailable === true && !usernameUnchanged}
-        <p class="veil-form-hint veil-available">âœ“ Bu kullanÄ±cÄ± adÄ± kullanÄ±labilir</p>
+        <p class="veil-form-hint veil-available">✓ Bu kullanıcı adı kullanılabilir</p>
       {:else if usernameAvailable === false && !usernameUnchanged}
-        <p class="veil-form-error" role="alert">âœ• Bu kullanÄ±cÄ± adÄ± baÅŸka birisi tarafÄ±ndan kullanÄ±lÄ±yor</p>
+        <p class="veil-form-error" role="alert">✕ Bu kullanıcı adı başka birisi tarafından kullanılıyor</p>
       {/if}
       {#if usernameError}<p class="veil-form-error" role="alert">{usernameError}</p>{/if}
     </div>
     {#if identity?.username}
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Profil BaÄŸlantÄ±sÄ±</div>
-          <div class="veil-settings-row-desc">ArkadaÅŸlarÄ±nla paylaÅŸarak seni kolayca eklemelerini saÄŸla.</div>
+          <div class="veil-settings-row-label">Profil Bağlantısı</div>
+          <div class="veil-settings-row-desc">Arkadaşlarınla paylaşarak seni kolayca eklemelerini sağla.</div>
         </div>
         <button
           class="btn btn-secondary btn-sm"
           type="button"
-          onclick={() => copyText(`https://ttmadethat.shop/u/${identity.username}`, 'Profil baÄŸlantÄ±sÄ±')}
+          onclick={() => copyText(`https://ttmadethat.shop/u/${identity.username}`, 'Profil bağlantısı')}
         >
           <Icon name="copy" size={14} />
           ttmadethat.shop/u/{identity.username}
@@ -483,8 +483,8 @@
     {/if}
     <div class="veil-settings-row veil-settings-row-stack">
       <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="bio-input">HakkÄ±mda</label>
-        <p class="veil-settings-row-desc">Profilinde gÃ¶rÃ¼necek kÄ±sa bir tanÄ±tÄ±m (en fazla 200 karakter).</p>
+        <label class="veil-settings-row-label" for="bio-input">Hakkımda</label>
+        <p class="veil-settings-row-desc">Profilinde görünecek kısa bir tanıtım (en fazla 200 karakter).</p>
       </div>
       <textarea
         id="bio-input"
@@ -492,7 +492,7 @@
         bind:value={bioDraft}
         rows={3}
         maxlength={200}
-        placeholder="Ã–rn: Gizlilik meraklÄ±sÄ±, kahve baÄŸÄ±mlÄ±sÄ± â˜•"
+        placeholder="Örn: Gizlilik meraklısı, kahve bağımlısı ☕"
         disabled={!identity}
       ></textarea>
       <div class="veil-bio-actions">
@@ -503,7 +503,7 @@
           onclick={saveBio}
           disabled={!identity || savingBio || bioUnchanged || bioTooLong}
         >
-          {savingBio ? 'Kaydediliyorâ€¦' : 'Kaydet'}
+          {savingBio ? 'Kaydediliyor…' : 'Kaydet'}
         </button>
       </div>
     </div>
@@ -513,19 +513,19 @@
     <div class="veil-settings-group-label">Cihaz</div>
     <div class="veil-settings-row">
       <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Cihaz adÄ±</div>
+        <div class="veil-settings-row-label">Cihaz adı</div>
         <div class="veil-settings-row-desc veil-mono">{deviceName}</div>
       </div>
     </div>
     <div class="veil-settings-row">
       <div class="veil-settings-row-info">
         <div class="veil-settings-row-label">Platform</div>
-        <div class="veil-settings-row-desc veil-mono">{deviceOs || 'â€”'}</div>
+        <div class="veil-settings-row-desc veil-mono">{deviceOs || '—'}</div>
       </div>
     </div>
     <div class="veil-settings-row">
       <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Cihaz KimliÄŸi</div>
+        <div class="veil-settings-row-label">Cihaz Kimliği</div>
         <div
           class="veil-settings-row-desc veil-mono"
           data-streamer-mask="id"
@@ -540,7 +540,7 @@
           <button
             class="btn-icon"
             type="button"
-            title={privacyShield.isSecretRevealed('device-id') ? 'Gizle' : '5 saniyeliÄŸine gÃ¶ster'}
+            title={privacyShield.isSecretRevealed('device-id') ? 'Gizle' : '5 saniyeliğine göster'}
             onclick={() => privacyShield.toggleSecret('device-id', 5)}
           >
             <Icon name={privacyShield.isSecretRevealed('device-id') ? 'eye-off' : 'eye'} size={14} />
@@ -548,9 +548,9 @@
           <button
             class="btn-icon"
             type="button"
-            title="Cihaz kimliÄŸini kopyala"
-            aria-label="Cihaz kimliÄŸini kopyala"
-            onclick={() => copyText(identity.deviceId, 'Cihaz kimliÄŸi')}
+            title="Cihaz kimliğini kopyala"
+            aria-label="Cihaz kimliğini kopyala"
+            onclick={() => copyText(identity.deviceId, 'Cihaz kimliği')}
           >
             <Icon name="copy" size={14} />
           </button>
@@ -560,12 +560,12 @@
   </div>
 
   <div class="veil-settings-group">
-    <div class="veil-settings-group-label">Parmak Ä°zi</div>
+    <div class="veil-settings-group-label">Parmak İzi</div>
     <div class="veil-settings-row">
       <div class="veil-settings-row-info">
         <div class="veil-settings-row-label">Kimlik parmak izi</div>
         <div class="veil-settings-row-desc">
-          KarÅŸÄ± tarafÄ±n parmak iziyle eÅŸleÅŸtiÄŸinden emin olarak kimliÄŸini doÄŸrula.
+          Karşı tarafın parmak iziyle eşleştiğinden emin olarak kimliğini doğrula.
         </div>
       </div>
     </div>
@@ -576,7 +576,7 @@
         data-streamer-mask="id"
         data-auto-protect="secret"
         data-revealed={privacyShield.isSecretRevealed('fingerprint')}
-      >{privacyShield.isSecretRevealed('fingerprint') ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? 'â€¢â€¢â€¢â€¢ â€¢â€¢â€¢â€¢ â€¢â€¢â€¢â€¢ â€¢â€¢â€¢â€¢ â€¢â€¢â€¢â€¢ â€¢â€¢â€¢â€¢ â€¢â€¢â€¢â€¢ â€¢â€¢â€¢â€¢' : formatFingerprint(fingerprint))}</pre>
+      >{privacyShield.isSecretRevealed('fingerprint') ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? '•••• •••• •••• •••• •••• •••• •••• ••••' : formatFingerprint(fingerprint))}</pre>
       <div style="display:flex;gap:8px;margin-top:4px;">
         <button
           class="btn btn-secondary btn-sm"
@@ -584,7 +584,7 @@
           onclick={() => privacyShield.toggleSecret('fingerprint', 5)}
         >
           <Icon name={privacyShield.isSecretRevealed('fingerprint') ? 'eye-off' : 'eye'} size={14} />
-          {privacyShield.isSecretRevealed('fingerprint') ? 'Gizle' : '5 sn GÃ¶ster'}
+          {privacyShield.isSecretRevealed('fingerprint') ? 'Gizle' : '5 sn Göster'}
         </button>
         <button
           class="btn btn-secondary btn-sm"
@@ -601,12 +601,12 @@
   </div>
 
   <div class="veil-settings-group">
-    <div class="veil-settings-group-label">GÃ¼venlik & GiriÅŸ</div>
+    <div class="veil-settings-group-label">Güvenlik & Giriş</div>
     <div class="veil-settings-row">
       <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="auto-unlock-toggle">Bu Cihazda Beni HatÄ±rla</label>
+        <label class="veil-settings-row-label" for="auto-unlock-toggle">Bu Cihazda Beni Hatırla</label>
         <p class="veil-settings-row-desc">
-          Uygulama aÃ§Ä±lÄ±ÅŸÄ±nda her seferinde parola sormadan cihazÄ±ndaki ÅŸifreli anahtarlarÄ±nÄ±n kilidini otomatik olarak aÃ§ar.
+          Uygulama açılışında her seferinde parola sormadan cihazındaki şifreli anahtarlarının kilidini otomatik olarak açar.
         </p>
       </div>
       <Toggle
@@ -625,11 +625,11 @@
       onclick={signOut}
       disabled={signingOut}
     >
-      {signingOut ? 'KapatÄ±lÄ±yorâ€¦' : 'Oturumu Kapat'}
+      {signingOut ? 'Kapatılıyor…' : 'Oturumu Kapat'}
       {#if !signingOut}<Icon name="logout" size={16} />{/if}
     </button>
     <p class="veil-settings-row-desc veil-settings-footnote">
-      Oturum kapatmak kimliÄŸini silmez â€” veriler cihazÄ±nda ÅŸifreli olarak kalÄ±r.
+      Oturum kapatmak kimliğini silmez — veriler cihazında şifreli olarak kalır.
     </p>
   </div>
 
@@ -638,7 +638,7 @@
       src={avatarCropSrc}
       shape="circle"
       aspectRatio={1}
-      title="Profil FotoÄŸrafÄ±nÄ± Ayarla"
+      title="Profil Fotoğrafını Ayarla"
       onSave={handleAvatarCropSave}
       onClose={() => { avatarCropSrc = null; }}
     />
@@ -648,7 +648,7 @@
     <BannerCropModal
       src={cropSrc}
       aspectRatio={3}
-      title="Profil BannerÄ±nÄ± Ayarla"
+      title="Profil Bannerını Ayarla"
       hasAvatarPreview={true}
       avatarName={identity?.displayName ?? identity?.username}
       avatarHash={identity?.avatarHash}

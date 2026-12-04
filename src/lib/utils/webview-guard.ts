@@ -1,5 +1,5 @@
 /**
- * veilanon â€” WebView hardening helpers.
+ * veilanon — WebView hardening helpers.
  *
  * Installs only inside the Tauri WebView (guarded by `__TAURI_INTERNALS__`);
  * the browser preview keeps normal browser behaviour.
@@ -28,14 +28,14 @@ function isBlockedShortcut(e: KeyboardEvent): boolean {
 
 /**
  * Install all WebView guards. Returns a cleanup function that removes
- * every listener (the `window.open` override stays â€” nothing in the app
+ * every listener (the `window.open` override stays — nothing in the app
  * relies on it and restoring a native popup path is never wanted).
  */
 export function installWebviewGuard(): () => void {
   if (!isTauriWebview()) return () => {};
 
   // 1. Disable the native context menu entirely. Custom app menus are plain
-  //    DOM components and keep working â€” only the browser default is blocked.
+  //    DOM components and keep working — only the browser default is blocked.
   function onContextMenu(e: Event) {
     e.preventDefault();
   }
@@ -51,7 +51,7 @@ export function installWebviewGuard(): () => void {
   window.open = () => null;
 
   // 4. Route every native dialog through in-app UI. WebView2 renders
-  //    alert/confirm/prompt as ugly system popups on top of the webview â€”
+  //    alert/confirm/prompt as ugly system popups on top of the webview —
   //    a desktop app must never show them. confirm() becomes the custom
   //    ConfirmDialog; alert()/prompt() degrade to toasts.
   window.alert = (message?: unknown) => {
@@ -65,7 +65,7 @@ export function installWebviewGuard(): () => void {
     return true;
   };
   window.prompt = (_message?: string, _defaultValue?: string) => {
-    toastStore.warning('Bu uygulama metin giriÅŸi iÃ§in tarayÄ±cÄ± pencereleri kullanmaz.');
+    toastStore.warning('Bu uygulama metin girişi için tarayıcı pencereleri kullanmaz.');
     return null;
   };
 
@@ -120,7 +120,7 @@ export function installWebviewGuard(): () => void {
     if (!isAllowedExternalUrl(href)) {
       e.preventDefault();
       e.stopPropagation();
-      toastStore.warning('Bu baÄŸlantÄ± gÃ¼venli allowlist dÄ±ÅŸÄ±ndadÄ±r ve engellendi.');
+      toastStore.warning('Bu bağlantı güvenli allowlist dışındadır ve engellendi.');
       return;
     }
     e.preventDefault();

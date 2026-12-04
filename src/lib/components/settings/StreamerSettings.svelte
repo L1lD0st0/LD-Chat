@@ -15,99 +15,99 @@
     {
       id: 'max_privacy',
       title: 'Maksimum Gizlilik',
-      desc: 'TÃ¼m kiÅŸisel veriler, DM iÃ§erikleri, ses katÄ±lÄ±mcÄ±larÄ± ve medya ekleri tam bulanÄ±klaÅŸtÄ±rÄ±lÄ±r.',
+      desc: 'Tüm kişisel veriler, DM içerikleri, ses katılımcıları ve medya ekleri tam bulanıklaştırılır.',
       icon: 'shield',
     },
     {
       id: 'streamer_balanced',
-      title: 'Dengeli YayÄ±ncÄ±',
-      desc: 'YayÄ±n iÃ§in ideal ayarlar: E-posta, davetler, tokenlar ve DM sansÃ¼rlenir, ses avatarlarÄ± gÃ¶rÃ¼nÃ¼r kalÄ±r.',
+      title: 'Dengeli Yayıncı',
+      desc: 'Yayın için ideal ayarlar: E-posta, davetler, tokenlar ve DM sansürlenir, ses avatarları görünür kalır.',
       icon: 'sparkle',
     },
     {
       id: 'minimal',
       title: 'Minimal Koruma',
-      desc: 'YalnÄ±zca kritik e-posta ve sunucu davet linklerini gizler, diÄŸer arayÃ¼z Ã¶ÄŸeleri normal kalÄ±r.',
+      desc: 'Yalnızca kritik e-posta ve sunucu davet linklerini gizler, diğer arayüz öğeleri normal kalır.',
       icon: 'lock',
     },
     {
       id: 'custom',
-      title: 'Ã–zel YapÄ±landÄ±rma',
-      desc: 'SansÃ¼r stillerini ve gizlenecek Ã¶ÄŸeleri tamamen kendi isteÄŸinize gÃ¶re Ã¶zelleÅŸtirin.',
+      title: 'Özel Yapılandırma',
+      desc: 'Sansür stillerini ve gizlenecek öğeleri tamamen kendi isteğinize göre özelleştirin.',
       icon: 'settings',
     },
   ];
 
   const maskStyles: { id: MaskStyle; label: string; preview: string }[] = [
-    { id: 'asterisks', label: 'YÄ±ldÄ±zlÄ±', preview: '**********' },
-    { id: 'bullets', label: 'NoktalÄ±', preview: 'â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢' },
-    { id: 'blur', label: 'BulanÄ±klaÅŸtÄ±rma', preview: 'BulanÄ±k Alan' },
-    { id: 'hidden', label: 'Gizli Etiket', preview: '[GÄ°ZLENDÄ°]' },
+    { id: 'asterisks', label: 'Yıldızlı', preview: '**********' },
+    { id: 'bullets', label: 'Noktalı', preview: '••••••••••' },
+    { id: 'blur', label: 'Bulanıklaştırma', preview: 'Bulanık Alan' },
+    { id: 'hidden', label: 'Gizli Etiket', preview: '[GİZLENDİ]' },
   ];
 </script>
 
 <div class="veil-streamer-pane">
-  <!-- â”€â”€ Master Toggle Card â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+  <!-- ── Master Toggle Card ───────────────────────────────────── -->
   <div class="veil-streamer-master" class:enabled={$streamerMode.enabled}>
     <div class="veil-streamer-master-left">
       <div class="veil-streamer-master-icon" class:enabled={$streamerMode.enabled}>
         <Icon name="shield" size={22} />
       </div>
       <div class="veil-streamer-master-info">
-        <div class="veil-streamer-master-title">YayÄ±ncÄ± Modu</div>
+        <div class="veil-streamer-master-title">Yayıncı Modu</div>
         <div class="veil-streamer-master-sub">
-          CanlÄ± yayÄ±n ve ekran paylaÅŸÄ±mÄ± sÄ±rasÄ±nda kiÅŸisel bilgileri otomatik sansÃ¼rler.
+          Canlı yayın ve ekran paylaşımı sırasında kişisel bilgileri otomatik sansürler.
         </div>
       </div>
     </div>
     <Toggle
       checked={$streamerMode.enabled}
       onChange={(v) => streamerMode.setEnabled(v)}
-      label="YayÄ±ncÄ± Modu"
+      label="Yayıncı Modu"
     />
   </div>
 
-  <!-- â”€â”€ Auto-Enable Row â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+  <!-- ── Auto-Enable Row ───────────────────────────────────────── -->
   <div class="veil-settings-row">
     <div class="veil-settings-row-info">
       <div class="veil-settings-row-label">
         <Icon name="monitor" size={15} />
-        <span>Ekran PaylaÅŸÄ±mÄ±nda Otomatik BaÅŸlat</span>
+        <span>Ekran Paylaşımında Otomatik Başlat</span>
       </div>
       <div class="veil-settings-row-desc">
-        Ekran paylaÅŸÄ±mÄ±na baÅŸladÄ±ÄŸÄ±nda YayÄ±ncÄ± Modu kendiliÄŸinden aktif olur.
+        Ekran paylaşımına başladığında Yayıncı Modu kendiliğinden aktif olur.
       </div>
     </div>
     <Toggle
       checked={$streamerMode.autoEnableOnScreenShare}
       onChange={(v) => streamerMode.updateSetting('autoEnableOnScreenShare', v)}
-      label="Ekran PaylaÅŸÄ±mÄ±nda Otomatik BaÅŸlat"
+      label="Ekran Paylaşımında Otomatik Başlat"
     />
   </div>
 
-  <!-- â”€â”€ Auto-Disable Row â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+  <!-- ── Auto-Disable Row ──────────────────────────────────────── -->
   <div class="veil-settings-row">
     <div class="veil-settings-row-info">
       <div class="veil-settings-row-label">
         <Icon name="screen" size={15} />
-        <span>Ekran PaylaÅŸÄ±mÄ± Bitince Otomatik Kapat</span>
+        <span>Ekran Paylaşımı Bitince Otomatik Kapat</span>
       </div>
       <div class="veil-settings-row-desc">
-        Ekran paylaÅŸÄ±mÄ± sona erdiÄŸinde YayÄ±ncÄ± Modu kendiliÄŸinden kapanÄ±r.
+        Ekran paylaşımı sona erdiğinde Yayıncı Modu kendiliğinden kapanır.
       </div>
     </div>
     <Toggle
       checked={$streamerMode.autoDisableOnScreenShareEnd}
       onChange={(v) => streamerMode.updateSetting('autoDisableOnScreenShareEnd', v)}
-      label="Ekran PaylaÅŸÄ±mÄ± Bitince Otomatik Kapat"
+      label="Ekran Paylaşımı Bitince Otomatik Kapat"
     />
   </div>
 
-  <!-- â”€â”€ Privacy Profile Presets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+  <!-- ── Privacy Profile Presets ──────────────────────────────── -->
   <div class="veil-streamer-section">
     <div class="veil-section-header">
       <span class="veil-section-title">Gizlilik Profili</span>
-      <span class="veil-section-hint">HÄ±zlÄ± koruma ÅŸablonu seÃ§in</span>
+      <span class="veil-section-hint">Hızlı koruma şablonu seçin</span>
     </div>
     <div class="veil-presets-grid">
       {#each presets as p (p.id)}
@@ -133,11 +133,11 @@
     </div>
   </div>
 
-  <!-- â”€â”€ Masking Style â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+  <!-- ── Masking Style ─────────────────────────────────────────── -->
   <div class="veil-streamer-section">
     <div class="veil-section-header">
-      <span class="veil-section-title">SansÃ¼r Stili</span>
-      <span class="veil-section-hint">Gizlenen verinin gÃ¶rÃ¼nÃ¼m biÃ§imi</span>
+      <span class="veil-section-title">Sansür Stili</span>
+      <span class="veil-section-hint">Gizlenen verinin görünüm biçimi</span>
     </div>
     <div class="veil-mask-pills">
       {#each maskStyles as style (style.id)}
@@ -155,16 +155,16 @@
     </div>
   </div>
 
-  <!-- â”€â”€ Live Simulation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+  <!-- ── Live Simulation ───────────────────────────────────────── -->
   <div class="veil-sim-card">
     <div class="veil-sim-header">
       <div class="veil-sim-title">
         <Icon name="eye" size={14} />
-        <span>CanlÄ± Ã–nizleme</span>
+        <span>Canlı Önizleme</span>
       </div>
       <span class="veil-sim-badge" class:live={$streamerMode.enabled}>
         <span class="veil-sim-dot"></span>
-        {$streamerMode.enabled ? 'SansÃ¼r Aktif' : 'Normal GÃ¶rÃ¼nÃ¼m'}
+        {$streamerMode.enabled ? 'Sansür Aktif' : 'Normal Görünüm'}
       </span>
     </div>
 
@@ -188,7 +188,7 @@
         </span>
       </div>
       <div class="veil-sim-row">
-        <span class="veil-sim-key">DM MesajÄ±</span>
+        <span class="veil-sim-key">DM Mesajı</span>
         <span class="veil-sim-val" class:blurred={$streamerMode.enabled && $streamerMode.hideDmContent && $streamerMode.maskStyle === 'blur'}>
           {$streamerMode.enabled && $streamerMode.hideDmContent ? maskText('Gizli: 8941-secret') : 'Gizli: 8941-secret'}
         </span>
@@ -196,16 +196,16 @@
     </div>
   </div>
 
-  <!-- â”€â”€ Granular Toggles â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ -->
+  <!-- ── Granular Toggles ──────────────────────────────────────── -->
   <div class="veil-streamer-section">
     <div class="veil-section-header">
-      <span class="veil-section-title">AyrÄ±ntÄ±lÄ± SansÃ¼r SeÃ§enekleri</span>
+      <span class="veil-section-title">Ayrıntılı Sansür Seçenekleri</span>
     </div>
     <div class="veil-toggles-list">
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Hesap & GÃ¼venlik Bilgilerini Gizle</div>
-          <div class="veil-settings-row-desc">E-posta, kurtarma kelimeleri ve hesap tokenlarÄ±.</div>
+          <div class="veil-settings-row-label">Hesap & Güvenlik Bilgilerini Gizle</div>
+          <div class="veil-settings-row-desc">E-posta, kurtarma kelimeleri ve hesap tokenları.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideAccountDetails}
@@ -216,8 +216,8 @@
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">KullanÄ±cÄ± & Cihaz Kimliklerini Gizle</div>
-          <div class="veil-settings-row-desc">Benzersiz kullanÄ±cÄ± ID'leri, parmak izleri ve UUID'ler.</div>
+          <div class="veil-settings-row-label">Kullanıcı & Cihaz Kimliklerini Gizle</div>
+          <div class="veil-settings-row-desc">Benzersiz kullanıcı ID'leri, parmak izleri ve UUID'ler.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideUserIds}
@@ -228,56 +228,56 @@
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Davet BaÄŸlantÄ±larÄ±nÄ± Gizle</div>
-          <div class="veil-settings-row-desc">Topluluk davet linkleri ve Ã¶zel vanity URL'ler.</div>
+          <div class="veil-settings-row-label">Davet Bağlantılarını Gizle</div>
+          <div class="veil-settings-row-desc">Topluluk davet linkleri ve özel vanity URL'ler.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideInviteLinks}
           onChange={(v) => streamerMode.updateSetting('hideInviteLinks', v)}
-          label="Davet baÄŸlantÄ±larÄ±nÄ± gizle"
+          label="Davet bağlantılarını gizle"
         />
       </div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">DM Ä°Ã§eriklerini SansÃ¼rle</div>
-          <div class="veil-settings-row-desc">Direkt mesaj metinleri ve kiÅŸi listesi Ã¶nizlemeleri.</div>
+          <div class="veil-settings-row-label">DM İçeriklerini Sansürle</div>
+          <div class="veil-settings-row-desc">Direkt mesaj metinleri ve kişi listesi önizlemeleri.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideDmContent}
           onChange={(v) => streamerMode.updateSetting('hideDmContent', v)}
-          label="DM iÃ§eriklerini sansÃ¼rle"
+          label="DM içeriklerini sansürle"
         />
       </div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Ses KanalÄ± KatÄ±lÄ±mcÄ±larÄ±nÄ± Gizle</div>
-          <div class="veil-settings-row-desc">Aktif ses odasÄ±ndaki kullanÄ±cÄ± isimleri ve avatarlarÄ±.</div>
+          <div class="veil-settings-row-label">Ses Kanalı Katılımcılarını Gizle</div>
+          <div class="veil-settings-row-desc">Aktif ses odasındaki kullanıcı isimleri ve avatarları.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideVoiceParticipants}
           onChange={(v) => streamerMode.updateSetting('hideVoiceParticipants', v)}
-          label="Ses katÄ±lÄ±mcÄ±larÄ±nÄ± gizle"
+          label="Ses katılımcılarını gizle"
         />
       </div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">AÃ§Ä±lÄ±r Bildirimleri Sustur</div>
-          <div class="veil-settings-row-desc">Yeni mesaj ve arkadaÅŸlÄ±k bildirimleri.</div>
+          <div class="veil-settings-row-label">Açılır Bildirimleri Sustur</div>
+          <div class="veil-settings-row-desc">Yeni mesaj ve arkadaşlık bildirimleri.</div>
         </div>
         <Toggle
           checked={$streamerMode.suppressNotificationPopups}
           onChange={(v) => streamerMode.updateSetting('suppressNotificationPopups', v)}
-          label="AÃ§Ä±lÄ±r bildirimleri sustur"
+          label="Açılır bildirimleri sustur"
         />
       </div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Bildirim Ses Efektlerini Sustur</div>
-          <div class="veil-settings-row-desc">YayÄ±n akÄ±ÅŸÄ±nÄ± bozabilecek mesaj Ã§an ve uyarÄ± sesleri.</div>
+          <div class="veil-settings-row-desc">Yayın akışını bozabilecek mesaj çan ve uyarı sesleri.</div>
         </div>
         <Toggle
           checked={$streamerMode.suppressAudioAlerts}
@@ -288,25 +288,25 @@
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Medya & Ekleri BulanÄ±klaÅŸtÄ±r</div>
-          <div class="veil-settings-row-desc">Resim ve video ekleri hover'a kadar sansÃ¼rlÃ¼ kalÄ±r.</div>
+          <div class="veil-settings-row-label">Medya & Ekleri Bulanıklaştır</div>
+          <div class="veil-settings-row-desc">Resim ve video ekleri hover'a kadar sansürlü kalır.</div>
         </div>
         <Toggle
           checked={$streamerMode.blurMediaAttachments}
           onChange={(v) => streamerMode.updateSetting('blurMediaAttachments', v)}
-          label="MedyalarÄ± bulanÄ±klaÅŸtÄ±r"
+          label="Medyaları bulanıklaştır"
         />
       </div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Sistem & TanÄ±lama Log YollarÄ±nÄ± Gizle</div>
-          <div class="veil-settings-row-desc">Hata gÃ¼nlÃ¼kleri, yerel dosya yollarÄ± ve IP adresleri.</div>
+          <div class="veil-settings-row-label">Sistem & Tanılama Log Yollarını Gizle</div>
+          <div class="veil-settings-row-desc">Hata günlükleri, yerel dosya yolları ve IP adresleri.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideSystemDiagnostics}
           onChange={(v) => streamerMode.updateSetting('hideSystemDiagnostics', v)}
-          label="TanÄ±lama loglarÄ±nÄ± gizle"
+          label="Tanılama loglarını gizle"
         />
       </div>
     </div>
@@ -315,7 +315,7 @@
   <div class="veil-reset-footer">
     <button type="button" class="btn btn-ghost btn-sm" onclick={() => streamerMode.resetToDefaults()}>
       <Icon name="arrow-left" size={13} />
-      <span>VarsayÄ±lana SÄ±fÄ±rla</span>
+      <span>Varsayılana Sıfırla</span>
     </button>
   </div>
 </div>
@@ -328,7 +328,7 @@
     padding-bottom: var(--space-4);
   }
 
-  /* â”€â”€ Master Toggle Card â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── Master Toggle Card ─────────────────────────────────────── */
   .veil-streamer-master {
     display: flex;
     align-items: center;
@@ -394,7 +394,7 @@
     line-height: var(--leading-relaxed);
   }
 
-  /* â”€â”€ Section Block â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── Section Block ──────────────────────────────────────────── */
   .veil-streamer-section {
     display: flex;
     flex-direction: column;
@@ -421,7 +421,7 @@
     color: var(--veil-text-disabled);
   }
 
-  /* â”€â”€ Preset Cards â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── Preset Cards ───────────────────────────────────────────── */
   .veil-presets-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -501,7 +501,7 @@
     line-height: var(--leading-relaxed);
   }
 
-  /* â”€â”€ Mask Style Pills â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── Mask Style Pills ───────────────────────────────────────── */
   .veil-mask-pills {
     display: flex;
     gap: var(--space-2);
@@ -551,7 +551,7 @@
     user-select: none;
   }
 
-  /* â”€â”€ Live Simulation Box â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── Live Simulation Box ────────────────────────────────────── */
   .veil-sim-card {
     background: var(--veil-bg-void);
     border: 1px solid var(--veil-border-subtle);
@@ -650,14 +650,14 @@
   .veil-brand-text { color: var(--veil-brand); }
   .veil-mono { font-family: var(--font-mono); font-size: 11px; }
 
-  /* â”€â”€ Toggles List â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── Toggles List ───────────────────────────────────────────── */
   .veil-toggles-list {
     display: flex;
     flex-direction: column;
     gap: var(--space-1);
   }
 
-  /* â”€â”€ Reset Footer â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── Reset Footer ───────────────────────────────────────────── */
   .veil-reset-footer {
     display: flex;
     justify-content: flex-end;

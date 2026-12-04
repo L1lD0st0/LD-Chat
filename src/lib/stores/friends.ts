@@ -244,7 +244,7 @@ function createFriendsStore() {
             });
           }
         } else if (isTarget && p.action === 'accepted' && p.sender_username) {
-          toastStore.success(`@${p.sender_username} arkadaÅŸlÄ±k isteÄŸini kabul etti! ğŸ‰`);
+          toastStore.success(`@${p.sender_username} arkadaşlık isteğini kabul etti! ğŸ‰`);
         }
 
         scheduleLoad(100);
@@ -283,7 +283,7 @@ function createFriendsStore() {
 
     async add(username: string): Promise<FriendInfo | null> {
       const clean = normalizeFriendInput(username);
-      if (!clean) throw new Error('GeÃ§erli bir kullanÄ±cÄ± adÄ± girin');
+      if (!clean) throw new Error('Geçerli bir kullanıcı adı girin');
       await friendApi.add({ username: clean });
       const list = await this.load(true);
       const lower = clean.toLowerCase();

@@ -57,7 +57,7 @@
   let mutualSpaces = $state<MutualSpace[]>([]);
   let mutualLoading = $state(false);
 
-  // Sunucuya Ã¶zel roller: profil, aktif topluluÄŸun Ã¼ye listesinden Ã§Ã¶zÃ¼lÃ¼r.
+  // Sunucuya özel roller: profil, aktif topluluğun üye listesinden çözülür.
   let serverRoles = $state<RoleInfo[]>([]);
   let allSpaceRoles = $state<RoleInfo[]>([]);
   let canManageRoles = $state(false);
@@ -71,11 +71,11 @@
   );
 
   const PRESENCE_LABELS: Record<string, string> = {
-    online: 'Ã‡evrimiÃ§i',
-    away: 'BoÅŸta',
-    dnd: 'RahatsÄ±z Etme',
-    offline: 'Ã‡evrimdÄ±ÅŸÄ±',
-    invisible: 'GÃ¶rÃ¼nmez',
+    online: 'Çevrimiçi',
+    away: 'Boşta',
+    dnd: 'Rahatsız Etme',
+    offline: 'Çevrimdışı',
+    invisible: 'Görünmez',
   };
 
   function formatJoinDate(ts: number): string {
@@ -156,9 +156,9 @@
       allSpaceRoles = roles;
       const member = members.find(m => m.userId === profile!.userId);
       serverRoles = member ? roles.filter(r => member.roleIds.includes(r.id)) : [];
-      toastStore.success('Roller gÃ¼ncellendi.');
+      toastStore.success('Roller güncellendi.');
     } catch (err) {
-      toastStore.error(`Rol gÃ¼ncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(`Rol güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
     }
   }
 
@@ -169,7 +169,7 @@
       try {
         full = await socialApi.getUserProfile(profile.userId);
       } catch {
-        // Profil Ã¶nbellekte yoksa temel verilerle devam et.
+        // Profil önbellekte yoksa temel verilerle devam et.
       } finally {
         loading = false;
       }
@@ -216,9 +216,9 @@
     try {
       await friendsStore.add(username);
       full = full ? { ...full, friendStatus: 'pending_outgoing' } : full;
-      toastStore.success('ArkadaÅŸlÄ±k isteÄŸi gÃ¶nderildi.');
+      toastStore.success('Arkadaşlık isteği gönderildi.');
     } catch {
-      toastStore.error('Ä°stek gÃ¶nderilemedi.');
+      toastStore.error('İstek gönderilemedi.');
     }
   }
 
@@ -227,16 +227,16 @@
     try {
       await friendsStore.accept(profile.userId);
       full = full ? { ...full, friendStatus: 'friends' } : full;
-      toastStore.success('ArkadaÅŸlÄ±k isteÄŸi kabul edildi.');
+      toastStore.success('Arkadaşlık isteği kabul edildi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
   async function block() {
     if (!profile) return;
-    const ok = await uiStore.confirm(`${displayName} adlÄ± kullanÄ±cÄ±yÄ± engellemek istediÄŸine emin misin?`, {
-      title: 'KullanÄ±cÄ±yÄ± Engelle',
+    const ok = await uiStore.confirm(`${displayName} adlı kullanıcıyı engellemek istediğine emin misin?`, {
+      title: 'Kullanıcıyı Engelle',
       confirmLabel: 'Engelle',
       danger: true,
     });
@@ -244,9 +244,9 @@
     try {
       await friendsStore.block(profile.userId);
       full = full ? { ...full, friendStatus: 'blocked' } : full;
-      toastStore.success('KullanÄ±cÄ± engellendi.');
+      toastStore.success('Kullanıcı engellendi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -255,9 +255,9 @@
     try {
       await friendsStore.unblock(profile.userId);
       full = full ? { ...full, friendStatus: 'none' } : full;
-      toastStore.success('Engel kaldÄ±rÄ±ldÄ±.');
+      toastStore.success('Engel kaldırıldı.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -265,9 +265,9 @@
     if (!profile) return;
     try {
       await friendsStore.reject(profile.userId);
-      toastStore.info('Ä°stek reddedildi.');
+      toastStore.info('İstek reddedildi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -276,9 +276,9 @@
     try {
       await friendsStore.cancel(profile.userId);
       full = full ? { ...full, friendStatus: 'none' } : full;
-      toastStore.info('Ä°stek iptal edildi.');
+      toastStore.info('İstek iptal edildi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -290,7 +290,7 @@
       uiStore.navigateDm(channel.id);
     } catch (err) {
       const msg = String(err).replace(/^Error:\s*/, '');
-      toastStore.error(msg || 'Ã–zel sohbet aÃ§Ä±lamadÄ±.');
+      toastStore.error(msg || 'Özel sohbet açılamadı.');
     }
   }
 
@@ -315,14 +315,14 @@
     } catch (err) {
       const msg = String(err).replace(/^Error:\s*/, '');
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
-        toastStore.error(msg || 'Arama baÅŸlatÄ±lamadÄ±.');
+        toastStore.error(msg || 'Arama başlatılamadı.');
       }
     }
   }
 
   async function copyProfileLink() {
     await copyText(`https://ttmadethat.shop/u/${username}`);
-    toastStore.success('Profil linki kopyalandÄ±.');
+    toastStore.success('Profil linki kopyalandı.');
   }
 
   function openFriendProfile(f: MutualFriend) {
@@ -342,9 +342,9 @@
   async function changeAvatarDirect() {
     if (profileEditBusy || !isSelf) return;
     const selected = await open({
-      title: 'Profil fotoÄŸrafÄ± seÃ§',
+      title: 'Profil fotoğrafı seç',
       multiple: false,
-      filters: [{ name: 'GÃ¶rseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      filters: [{ name: 'Görseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
     });
     if (!selected || typeof selected !== 'string') return;
     avatarCropSrc = await readLocalImageAsDataUrl(selected);
@@ -357,9 +357,9 @@
       const hash = await identityApi.setAvatar(croppedDataUrl);
       cacheAvatar(hash, croppedDataUrl);
       authStore.updateIdentity({ avatarHash: hash });
-      toastStore.success('Profil fotoÄŸrafÄ± gÃ¼ncellendi.');
+      toastStore.success('Profil fotoğrafı güncellendi.');
     } catch {
-      toastStore.error('Profil fotoÄŸrafÄ± gÃ¼ncellenemedi.');
+      toastStore.error('Profil fotoğrafı güncellenemedi.');
     } finally {
       profileEditBusy = false;
     }
@@ -368,9 +368,9 @@
   async function changeBannerDirect() {
     if (profileEditBusy || !isSelf) return;
     const selected = await open({
-      title: 'Profil bannerÄ± seÃ§',
+      title: 'Profil bannerı seç',
       multiple: false,
-      filters: [{ name: 'GÃ¶rseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      filters: [{ name: 'Görseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
     });
     if (!selected || typeof selected !== 'string') return;
     bannerCropSrc = await readLocalImageAsDataUrl(selected);
@@ -383,9 +383,9 @@
       const hash = await identityApi.setBanner(croppedDataUrl);
       cacheBanner(hash, croppedDataUrl);
       authStore.updateIdentity({ bannerHash: hash });
-      toastStore.success('Profil bannerÄ± gÃ¼ncellendi.');
+      toastStore.success('Profil bannerı güncellendi.');
     } catch {
-      toastStore.error('Profil bannerÄ± gÃ¼ncellenemedi.');
+      toastStore.error('Profil bannerı güncellenemedi.');
     } finally {
       profileEditBusy = false;
     }
@@ -411,10 +411,10 @@
           class="veil-up-banner-edit-btn"
           onclick={changeBannerDirect}
           disabled={profileEditBusy}
-          title="BannerÄ± DeÄŸiÅŸtir / KonumlandÄ±r"
+          title="Bannerı Değiştir / Konumlandır"
         >
           <Icon name="image" size={13} />
-          <span>{bannerHash ? 'BannerÄ± DeÄŸiÅŸtir' : 'Banner Ekle'}</span>
+          <span>{bannerHash ? 'Bannerı Değiştir' : 'Banner Ekle'}</span>
         </button>
       {/if}
     </div>
@@ -431,7 +431,7 @@
               class="veil-up-avatar-edit-btn"
               onclick={changeAvatarDirect}
               disabled={profileEditBusy}
-              title="FotoÄŸrafÄ± DeÄŸiÅŸtir / KonumlandÄ±r"
+              title="Fotoğrafı Değiştir / Konumlandır"
             >
               <Icon name="user" size={16} />
             </button>
@@ -442,9 +442,9 @@
           {#if isSelf}
             <button class="btn btn-secondary btn-sm" onclick={() => { uiStore.closeModal(); uiStore.openModal('settings'); }}>
               <Icon name="settings" size={14} />
-              <span>Profili DÃ¼zenle</span>
+              <span>Profili Düzenle</span>
             </button>
-            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaÅŸ">
+            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
               <Icon name="link" size={14} />
             </button>
           {:else if status === 'friends'}
@@ -456,7 +456,7 @@
               <Icon name="phone" size={14} />
               <span>Ara</span>
             </button>
-            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaÅŸ">
+            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
               <Icon name="link" size={14} />
             </button>
             <button class="btn btn-danger btn-sm" onclick={block} title="Engelle">
@@ -471,30 +471,30 @@
               <Icon name="chat" size={14} />
               <span>Mesaj</span>
             </button>
-            <button class="btn btn-danger btn-sm" onclick={reject} title="Ä°steÄŸi Reddet">
+            <button class="btn btn-danger btn-sm" onclick={reject} title="İsteği Reddet">
               <Icon name="x" size={14} />
             </button>
           {:else if status === 'pending_outgoing'}
-            <button class="btn btn-secondary btn-sm" disabled>Ä°stek GÃ¶nderildi</button>
+            <button class="btn btn-secondary btn-sm" disabled>İstek Gönderildi</button>
             <button class="btn btn-primary btn-sm" onclick={startDm}>
               <Icon name="chat" size={14} />
               <span>Mesaj</span>
             </button>
-            <button class="btn btn-secondary btn-sm" onclick={cancelOutgoing} title="Ä°steÄŸi Ä°ptal Et">
+            <button class="btn btn-secondary btn-sm" onclick={cancelOutgoing} title="İsteği İptal Et">
               <Icon name="x" size={14} />
             </button>
           {:else if status === 'blocked'}
-            <button class="btn btn-secondary btn-sm" onclick={unblock}>Engeli KaldÄ±r</button>
+            <button class="btn btn-secondary btn-sm" onclick={unblock}>Engeli Kaldır</button>
           {:else}
             <button class="btn btn-primary btn-sm" onclick={addFriend}>
               <Icon name="plus" size={14} />
-              <span>ArkadaÅŸ Ekle</span>
+              <span>Arkadaş Ekle</span>
             </button>
             <button class="btn btn-secondary btn-sm" onclick={startDm}>
               <Icon name="chat" size={14} />
               <span>Mesaj</span>
             </button>
-            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaÅŸ">
+            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
               <Icon name="link" size={14} />
             </button>
           {/if}
@@ -507,9 +507,9 @@
           <h2 class="veil-user-profile-name">{displayName}</h2>
           <span class="veil-up-presence-pill {onlineStatus}">
             <span class="veil-up-dot {onlineStatus}" aria-hidden="true"></span>
-            {PRESENCE_LABELS[onlineStatus] ?? 'Ã‡evrimdÄ±ÅŸÄ±'}
+            {PRESENCE_LABELS[onlineStatus] ?? 'Çevrimdışı'}
           </span>
-          <span class="veil-up-e2ee-badge" title="TÃ¼m iletiÅŸim uÃ§tan uca ÅŸifreli (E2EE) olarak korunur">
+          <span class="veil-up-e2ee-badge" title="Tüm iletişim uçtan uca şifreli (E2EE) olarak korunur">
             <Icon name="lock" size={11} />
             <span>E2EE</span>
           </span>
@@ -528,7 +528,7 @@
         {#if full?.createdAt && (isSelf || full.showJoinDate !== false)}
           <div class="veil-up-join">
             <Icon name="calendar" size={13} />
-            <span>KatÄ±lÄ±m: {formatJoinDate(full.createdAt)}</span>
+            <span>Katılım: {formatJoinDate(full.createdAt)}</span>
           </div>
         {/if}
       </div>
@@ -545,7 +545,7 @@
             aria-selected={activeTab === 'overview'}
           >
             <Icon name="shield" size={14} />
-            <span>Genel BakÄ±ÅŸ</span>
+            <span>Genel Bakış</span>
           </button>
           <button
             type="button"
@@ -556,7 +556,7 @@
             aria-selected={activeTab === 'mutual_friends'}
           >
             <Icon name="users" size={14} />
-            <span>Ortak ArkadaÅŸlar</span>
+            <span>Ortak Arkadaşlar</span>
             {#if mutualFriends.length > 0}
               <span class="veil-up-tab-count">{mutualFriends.length}</span>
             {/if}
@@ -583,7 +583,7 @@
         <!-- Bio -->
         {#if bio}
           <div class="veil-up-card veil-up-bio">
-            <div class="veil-up-card-label">HakkÄ±mda</div>
+            <div class="veil-up-card-label">Hakkımda</div>
             <p class="veil-up-bio-text">{bio}</p>
           </div>
         {/if}
@@ -598,10 +598,10 @@
                   type="button"
                   class="veil-up-add-role-btn"
                   onclick={() => (showRolePicker = !showRolePicker)}
-                  title="Rolleri YÃ¶net"
+                  title="Rolleri Yönet"
                 >
                   <Icon name="shield" size={12} />
-                  <span>{showRolePicker ? 'Kapat' : 'Rol YÃ¶net'}</span>
+                  <span>{showRolePicker ? 'Kapat' : 'Rol Yönet'}</span>
                 </button>
               {/if}
             </div>
@@ -620,7 +620,7 @@
                     <button
                       type="button"
                       class="veil-up-role-remove"
-                      title="{role.name} rolÃ¼nÃ¼ kaldÄ±r"
+                      title="{role.name} rolünü kaldır"
                       onclick={() => toggleRole(role.id)}
                     >
                       <Icon name="x" size={10} />
@@ -629,7 +629,7 @@
                 </span>
               {/each}
               {#if serverRoles.length === 0}
-                <span class="veil-up-noroles">Bu sunucuda henÃ¼z rol atanmamÄ±ÅŸ</span>
+                <span class="veil-up-noroles">Bu sunucuda henüz rol atanmamış</span>
               {/if}
             </div>
 
@@ -668,11 +668,11 @@
 
       {:else if activeTab === 'mutual_friends'}
         <div class="veil-up-card">
-          <div class="veil-up-card-label">Ortak ArkadaÅŸlar ({mutualFriends.length})</div>
+          <div class="veil-up-card-label">Ortak Arkadaşlar ({mutualFriends.length})</div>
           {#if mutualLoading}
             <div class="veil-spinner veil-spinner-sm" style="margin:1rem auto;"></div>
           {:else if mutualFriends.length === 0}
-            <p class="veil-up-empty-text">Ortak arkadaÅŸ bulunmuyor.</p>
+            <p class="veil-up-empty-text">Ortak arkadaş bulunmuyor.</p>
           {:else}
             <div class="veil-up-mutual-list">
               {#each mutualFriends as friend (friend.userId)}
@@ -704,7 +704,7 @@
                   </div>
                   <div class="veil-up-mutual-info">
                     <span class="veil-up-mutual-name">{space.name}</span>
-                    <span class="veil-up-mutual-tag">{space.memberCount} Ã¼ye{space.description ? ` Â· ${space.description}` : ''}</span>
+                    <span class="veil-up-mutual-tag">{space.memberCount} üye{space.description ? ` · ${space.description}` : ''}</span>
                   </div>
                   <Icon name="arrow-right" size={14} />
                 </button>
@@ -723,7 +723,7 @@
       src={avatarCropSrc}
       shape="circle"
       aspectRatio={1}
-      title="Profil FotoÄŸrafÄ±nÄ± Ayarla"
+      title="Profil Fotoğrafını Ayarla"
       onSave={handleAvatarCropSave}
       onClose={() => { avatarCropSrc = null; }}
     />
@@ -733,7 +733,7 @@
     <BannerCropModal
       src={bannerCropSrc}
       aspectRatio={3}
-      title="Profil BannerÄ±nÄ± Ayarla"
+      title="Profil Bannerını Ayarla"
       hasAvatarPreview={true}
       avatarName={displayName}
       avatarHash={avatarHash}
@@ -742,7 +742,7 @@
     />
   {/if}
 {:else}
-  <p class="veil-empty-inline">Profil bulunamadÄ±.</p>
+  <p class="veil-empty-inline">Profil bulunamadı.</p>
 {/if}
 
 <style>

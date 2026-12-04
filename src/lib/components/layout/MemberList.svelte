@@ -124,8 +124,8 @@
 
   const roleById = $derived(new Map(roles.map(r => [r.id, r])));
 
-  // Kendi satÄ±rÄ±nÄ± canlÄ± kimlikle senkronla: ayarlardan gÃ¶rÃ¼nen ad/avatar
-  // deÄŸiÅŸince Ã¼ye listesi de anÄ±nda gÃ¼ncellenir.
+  // Kendi satırını canlı kimlikle senkronla: ayarlardan görünen ad/avatar
+  // değişince üye listesi de anında güncellenir.
   const me = $derived($authStore.identity);
 
   const activeMembers = $derived(members.filter(m => isMemberActive(m)));
@@ -179,16 +179,16 @@
       await spaceStore.loadDms();
       uiStore.navigateDm(channel.id);
     } catch {
-      toastStore.error('DM kanalÄ± aÃ§Ä±lamadÄ±.');
+      toastStore.error('DM kanalı açılamadı.');
     }
   }
 
   async function addFriend(m: MemberInfo) {
     try {
       await friendsStore.add(m.username);
-      toastStore.success('ArkadaÅŸlÄ±k isteÄŸi gÃ¶nderildi.');
+      toastStore.success('Arkadaşlık isteği gönderildi.');
     } catch {
-      toastStore.error('Ä°stek gÃ¶nderilemedi.');
+      toastStore.error('İstek gönderilemedi.');
     }
   }
 
@@ -229,62 +229,62 @@
 
     if (isSelf) {
       items.push(
-        { label: 'Profilimi GÃ¶r', icon: 'user', onClick: () => openProfile(m) },
+        { label: 'Profilimi Gör', icon: 'user', onClick: () => openProfile(m) },
         { label: 'Ayarlar', icon: 'settings', onClick: () => uiStore.openModal('settings') },
         { label: '', separator: true },
         {
-          label: 'Profil BaÄŸlantÄ±sÄ±nÄ± Kopyala',
+          label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
             await copyText(`https://ttmadethat.shop/u/${m.username}`);
-            toastStore.success('Profil baÄŸlantÄ±sÄ± kopyalandÄ±.');
+            toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },
         {
-          label: 'KullanÄ±cÄ± AdÄ±nÄ± Kopyala',
+          label: 'Kullanıcı Adını Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(`@${m.username}`);
-            toastStore.success('KullanÄ±cÄ± adÄ± kopyalandÄ±.');
+            toastStore.success('Kullanıcı adı kopyalandı.');
           },
         },
         {
-          label: 'KullanÄ±cÄ± ID\'sini Kopyala',
+          label: 'Kullanıcı ID\'sini Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(m.userId);
-            toastStore.success('KullanÄ±cÄ± ID\'si kopyalandÄ±.');
+            toastStore.success('Kullanıcı ID\'si kopyalandı.');
           },
         },
       );
     } else {
       items.push(
-        { label: 'Profili GÃ¶r', icon: 'user', onClick: () => openProfile(m) },
-        { label: 'Mesaj GÃ¶nder (DM)', icon: 'chat', onClick: () => void openDm(m) },
-        { label: 'ArkadaÅŸ Ekle', icon: 'plus', onClick: () => void addFriend(m) },
+        { label: 'Profili Gör', icon: 'user', onClick: () => openProfile(m) },
+        { label: 'Mesaj Gönder (DM)', icon: 'chat', onClick: () => void openDm(m) },
+        { label: 'Arkadaş Ekle', icon: 'plus', onClick: () => void addFriend(m) },
         { label: '', separator: true },
         {
-          label: 'Profil BaÄŸlantÄ±sÄ±nÄ± Kopyala',
+          label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
             await copyText(`https://ttmadethat.shop/u/${m.username}`);
-            toastStore.success('Profil baÄŸlantÄ±sÄ± kopyalandÄ±.');
+            toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },
         {
-          label: 'KullanÄ±cÄ± AdÄ±nÄ± Kopyala',
+          label: 'Kullanıcı Adını Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(`@${m.username}`);
-            toastStore.success('KullanÄ±cÄ± adÄ± kopyalandÄ±.');
+            toastStore.success('Kullanıcı adı kopyalandı.');
           },
         },
         {
-          label: 'KullanÄ±cÄ± ID\'sini Kopyala',
+          label: 'Kullanıcı ID\'sini Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(m.userId);
-            toastStore.success('KullanÄ±cÄ± ID\'si kopyalandÄ±.');
+            toastStore.success('Kullanıcı ID\'si kopyalandı.');
           },
         },
       );
@@ -296,7 +296,7 @@
 
         if (effective.isOwner || (canManageRank && effective.has('manage_roles'))) {
           items.push({
-            label: 'Rolleri YÃ¶netâ€¦',
+            label: 'Rolleri Yönet…',
             icon: 'shield',
             onClick: () => {
               if (spaceId) uiStore.openModal('channel-settings', { spaceId, tab: 'members' });
@@ -305,7 +305,7 @@
         }
         if (effective.isOwner || (canManageRank && effective.has('timeout_members'))) {
           items.push({
-            label: 'Susturâ€¦',
+            label: 'Sustur…',
             icon: 'moon',
             onClick: () => void timeoutMember(m),
           });
@@ -327,58 +327,58 @@
   async function kickMember(m: MemberInfo) {
     if (!spaceId) return;
     const ok = await uiStore.confirm(
-      `${m.displayName || m.username} kullanÄ±cÄ±sÄ±nÄ± topluluktan atmak istiyor musun?`,
-      { title: 'Ãœyeyi At', confirmLabel: 'At', danger: true }
+      `${m.displayName || m.username} kullanıcısını topluluktan atmak istiyor musun?`,
+      { title: 'Üyeyi At', confirmLabel: 'At', danger: true }
     );
     if (!ok) return;
     try {
       await memberApi.kick({ spaceId, userId: m.userId });
-      toastStore.success('Ãœye atÄ±ldÄ±.');
+      toastStore.success('Üye atıldı.');
       reloadMembers();
     } catch (err) {
-      toastStore.error(`AtÄ±lamadÄ±: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(`Atılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
     }
   }
 
   async function banMember(m: MemberInfo) {
     if (!spaceId) return;
     const reason = await uiStore.promptInput(
-      `Yasaklama nedeni (isteÄŸe baÄŸlÄ±):`,
-      { title: `${m.displayName || m.username} kullanÄ±cÄ±sÄ±nÄ± yasakla`, confirmLabel: 'Yasakla' }
+      `Yasaklama nedeni (isteğe bağlı):`,
+      { title: `${m.displayName || m.username} kullanıcısını yasakla`, confirmLabel: 'Yasakla' }
     );
     if (reason === null) return;
     const ok = await uiStore.confirm(
-      `${m.displayName || m.username} kullanÄ±cÄ±sÄ± yasaklanacak ve davetle bile geri dÃ¶nemeyecek.`,
+      `${m.displayName || m.username} kullanıcısı yasaklanacak ve davetle bile geri dönemeyecek.`,
       { title: 'Yasakla', confirmLabel: 'Yasakla', danger: true }
     );
     if (!ok) return;
     try {
       await memberApi.ban({ spaceId, userId: m.userId, reason: reason.trim() || null });
-      toastStore.success('Ãœye yasaklandÄ±.');
+      toastStore.success('Üye yasaklandı.');
       reloadMembers();
     } catch (err) {
-      toastStore.error(`YasaklanamadÄ±: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(`Yasaklanamadı: ${String(err).replace(/^Error:\s*/, '')}`);
     }
   }
 
   async function timeoutMember(m: MemberInfo) {
     if (!spaceId) return;
     const minutes = await uiStore.promptInput(
-      `Susturma sÃ¼resi (dakika, 0 = kaldÄ±r):`,
-      { title: `${m.displayName || m.username} kullanÄ±cÄ±sÄ±nÄ± sustur`, confirmLabel: 'Sustur', defaultValue: '30' }
+      `Susturma süresi (dakika, 0 = kaldır):`,
+      { title: `${m.displayName || m.username} kullanıcısını sustur`, confirmLabel: 'Sustur', defaultValue: '30' }
     );
     if (minutes === null) return;
     const n = Number(minutes.trim());
     if (!Number.isFinite(n) || n < 0) {
-      toastStore.error('GeÃ§erli bir dakika deÄŸeri gir.');
+      toastStore.error('Geçerli bir dakika değeri gir.');
       return;
     }
     const until = n === 0 ? null : Math.floor(Date.now() / 1000) + n * 60;
     try {
       await memberApi.timeout({ spaceId, userId: m.userId, until });
-      toastStore.success(n === 0 ? 'Susturma kaldÄ±rÄ±ldÄ±.' : `${n} dakikalÄ±k susturma uygulandÄ±.`);
+      toastStore.success(n === 0 ? 'Susturma kaldırıldı.' : `${n} dakikalık susturma uygulandı.`);
     } catch (err) {
-      toastStore.error(`SusturulamadÄ±: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(`Susturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
     }
   }
 
@@ -411,7 +411,7 @@
     const unassignedActive = activeMembers.filter((m) => !assigned.has(m.userId));
     if (unassignedActive.length > 0) {
       groups.push({
-        name: 'Ã‡evrimiÃ§i',
+        name: 'Çevrimiçi',
         count: unassignedActive.length,
         members: unassignedActive,
       });
@@ -420,7 +420,7 @@
     // 3. Offline members
     if (offlineMembers.length > 0) {
       groups.push({
-        name: 'Ã‡evrimdÄ±ÅŸÄ±',
+        name: 'Çevrimdışı',
         count: offlineMembers.length,
         members: offlineMembers,
       });
@@ -446,15 +446,15 @@
   }
 </script>
 
-<aside class="veil-member-list" aria-label="Ãœyeler">
-  <div class="veil-member-header">Ãœyeler â€” {members.length}</div>
+<aside class="veil-member-list" aria-label="Üyeler">
+  <div class="veil-member-header">Üyeler — {members.length}</div>
   <div class="veil-member-scroll">
     {#if loading && members.length === 0}
       <div class="veil-member-loading"><div class="veil-spinner veil-spinner-sm"></div></div>
     {:else}
       {#each memberGroups as group (group.name)}
         <div class="veil-member-category" style={group.color ? `color:${group.color};` : ''}>
-          {group.name} â€” {group.count}
+          {group.name} — {group.count}
         </div>
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
@@ -493,7 +493,7 @@
 
       {#if members.length === 0 && !loading}
         <div class="veil-member-empty">
-          Bu toplulukta henÃ¼z Ã¼ye yok. Davet linki paylaÅŸarak arkadaÅŸlarÄ±nÄ± davet et!
+          Bu toplulukta henüz üye yok. Davet linki paylaşarak arkadaşlarını davet et!
         </div>
       {/if}
     {/if}
