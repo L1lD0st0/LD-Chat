@@ -76,6 +76,14 @@ Kullanıcı anahtarları şifrelenmiş **yerel yedek** dosyası olarak dışa ak
 
 Mesaj zarfı içinde yalnızca: düz metin, alıcı bilgisi gerektirmez (kanal anahtarı paylaşımlıdır), isteğe bağlı `disappears_at` ipucu ve dosya referansları (`r2_key` + sarılmış dosya anahtarı). Zarfa asla: sunucu zamanı, IP, cihaz kimliği, kullanıcı kimliği yazılmaz — bunlar metadata'dır ve dışarıda (zarftan ayrı) durur; böylece zarf, sunucunun metadata görüşünü artıramaz.
 
+## AD-15: 1:1 DM ratchet oturum sürümü ve parmak izi (KABUL)
+
+- `dm_sessions.session_version` (migration 0019, varsayılan 1) oturum biçimini sürümler; güncel sürüm `Database::DM_SESSION_VERSION = 2`.
+- Her oturum, kurulduğu cihaz DH anahtarını (`own_device_public`) ve karşı cihazın DH anahtarını (`peer_device_public`) saklar. Bu iki alan ratchet ile DÖNMEZ (`dh_public` döner), böylece canlı/türetilmiş oturumlar da parmak izini korur.
+- Yükleme kapısı: sürüm 2 değilse, `own_device_public` bu cihazın `DeviceIdentity::dh_public_hex()` değeriyle eşleşmiyorsa veya `peer_device_public` peer'in güncel cihaz DH anahtarıyla eşleşmiyorsa satır silinir ve oturum cihaz anahtarlarından yeniden kurulur. Eski sürüm satırlarında önbelleklenen `message_keys` de silinir.
+- `MessageHeader.dh_public` HER ZAMAN DH'yi yapan özel anahtarın public yarısıdır; `RatchetState::new` uyuşmayan anahtarı reddeder, yani yanlış anahtarlı oturum hiç kalıcılaşamaz.
+- Başarısız bir çözme işlemi ratchet durumunu değiştirmez (kopya üzerinde denenir): yarım ilerlemiş zincir veya hatalı DH adımı kalıcılaşıp sohbeti kilitleyemez.
+
 ## Açık sorular (bilinçli olarak kapatılmamış)
 
 1. **MLS kapısı:** openmls bağımsız inceleme sonucu beklemede (AD-5). Kapanmadan grup kanalları statik kutulama ile çalışır.

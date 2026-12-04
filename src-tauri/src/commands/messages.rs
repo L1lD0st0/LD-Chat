@@ -62,8 +62,82 @@ fn channel_is_e2ee(db: &crate::db::Database, channel_id: &uuid::Uuid) -> VeilRes
     Ok(rows.unwrap_or(0) != 0)
 }
 
+/// Fetch the peer's registered device DH public key from Supabase and cache it
+/// in the local profile. `None` when offline / not registered (best-effort).
+async fn refresh_peer_device_key(
+    state: &AppState,
+    peer: &uuid::Uuid,
+) -> VeilResult<Option<String>> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(None);
+    }
+    let rows = {
+        let network = state.network.read().await;
+        let filter = format!("user_id=eq.{}&select=public_key,signing_public_key", peer);
+        network
+            .api
+            .select::<serde_json::Value>("devices", &filter, Some("created_at.desc"), Some(1))
+            .await
+    };
+    let Ok(rows) = rows else { return Ok(None) };
+    let Some(pk) = rows
+        .first()
+        .and_then(|dev| dev.get("public_key"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let spk = rows
+        .first()
+        .and_then(|dev| dev.get("signing_public_key"))
+        .and_then(|v| v.as_str());
+    let db = state.db.read().await;
+    let profile = db.get_profile_by_id(peer).ok().flatten();
+    let uname = profile.as_ref().map(|p| p.0.as_str()).unwrap_or("");
+    let disp = profile.as_ref().map(|p| p.1.as_str()).unwrap_or("");
+    let av = profile.as_ref().and_then(|p| p.2.as_deref());
+    if let Err(e) = db.upsert_profile(peer, uname, disp, av, Some(pk), spk, None, None, None) {
+        warn!("Could not cache device key for peer {}: {}", peer, e);
+    }
+    Ok(Some(pk.to_string()))
+}
+
+/// Drop a DM ratchet session that can no longer work (wrong key pairing, stale
+/// format) so the next load rebuilds it from the device keys.
+async fn reset_dm_session(
+    state: &AppState,
+    channel_id: &uuid::Uuid,
+    reason: &str,
+    drop_cached_keys: bool,
+) {
+    let db = state.db.read().await;
+    match db.delete_dm_session(channel_id) {
+        Ok(()) => warn!(
+            "DM_SESSION_RESET channel={} reason={} cached_keys_dropped={}",
+            channel_id, reason, drop_cached_keys
+        ),
+        Err(e) => error!(
+            "DM_SESSION_RESET_FAILED channel={} reason={} error={}",
+            channel_id, reason, e
+        ),
+    }
+    if drop_cached_keys {
+        if let Err(e) = db.delete_message_keys_for_channel(channel_id) {
+            warn!("Could not drop cached DM message keys for {}: {}", channel_id, e);
+        }
+    }
+}
+
 /// Load the persisted ratchet session for a DM channel, or establish a fresh
-/// one from the identity-level DH agreement. Returns (state, peer_id).
+/// one from the device-level DH agreement. Returns (state, peer_id).
+///
+/// A persisted session is only reused when it passes the fingerprint check:
+/// same session version, established with THIS device's DH key and the peer's
+/// current device DH key. Anything else (a session written by an older build,
+/// or one whose header key never matched its private key) is deleted and
+/// rebuilt — otherwise the broken chains are reloaded and re-saved on every
+/// open and the conversation stays locked forever.
 async fn load_or_create_ratchet(
     state: &AppState,
     channel_id: &uuid::Uuid,
@@ -75,28 +149,87 @@ async fn load_or_create_ratchet(
         .await
         .clone()
         .ok_or(VeilError::Unauthenticated)?;
+    let device = state
+        .device_identity
+        .read()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
+    // Source of truth for the header key: the public half of the key that
+    // actually performs DH. `identity.identity_key_public` is a DB column and
+    // can be stale (never refreshed on unlock), which is what used to put a
+    // non-matching key in the header while the private key stayed the device
+    // one — every peer then derived a different chain and failed to decrypt.
+    let own_dh_public = device.dh_public_hex();
 
-    let db = state.db.read().await;
-    if let Some((peer, json)) = db.load_dm_session(channel_id, Some(&db_key))? {
-        let ratchet: RatchetState =
-            serde_json::from_str(&json).map_err(|_| VeilError::SerializationError)?;
-        return Ok((ratchet, peer));
+    let loaded = {
+        let db = state.db.read().await;
+        db.load_dm_session(channel_id, Some(&db_key))?
+    };
+    if let Some((peer, json, version)) = loaded {
+        let version_ok = version == crate::db::Database::DM_SESSION_VERSION;
+        match serde_json::from_str::<RatchetState>(&json) {
+            Ok(ratchet) if version_ok && ratchet.own_device_public.eq_ignore_ascii_case(&own_dh_public) => {
+                let mut peer_pub = {
+                    let db = state.db.read().await;
+                    db.get_profile_dh_public(&peer)?
+                };
+                if peer_pub.is_none() {
+                    peer_pub = refresh_peer_device_key(state, &peer).await.unwrap_or(None);
+                }
+                let matches = |r: &RatchetState, p: &str| r.session_matches(&own_dh_public, p);
+                match peer_pub {
+                    // Peer key unknown: cannot verify the remote half — keep it.
+                    None => return Ok((ratchet, peer)),
+                    Some(peer_pub) if matches(&ratchet, &peer_pub) => return Ok((ratchet, peer)),
+                    Some(_) => {
+                        // The cached peer key may be the stale one: refresh once.
+                        if let Ok(Some(fresh)) = refresh_peer_device_key(state, &peer).await {
+                            if matches(&ratchet, &fresh) {
+                                return Ok((ratchet, peer));
+                            }
+                        }
+                        reset_dm_session(state, channel_id, "peer_key_changed", false).await;
+                    }
+                }
+            }
+            Ok(_) => {
+                // Key pairing changed. An old-format row's cached message keys
+                // are not trustworthy either, so they go with the session.
+                reset_dm_session(
+                    state,
+                    channel_id,
+                    if version_ok { "own_key_changed" } else { "session_version" },
+                    !version_ok,
+                )
+                .await;
+            }
+            Err(_) => reset_dm_session(state, channel_id, "unreadable_state", false).await,
+        }
     }
 
-    let members = db.list_channel_members(channel_id)?;
+    let members = {
+        let db = state.db.read().await;
+        db.list_channel_members(channel_id)?
+    };
     let mut peer_opt = members.iter().find(|m| **m != identity.id).copied();
 
     if peer_opt.is_none() && config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
         let cm_filter = format!("channel_id=eq.{}", channel_id);
-        if let Ok(cm_rows) = network.api.select::<serde_json::Value>("channel_members", &cm_filter, None, Some(10)).await {
-            for r in cm_rows {
-                if let Some(uid_str) = r.get("user_id").and_then(|v| v.as_str()) {
-                    if let Ok(uid) = Uuid::parse_str(uid_str) {
-                        let _ = db.add_channel_member(channel_id, &uid);
-                        if uid != identity.id {
-                            peer_opt = Some(uid);
-                        }
+        let cm_rows = {
+            let network = state.network.read().await;
+            network
+                .api
+                .select::<serde_json::Value>("channel_members", &cm_filter, None, Some(10))
+                .await
+                .unwrap_or_default()
+        };
+        for r in cm_rows {
+            if let Some(uid_str) = r.get("user_id").and_then(|v| v.as_str()) {
+                if let Ok(uid) = Uuid::parse_str(uid_str) {
+                    let _ = state.db.read().await.add_channel_member(channel_id, &uid);
+                    if uid != identity.id {
+                        peer_opt = Some(uid);
                     }
                 }
             }
@@ -104,48 +237,45 @@ async fn load_or_create_ratchet(
     }
     let peer = peer_opt.ok_or_else(|| VeilError::InvalidInput("DM channel has no peer member".into()))?;
 
-    let mut peer_dh = db.get_profile_dh_public(&peer)?;
-    if peer_dh.is_none() || peer_dh.as_deref() == Some("") {
+    let mut peer_dh = {
+        let db = state.db.read().await;
+        db.get_profile_dh_public(&peer)?
+    };
+    if peer_dh.as_deref().unwrap_or("").is_empty() {
         if config::configured("VEILANON_SUPABASE_URL") {
-            let network = state.network.read().await;
-            // 1. Fetch user profile from users table
+            // 1. Fetch user profile from users table (display data only).
             let u_filter = format!("id=eq.{}&select=id,username,display_name,avatar_hash", peer);
-            if let Ok(u_rows) = network.api.select::<serde_json::Value>("users", &u_filter, None, Some(1)).await {
-                if let Some(u) = u_rows.first() {
-                    let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
-                    let disp = u.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
-                    let av = u.get("avatar_hash").and_then(|v| v.as_str());
-                    let _ = db.upsert_profile(&peer, uname, disp, av, None, None, None, None, None);
-                }
+            let u_rows = {
+                let network = state.network.read().await;
+                network
+                    .api
+                    .select::<serde_json::Value>("users", &u_filter, None, Some(1))
+                    .await
+                    .unwrap_or_default()
+            };
+            if let Some(u) = u_rows.first() {
+                let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                let disp = u.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
+                let av = u.get("avatar_hash").and_then(|v| v.as_str());
+                let db = state.db.read().await;
+                let _ = db.upsert_profile(&peer, uname, disp, av, None, None, None, None, None);
             }
 
-            // 2. Fetch device public key from devices table (registered public key for DH)
-            let dev_filter = format!("user_id=eq.{}&select=public_key,signing_public_key", peer);
-            if let Ok(dev_rows) = network.api.select::<serde_json::Value>("devices", &dev_filter, Some("created_at.desc"), Some(1)).await {
-                if let Some(dev) = dev_rows.first() {
-                    let pk = dev.get("public_key").and_then(|v| v.as_str()).map(str::to_string);
-                    let spk = dev.get("signing_public_key").and_then(|v| v.as_str());
-                    if let Some(ref pk_str) = pk {
-                        let profile = db.get_profile_by_id(&peer).ok().flatten();
-                        let uname = profile.as_ref().map(|p| p.0.as_str()).unwrap_or("");
-                        let disp = profile.as_ref().map(|p| p.1.as_str()).unwrap_or("");
-                        let av = profile.as_ref().and_then(|p| p.2.as_deref());
-                        let _ = db.upsert_profile(&peer, uname, disp, av, Some(pk_str), spk, None, None, None);
-                    }
-                    peer_dh = pk;
-                }
-            }
+            // 2. The peer's DEVICE DH public key — the only key the peer's
+            //    ratchet header can carry (`devices.public_key`, never the
+            //    identity/signing key).
+            peer_dh = refresh_peer_device_key(state, &peer).await.unwrap_or(None);
         }
     }
-    let peer_dh = match peer_dh {
+    let peer_dh = match peer_dh.filter(|k| !k.is_empty()) {
         Some(key) => key,
         None => {
-            // Fallback: peer'in DH key'i hala yoksa, peer'in identity key'ini kullan
-            // Bu durumda peer henüz cihaz anahtarı kaydetmemiş olabilir
+            // Fallback: peer'in DH key'i hala yoksa, yerel profil önbelleğine bak
+            // (peer henüz cihaz anahtarı kaydetmemiş olabilir).
             let db = state.db.read().await;
             let profile = db.get_profile_by_id(&peer).ok().flatten();
             drop(db);
-            
+
             if let Some((_uname, _disp, _av, Some(dh_key), _spk)) = profile {
                 dh_key
             } else {
@@ -155,25 +285,26 @@ async fn load_or_create_ratchet(
         }
     };
 
-    let device = state
-        .device_identity
-        .read()
-        .await
-        .clone()
-        .ok_or(VeilError::Unauthenticated)?;
     let shared = device.dh_agree(&peer_dh)?;
+    // Both sides must land on the same root: `derive_dm_root_key` sorts the two
+    // user ids, so the argument order cannot change the result.
+    debug_assert_eq!(
+        derive_dm_root_key(&shared, &identity.id, &peer)?,
+        derive_dm_root_key(&shared, &peer, &identity.id)?,
+        "DM root key must be order-independent"
+    );
     let root = derive_dm_root_key(&shared, &identity.id, &peer)?;
-    let ratchet = RatchetState::new(
-        device.dh_private_bytes(),
-        &identity.identity_key_public,
-        &peer_dh,
-        root,
-    )?;
+    // Header key and DH private key MUST belong to the same pair — the DEVICE
+    // key, never the stored identity row. A peer verifies `header.dh_public`
+    // against the device key it fetched for us; a mismatch triggers a bogus DH
+    // ratchet and an "invalid tag" on every single message.
+    let ratchet = RatchetState::new(device.dh_private_bytes(), &own_dh_public, &peer_dh, root)?;
     // Persist immediately: a concurrent read (the key-ready reload) must load
     // this session instead of creating a second one and re-emitting the event.
     {
         let ratchet_json =
             serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
+        let db = state.db.read().await;
         if let Err(e) = db.save_dm_session(channel_id, &peer, &ratchet_json, Some(&db_key)) {
             warn!("Could not persist new DM session for {}: {}", channel_id, e);
         }
@@ -236,26 +367,40 @@ fn decrypt_with_cached_key(
 
 /// Decrypt one message through a loaded ratchet session (may advance chains).
 /// The derived message key is cached so later reads don't advance the chain.
+/// `Err(reason)` carries the real failure for `DM_DECRYPT_FAILED` logging.
 fn ratchet_decrypt(
     db: &crate::db::Database,
     db_key: &[u8; 32],
     ratchet: &mut RatchetState,
     msg: &Message,
-) -> Option<String> {
+) -> Result<String, String> {
+    let b64 = |s: &str| B64.decode(s).map_err(|e| format!("bad_base64:{e}"));
     if let Ok(Some(key)) = db.get_message_key(&msg.id, Some(db_key)) {
-        let ct = B64.decode(&msg.ciphertext).ok()?;
-        let nonce = B64.decode(&msg.iv).ok()?;
-        let plaintext = decrypt_aes_gcm(&key, &ct, &nonce).ok()?;
-        return String::from_utf8(plaintext).ok();
+        let ct = b64(&msg.ciphertext)?;
+        let nonce = b64(&msg.iv)?;
+        match decrypt_aes_gcm(&key, &ct, &nonce) {
+            Ok(plaintext) => {
+                return String::from_utf8(plaintext).map_err(|_| "bad_utf8".to_string())
+            }
+            // A cached key that no longer opens its message must not shadow the
+            // ratchet forever: drop it and fall through to a live attempt.
+            Err(e) => {
+                let _ = db.delete_message_key(&msg.id);
+                debug!("Dropped stale cached DM key for {}: {}", msg.id, e);
+            }
+        }
     }
 
-    let meta = msg.crypto_meta.as_deref()?;
-    let header: MessageHeader = serde_json::from_str(meta).ok()?;
-    let ct = B64.decode(&msg.ciphertext).ok()?;
-    let nonce = B64.decode(&msg.iv).ok()?;
-    let (plaintext, msg_key) = ratchet.decrypt(&header, &ct, &nonce).ok()?;
+    let meta = msg.crypto_meta.as_deref().ok_or("missing_header")?;
+    let header: MessageHeader =
+        serde_json::from_str(meta).map_err(|e| format!("bad_header:{e}"))?;
+    let ct = b64(&msg.ciphertext)?;
+    let nonce = b64(&msg.iv)?;
+    let (plaintext, msg_key) = ratchet
+        .decrypt(&header, &ct, &nonce)
+        .map_err(|e| e.to_string())?;
     let _ = db.save_message_key(&msg.id, &msg_key, Some(db_key));
-    String::from_utf8(plaintext).ok()
+    String::from_utf8(plaintext).map_err(|_| "bad_utf8".to_string())
 }
 
 /// True when a message's ratchet counter is behind the live session's receive
@@ -424,9 +569,19 @@ async fn decrypt_batch(
                 } else if behind {
                     None
                 } else {
-                    ratchet
-                        .as_mut()
-                        .and_then(|(r, _)| ratchet_decrypt(&db_guard, &db_key, r, msg))
+                    match ratchet.as_mut() {
+                        Some((r, _)) => match ratchet_decrypt(&db_guard, &db_key, r, msg) {
+                            Ok(plaintext) => Some(plaintext),
+                            Err(reason) => {
+                                error!(
+                                    "DM_DECRYPT_FAILED channel={} message={} reason={}",
+                                    channel_id, msg.id, reason
+                                );
+                                None
+                            }
+                        },
+                        None => None,
+                    }
                 }
             } else if is_e2ee {
                 mls_decrypted.as_mut().and_then(|map| map.remove(&msg.id))
@@ -437,30 +592,54 @@ async fn decrypt_batch(
         }
     }
 
-    // Retry once after refreshing keys: reloading the DM session re-fetches the
-    // peer's device key; for MLS a fresh handshake sync may consume a Welcome or
-    // apply pending Commits that arrived after the first attempt.
+    // Retry once behind a real key refresh: the DM session is dropped and rebuilt
+    // from the device keys after re-fetching the peer's device key (the old code
+    // re-loaded the same broken row, so the retry could never succeed); for MLS a
+    // fresh handshake sync may consume a Welcome or apply pending Commits that
+    // arrived after the first attempt.
+    let mut session_rebuilt = false;
     let failed_idx: Vec<usize> = decrypted
         .iter()
         .enumerate()
         .filter(|(_, c)| c.is_none())
         .map(|(i, _)| i)
         .collect();
+    // Only a peer message that failed justifies rebuilding the DM session; our
+    // own unreadable rows just mean their cached send key is gone (DB key
+    // rotation), which a rebuild cannot fix.
+    let peer_failed = failed_idx
+        .iter()
+        .any(|i| Some(messages[*i].sender_id) != self_id);
     if !failed_idx.is_empty() {
         if is_dm {
-            if let Ok((mut fresh, _)) = load_or_create_ratchet(state, channel_id).await {
-                let db_guard = state.db.read().await;
-                for idx in &failed_idx {
-                    let msg = &messages[*idx];
-                    if Some(msg.sender_id) == self_id {
-                        continue;
+            let peer_id = ratchet.as_ref().map(|(_, peer)| *peer);
+            if let (Some(peer), true) = (peer_id, peer_failed) {
+                let _ = refresh_peer_device_key(state, &peer).await;
+                reset_dm_session(state, channel_id, "decrypt_failed", false).await;
+                if let Ok((mut fresh, _)) = load_or_create_ratchet(state, channel_id).await {
+                    session_rebuilt = true;
+                    let db_guard = state.db.read().await;
+                    for idx in &failed_idx {
+                        let msg = &messages[*idx];
+                        if Some(msg.sender_id) == self_id {
+                            continue;
+                        }
+                        match ratchet_decrypt(&db_guard, &db_key, &mut fresh, msg) {
+                            Ok(content) => decrypted[*idx] = Some(content),
+                            Err(reason) => error!(
+                                "DM_DECRYPT_FAILED channel={} message={} reason={} attempt=rebuild",
+                                channel_id, msg.id, reason
+                            ),
+                        }
                     }
-                    if let Some(content) = ratchet_decrypt(&db_guard, &db_key, &mut fresh, msg) {
-                        decrypted[*idx] = Some(content);
+                    // Persist the rebuilt session so the retried messages and any
+                    // later ones stay readable. Messages that still fail keep
+                    // `status = locked` (handled below) and are retried on the
+                    // next sync.
+                    if let Ok(json) = serde_json::to_string(&fresh) {
+                        let _ = db_guard.save_dm_session(channel_id, &peer, &json, Some(&db_key));
                     }
                 }
-                // `fresh` is deliberately not persisted: a bad header must not
-                // desync the live session. Only the per-message key is cached.
             }
         } else if is_e2ee {
             if let Err(e) = super::mls::sync_channel_inner(state, channel_id).await {
@@ -516,11 +695,15 @@ async fn decrypt_batch(
     }
     drop(db_guard);
 
-    if let Some((ratchet, peer)) = ratchet {
-        let db = state.db.read().await;
-        let ratchet_json =
-            serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
-        db.save_dm_session(channel_id, &peer, &ratchet_json, Some(&db_key))?;
+    // A rebuilt session is authoritative: saving the pre-reset state over it
+    // would re-poison the conversation.
+    if !session_rebuilt {
+        if let Some((ratchet, peer)) = ratchet {
+            let db = state.db.read().await;
+            let ratchet_json =
+                serde_json::to_string(&ratchet).map_err(|_| VeilError::SerializationError)?;
+            db.save_dm_session(channel_id, &peer, &ratchet_json, Some(&db_key))?;
+        }
     }
     Ok(responses)
 }
@@ -2403,5 +2586,169 @@ mod tests {
         assert_eq!(reactions.len(), 1);
         assert_eq!(reactions[0].user_ids, vec![actor_b]);
         assert_eq!(reactions[0].count, 1);
+    }
+}
+
+/// Real two-client DM crypto simulation: two `DeviceIdentity`s, the same root
+/// derivation the app uses, mirrored ratchets, and the persisted-state
+/// round trip. No network, no Tauri app handle needed.
+#[cfg(test)]
+mod dm_crypto_tests {
+    use super::*;
+    use crate::crypto::identity::DeviceIdentity;
+
+    fn devices() -> (DeviceIdentity, DeviceIdentity) {
+        (
+            DeviceIdentity::from_seeds([11u8; 32], [12u8; 32]),
+            DeviceIdentity::from_seeds([21u8; 32], [22u8; 32]),
+        )
+    }
+
+    fn ids() -> (Uuid, Uuid) {
+        (
+            Uuid::parse_str("aaaaaaaa-0000-4000-8000-000000000001").unwrap(),
+            Uuid::parse_str("bbbbbbbb-0000-4000-8000-000000000002").unwrap(),
+        )
+    }
+
+    fn session(device: &DeviceIdentity, peer_pub: &str, root: [u8; 32]) -> RatchetState {
+        RatchetState::new(device.dh_private_bytes(), &device.dh_public_hex(), peer_pub, root).unwrap()
+    }
+
+    #[test]
+    fn dm_root_key_is_order_independent_and_matches_on_both_devices() {
+        let (alice, bob) = devices();
+        let (alice_id, bob_id) = ids();
+
+        // Both sides compute the same X25519 shared secret from device keys.
+        let shared_alice = alice.dh_agree(&bob.dh_public_hex()).unwrap();
+        let shared_bob = bob.dh_agree(&alice.dh_public_hex()).unwrap();
+        assert_eq!(shared_alice, shared_bob);
+
+        // ...and the same root key, whatever the argument order is.
+        let root_ab = derive_dm_root_key(&shared_alice, &alice_id, &bob_id).unwrap();
+        let root_ab_rev = derive_dm_root_key(&shared_alice, &bob_id, &alice_id).unwrap();
+        let root_ba = derive_dm_root_key(&shared_bob, &bob_id, &alice_id).unwrap();
+        assert_eq!(root_ab, root_ab_rev);
+        assert_eq!(root_ab, root_ba);
+
+        // The ratchet's header key must be the public half of the DH private key.
+        assert_eq!(
+            alice.dh_public_hex(),
+            alice.public_identity().unwrap().dh_public_key
+        );
+    }
+
+    #[test]
+    fn two_clients_both_directions_race_and_reopen() {
+        let (alice, bob) = devices();
+        let (alice_id, bob_id) = ids();
+        let root = derive_dm_root_key(
+            &alice.dh_agree(&bob.dh_public_hex()).unwrap(),
+            &alice_id,
+            &bob_id,
+        )
+        .unwrap();
+
+        let mut a = session(&alice, &bob.dh_public_hex(), root);
+        let mut b = session(&bob, &alice.dh_public_hex(), root);
+
+        // Alice -> Bob.
+        let (h, ct, n, key) = a.encrypt(b"selam bob").unwrap();
+        assert_eq!(h.dh_public, alice.dh_public_hex());
+        assert_eq!(b.decrypt(&h, &ct, &n).unwrap().0, b"selam bob");
+        // Sender re-reads its own message from the cached key.
+        assert_eq!(decrypt_aes_gcm(&key, &ct, &n).unwrap(), b"selam bob");
+
+        // Bob -> Alice.
+        let (h, ct, n, _) = b.encrypt(b"selam alice").unwrap();
+        assert_eq!(a.decrypt(&h, &ct, &n).unwrap().0, b"selam alice");
+
+        // Both send before receiving (race), then both decrypt.
+        let (ha, ca, na, _) = a.encrypt(b"race a").unwrap();
+        let (hb, cb, nb, _) = b.encrypt(b"race b").unwrap();
+        assert_eq!(b.decrypt(&ha, &ca, &na).unwrap().0, b"race a");
+        assert_eq!(a.decrypt(&hb, &cb, &nb).unwrap().0, b"race b");
+
+        // "Close and reopen": serialize both states and keep talking.
+        let (aj, bj) = (
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+        );
+        drop(a);
+        drop(b);
+        let mut a: RatchetState = serde_json::from_str(&aj).unwrap();
+        let mut b: RatchetState = serde_json::from_str(&bj).unwrap();
+        let (h, ct, n, _) = a.encrypt(b"after reopen").unwrap();
+        assert_eq!(b.decrypt(&h, &ct, &n).unwrap().0, b"after reopen");
+        let (h, ct, n, _) = b.encrypt(b"still here").unwrap();
+        assert_eq!(a.decrypt(&h, &ct, &n).unwrap().0, b"still here");
+    }
+
+    /// Reproduces the reported bug: a peer session whose `remote_dh_public` is a
+    /// different key than the sender's header (the old code put the identity key
+    /// in the header while the private key stayed the device one) must fail, and
+    /// must not mutate the session. Rebuilding from device keys then decrypts the
+    /// very same ciphertext.
+    #[test]
+    fn foreign_header_key_fails_without_mutating_then_rebuild_succeeds() {
+        let (alice, bob) = devices();
+        let (alice_id, bob_id) = ids();
+        let root = derive_dm_root_key(
+            &alice.dh_agree(&bob.dh_public_hex()).unwrap(),
+            &alice_id,
+            &bob_id,
+        )
+        .unwrap();
+
+        let mut a = session(&alice, &bob.dh_public_hex(), root);
+
+        // Bob's broken session points at some other key (the v0.1.7 shape).
+        let wrong_peer = DeviceIdentity::from_seeds([77u8; 32], [78u8; 32]);
+        let mut broken = session(&bob, &wrong_peer.dh_public_hex(), root);
+        assert!(!broken.session_matches(&bob.dh_public_hex(), &alice.dh_public_hex()));
+
+        let (h, ct, n, _) = a.encrypt(b"merhaba").unwrap();
+        let before = broken.dh_public.clone();
+        assert!(broken.decrypt(&h, &ct, &n).is_err());
+        assert_eq!(
+            broken.dh_public, before,
+            "failed decrypt must not keep a DH ratchet step"
+        );
+
+        // Rebuild the session with the correct device pairing: same ciphertext.
+        let mut b = session(&bob, &alice.dh_public_hex(), root);
+        assert!(b.session_matches(&bob.dh_public_hex(), &alice.dh_public_hex()));
+        assert_eq!(b.decrypt(&h, &ct, &n).unwrap().0, b"merhaba");
+    }
+
+    /// A row persisted by an older build (or one whose key pairing changed) must
+    /// fail the fingerprint gate, which is what makes the loader rebuild it.
+    #[test]
+    fn stale_session_rows_fail_the_fingerprint_gate() {
+        let (alice, bob) = devices();
+        let (alice_id, bob_id) = ids();
+        let root = derive_dm_root_key(
+            &alice.dh_agree(&bob.dh_public_hex()).unwrap(),
+            &alice_id,
+            &bob_id,
+        )
+        .unwrap();
+        let mut old_row = session(&alice, &bob.dh_public_hex(), root);
+
+        // v1 rows deserialize with the fingerprint fields empty.
+        old_row.own_device_public.clear();
+        old_row.peer_device_public.clear();
+        assert!(!old_row.session_matches(&alice.dh_public_hex(), &bob.dh_public_hex()));
+
+        // A session established for another device/peer must not match either.
+        let other = session(&alice, &bob.dh_public_hex(), root);
+        assert!(!other.session_matches(&bob.dh_public_hex(), &alice.dh_public_hex()));
+
+        assert_ne!(
+            crate::db::Database::DM_SESSION_VERSION,
+            1,
+            "rows written before migration 0019 must be reset on load"
+        );
     }
 }

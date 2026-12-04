@@ -1893,6 +1893,18 @@ fn load_or_rebuild_identity_row(
                 public.signing_public_key,
             ],
         );
+        // The row's key columns are never updated elsewhere, so a row written
+        // before a key change keeps advertising a device key no private key can
+        // complete — the DM ratchet then derives a different shared secret than
+        // the peer. Refresh them from the keystore keys used right now.
+        let _ = db.execute(
+            "UPDATE local_identity SET dh_public_key = ?1, signing_public_key = ?2 WHERE id = ?3",
+            rusqlite::params![
+                &public.dh_public_key,
+                &public.signing_public_key,
+                parsed_id.to_string()
+            ],
+        );
         return Ok((
             parsed_id,
             username,

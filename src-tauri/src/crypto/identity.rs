@@ -68,6 +68,21 @@ impl DeviceIdentity {
         self.dh_private
     }
 
+    /// X25519 public key derived from the SAME private key `dh_private_bytes`
+    /// returns. The DM ratchet must publish exactly this value in its header:
+    /// a stored `identity_key_public` can go stale (a `local_identity` row is
+    /// never refreshed on unlock) and no longer match the keystore key, which
+    /// makes every peer derive a different shared secret and fail to decrypt.
+    pub fn dh_public_bytes(&self) -> [u8; 32] {
+        let dh_secret = StaticSecret::from(self.dh_private);
+        *X25519PublicKey::from(&dh_secret).as_bytes()
+    }
+
+    /// Hex form of [`Self::dh_public_bytes`].
+    pub fn dh_public_hex(&self) -> String {
+        hex::encode(self.dh_public_bytes())
+    }
+
     /// Get the public identity (safe for IPC)
     pub fn public_identity(&self) -> VeilResult<DevicePublicIdentity> {
         let dh_secret = StaticSecret::from(self.dh_private);

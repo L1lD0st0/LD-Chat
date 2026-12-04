@@ -272,6 +272,10 @@ impl Database {
 
     // ── DM sessions (ratchet state — encrypted at rest) ──────────────────────
 
+    /// Bump whenever the meaning of a persisted `RatchetState` changes. A row
+    /// with a different version is rebuilt from the device keys on load.
+    pub const DM_SESSION_VERSION: i64 = 2;
+
     /// Persist a DM ratchet state, encrypted with the DB key.
     /// Requires an authenticated session (db_key present).
     #[allow(dead_code)] // DM ratchet persistence wired by session commands
@@ -285,36 +289,53 @@ impl Database {
         let key = db_key.ok_or(VeilError::Unauthenticated)?;
         let stored = seal_ratchet(key, ratchet_json)?;
         self.execute(
-            r#"INSERT OR REPLACE INTO dm_sessions (id, peer_id, ratchet_state, updated_at)
-               VALUES (?1, ?2, ?3, unixepoch())"#,
-            params![channel_id.to_string(), peer_id.to_string(), stored],
+            r#"INSERT OR REPLACE INTO dm_sessions (id, peer_id, ratchet_state, session_version, updated_at)
+               VALUES (?1, ?2, ?3, ?4, unixepoch())"#,
+            params![
+                channel_id.to_string(),
+                peer_id.to_string(),
+                stored,
+                Self::DM_SESSION_VERSION
+            ],
         )?;
         Ok(())
     }
 
     /// Load and decrypt a DM ratchet state.
-    /// Returns `(peer_id, ratchet_json)`.
+    /// Returns `(peer_id, ratchet_json, session_version)`.
     #[allow(dead_code)] // DM ratchet persistence wired by session commands
     pub fn load_dm_session(
         &self,
         channel_id: &Uuid,
         db_key: Option<&[u8; 32]>,
-    ) -> VeilResult<Option<(Uuid, String)>> {
+    ) -> VeilResult<Option<(Uuid, String, i64)>> {
         let key = db_key.ok_or(VeilError::Unauthenticated)?;
         let row = self.query_map(
-            "SELECT peer_id, ratchet_state FROM dm_sessions WHERE id = ?1",
+            "SELECT peer_id, ratchet_state, session_version FROM dm_sessions WHERE id = ?1",
             params![channel_id.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
         )?;
 
         match row.into_iter().next() {
-            Some((peer_id, stored)) => {
+            Some((peer_id, stored, version)) => {
                 let peer = Uuid::parse_str(&peer_id).map_err(|_| VeilError::SerializationError)?;
                 let ratchet_json = open_ratchet(key, &stored)?;
-                Ok(Some((peer, ratchet_json)))
+                Ok(Some((peer, ratchet_json, version)))
             }
             None => Ok(None),
         }
+    }
+
+    /// Drop every cached DM message key of a channel. Used when a session is
+    /// rebuilt from scratch: keys derived under the rejected session are no
+    /// longer trustworthy.
+    #[allow(dead_code)] // used by the DM session self-heal path
+    pub fn delete_message_keys_for_channel(&self, channel_id: &Uuid) -> VeilResult<()> {
+        self.execute(
+            "DELETE FROM message_keys WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ?1)",
+            params![channel_id.to_string()],
+        )?;
+        Ok(())
     }
 
     /// Delete a DM session (e.g. peer identity key changed)

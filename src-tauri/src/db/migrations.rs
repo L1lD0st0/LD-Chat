@@ -28,6 +28,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0016_encrypt_pending_dm", MIGRATION_0016),
     ("0017_spaces_is_public", MIGRATION_0017),
     ("0018_dm_pairs", MIGRATION_0018),
+    ("0019_dm_session_version", MIGRATION_0019),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -487,5 +488,15 @@ WHERE c.space_id IS NULL
         AND (c2.created_at < c.created_at OR (c2.created_at = c.created_at AND c2.id < c.id))
   )
 GROUP BY c.id;
+"#;
+
+// ── Migration 0019: DM session version ──────────────────────────────────────
+// A `dm_sessions` row persists a ratchet whose header key may have been taken
+// from the stored identity row instead of the device key actually used for DH.
+// Such rows can never decrypt and were re-saved forever, locking every DM. The
+// version lets the loader tell those rows apart and rebuild a clean session
+// (see `commands::messages::load_or_create_ratchet`).
+const MIGRATION_0019: &str = r#"
+ALTER TABLE dm_sessions ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;
 "#;
 
