@@ -133,6 +133,23 @@ pub enum NetworkProxyMode {
     CustomHttp,
     Wireguard,
     CloudflareWarp,
+    Shadowsocks,
+}
+
+/// Parsed Shadowsocks (SIP002) settings. The app routes traffic through the
+/// local `ss-local` SOCKS5 endpoint; these fields are the profile metadata and
+/// the endpoint the local client exposes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ShadowsocksSettings {
+    pub server: String,
+    pub port: u16,
+    pub method: String,
+    pub password: String,
+    /// Full `ss://` URI as pasted by the user (kept for re-editing).
+    pub uri: Option<String>,
+    /// Local SOCKS5 port exposed by `ss-local`.
+    pub local_port: u16,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -145,6 +162,7 @@ pub struct NetworkPrivacySettings {
     pub route_app_only: bool,
     pub custom_proxy_url: Option<String>,
     pub wireguard_profile: Option<String>,
+    pub shadowsocks: Option<ShadowsocksSettings>,
     pub auto_start_tor: bool,
     pub verify_exit_node: bool,
     pub tor_bridge_type: Option<String>,
@@ -164,6 +182,7 @@ impl Default for NetworkPrivacySettings {
             route_app_only: true,
             custom_proxy_url: None,
             wireguard_profile: None,
+            shadowsocks: None,
             auto_start_tor: false,
             verify_exit_node: true,
             tor_bridge_type: None,
@@ -197,6 +216,21 @@ impl NetworkPrivacySettings {
                 }
                 let host = if self.proxy_host.trim().is_empty() { "127.0.0.1" } else { self.proxy_host.trim() };
                 let port = if self.proxy_port == 0 { 40000 } else { self.proxy_port };
+                Some(format!("socks5h://{}:{}", host, port))
+            }
+            NetworkProxyMode::Shadowsocks => {
+                // `ss-local` exposes a local SOCKS5 listener; route through it.
+                let port = match self.shadowsocks.as_ref().map(|s| s.local_port).unwrap_or(0) {
+                    0 => {
+                        if self.proxy_port == 0 {
+                            1080
+                        } else {
+                            self.proxy_port
+                        }
+                    }
+                    p => p,
+                };
+                let host = if self.proxy_host.trim().is_empty() { "127.0.0.1" } else { self.proxy_host.trim() };
                 Some(format!("socks5h://{}:{}", host, port))
             }
             NetworkProxyMode::CustomSocks => {

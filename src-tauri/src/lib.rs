@@ -565,8 +565,6 @@ pub fn run() {
             // Privacy Tools & Diagnostics
             privacy_tools::check_tor_status,
             privacy_tools::check_ip_leak,
-            privacy_tools::check_doh_status,
-            privacy_tools::check_multi_doh_status,
             privacy_tools::check_password_pwned,
             privacy_tools::scan_urlhaus,
             privacy_tools::fetch_link_preview,
@@ -578,6 +576,7 @@ pub fn run() {
             privacy_tools::detect_local_tor_services,
             privacy_tools::detect_system_vpn_services,
             privacy_tools::validate_wireguard_profile,
+            privacy_tools::parse_shadowsocks_uri,
             privacy_tools::get_privacy_endpoints_and_relays,
             // Media Scrape
             media_scrape::scrape_url,

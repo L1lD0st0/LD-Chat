@@ -16,10 +16,8 @@ import {
   assertThrowsAsync,
   TorMockProvider,
   IpTraceMockProvider,
-  DohMockProvider,
   PwnedPasswordsMockProvider,
   UrlHausMockProvider,
-  MultiDohBenchmarkMockProvider,
   LinkPreviewMockProvider,
   ClockSkewMockProvider,
   TauriIpcMockRouter,
@@ -91,7 +89,7 @@ export async function runTier4Tests(reporter) {
   // ═══════════════════════════════════════════════════════════════════
   // SCENARIO 2: Privacy Hub Audit & Network Shield
   // ═══════════════════════════════════════════════════════════════════
-  await reporter.test({ id: 'SC02', name: 'Privacy Hub Audit & Network Shield' }, 'SC02 Comprehensive privacy hub audit: Tor exit + DoH resolver + IP trace + security score', async () => {
+  await reporter.test({ id: 'SC02', name: 'Privacy Hub Audit & Network Shield' }, 'SC02 Comprehensive privacy hub audit: Tor exit + IP trace + security score', async () => {
     const ipc = new TauriIpcMockRouter();
 
     // Configure privacy test harness
@@ -106,26 +104,23 @@ export async function runTier4Tests(reporter) {
     });
 
     // Run parallel privacy diagnostics
-    const [torStatus, ipLeak, dohStatus] = await Promise.all([
+    const [torStatus, ipLeak] = await Promise.all([
       ipc.invoke('check_tor_status'),
       ipc.invoke('check_ip_leak'),
-      ipc.invoke('check_doh_status'),
     ]);
 
     // Verify diagnostic metrics
     assertEqual(torStatus.isTor, true, 'Tor anonymity confirmed');
     assertEqual(ipLeak.tls, 'TLSv1.3', 'Modern TLS 1.3 negotiated');
     assertEqual(ipLeak.sni, 'encrypted', 'Encrypted Client Hello / SNI active');
-    assertEqual(dohStatus.doh_working, true, 'Encrypted DNS queries functional');
 
     // Synthesize privacy score (0 - 100)
     let privacyScore = 0;
     if (torStatus.isTor) privacyScore += 40;
     if (ipLeak.tls === 'TLSv1.3') privacyScore += 20;
     if (ipLeak.sni === 'encrypted') privacyScore += 20;
-    if (dohStatus.doh_working) privacyScore += 20;
 
-    assertEqual(privacyScore, 100, 'Maximum 100% Privacy Shield score achieved');
+    assertEqual(privacyScore, 80, 'Maximum 80% Privacy Shield score without encrypted DNS check');
 
     // Persist strict privacy settings
     await ipc.invoke('save_settings', {
@@ -210,21 +205,15 @@ export async function runTier4Tests(reporter) {
   // ═══════════════════════════════════════════════════════════════════
   // SCENARIO 5: Network Diagnostics & Appearance Customization
   // ═══════════════════════════════════════════════════════════════════
-  await reporter.test({ id: 'SC05', name: 'Network Diagnostics & Settings' }, 'SC05 Multi-DoH benchmark, Network ASN inspection, AMOLED theme with custom accent', async () => {
+  await reporter.test({ id: 'SC05', name: 'Network Diagnostics & Settings' }, 'SC05 Network ASN inspection, AMOLED theme with custom accent', async () => {
     const ipc = new TauriIpcMockRouter();
     const ui = createUiStoreMock();
 
-    // 1. Run Multi-DoH benchmark across 5 resolvers
-    const dohRes = await ipc.invoke('check_multi_doh_status');
-    assertEqual(dohRes.providers.length, 5, '5 DoH providers benchmarked');
-    assertEqual(dohRes.fastestProvider, 'Cloudflare', 'Cloudflare resolved fastest');
-    assertEqual(dohRes.censorshipTamperDetected, false, 'No DNS tampering detected');
-
-    // 2. Query network IP and ASN details
+    // 1. Query network IP and ASN details
     const ipRes = await ipc.invoke('check_ip_leak');
     assertEqual(ipRes.tls, 'TLSv1.3', 'TLS 1.3 active');
 
-    // 3. Customize UI theme to AMOLED mode with custom purple accent
+    // 2. Customize UI theme to AMOLED mode with custom purple accent
     ui.setTheme('dark');
     ui.setAmoledMode(true);
     ui.setAccentColor('#9333ea');
@@ -233,7 +222,7 @@ export async function runTier4Tests(reporter) {
     assertEqual(uiState.isAmoled, true, 'AMOLED mode is active');
     assertEqual(uiState.accentColor, '#9333ea', 'Accent color set to purple');
 
-    // 4. Persist appearance settings
+    // 3. Persist appearance settings
     await ipc.invoke('save_settings', {
       input: {
         theme: 'dark',

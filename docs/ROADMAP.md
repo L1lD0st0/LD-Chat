@@ -154,7 +154,6 @@ Bu işlerin hiçbiri bu dönem implemente edilmedi. Her biri için "tamamlanma" 
 
 - **Durum:** ✅ **Tamamlandı** — 
   - **Tor & Relay Anonymity Check**: `check_tor_status` ile Tor çıkış düğümü tespiti.
-  - **Multi-DoH Benchmark & Sansür Tespiti**: `check_multi_doh_status` ile Cloudflare, Google, Quad9, AdGuard ve Mullvad DoH sağlayıcılarında gerçek zamanlı gecikme ölçümü ve DNS manipülasyon/sansür uyarısı.
   - **k-Anonymity Parola Sızıntı Denetimi**: `check_password_pwned` ile SHA-1 5-karakter prefix modeli üzerinden parola gönderilmeden HIBP sızıntı denetimi.
   - **URLhaus Canlı Tehdit Tarayıcısı**: `scan_urlhaus` ile Abuse.ch veritabanından kötü amaçlı bağlantı ve zararlı yazılım tespiti.
   - **SSRF-Korumalı Güvenli Bağlantı Önizleme**: `fetch_link_preview` ile döngüsel/yerel IP'leri engelleyen OpenGraph meta veri önizleme kartı.

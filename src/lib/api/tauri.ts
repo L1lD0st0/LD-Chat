@@ -207,7 +207,17 @@ export type NetworkProxyMode =
   | 'custom_socks'
   | 'custom_http'
   | 'wireguard'
-  | 'cloudflare_warp';
+  | 'cloudflare_warp'
+  | 'shadowsocks';
+
+export interface ShadowsocksSettings {
+  server: string;
+  port: number;
+  method: string;
+  password: string;
+  uri?: string | null;
+  localPort: number;
+}
 
 export interface NetworkPrivacySettings {
   mode: NetworkProxyMode;
@@ -217,6 +227,7 @@ export interface NetworkPrivacySettings {
   routeAppOnly: boolean;
   customProxyUrl?: string | null;
   wireguardProfile?: string | null;
+  shadowsocks?: ShadowsocksSettings | null;
   autoStartTor?: boolean;
   verifyExitNode?: boolean;
   torBridgeType?: string | null;
@@ -967,28 +978,6 @@ export interface IpLeakResult {
   rttMs: number;
 }
 
-export interface DohTestResult {
-  cloudflareOk: boolean;
-  googleOk: boolean;
-  latencyCloudflareMs: number;
-  latencyGoogleMs: number;
-  dohWorking: boolean;
-}
-
-export interface DohProviderMetric {
-  name: string;
-  endpoint: string;
-  isReachable: boolean;
-  latencyMs: number;
-}
-
-export interface MultiDohResult {
-  providers: DohProviderMetric[];
-  fastestProvider: string | null;
-  averageLatencyMs: number;
-  censorshipTamperDetected: boolean;
-}
-
 export interface PwnedCheckResponse {
   isPwned: boolean;
   breachCount: number;
@@ -1069,6 +1058,15 @@ export interface WireguardValidationResult {
   errorMessage: string | null;
 }
 
+export interface ShadowsocksParseResult {
+  isValid: boolean;
+  server: string;
+  port: number;
+  method: string;
+  password: string;
+  errorMessage: string | null;
+}
+
 export interface PrivacyEndpointInfo {
   id: string;
   name: string;
@@ -1088,12 +1086,6 @@ export const privacyToolsApi = {
   },
   checkIpLeak() {
     return invoke<IpLeakResult>('check_ip_leak');
-  },
-  checkDohStatus() {
-    return invoke<DohTestResult>('check_doh_status');
-  },
-  checkMultiDohStatus() {
-    return invoke<MultiDohResult>('check_multi_doh_status');
   },
   checkPasswordPwned(password: string) {
     return invoke<PwnedCheckResponse>('check_password_pwned', { password });
@@ -1127,6 +1119,9 @@ export const privacyToolsApi = {
   },
   validateWireguardProfile(profileText: string) {
     return invoke<WireguardValidationResult>('validate_wireguard_profile', { profileText });
+  },
+  parseShadowsocksUri(uri: string) {
+    return invoke<ShadowsocksParseResult>('parse_shadowsocks_uri', { uri });
   },
   getPrivacyEndpointsAndRelays() {
     return invoke<PrivacyEndpointInfo[]>('get_privacy_endpoints_and_relays');

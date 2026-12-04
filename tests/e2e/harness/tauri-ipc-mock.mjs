@@ -6,10 +6,8 @@
 import {
   TorMockProvider,
   IpTraceMockProvider,
-  DohMockProvider,
   PwnedPasswordsMockProvider,
   UrlHausMockProvider,
-  MultiDohBenchmarkMockProvider,
   LinkPreviewMockProvider,
   ClockSkewMockProvider,
 } from './mock-providers.mjs';
@@ -20,10 +18,8 @@ export class TauriIpcMockRouter {
   constructor() {
     this.torProvider = new TorMockProvider();
     this.ipTraceProvider = new IpTraceMockProvider();
-    this.dohProvider = new DohMockProvider();
     this.pwnedPasswordsProvider = new PwnedPasswordsMockProvider();
     this.urlHausProvider = new UrlHausMockProvider();
-    this.multiDohProvider = new MultiDohBenchmarkMockProvider();
     this.linkPreviewProvider = new LinkPreviewMockProvider();
     this.clockSkewProvider = new ClockSkewMockProvider();
 
@@ -43,12 +39,6 @@ export class TauriIpcMockRouter {
 
       case 'check_ip_leak':
         return this.ipTraceProvider.checkIpLeak();
-
-      case 'check_doh_status':
-        return this.dohProvider.checkDohStatus();
-
-      case 'check_multi_doh_status':
-        return this.multiDohProvider.checkMultiDohStatus();
 
       case 'check_password_pwned': {
         const prefix = args.prefix_5_hex || (args.input && args.input.prefix_5_hex) || args.prefix5Hex;

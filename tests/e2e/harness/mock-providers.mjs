@@ -125,36 +125,6 @@ export class IpTraceMockProvider {
 }
 
 /**
- * 3. Encrypted DoH (DNS-over-HTTPS) Provider
- */
-export class DohMockProvider {
-  constructor() {
-    this.cloudflareOk = true;
-    this.googleOk = true;
-    this.cloudflareLatency = 14;
-    this.googleLatency = 22;
-    this.blockedProvider = null; // 'cloudflare' | 'google' | 'both'
-  }
-
-  setBlocked(provider) {
-    this.blockedProvider = provider;
-  }
-
-  async checkDohStatus() {
-    const cfOk = this.blockedProvider !== 'cloudflare' && this.blockedProvider !== 'both' && this.cloudflareOk;
-    const gOk = this.blockedProvider !== 'google' && this.blockedProvider !== 'both' && this.googleOk;
-
-    return {
-      cloudflare_ok: cfOk,
-      google_ok: gOk,
-      latency_cloudflare_ms: cfOk ? this.cloudflareLatency : 0,
-      latency_google_ms: gOk ? this.googleLatency : 0,
-      doh_working: cfOk || gOk,
-    };
-  }
-}
-
-/**
  * 4. k-Anonymity Password Leak Check Provider (pwnedpasswords range API)
  */
 export class PwnedPasswordsMockProvider {
@@ -320,50 +290,6 @@ export class UrlHausMockProvider {
       url_status: null,
       threat: null,
       tags: [],
-    };
-  }
-}
-
-/**
- * 6. Multi-Provider DNS-over-HTTPS (DoH) Benchmark Provider
- */
-export class MultiDohBenchmarkMockProvider {
-  constructor() {
-    this.providers = [
-      { name: 'Cloudflare', endpoint: 'https://cloudflare-dns.com/dns-query', isReachable: true, latencyMs: 14 },
-      { name: 'Google', endpoint: 'https://dns.google/resolve', isReachable: true, latencyMs: 22 },
-      { name: 'Quad9', endpoint: 'https://dns.quad9.net/dns-query', isReachable: true, latencyMs: 28 },
-      { name: 'AdGuard', endpoint: 'https://dns.adguard-dns.com/dns-query', isReachable: true, latencyMs: 35 },
-      { name: 'Mullvad', endpoint: 'https://dns.mullvad.net/dns-query', isReachable: true, latencyMs: 40 },
-    ];
-    this.tamperSimulation = false;
-  }
-
-  setTamper(tamper) {
-    this.tamperSimulation = tamper;
-    if (tamper) {
-      this.providers[0].isReachable = false;
-      this.providers[1].isReachable = false;
-      this.providers[2].isReachable = false;
-    } else {
-      this.providers.forEach(p => { p.isReachable = true; });
-    }
-  }
-
-  async checkMultiDohStatus() {
-    const reachable = this.providers.filter(p => p.isReachable);
-    const avg = reachable.length > 0
-      ? Math.round(reachable.reduce((a, b) => a + b.latencyMs, 0) / reachable.length)
-      : 0;
-    const fastest = reachable.length > 0
-      ? [...reachable].sort((a, b) => a.latencyMs - b.latencyMs)[0].name
-      : null;
-
-    return {
-      providers: this.providers,
-      fastestProvider: fastest,
-      averageLatencyMs: avg,
-      censorshipTamperDetected: reachable.length < 3,
     };
   }
 }

@@ -9,7 +9,6 @@
     type AppSettings,
     type PresenceVisibility,
     type NotificationPreview,
-    type MultiDohResult,
     type NetworkAsnResult,
     type TorStatusResult,
     type ClockSkewResult,
@@ -19,7 +18,6 @@
     type TorServiceDetectionResult,
     type SystemVpnDetectionResult,
     type WireguardValidationResult,
-    type PrivacyEndpointInfo,
   } from '$lib/api/tauri';
   import { privacyShield, isShieldActive, isScreenShareActive, revealedMap } from '$lib/stores/privacyShield';
   import { toastStore } from '$lib/stores/notifications';
@@ -35,18 +33,30 @@
   let proxyTestResult = $state<ProxyTestResult | null>(null);
   let autoScanRunning = $state(false);
   let systemVpnResult = $state<SystemVpnDetectionResult | null>(null);
-  let privacyEndpoints = $state<PrivacyEndpointInfo[]>([]);
   let wireguardInput = $state('');
   let wireguardValidation = $state<WireguardValidationResult | null>(null);
   let wireguardValidating = $state(false);
 
+  // ── Kompakt ağ arayüzü ────────────────────────────────────────
+  let advancedOpen = $state(false);
+  let detailsOpen = $state(false);
+  let connectionBusy = $state(false);
+  let ssUri = $state('');
+  let ssBusy = $state(false);
+  let ssLocalPort = $state(1080);
+  let ssParsed = $state<{ server: string; port: number; method: string; password: string } | null>(null);
+  let ssError = $state<string | null>(null);
+
+  const NET_LEVELS: Array<{ level: number; name: string; modeLabel: string; mode: NetworkProxyMode }> = [
+    { level: 0, name: 'Hiç', modeLabel: 'Doğrudan', mode: 'direct' },
+    { level: 1, name: 'Az', modeLabel: 'WARP', mode: 'cloudflare_warp' },
+    { level: 2, name: 'Orta', modeLabel: 'Shadowsocks', mode: 'shadowsocks' },
+    { level: 3, name: 'Yüksek', modeLabel: 'WireGuard', mode: 'wireguard' },
+    { level: 4, name: 'Güçlü', modeLabel: 'Tor', mode: 'tor' },
+  ];
+
   // Demo simulator secret for user testing
   const DEMO_SECRET = 'veilanon-demo-preview-sample-secret';
-
-  // ── Multi-DoH Benchmark ────────────────────────────────────────
-  let dohResult = $state<MultiDohResult | null>(null);
-  let dohLoading = $state(false);
-  let dohError = $state(false);
 
   // ── Network ASN ────────────────────────────────────────────────
   let asnResult = $state<NetworkAsnResult | null>(null);
@@ -64,6 +74,12 @@
   onMount(async () => {
     try {
       settings = await settingsApi.get();
+      const ss = settings?.networkPrivacy?.shadowsocks;
+      if (ss) {
+        ssUri = ss.uri ?? '';
+        ssLocalPort = ss.localPort || 1080;
+        ssParsed = { server: ss.server, port: ss.port, method: ss.method, password: ss.password };
+      }
       if (settings?.networkPrivacy?.wireguardProfile) {
         wireguardInput = settings.networkPrivacy.wireguardProfile;
         validateWireguard(wireguardInput);
@@ -74,18 +90,11 @@
       loading = false;
     }
 
-    try {
-      privacyEndpoints = await privacyToolsApi.getPrivacyEndpointsAndRelays();
-    } catch {
-      privacyEndpoints = [];
-    }
-
     // Arka planda tam ağ teşhisini başlat
     void runAllDiagnostics();
   });
 
   async function runAllDiagnostics() {
-    void runDohBenchmark();
     void runAsnLookup();
     void runTorCheck();
     void runSkewCheck();
@@ -94,17 +103,15 @@
   async function runFullAutoScan() {
     autoScanRunning = true;
     try {
-      const [sysVpn, torStat, asn, doh] = await Promise.all([
+      const [sysVpn, torStat, asn] = await Promise.all([
         privacyToolsApi.detectSystemVpnServices(),
         privacyToolsApi.checkTorStatus().catch(() => null),
         privacyToolsApi.getNetworkAsnInfo().catch(() => null),
-        privacyToolsApi.checkMultiDohStatus().catch(() => null),
       ]);
 
       systemVpnResult = sysVpn;
       torResult = torStat;
       if (asn) asnResult = asn;
-      if (doh) dohResult = doh;
 
       if (sysVpn.torStandalone) {
         toastStore.success('Yerel Tor Daemon (9050) tespit edildi!');
@@ -144,18 +151,6 @@
     }
   }
 
-  async function runDohBenchmark() {
-    dohLoading = true;
-    dohError = false;
-    try {
-      dohResult = await privacyToolsApi.checkMultiDohStatus();
-    } catch {
-      dohError = true;
-    } finally {
-      dohLoading = false;
-    }
-  }
-
   async function runAsnLookup() {
     asnLoading = true;
     asnError = false;
@@ -166,18 +161,6 @@
     } finally {
       asnLoading = false;
     }
-  }
-
-  function latencyColor(ms: number): string {
-    if (ms === 0) return 'var(--veil-text-disabled)';
-    if (ms < 80) return 'var(--veil-success)';
-    if (ms < 200) return 'hsl(36 100% 55%)';
-    return 'var(--veil-warning)';
-  }
-
-  function latencyBar(ms: number, max = 400): number {
-    if (ms === 0) return 0;
-    return Math.min(100, Math.round((ms / max) * 100));
   }
 
   async function testProxy() {
@@ -246,23 +229,96 @@
     void save({ networkPrivacy: next });
   }
 
-  function setProxyPreset(mode: NetworkProxyMode, port: number, host = '127.0.0.1', presetName?: string) {
-    updateNetworkPrivacy({
-      mode,
-      proxyHost: host,
-      proxyPort: port,
-      activePreset: presetName ?? mode,
-      customProxyUrl:
-        mode === 'custom_socks'
-          ? `socks5h://${host}:${port}`
-          : mode === 'custom_http'
-            ? `http://${host}:${port}`
-            : mode === 'cloudflare_warp'
-              ? `socks5h://${host}:${port}`
-              : null,
-    });
-    toastStore.info(`Bağlantı modu değiştirildi: ${presetName || mode}`);
+  function levelFromMode(mode: NetworkProxyMode): number {
+    if (mode === 'tor') return 4;
+    if (mode === 'wireguard') return 3;
+    if (mode === 'shadowsocks') return 2;
+    if (mode === 'cloudflare_warp') return 1;
+    return 0;
   }
+
+  function netLevelLabel(level: number): string {
+    switch (level) {
+      case 4: return 'Tor Aktif';
+      case 3: return 'WireGuard Aktif';
+      case 2: return 'Shadowsocks Aktif';
+      case 1: return 'WARP Aktif';
+      default: return 'Doğrudan';
+    }
+  }
+
+  function netModeLabel(mode: NetworkProxyMode): string {
+    if (mode === 'custom_socks' || mode === 'custom_http') return 'Özel Proxy';
+    return netLevelLabel(levelFromMode(mode));
+  }
+
+  function applyNetLevel(level: number) {
+    const mode = NET_LEVELS.find((l) => l.level === level)?.mode ?? 'direct';
+    const patch: Partial<NetworkPrivacySettings> = { mode };
+    if (mode === 'tor') patch.proxyPort = 9050;
+    if (mode === 'cloudflare_warp') patch.proxyPort = 40000;
+    if (mode === 'shadowsocks') patch.proxyPort = ssLocalPort || 1080;
+    updateNetworkPrivacy(patch);
+  }
+
+  async function applyShadowsocks() {
+    ssError = null;
+    const uri = ssUri.trim();
+    if (!uri) return;
+    ssBusy = true;
+    try {
+      const res = await privacyToolsApi.parseShadowsocksUri(uri);
+      if (!res.isValid) {
+        ssError = res.errorMessage ?? 'Bağlantı okunamadı.';
+        return;
+      }
+      ssParsed = { server: res.server, port: res.port, method: res.method, password: res.password };
+      const localPort = ssLocalPort || 1080;
+      ssLocalPort = localPort;
+      updateNetworkPrivacy({
+        mode: 'shadowsocks',
+        proxyPort: localPort,
+        shadowsocks: {
+          server: res.server,
+          port: res.port,
+          method: res.method,
+          password: res.password,
+          uri,
+          localPort,
+        },
+      });
+      toastStore.success('Shadowsocks profili kaydedildi.');
+    } catch (err) {
+      ssError = String(err).replace(/^Error:\s*/, '');
+    } finally {
+      ssBusy = false;
+    }
+  }
+
+  async function runConnectionCheck() {
+    connectionBusy = true;
+    try {
+      await Promise.all([runAsnLookup(), runTorCheck(), runSkewCheck(), testProxy()]);
+    } finally {
+      connectionBusy = false;
+    }
+  }
+
+  const censorshipDetected = $derived(
+    asnError || (proxyTestResult !== null && !proxyTestResult.connected)
+  );
+
+  const connectionPill = $derived(
+    levelFromMode(settings?.networkPrivacy?.mode ?? 'direct') > 0
+      ? 'Bağlı (Tünel)'
+      : `Bağlı (${asnResult?.country ?? 'Ağ'})`
+  );
+
+  const speedLabel = $derived(
+    proxyTestResult && proxyTestResult.latencyMs > 0
+      ? `${proxyTestResult.latencyMs} ms`
+      : (asnLoading ? '…' : '—')
+  );
 
   async function save(patch: Partial<AppSettings>) {
     if (!settings) return;
@@ -285,7 +341,7 @@
   {#if loading}
     <div class="veil-spinner" style="margin:3rem auto;"></div>
   {:else if settings}
-    <!-- ── ZERO-LEAK OTOMATİK EKRAN PAYLAŞIMI KALKANI ──────────────────────── -->
+    <!-- ── ZERO-LEAK OTOMATİK EKRAN PAYLAÅIMI KALKANI ──────────────────────── -->
     <div class="veil-settings-group privacy-shield-box">
       <div class="veil-settings-group-label shield-header">
         <div class="shield-header-left">
@@ -445,552 +501,216 @@
       {/if}
     </div>
 
-    <!-- ── AĞ & BAĞLANTI GİZLİLİĞİ (TOR / VPN / SOCKS5h / WARP) ───────────── -->
+    <!-- ── AÄ & BAÄLANTI GİZLİLİÄİ (KOMPAKT) ────────────────────────────── -->
     {@const netPriv = getNetworkPrivacy()}
-    <div class="veil-settings-group net-privacy-box">
-      <div class="veil-settings-group-label net-privacy-header">
-        <div class="net-privacy-header-left">
+    {@const netLevel = levelFromMode(netPriv.mode)}
+    <div class="veil-settings-group compact-card">
+      <div class="compact-head">
+        <div class="compact-head-left">
           <Icon name="globe-lock" size={16} />
-          <span>Ağ & Bağlantı Gizliliği</span>
+          <span class="compact-title">Trafik Åifreleme Seviyesi</span>
         </div>
-        <div class="status-pill-wrap">
-          {#if netPriv.mode === 'tor'}
-            <span class="net-badge net-badge-ok">
-              <span class="pulse-dot"></span>
-              <Icon name="tor" size={13} />
-              <span>Tor SOCKS5h Aktif</span>
-            </span>
-          {:else if netPriv.mode === 'cloudflare_warp'}
-            <span class="net-badge net-badge-ok">
-              <span class="pulse-dot"></span>
-              <Icon name="warp" size={13} />
-              <span>Cloudflare WARP Aktif</span>
-            </span>
-          {:else if netPriv.mode === 'wireguard'}
-            <span class="net-badge net-badge-ok">
-              <span class="pulse-dot"></span>
-              <Icon name="wireguard" size={13} />
-              <span>WireGuard Tüneli</span>
-            </span>
-          {:else if netPriv.mode === 'custom_socks' || netPriv.mode === 'custom_http'}
-            <span class="net-badge net-badge-ok">
-              <span class="pulse-dot"></span>
-              <Icon name="proxy" size={13} />
-              <span>Özel Proxy Aktif</span>
-            </span>
-          {:else}
-            <span class="net-badge net-badge-neutral">
-              <Icon name="wifi" size={12} />
-              <span>Doğrudan Bağlantı</span>
-            </span>
+        <span class="compact-state" class:on={netPriv.mode !== 'direct'}>• {netModeLabel(netPriv.mode)}</span>
+      </div>
+
+      <div class="level-bar" role="radiogroup" aria-label="Trafik şifreleme seviyesi">
+        {#each NET_LEVELS as lvl (lvl.level)}
+          <button
+            type="button"
+            class="level-btn"
+            class:active={netLevel === lvl.level}
+            aria-pressed={netLevel === lvl.level}
+            onclick={() => applyNetLevel(lvl.level)}
+          >
+            <span class="level-name">{lvl.name}</span>
+            <span class="level-mode">{lvl.modeLabel}</span>
+          </button>
+        {/each}
+      </div>
+
+      {#if netPriv.mode === 'tor'}
+        <div class="compact-sub">
+          <div class="compact-split">
+            <VeilSelect
+              options={[
+                { value: '9050', label: 'Tor Daemon (:9050)' },
+                { value: '9150', label: 'Tor Browser (:9150)' },
+              ]}
+              value={String(netPriv.proxyPort === 9150 ? 9150 : 9050)}
+              onChange={(v) => updateNetworkPrivacy({ proxyPort: Number(v) })}
+            />
+            <div class="compact-inline">
+              <span>Tünel koparsa bağlantıyı kes</span>
+              <Toggle checked={netPriv.strictMode} onChange={(v) => updateNetworkPrivacy({ strictMode: v })} label="Fail-closed" />
+            </div>
+          </div>
+        </div>
+      {:else if netPriv.mode === 'cloudflare_warp'}
+        <div class="compact-sub">
+          <div class="compact-inline">
+            <span>Tünel koparsa bağlantıyı kes</span>
+            <Toggle checked={netPriv.strictMode} onChange={(v) => updateNetworkPrivacy({ strictMode: v })} label="Fail-closed" />
+          </div>
+        </div>
+      {:else if netPriv.mode === 'wireguard'}
+        <div class="compact-sub">
+          <textarea
+            class="veil-input veil-mono wg-input"
+            rows={4}
+            placeholder="[Interface] ... [Peer] ..."
+            bind:value={wireguardInput}
+            oninput={(e) => validateWireguard((e.target as HTMLTextAreaElement).value)}
+          ></textarea>
+          {#if wireguardValidation}
+            <p class="compact-hint" class:err={!wireguardValidation.isValid}>
+              {wireguardValidation.isValid
+                ? `Profil geçerli • ${wireguardValidation.peerEndpoint ?? '—'}`
+                : (wireguardValidation.errorMessage ?? 'Geçersiz profil.')}
+            </p>
           {/if}
-        </div>
-      </div>
-
-      <!-- Bağlantı Modu Seçimi -->
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Trafik Yönlendirme Modu</div>
-          <div class="veil-settings-row-desc">
-            Tüm REST API çağrıları, dosya transferleri ve senkronizasyon isteklerinin geçeceği gizlilik tüneli.
+          <div class="compact-actions">
+            <div class="compact-inline">
+              <span>Tünel koparsa bağlantıyı kes</span>
+              <Toggle checked={netPriv.strictMode} onChange={(v) => updateNetworkPrivacy({ strictMode: v })} label="Fail-closed" />
+            </div>
+            <button
+              class="btn btn-primary btn-sm"
+              disabled={!wireguardValidation?.isValid}
+              onclick={() => {
+                updateNetworkPrivacy({
+                  wireguardProfile: wireguardInput,
+                  wireguardEndpoint: wireguardValidation?.peerEndpoint,
+                  wireguardPublicKey: wireguardValidation?.peerPublicKey,
+                  wireguardAllowedIps: wireguardValidation?.allowedIps,
+                });
+                toastStore.success('WireGuard profili kaydedildi.');
+              }}
+            >
+              Kaydet & Uygula
+            </button>
           </div>
         </div>
-        <VeilSelect
-          options={[
-            { value: 'direct', label: 'Doğrudan Bağlantı (Açık Ağ)' },
-            { value: 'tor', label: 'Tor Ağı (Yerel Tor Daemon / SOCKS5h)' },
-            { value: 'cloudflare_warp', label: 'Cloudflare WARP (1.1.1.1 WireGuard)' },
-            { value: 'wireguard', label: 'WireGuard VPN Profili' },
-            { value: 'custom_socks', label: 'Özel SOCKS5 / SOCKS5h Proxy' },
-            { value: 'custom_http', label: 'Özel HTTP / HTTPS Proxy' },
-          ]}
-          value={netPriv.mode}
-          onChange={(v) => updateNetworkPrivacy({ mode: v as NetworkProxyMode })}
-        />
-      </div>
-
-      <!-- ── TEK TIKLA HAZIR GİZLİLİK ÖNAYARLARI ── -->
-      <div class="preset-section">
-        <div class="preset-section-header">
-          <div class="preset-title">
-            <Icon name="zap" size={14} />
-            <span>Tek Tıkla Hazır Gizlilik Katmanları</span>
-          </div>
-          <button
-            type="button"
-            class="btn btn-secondary btn-xs"
-            onclick={() => { void runFullAutoScan(); }}
-            disabled={autoScanRunning}
-          >
-            {#if autoScanRunning}
-              <span class="veil-spinner-xs"></span>
-              Ağ Taranıyor…
-            {:else}
-              <Icon name="refresh-cw" size={12} />
-              Ağı Otomatik Tara & Tespit Et
-            {/if}
-          </button>
-        </div>
-
-        <div class="preset-cards-grid">
-          <!-- Tor Daemon 9050 -->
-          <button
-            type="button"
-            class="preset-card"
-            class:preset-card-active={netPriv.mode === 'tor' && netPriv.proxyPort === 9050}
-            onclick={() => setProxyPreset('tor', 9050, '127.0.0.1', 'Tor SOCKS5h')}
-          >
-            <div class="preset-card-icon"><Icon name="tor" size={20} /></div>
-            <div class="preset-card-body">
-              <span class="preset-card-title">Tor Daemon</span>
-              <span class="preset-card-desc">Port 9050 • Yerel 3-Hop Soğan Ağı</span>
-            </div>
-            {#if netPriv.mode === 'tor' && netPriv.proxyPort === 9050}
-              <span class="preset-active-check"><Icon name="check" size={13} /></span>
-            {/if}
-          </button>
-
-          <!-- Tor Browser 9150 -->
-          <button
-            type="button"
-            class="preset-card"
-            class:preset-card-active={netPriv.mode === 'tor' && netPriv.proxyPort === 9150}
-            onclick={() => setProxyPreset('tor', 9150, '127.0.0.1', 'Tor Browser')}
-          >
-            <div class="preset-card-icon"><Icon name="globe" size={20} /></div>
-            <div class="preset-card-body">
-              <span class="preset-card-title">Tor Browser</span>
-              <span class="preset-card-desc">Port 9150 • Tarayıcı Tüneli</span>
-            </div>
-            {#if netPriv.mode === 'tor' && netPriv.proxyPort === 9150}
-              <span class="preset-active-check"><Icon name="check" size={13} /></span>
-            {/if}
-          </button>
-
-          <!-- Cloudflare WARP -->
-          <button
-            type="button"
-            class="preset-card"
-            class:preset-card-active={netPriv.mode === 'cloudflare_warp'}
-            onclick={() => setProxyPreset('cloudflare_warp', 40000, '127.0.0.1', 'Cloudflare WARP')}
-          >
-            <div class="preset-card-icon"><Icon name="warp" size={20} /></div>
-            <div class="preset-card-body">
-              <span class="preset-card-title">Cloudflare WARP</span>
-              <span class="preset-card-desc">1.1.1.1 WireGuard Gizlilik Katmanı</span>
-            </div>
-            {#if netPriv.mode === 'cloudflare_warp'}
-              <span class="preset-active-check"><Icon name="check" size={13} /></span>
-            {/if}
-          </button>
-
-          <!-- WireGuard VPN -->
-          <button
-            type="button"
-            class="preset-card"
-            class:preset-card-active={netPriv.mode === 'wireguard'}
-            onclick={() => updateNetworkPrivacy({ mode: 'wireguard' })}
-          >
-            <div class="preset-card-icon"><Icon name="wireguard" size={20} /></div>
-            <div class="preset-card-body">
-              <span class="preset-card-title">WireGuard VPN</span>
-              <span class="preset-card-desc">Özel .conf Profili & Şifreleme</span>
-            </div>
-            {#if netPriv.mode === 'wireguard'}
-              <span class="preset-active-check"><Icon name="check" size={13} /></span>
-            {/if}
-          </button>
-        </div>
-
-        {#if systemVpnResult}
-          <div class="sys-detect-bar">
-            <Icon name="info" size={14} />
-            <span>{systemVpnResult.details}</span>
-          </div>
-        {/if}
-      </div>
-
-      {#if netPriv.mode === 'tor' || netPriv.mode === 'custom_socks' || netPriv.mode === 'custom_http' || netPriv.mode === 'cloudflare_warp'}
-        <!-- Proxy Host / Port Konfigürasyonu -->
-        <div class="proxy-config-grid">
-          <div class="proxy-input-group">
-            <label class="proxy-input-label" for="proxy-host-input">Proxy Sunucu Adresi / IP</label>
+      {:else if netPriv.mode === 'shadowsocks'}
+        <div class="compact-sub">
+          <div class="ss-grid">
             <input
-              id="proxy-host-input"
+              class="veil-input veil-mono ss-uri"
               type="text"
+              placeholder="ss://…"
+              aria-label="Shadowsocks URI"
+              bind:value={ssUri}
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <input
               class="veil-input veil-mono"
-              placeholder="127.0.0.1"
+              type="number"
+              min="1"
+              max="65535"
+              aria-label="Yerel SOCKS5 portu"
+              bind:value={ssLocalPort}
+            />
+          </div>
+          {#if ssError}<p class="compact-hint err">{ssError}</p>{/if}
+          {#if ssParsed}<p class="compact-hint ok">{ssParsed.method} • {ssParsed.server}:{ssParsed.port}</p>{/if}
+          <div class="compact-actions">
+            <div class="compact-inline">
+              <span>Tünel koparsa bağlantıyı kes</span>
+              <Toggle checked={netPriv.strictMode} onChange={(v) => updateNetworkPrivacy({ strictMode: v })} label="Fail-closed" />
+            </div>
+            <button class="btn btn-primary btn-sm" disabled={ssBusy || !ssUri.trim()} onclick={applyShadowsocks}>
+              {ssBusy ? 'Kaydediliyor…' : 'Kaydet & Uygula'}
+            </button>
+          </div>
+          <p class="compact-hint">Yerel <code>ss-local</code> istemcisi 127.0.0.1:{ssLocalPort} üzerinde dinlemeli.</p>
+        </div>
+      {/if}
+
+      <button type="button" class="compact-link" onclick={() => (advancedOpen = !advancedOpen)}>
+        Özel Proxy / Otomatik Tara {advancedOpen ? 'â–´' : 'â–¾'}
+      </button>
+
+      {#if advancedOpen}
+        <div class="compact-sub">
+          <div class="ss-grid">
+            <input
+              class="veil-input veil-mono"
+              type="text"
+              placeholder="Proxy adresi (127.0.0.1)"
               value={netPriv.proxyHost}
               onchange={(e) => updateNetworkPrivacy({ proxyHost: (e.target as HTMLInputElement).value })}
             />
-          </div>
-          <div class="proxy-input-group" style="max-width: 140px;">
-            <label class="proxy-input-label" for="proxy-port-input">Port</label>
             <input
-              id="proxy-port-input"
-              type="number"
               class="veil-input veil-mono"
-              placeholder={netPriv.mode === 'tor' ? '9050' : netPriv.mode === 'cloudflare_warp' ? '40000' : '1080'}
+              type="number"
+              placeholder="Port"
               value={netPriv.proxyPort}
-              onchange={(e) => updateNetworkPrivacy({ proxyPort: Number((e.target as HTMLInputElement).value) || 9050 })}
+              onchange={(e) => updateNetworkPrivacy({ proxyPort: Number((e.target as HTMLInputElement).value) || 1080 })}
             />
           </div>
-          {#if netPriv.mode === 'custom_socks' || netPriv.mode === 'custom_http'}
-            <div class="proxy-input-group" style="grid-column: 1 / -1;">
-              <label class="proxy-input-label" for="proxy-custom-url">Özel Proxy URL (Opsiyonel Tam Adres)</label>
-              <input
-                id="proxy-custom-url"
-                type="text"
-                class="veil-input veil-mono"
-                placeholder={netPriv.mode === 'custom_socks' ? 'socks5h://127.0.0.1:1080' : 'http://127.0.0.1:8080'}
-                value={netPriv.customProxyUrl ?? ''}
-                onchange={(e) => updateNetworkPrivacy({ customProxyUrl: (e.target as HTMLInputElement).value || null })}
-              />
-            </div>
-          {/if}
-        </div>
-
-        <!-- Kesin Gizlilik Modu (Fail-Closed) -->
-        <div class="veil-settings-row">
-          <div class="veil-settings-row-info">
-            <div class="veil-settings-row-label">
-              Kesin Gizlilik Modu (Fail-Closed Sızıntı Kalkanı)
-            </div>
-            <div class="veil-settings-row-desc">
-              Tor veya Proxy tüneli çökerse ya da bağlantı kesilirse, gerçek IP adresinizin açığa çıkmaması için doğrudan açık internete (clear-net) çıkışı engeller.
-            </div>
+          <div class="compact-split">
+            <VeilSelect
+              options={[
+                { value: 'custom_socks', label: 'Özel SOCKS5h' },
+                { value: 'custom_http', label: 'Özel HTTP(S)' },
+                { value: 'direct', label: 'Doğrudan' },
+              ]}
+              value={['custom_socks', 'custom_http', 'direct'].includes(netPriv.mode) ? netPriv.mode : 'custom_socks'}
+              onChange={(v) => updateNetworkPrivacy({ mode: v as NetworkProxyMode })}
+            />
+            <button class="btn btn-secondary btn-sm" disabled={autoScanRunning} onclick={() => { void runFullAutoScan(); }}>
+              {autoScanRunning ? 'Taranıyor…' : 'Ağı Otomatik Tara'}
+            </button>
           </div>
-          <Toggle
-            checked={netPriv.strictMode}
-            onChange={(v) => updateNetworkPrivacy({ strictMode: v })}
-            label="Kesin Gizlilik Modu"
-          />
-        </div>
-
-        <!-- Yalnızca Veilanon Trafiği -->
-        <div class="veil-settings-row">
-          <div class="veil-settings-row-info">
-            <div class="veil-settings-row-label">
-              Yalnızca Veilanon Uygulama Trafiği (SOCKS5h)
-            </div>
-            <div class="veil-settings-row-desc">
-              Proxy tüneli yalnızca Veilanon istemcisinin giden REST ve dosya transfer isteklerini yönlendirir; işletim sistemindeki diğer yazılımları etkilemez.
-            </div>
-          </div>
-          <Toggle
-            checked={netPriv.routeAppOnly}
-            onChange={(v) => updateNetworkPrivacy({ routeAppOnly: v })}
-            label="Yalnızca Veilanon Trafiği"
-          />
+          {#if systemVpnResult}<p class="compact-hint">{systemVpnResult.details}</p>{/if}
         </div>
       {/if}
-
-      <!-- ── WIREGUARD VPN PROFİLİ YÖNETİCİSİ ── -->
-      {#if netPriv.mode === 'wireguard'}
-        <div class="wireguard-card">
-          <div class="wireguard-header">
-            <div style="display:flex;align-items:center;gap:8px;">
-              <Icon name="shield-check" size={16} />
-              <span class="net-label">WireGuard .conf Profil Yapılandırması</span>
-            </div>
-          </div>
-          <div class="wireguard-desc">
-            Kendi WireGuard sunucunuzun veya ücretsiz sağlayıcıların (Proton, Mullvad vb.) oluşturduğu standart `[Interface]` / `[Peer]` profil metnini yapıştırın. Özel anahtarlarınız asla loglanmaz.
-          </div>
-          <div class="wireguard-input-wrap">
-            <textarea
-              class="veil-input veil-mono wireguard-textarea"
-              rows={6}
-              placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.2.0.2/32&#10;DNS = 1.1.1.1&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = 198.51.100.1:51820&#10;AllowedIPs = 0.0.0.0/0"
-              value={wireguardInput}
-              oninput={(e) => {
-                const val = (e.target as HTMLTextAreaElement).value;
-                wireguardInput = val;
-                validateWireguard(val);
-              }}
-            ></textarea>
-          </div>
-
-          {#if wireguardValidation}
-            <div class="wg-valid-box" class:wg-ok={wireguardValidation.isValid} class:wg-err={!wireguardValidation.isValid}>
-              {#if wireguardValidation.isValid}
-                <div class="wg-valid-grid">
-                  <div class="wg-item">
-                    <span class="wg-key">Arayüz IP</span>
-                    <span class="wg-val veil-mono">{wireguardValidation.interfaceAddress || '—'}</span>
-                  </div>
-                  <div class="wg-item">
-                    <span class="wg-key">Uç Nokta</span>
-                    <span class="wg-val veil-mono">{wireguardValidation.peerEndpoint || '—'}</span>
-                  </div>
-                  <div class="wg-item">
-                    <span class="wg-key">Eş Açık Anahtar</span>
-                    <span class="wg-val veil-mono">{wireguardValidation.peerPublicKey ? `${wireguardValidation.peerPublicKey.slice(0, 12)}…` : '—'}</span>
-                  </div>
-                  <div class="wg-item">
-                    <span class="wg-key">Yönlendirilen IP'ler</span>
-                    <span class="wg-val veil-mono">{wireguardValidation.allowedIps || '0.0.0.0/0'}</span>
-                  </div>
-                </div>
-                <div style="display:flex;justify-content:flex-end;margin-top:var(--space-2);">
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-sm"
-                    onclick={() => {
-                      updateNetworkPrivacy({
-                        wireguardProfile: wireguardInput,
-                        wireguardEndpoint: wireguardValidation?.peerEndpoint,
-                        wireguardPublicKey: wireguardValidation?.peerPublicKey,
-                        wireguardAllowedIps: wireguardValidation?.allowedIps,
-                      });
-                      toastStore.success('WireGuard profili kaydedildi ve etkinleştirildi.');
-                    }}
-                  >
-                    <Icon name="check" size={13} />
-                    Profili Kaydet & Uygula
-                  </button>
-                </div>
-              {:else}
-                <div class="wg-err-msg">
-                  <Icon name="warning" size={14} />
-                  <span>{wireguardValidation.errorMessage || 'Geçersiz WireGuard yapılandırma dosyası.'}</span>
-                </div>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      {/if}
-
-      <!-- ── CANLI PROXY & TOR BAĞLANTI TEST KARTI ── -->
-      <div class="proxy-test-card">
-        <div class="proxy-test-header">
-          <div class="proxy-test-title-wrap">
-            <span class="net-label">Canlı Bağlantı & Sızıntı Denetimi</span>
-            <span class="proxy-test-hint">Tünelin çalıştığını ve DNS sızıntı korumasının devrede olduğunu test edin.</span>
-          </div>
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            onclick={() => { void testProxy(); }}
-            disabled={proxyTestRunning}
-          >
-            {#if proxyTestRunning}
-              <span class="veil-spinner-xs"></span>
-              Tünel Test Ediliyor…
-            {:else}
-              <Icon name="activity" size={14} />
-              Canlı Bağlantıyı Test Et
-            {/if}
-          </button>
-        </div>
-
-        {#if proxyTestResult}
-          <div class="proxy-test-result-box" class:proxy-success={proxyTestResult.connected} class:proxy-failed={!proxyTestResult.connected}>
-            <div class="proxy-test-grid">
-              <div class="proxy-test-item">
-                <span class="proxy-item-key">Bağlantı Durumu</span>
-                <span class="proxy-item-val" style="color:{proxyTestResult.connected ? 'var(--veil-success)' : 'var(--veil-danger)'};">
-                  {proxyTestResult.connected ? (proxyTestResult.isTor ? '✔ Tor Tüneli Doğrulandı' : '✔ Tünel Bağlı') : '✖ Bağlantı Başarısız'}
-                </span>
-              </div>
-              <div class="proxy-test-item">
-                <span class="proxy-item-key">Görünen Çıkış IP</span>
-                <span class="proxy-item-val veil-mono">{proxyTestResult.exitIp || '—'}</span>
-              </div>
-              <div class="proxy-test-item">
-                <span class="proxy-item-key">Protokol & Şifreleme</span>
-                <span class="proxy-item-val veil-mono">{proxyTestResult.protocol}</span>
-              </div>
-              <div class="proxy-test-item">
-                <span class="proxy-item-key">DNS Sızıntı Koruması</span>
-                <span class="proxy-item-val" style="color:{proxyTestResult.dnsLeakProtected ? 'var(--veil-success)' : 'var(--veil-warning)'};">
-                  {proxyTestResult.dnsLeakProtected ? '✔ SOCKS5h (DNS Güvende)' : 'Standart Çözümleme'}
-                </span>
-              </div>
-              <div class="proxy-test-item">
-                <span class="proxy-item-key">Gecikme Süresi (Ping)</span>
-                <span class="proxy-item-val veil-mono" style="color:{latencyColor(proxyTestResult.latencyMs)};">{proxyTestResult.latencyMs} ms</span>
-              </div>
-            </div>
-            {#if proxyTestResult.errorMessage}
-              <div class="proxy-err-msg">
-                <Icon name="warning" size={14} />
-                <span>{proxyTestResult.errorMessage}</span>
-              </div>
-            {/if}
-          </div>
-        {/if}
-      </div>
     </div>
 
-    <!-- ── AĞ TANILAMASI & DOH BENCHMARK ─────────────────────────────────── -->
-    <div class="veil-settings-group net-diag-group">
-      <div class="veil-settings-group-label net-diag-header">
-        <div class="net-diag-header-left">
-          <Icon name="server" size={16} />
-          <span>Ağ Tanılama & DNS Güvenlik Denetimi</span>
+    <!-- ── BAÄLANTI KONTROLÜ (KOMPAKT) ───────────────────────────────────── -->
+    <div class="veil-settings-group compact-card">
+      <div class="compact-head">
+        <div class="compact-head-left">
+          <Icon name="activity" size={16} />
+          <span class="compact-title">Bağlantı Kontrolü</span>
         </div>
-        <button
-          class="btn btn-secondary btn-xs"
-          onclick={() => { void runDohBenchmark(); void runAsnLookup(); void runTorCheck(); }}
-          disabled={dohLoading || asnLoading || torLoading}
-        >
-          {#if dohLoading || asnLoading || torLoading}
-            <span class="veil-spinner-xs"></span>
-            Test Ediliyor…
-          {:else}
-            <Icon name="refresh-cw" size={12} />
-            Yenile
-          {/if}
+        <button class="btn btn-secondary btn-xs" disabled={connectionBusy} onclick={() => { void runConnectionCheck(); }}>
+          {connectionBusy ? 'Test ediliyor…' : 'Test Et'}
         </button>
       </div>
 
-      <!-- Network ASN Card -->
-      <div class="net-asn-card">
-        <div class="net-asn-header">
-          <span class="net-label">IP, Servis Sağlayıcı & Ağ Kimliği</span>
-          {#if asnLoading}
-            <span class="veil-spinner-xs"></span>
-          {:else if asnResult}
-            <span class="net-badge net-badge-ok">
-              <span class="pulse-dot"></span>
-              Bağlı
-            </span>
-          {:else if asnError}
-            <span class="net-badge net-badge-err">Çevrimdışı</span>
+      <div class="conn-status" class:warn={censorshipDetected}>
+        <span class="conn-dot" class:warn={censorshipDetected}></span>
+        <span>
+          {#if censorshipDetected}
+            İnternetinde kısıtlama algılandı. Daha stabil bağlantı için Orta (Shadowsocks), Yüksek (WireGuard) veya Güçlü (Tor) modunu seçebilirsin.
+          {:else}
+            Bağlantın güvenli ve sorunsuz çalışıyor.
           {/if}
-        </div>
-        {#if asnResult}
-          <div class="net-asn-grid">
-            <div class="net-asn-item">
-              <span class="net-asn-key">Görünen IP Adresi</span>
-              <span class="net-asn-val veil-mono">{asnResult.ip || '—'}</span>
-            </div>
-            {#if asnResult.isp}
-              <div class="net-asn-item">
-                <span class="net-asn-key">İnternet Sağlayıcı</span>
-                <span class="net-asn-val">{asnResult.isp}</span>
-              </div>
-            {/if}
-            {#if asnResult.country}
-              <div class="net-asn-item">
-                <span class="net-asn-key">Konum / Ülke</span>
-                <span class="net-asn-val">{asnResult.country}</span>
-              </div>
-            {/if}
-            {#if asnResult.tlsVersion}
-              <div class="net-asn-item">
-                <span class="net-asn-key">TLS Sürümü</span>
-                <span class="net-asn-val veil-mono" style="color:var(--veil-success);">{asnResult.tlsVersion}</span>
-              </div>
-            {/if}
-            {#if asnResult.httpVersion}
-              <div class="net-asn-item">
-                <span class="net-asn-key">HTTP Protokolü</span>
-                <span class="net-asn-val veil-mono">{asnResult.httpVersion}</span>
-              </div>
-            {/if}
-            <div class="net-asn-item">
-              <span class="net-asn-key">Tor Çıkış Düğümü</span>
-              {#if torLoading}
-                <span class="net-asn-val veil-mono">Kontrol ediliyor…</span>
-              {:else if torResult}
-                <span class="net-asn-val" style="color:{torResult.isTor ? 'var(--veil-success)' : 'var(--veil-text-muted)'};">
-                  {torResult.isTor ? '✔ Tor Çıkış Düğümü' : 'Doğrudan Bağlantı'}
-                </span>
-              {:else}
-                <span class="net-asn-val veil-mono">—</span>
-              {/if}
-            </div>
-            <div class="net-asn-item">
-              <span class="net-asn-key">Saat Senkronizasyonu</span>
-              {#if skewLoading}
-                <span class="net-asn-val veil-mono">Kontrol ediliyor…</span>
-              {:else if skewResult}
-                <span class="net-asn-val" style="color:{skewResult.isSkewed ? 'var(--veil-danger)' : 'var(--veil-success)'};">
-                  {skewResult.isSkewed ? `⚠️ ${skewResult.skewSeconds}s Sapma` : '✔ Senkron'}
-                </span>
-              {:else}
-                <span class="net-asn-val veil-mono">—</span>
-              {/if}
-            </div>
-          </div>
-        {:else if asnLoading}
-          <div class="net-asn-skeleton"></div>
-        {:else if asnError}
-          <p class="net-err-text">Ağ bilgisi alınamadı. İnternet bağlantınızı kontrol edin.</p>
-        {/if}
+        </span>
       </div>
 
-      <!-- Multi-DoH Benchmark Card -->
-      <div class="doh-bench-card">
-        <div class="doh-bench-header">
-          <span class="net-label">Şifreli DNS (DoH) Sağlayıcı Benchmark</span>
-          {#if dohResult}
-            {#if dohResult.censorshipTamperDetected}
-              <span class="net-badge net-badge-warn">
-                <Icon name="warning" size={11} />
-                Sansür Şüphesi
-              </span>
-            {:else}
-              <span class="net-badge net-badge-ok">
-                <span class="pulse-dot"></span>
-                Güvenli & Normal
-              </span>
-            {/if}
-          {/if}
-        </div>
-
-        {#if dohLoading}
-          <div class="doh-loading">
-            <span class="veil-spinner-xs"></span>
-            <span>5 DoH sağlayıcısı eşzamanlı test ediliyor…</span>
-          </div>
-        {:else if dohError}
-          <p class="net-err-text">DoH testi başarısız. İnternet bağlantınızı kontrol edin.</p>
-        {:else if dohResult}
-          {#if dohResult.fastestProvider}
-            <p class="doh-summary">
-              En hızlı sağlayıcı: <strong>{dohResult.fastestProvider}</strong>
-              — Ortalama yanıt: <strong class="veil-mono">{dohResult.averageLatencyMs}ms</strong>
-            </p>
-          {/if}
-
-          <div class="doh-providers">
-            {#each dohResult.providers as p (p.name)}
-              <div class="doh-provider-row">
-                <div class="doh-provider-info">
-                  <span
-                    class="doh-dot"
-                    style="background:{p.isReachable ? 'var(--veil-success)' : 'var(--veil-danger)'};"
-                  ></span>
-                  <span class="doh-name">{p.name}</span>
-                </div>
-                {#if p.isReachable}
-                  <div class="doh-bar-wrap">
-                    <div
-                      class="doh-bar-fill"
-                      style="width:{latencyBar(p.latencyMs)}%;background:{latencyColor(p.latencyMs)};"
-                    ></div>
-                  </div>
-                  <span class="doh-lat" style="color:{latencyColor(p.latencyMs)};">{p.latencyMs}ms</span>
-                {:else}
-                  <span class="doh-unreachable">Ulaşılamıyor</span>
-                {/if}
-              </div>
-            {/each}
-          </div>
-
-          {#if dohResult.censorshipTamperDetected}
-            <div class="doh-censor-alert">
-              <Icon name="warning" size={14} />
-              <span>
-                <strong>Uyarı:</strong> 3'ten az DoH sağlayıcısına ulaşılabildi. Ağınızda DNS sansürü veya manipülasyon tespit edildi. Tor veya WireGuard tüneli kullanmanız önerilir.
-              </span>
-            </div>
-          {/if}
-        {/if}
+      <div class="conn-pills">
+        <span class="conn-pill"><b>Durum</b> {connectionPill}</span>
+        <span class="conn-pill"><b>Hız</b> {speedLabel}</span>
+        <span class="conn-pill" class:warn={censorshipDetected}><b>Engel</b> {censorshipDetected ? 'Tespit Edildi' : 'Yok'}</span>
       </div>
+
+      <button type="button" class="compact-link" onclick={() => (detailsOpen = !detailsOpen)}>
+        Teknik detayları göster {detailsOpen ? 'â–´' : 'â–¾'}
+      </button>
+
+      {#if detailsOpen}
+        <div class="conn-details">
+          <span>IP: <code>{asnResult?.ip ?? '—'}</code></span>
+          <span>ISS: <code>{asnResult?.isp ?? '—'}</code></span>
+          <span>Ülke: <code>{asnResult?.country ?? '—'}</code></span>
+          <span>TLS: <code>{asnResult?.tlsVersion ?? '—'}</code></span>
+          <span>HTTP: <code>{asnResult?.httpVersion ?? '—'}</code></span>
+          <span>Tor: <code>{torResult?.isTor ? 'Evet' : 'Hayır'}</code></span>
+          <span>Saat: <code>{skewResult ? (skewResult.isSkewed ? `${skewResult.skewSeconds}s sapma` : 'Senkron') : '—'}</code></span>
+        </div>
+      {/if}
     </div>
 
     <!-- ── VARLIK (PRESENCE) ─────────────────────────────────────────────── -->
@@ -1013,7 +733,7 @@
       </div>
     </div>
 
-    <!-- ── MESAJLAR & ETKİLEŞİM ───────────────────────────────────────────── -->
+    <!-- ── MESAJLAR & ETKİLEÅİM ───────────────────────────────────────────── -->
     <div class="veil-settings-group">
       <div class="veil-settings-group-label">Mesajlar & Etkileşim</div>
       
@@ -1050,7 +770,7 @@
       </div>
     </div>
 
-    <!-- ── MEDYA & BAĞLANTILAR ────────────────────────────────────────────── -->
+    <!-- ── MEDYA & BAÄLANTILAR ────────────────────────────────────────────── -->
     <div class="veil-settings-group">
       <div class="veil-settings-group-label">Medya & Bağlantılar</div>
       <div class="veil-settings-row">
@@ -1197,591 +917,92 @@
   }
 
   /* ── Network Privacy & Tor ───────────────────────────────────── */
-  .net-privacy-box {
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-xl);
-  }
 
-  .net-privacy-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
 
-  .net-privacy-header-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
 
-  .status-pill-wrap {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
 
-  .preset-section {
-    margin: var(--space-3) 0;
-    padding: var(--space-3);
-    background: var(--veil-bg-void);
-    border-radius: var(--radius-lg);
-    border: 1px solid var(--veil-border-subtle);
-  }
 
-  .preset-section-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: var(--space-3);
-  }
 
-  .preset-title {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-secondary);
-  }
 
-  .preset-cards-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: var(--space-2);
-  }
 
-  .preset-card {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    padding: var(--space-3);
-    background: var(--veil-bg-surface);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    cursor: pointer;
-    text-align: left;
-    transition: all 0.2s ease;
-    position: relative;
-    user-select: none;
-  }
 
-  .preset-card:hover {
-    border-color: var(--veil-border);
-    background: color-mix(in srgb, var(--veil-bg-surface) 80%, white 5%);
-    transform: translateY(-1px);
-  }
 
-  .preset-card-active {
-    border-color: var(--veil-brand) !important;
-    background: color-mix(in srgb, var(--veil-brand) 12%, var(--veil-bg-surface)) !important;
-  }
 
-  .preset-card-icon {
-    font-size: 20px;
-    flex-shrink: 0;
-  }
 
-  .preset-card-body {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
 
-  .preset-card-title {
-    font-size: var(--text-xs);
-    font-weight: 700;
-    color: var(--veil-text-primary);
-  }
 
-  .preset-card-desc {
-    font-size: 11px;
-    color: var(--veil-text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
 
-  .preset-active-check {
-    position: absolute;
-    top: 8px;
-    right: 8px;
-    color: var(--veil-brand);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
 
-  .sys-detect-bar {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    margin-top: var(--space-3);
-    padding: var(--space-2) var(--space-3);
-    background: color-mix(in srgb, var(--veil-brand) 8%, transparent);
-    border: 1px solid color-mix(in srgb, var(--veil-brand) 20%, transparent);
-    border-radius: var(--radius-md);
-    font-size: var(--text-xs);
-    color: var(--veil-text-secondary);
-  }
 
-  .proxy-config-grid {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: var(--space-3);
-    margin: var(--space-2) 0;
-    padding: var(--space-3);
-    background: var(--veil-bg-void);
-    border-radius: var(--radius-lg);
-    border: 1px solid var(--veil-border-subtle);
-  }
 
-  .proxy-input-group {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
 
-  .proxy-input-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--veil-text-muted);
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-  }
 
-  .proxy-test-card {
-    margin-top: var(--space-3);
-    padding: var(--space-3);
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
 
-  .proxy-test-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-  }
 
-  .proxy-test-title-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
 
-  .proxy-test-hint {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-  }
 
-  .proxy-test-result-box {
-    padding: var(--space-3);
-    border-radius: var(--radius-md);
-    border: 1px solid var(--veil-border-subtle);
-    background: var(--veil-bg-surface);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    animation: fadeIn 0.25s ease;
-  }
 
   @keyframes fadeIn {
     from { opacity: 0; transform: translateY(4px); }
     to { opacity: 1; transform: translateY(0); }
   }
 
-  .proxy-test-result-box.proxy-success {
-    border-color: color-mix(in srgb, var(--veil-success) 40%, transparent);
-    background: color-mix(in srgb, var(--veil-success) 5%, var(--veil-bg-surface));
-  }
 
-  .proxy-test-result-box.proxy-failed {
-    border-color: color-mix(in srgb, var(--veil-danger) 40%, transparent);
-    background: color-mix(in srgb, var(--veil-danger) 5%, var(--veil-bg-surface));
-  }
 
-  .proxy-test-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-    gap: var(--space-2);
-  }
 
-  .proxy-test-item {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--space-2);
-    background: var(--veil-bg-void);
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--veil-border-subtle);
-  }
 
-  .proxy-item-key {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
-  }
 
-  .proxy-item-val {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--veil-text-primary);
-  }
 
-  .proxy-err-msg {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    background: color-mix(in srgb, var(--veil-danger) 12%, transparent);
-    border-radius: var(--radius-sm);
-    font-size: var(--text-xs);
-    color: var(--veil-danger);
-  }
 
-  .wireguard-card {
-    margin-top: var(--space-3);
-    padding: var(--space-3);
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
 
-  .wireguard-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
 
-  .wireguard-desc {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    line-height: var(--leading-relaxed);
-  }
 
-  .wireguard-input-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
 
-  .wireguard-textarea {
-    width: 100%;
-    resize: vertical;
-    min-height: 100px;
-    font-size: var(--text-xs);
-    line-height: 1.5;
-  }
 
-  .wg-valid-box {
-    padding: var(--space-3);
-    border-radius: var(--radius-md);
-    background: var(--veil-bg-surface);
-    border: 1px solid var(--veil-border-subtle);
-  }
 
-  .wg-valid-box.wg-ok {
-    border-color: color-mix(in srgb, var(--veil-success) 35%, transparent);
-  }
 
-  .wg-valid-box.wg-err {
-    border-color: color-mix(in srgb, var(--veil-danger) 35%, transparent);
-  }
 
-  .wg-valid-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
-    gap: var(--space-2);
-  }
 
-  .wg-item {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--space-2);
-    background: var(--veil-bg-void);
-    border-radius: var(--radius-sm);
-  }
 
-  .wg-key {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    color: var(--veil-text-muted);
-  }
 
-  .wg-val {
-    font-size: var(--text-xs);
-    color: var(--veil-text-primary);
-  }
 
-  .wg-err-msg {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    color: var(--veil-danger);
-    font-size: var(--text-xs);
-  }
 
   /* ── Network Diagnostics ─────────────────────────────────────── */
-  .net-diag-group {
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-xl);
-  }
 
-  .net-diag-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
 
-  .net-diag-header-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
 
-  .net-label {
-    font-size: var(--text-xs);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
-  }
 
-  .net-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 3px 9px;
-    border-radius: var(--radius-full);
-    font-size: 11px;
-    font-weight: 600;
-  }
 
-  .net-badge-ok {
-    background: color-mix(in srgb, var(--veil-success) 15%, transparent);
-    color: var(--veil-success);
-    border: 1px solid color-mix(in srgb, var(--veil-success) 30%, transparent);
-  }
 
-  .net-badge-warn {
-    background: color-mix(in srgb, var(--veil-warning) 15%, transparent);
-    color: var(--veil-warning);
-    border: 1px solid color-mix(in srgb, var(--veil-warning) 30%, transparent);
-  }
 
-  .net-badge-err {
-    background: color-mix(in srgb, var(--veil-danger) 15%, transparent);
-    color: var(--veil-danger);
-    border: 1px solid color-mix(in srgb, var(--veil-danger) 30%, transparent);
-  }
 
-  .net-badge-neutral {
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--veil-text-muted);
-    border: 1px solid var(--veil-border-subtle);
-  }
 
-  .net-asn-card {
-    padding: var(--space-3);
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
 
-  .net-asn-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
 
-  .net-asn-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-    gap: var(--space-2);
-  }
 
-  .net-asn-item {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--space-2);
-    background: var(--veil-bg-surface);
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--veil-border-subtle);
-  }
 
-  .net-asn-key {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
-  }
 
-  .net-asn-val {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--veil-text-primary);
-  }
 
-  .net-asn-skeleton {
-    height: 52px;
-    background: linear-gradient(90deg, var(--veil-bg-surface) 25%, var(--veil-bg-elevated) 50%, var(--veil-bg-surface) 75%);
-    background-size: 200% 100%;
-    animation: shimmer 1.5s infinite;
-    border-radius: var(--radius-md);
-  }
 
   @keyframes shimmer {
     0% { background-position: 200% 0; }
     100% { background-position: -200% 0; }
   }
 
-  .doh-bench-card {
-    margin-top: var(--space-3);
-    padding: var(--space-3);
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
 
-  .doh-bench-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
 
-  .doh-loading {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    padding: var(--space-2) 0;
-  }
 
-  .doh-summary {
-    font-size: var(--text-xs);
-    color: var(--veil-text-secondary);
-    margin: 0;
-  }
 
-  .doh-providers {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
 
-  .doh-provider-row {
-    display: grid;
-    grid-template-columns: 120px 1fr 54px;
-    align-items: center;
-    gap: var(--space-2);
-    padding: 3px 0;
-  }
 
-  .doh-provider-info {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1);
-    min-width: 0;
-  }
 
-  .doh-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: var(--radius-full);
-    flex-shrink: 0;
-  }
 
-  .doh-name {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--veil-text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
 
-  .doh-bar-wrap {
-    height: 6px;
-    background: var(--veil-bg-surface);
-    border-radius: var(--radius-full);
-    overflow: hidden;
-    border: 1px solid var(--veil-border-subtle);
-  }
 
-  .doh-bar-fill {
-    height: 100%;
-    border-radius: var(--radius-full);
-    transition: width 0.6s ease;
-  }
 
-  .doh-lat {
-    font-size: var(--text-xs);
-    font-family: var(--font-mono);
-    font-weight: 600;
-    text-align: right;
-  }
 
-  .doh-unreachable {
-    font-size: var(--text-xs);
-    color: var(--veil-danger);
-    grid-column: 2 / 4;
-    font-style: italic;
-  }
 
-  .doh-censor-alert {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--space-2);
-    margin-top: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    background: color-mix(in srgb, var(--veil-warning) 10%, transparent);
-    border: 1px solid color-mix(in srgb, var(--veil-warning) 30%, transparent);
-    border-radius: var(--radius-md);
-    font-size: var(--text-xs);
-    color: var(--veil-warning);
-    line-height: var(--leading-relaxed);
-  }
 
-  .veil-spinner-xs {
-    width: 12px;
-    height: 12px;
-    border: 2px solid var(--veil-border);
-    border-top-color: var(--veil-brand);
-    border-radius: var(--radius-full);
-    animation: spin 0.7s linear infinite;
-    display: inline-block;
-    flex-shrink: 0;
-  }
 
   @keyframes spin {
     to { transform: rotate(360deg); }
@@ -1795,5 +1016,214 @@
     align-items: center;
     gap: 4px;
     border-radius: var(--radius-md);
+  }
+
+  /* ── Kompakt ağ kartları ─────────────────────────────────────── */
+  .compact-card {
+    padding: var(--space-3) var(--space-4);
+  }
+  .compact-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+  .compact-head-left {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--veil-text-primary);
+  }
+  .compact-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+  .compact-state {
+    font-size: var(--text-xs);
+    color: var(--veil-text-muted);
+  }
+  .compact-state.on {
+    color: #10b981;
+    font-weight: 600;
+  }
+  .level-bar {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: var(--space-2);
+    padding: 4px;
+    background: #0b0d11;
+    border: 1px solid #1e232d;
+    border-radius: var(--radius-lg);
+  }
+  .level-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+    padding: 6px 4px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: #9ca3af;
+    cursor: pointer;
+    transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+  }
+  .level-btn:hover {
+    background: #14181f;
+    color: #e5e7eb;
+  }
+  .level-btn.active {
+    background: rgba(16, 185, 129, 0.15);
+    border-color: rgba(16, 185, 129, 0.6);
+    color: #ffffff;
+  }
+  .level-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+  }
+  .level-mode {
+    font-size: 10px;
+    color: #9ca3af;
+  }
+  .level-btn.active .level-mode {
+    color: rgba(255, 255, 255, 0.75);
+  }
+  .compact-sub {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+    padding-top: var(--space-2);
+    border-top: 1px solid #1e232d;
+  }
+  .compact-split {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+  .compact-inline {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-xs);
+    color: #9ca3af;
+  }
+  .compact-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+  .compact-hint {
+    margin: 0;
+    font-size: var(--text-xs);
+    color: #9ca3af;
+  }
+  .compact-hint.err {
+    color: var(--veil-danger);
+  }
+  .compact-hint.ok {
+    color: #10b981;
+  }
+  .compact-hint code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .compact-link {
+    margin-top: var(--space-2);
+    padding: 0;
+    background: none;
+    border: 0;
+    color: #6b7280;
+    font-size: var(--text-xs);
+    cursor: pointer;
+  }
+  .compact-link:hover {
+    color: #10b981;
+  }
+  .wg-input {
+    width: 100%;
+    resize: vertical;
+    font-size: 11px;
+  }
+  .ss-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 96px;
+    gap: var(--space-2);
+  }
+  .ss-grid .ss-uri {
+    grid-column: 1 / -1;
+  }
+  .conn-status {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+    font-size: var(--text-xs);
+    line-height: 1.5;
+    color: #e5e7eb;
+  }
+  .conn-status.warn {
+    color: #fbbf24;
+  }
+  .conn-dot {
+    flex: 0 0 auto;
+    width: 8px;
+    height: 8px;
+    margin-top: 5px;
+    border-radius: 999px;
+    background: #10b981;
+  }
+  .conn-dot.warn {
+    background: #fbbf24;
+  }
+  .conn-pills {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+  .conn-pill {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: #14181f;
+    border: 1px solid #1e232d;
+    border-radius: var(--radius-md);
+    font-size: var(--text-xs);
+    color: #e5e7eb;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .conn-pill b {
+    font-weight: 600;
+    color: #9ca3af;
+  }
+  .conn-pill.warn {
+    border-color: rgba(251, 191, 36, 0.5);
+    color: #fbbf24;
+  }
+  .conn-details {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 4px var(--space-3);
+    margin-top: var(--space-2);
+    padding: var(--space-2);
+    background: #0b0d11;
+    border: 1px solid #1e232d;
+    border-radius: var(--radius-md);
+    font-size: 11px;
+    color: #9ca3af;
+  }
+  .conn-details code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: #e5e7eb;
   }
 </style>
