@@ -689,16 +689,18 @@
   }
   .ldp-banner {
     position: relative;
+    z-index: 1;
     height: 176px;
     background: linear-gradient(135deg, #1b2430, #0f1419);
   }
-  .ldp-banner :global(img) { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .ldp-banner :global(img) { width: 100%; height: 100%; object-fit: cover; display: block; position: relative; z-index: 0; }
   .ldp-banner-fade {
     position: absolute; inset: 0;
     background: linear-gradient(180deg, rgba(17,19,23,0) 40%, rgba(17,19,23,.85) 100%);
   }
   .ldp-banner-actions {
     position: absolute; top: 10px; right: 10px;
+    z-index: 10;
     display: flex; align-items: center; gap: 6px;
   }
   .ldp-glass {
@@ -709,12 +711,14 @@
     background: rgba(0,0,0,.45);
     color: #e4e4e7; font-size: 11px; font-weight: 500;
     backdrop-filter: blur(12px); cursor: pointer;
+    position: relative;
+    z-index: 10;
   }
   .ldp-glass:hover { background: rgba(0,0,0,.65); }
   .ldp-close { width: 28px; padding: 0; justify-content: center; }
-  .ldp-avatar-row { padding: 0 18px; }
+  .ldp-avatar-row { padding: 0 18px; position: relative; z-index: 10; }
   .ldp-avatar {
-    position: relative; width: 112px; height: 112px;
+    position: relative; z-index: 10; width: 112px; height: 112px;
     margin-top: -56px; border-radius: 999px;
     box-shadow: 0 0 0 5px #111317;
     background: #111317;

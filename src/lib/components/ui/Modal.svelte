@@ -6,6 +6,7 @@
   let {
     open = false,
     title = '',
+    hideHeader = false,
     size = 'md',
     onClose,
     labelledby = '',
@@ -14,6 +15,7 @@
   }: {
     open?: boolean;
     title?: string;
+    hideHeader?: boolean;
     size?: 'md' | 'lg' | 'xl';
     onClose: () => void;
     labelledby?: string;
@@ -61,7 +63,7 @@
       aria-modal="true"
       aria-label={labelledby || title || undefined}
     >
-      {#if title}
+      {#if title && !hideHeader}
         <div class="veil-modal-header">
           <h2 class="veil-modal-title">{title}</h2>
           <button class="btn-icon" onclick={onClose} title="Kapat" aria-label="Kapat">

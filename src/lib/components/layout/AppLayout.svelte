@@ -512,7 +512,7 @@
     <InviteModal />
   </Modal>
 {:else if ui.openModal === 'user-profile'}
-  <Modal open onClose={closeModal}>
+  <Modal open hideHeader onClose={closeModal}>
     <UserProfile />
   </Modal>
 {:else if ui.openModal === 'channel-edit'}
