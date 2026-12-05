@@ -16,6 +16,7 @@
 
 <script lang="ts">
   import { identityApi } from '$lib/api/tauri';
+  import { invoke } from '@tauri-apps/api/core';
   import { getGiphyStillUrl, isAnimatedGifUrl } from '$lib/utils/giphy';
 
   let {
@@ -47,6 +48,21 @@
 
   /** Current image failed to decode: re-ask the backend once (cache-busted),
    *  then fall back to the last image that did load. The hash is never cleared. */
+  function tryPublicBanner(hash: string, onDone: (ok: boolean) => void): void {
+    console.warn('[BannerImage] IPC çözümlemesi başarısız, public URL denenecek:', hash);
+    invoke<string>('banner_public_url', { hash })
+      .then((url) => {
+        console.info('[BannerImage] public banner URL:', url);
+        resolvedSrc = url;
+        imgBroken = false;
+        onDone(true);
+      })
+      .catch((error) => {
+        console.warn('[BannerImage] public banner URL alınamadı:', hash, error);
+        onDone(false);
+      });
+  }
+
   function handleImgError() {
     const hash = lastHash;
     if (hash && !decodeRetried) {
@@ -57,7 +73,7 @@
         bannerMemoryCache.set(hash, dataUrl);
         resolvedSrc = dataUrl;
         imgBroken = false;
-      }).catch(() => { imgBroken = true; });
+      }).catch(() => { if (hash) tryPublicBanner(hash, (ok) => { if (!ok) imgBroken = true; }); });
       return;
     }
     imgBroken = true;
@@ -104,6 +120,7 @@
           setTimeout(() => { if (!cancelled) load(1); }, 800);
         } else {
           console.warn('[banner] could not resolve banner hash', cleanHash, error);
+          tryPublicBanner(cleanHash, (ok) => { if (!ok) imgBroken = true; });
         }
       });
     };

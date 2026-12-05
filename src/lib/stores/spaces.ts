@@ -279,6 +279,13 @@ function createSpaceStore() {
       }));
     },
 
+    setSpaceBanner(spaceId: string, bannerHash: string | null) {
+      update(s => ({
+        ...s,
+        spaces: s.spaces.map(sp => sp.id === spaceId ? { ...sp, bannerHash } : sp),
+      }));
+    },
+
     addSpace(space: Space) {
       update(s => ({ ...s, spaces: [...s.spaces, space] }));
     },

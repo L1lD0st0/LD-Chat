@@ -639,6 +639,9 @@ export const spaceApi = {
   list() {
     return invoke<SpaceInfo[]>('spaces_list');
   },
+  banner(spaceId: string) {
+    return invoke<string | null>('space_banner', { spaceId });
+  },
   create(input: { name: string; iconHash?: string | null; isPublic?: boolean }) {
     return invoke<SpaceInfo>('spaces_create', { input });
   },

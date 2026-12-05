@@ -2928,6 +2928,21 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
 
 /// Read a locally stored avatar as a data URL (works for `local-*` hashes).
 /// If not available locally, downloads and caches the blob from Supabase storage.
+/// Direct public bucket URL for a banner hash. The frontend uses this as a
+/// last-resort fallback when the IPC media resolver cannot read the object.
+#[tauri::command]
+pub fn banner_public_url(hash: String) -> Result<String, VeilError> {
+    let clean = hash.trim().trim_start_matches('/').trim_start_matches('\\');
+    if clean.is_empty() || clean.contains("..") {
+        return Err(VeilError::InvalidInput("Invalid banner identifier".into()));
+    }
+    let base = config::var("VEILANON_SUPABASE_URL").unwrap_or_default();
+    if base.is_empty() {
+        return Err(VeilError::NotConfigured("Supabase URL is not configured".into()));
+    }
+    Ok(format!("{}/storage/v1/object/public/banners/{}", base.trim_end_matches('/'), clean))
+}
+
 #[tauri::command]
 pub async fn get_avatar(hash: String, state: State<'_, AppState>) -> Result<String, VeilError> {
     let clean = hash.trim();

@@ -726,6 +726,18 @@ async fn remote_ban_guard(
 
 // â”€â”€ Spaces â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+/// Direct banner hash lookup for a single space. The sidebar uses this when
+/// a list payload arrives without the optional banner field.
+#[tauri::command]
+pub async fn space_banner(
+    space_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, VeilError> {
+    let space_id = parse_space_id(&space_id)?;
+    let db = state.db.read().await;
+    Ok(db.get_space(&space_id)?.and_then(|row| row.banner_hash))
+}
+
 #[tauri::command]
 pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, VeilError> {
     let user_id = {

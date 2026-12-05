@@ -9,7 +9,7 @@
   import { friendsStore } from '$lib/stores/friends';
   import { toastStore } from '$lib/stores/notifications';
   import { channelNameFor } from '$lib/utils/channel';
-  import { channelApi } from '$lib/api/tauri';
+  import { channelApi, spaceApi } from '$lib/api/tauri';
   import { permissionsStore } from '$lib/stores/permissions';
   import { streamerMode, maskDmText } from '$lib/stores/streamerMode';
   import Avatar from '../ui/Avatar.svelte';
@@ -28,6 +28,18 @@
   const friends = $derived($friendsStore);
 
   const currentSpace = $derived(spaces.spaces.find(s => s.id === ui.activeSpaceId) ?? null);
+
+  $effect(() => {
+    const space = currentSpace;
+    if (!space || space.bannerHash) return;
+    let cancelled = false;
+    void spaceApi.banner(space.id).then((hash: string | null) => {
+      if (cancelled || !hash) return;
+      console.info('[ChannelList] banner hash hydrated for', space.id, hash);
+      spaceStore.setSpaceBanner(space.id, hash);
+    }).catch((error: unknown) => console.warn('[ChannelList] banner lookup failed', space.id, error));
+    return () => { cancelled = true; };
+  });
   const channels = $derived(
     ui.activeSpaceId
       ? (spaces.channelsBySpace[ui.activeSpaceId] ?? [])
