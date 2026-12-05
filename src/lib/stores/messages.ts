@@ -372,6 +372,44 @@ function createMessageStore() {
    *  (mount effect + onMount), and racing two IPC loads merged stale pages. */
   const loadInFlight = new Map<string, Promise<void>>();
 
+  // ── Notification hygiene ────────────────────────────────────────────────
+  // Only genuine realtime arrivals may notify. Sync/backfill/reconcile passes
+  // are silent, each message id notifies at most once, and bursts are damped.
+  const notifiedMessageIds = new Set<string>();
+  const NOTIFIED_ID_LIMIT = 2000;
+  const CHANNEL_NOTIFY_COOLDOWN_MS = 2000;
+  const GLOBAL_NOTIFY_COOLDOWN_MS = 1500;
+  const NOTIFY_MAX_AGE_SECONDS = 30;
+  const lastNotifyByChannel = new Map<string, number>();
+  let lastGlobalNotifyAt = 0;
+
+  function markNotified(id: string) {
+    if (!id) return;
+    notifiedMessageIds.add(id);
+    if (notifiedMessageIds.size > NOTIFIED_ID_LIMIT) {
+      const first = notifiedMessageIds.values().next().value as string | undefined;
+      if (first) notifiedMessageIds.delete(first);
+    }
+  }
+
+  function canNotifyMessage(message: Message, channelId: string): boolean {
+    if (!message.id || notifiedMessageIds.has(message.id)) return false;
+    const createdSec = Number(message.createdAt || 0);
+    const nowSec = Date.now() / 1000;
+    if (!createdSec || nowSec - createdSec > NOTIFY_MAX_AGE_SECONDS) return false;
+    const now = Date.now();
+    if (now - lastGlobalNotifyAt < GLOBAL_NOTIFY_COOLDOWN_MS) return false;
+    const lastChannel = lastNotifyByChannel.get(channelId) ?? 0;
+    if (now - lastChannel < CHANNEL_NOTIFY_COOLDOWN_MS) return false;
+    return true;
+  }
+
+  function recordNotify(channelId: string) {
+    const now = Date.now();
+    lastGlobalNotifyAt = now;
+    lastNotifyByChannel.set(channelId, now);
+  }
+
   function isGroupMlsChannel(channelId: string): boolean {
     try {
       const spaces = get(spaceStore);
@@ -497,7 +535,8 @@ function createMessageStore() {
             (event) => {
               const channelId = event.payload?.channel_id;
               if (!channelId) return;
-              void this.syncChannel(channelId);
+              // Realtime INSERT is the only path allowed to notify.
+              void this.syncChannel(channelId, { allowNotify: true });
             }
           );
         } catch {
@@ -690,10 +729,18 @@ function createMessageStore() {
      *  Coalesced per channel: the 5 s poll, realtime events and loadMessages can
      *  all race into here, and overlapping IPC bursts were a major source of UI
      *  stalls. One in-flight sync per channel is enough. */
-    async syncChannel(channelId: string) {
+    async syncChannel(channelId: string, options: { allowNotify?: boolean } = {}): Promise<void> {
+      const allowNotify = options.allowNotify === true;
       const existing = syncInFlight.get(channelId);
-      if (existing) return existing;
-      const run = this.syncChannelOnce(channelId).finally(() => {
+      if (existing) {
+        if (allowNotify) {
+          // A realtime INSERT arrived while a silent sync was in flight; run one
+          // follow-up pass that is allowed to notify instead of dropping it.
+          return existing.then(async () => { await this.syncChannel(channelId, { allowNotify: true }); });
+        }
+        return existing;
+      }
+      const run = this.syncChannelOnce(channelId, allowNotify).finally(() => {
         // Only drop our own marker: a realtime resync may have cleared the map
         // and a newer sync may already own this channel.
         if (syncInFlight.get(channelId) === run) syncInFlight.delete(channelId);
@@ -702,7 +749,7 @@ function createMessageStore() {
       return run;
     },
 
-    async syncChannelOnce(channelId: string) {
+    async syncChannelOnce(channelId: string, allowNotify = false) {
       try {
         const fresh = await invoke<Message[]>('sync_messages', { channelId });
         if (!fresh.length) return;
@@ -780,9 +827,14 @@ function createMessageStore() {
           },
         }));
 
-        // Notification and unread badge dispatch
+        // Notification and unread badge dispatch. Silent sync/backfill/reconcile
+        // passes (`allowNotify === false`) never reach the toast/OS/SFX layer.
+        if (!allowNotify) return;
+
         const ui = get(uiStore);
         const isCurrentActiveChannel = (ui.activeChannelId === channelId || ui.activeDmId === channelId);
+        const windowFocused = typeof document === 'undefined' ? true : document.hasFocus();
+        const suppressDesktop = isCurrentActiveChannel && windowFocused;
 
         const spaces = get(spaceStore);
         let channelName = '';
@@ -805,6 +857,7 @@ function createMessageStore() {
         }
 
         for (const msg of incomingForNotify) {
+          if (!canNotifyMessage(msg, channelId)) continue;
           const text = msg.content ?? '';
           const isMention = currentUsername
             ? text.toLowerCase().includes(`@${currentUsername}`) || text.includes('@everyone') || text.includes('@here')
@@ -814,13 +867,17 @@ function createMessageStore() {
             spaceStore.incrementUnread(channelId, isMention);
           }
 
+          markNotified(msg.id);
+          recordNotify(channelId);
           void toastStore.notifyMessage({
+            messageId: msg.id,
             senderName: msg.senderName || 'Kullanıcı',
             content: text,
             channelName,
             isMention,
             isDm,
             channelId,
+            suppressDesktop,
           });
         }
       } catch (err) {

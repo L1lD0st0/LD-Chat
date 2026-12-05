@@ -50,6 +50,10 @@ export interface NotificationItem {
 }
 
 export interface MessageNotificationParams {
+  /** Stable message id: the same message can never notify twice. */
+  messageId?: string;
+  /** The user is actively viewing this channel in a focused window. */
+  suppressDesktop?: boolean;
   senderName: string;
   content: string;
   channelName?: string;
@@ -267,6 +271,24 @@ export const notificationStore = {
   },
 };
 
+// ── Message notification hygiene ─────────────────────────────────────────
+// Defense in depth on top of `messages.ts`: the same message id notifies at
+// most once, and bursts are damped globally so reconnect/reconcile storms
+// cannot flood the OS notification center or the SFX engine.
+const notifiedMessageIds = new Set<string>();
+const NOTIFIED_ID_LIMIT = 2000;
+const MESSAGE_NOTIFY_COOLDOWN_MS = 1500;
+let lastMessageNotificationAt = 0;
+
+function markMessageNotified(id: string) {
+  if (!id) return;
+  notifiedMessageIds.add(id);
+  if (notifiedMessageIds.size > NOTIFIED_ID_LIMIT) {
+    const first = notifiedMessageIds.values().next().value as string | undefined;
+    if (first) notifiedMessageIds.delete(first);
+  }
+}
+
 export const toastStore = {
   subscribe: TOASTS_STORE.subscribe,
   success: (msg: string, dur?: number, act?: ToastAction) => addToast('success', msg, dur, act),
@@ -280,6 +302,18 @@ export const toastStore = {
    * Handle incoming message notification: plays sound & emits desktop notification & records to history
    */
   async notifyMessage(params: MessageNotificationParams) {
+    // Duplicate realtime event / reconnect replay: never notify twice.
+    if (params.messageId) {
+      if (notifiedMessageIds.has(params.messageId)) return;
+      markMessageNotified(params.messageId);
+    }
+    // The user is looking at this channel in a focused window: no desktop
+    // notification, no sound, no notification-center spam.
+    if (params.suppressDesktop) return;
+    const nowMs = Date.now();
+    if (nowMs - lastMessageNotificationAt < MESSAGE_NOTIFY_COOLDOWN_MS) return;
+    lastMessageNotificationAt = nowMs;
+
     const settings = await getOrFetchSettings();
     const desktopEnabled = settings?.desktopNotifications ?? true;
     const mentionOnly = settings?.mentionOnly ?? false;
