@@ -1,4 +1,4 @@
-//! Friends, DM and presence IPC commands
+﻿//! Friends, DM and presence IPC commands
 //! 
 //! Local-first: friend graph is persisted locally; Supabase sync is
 //! best-effort and never fails a command. Typing/presence are ephemeral.
@@ -82,7 +82,7 @@ fn dm_channel_type_string(stored: &str) -> String {
 
 fn sanitize_username_input(input: &str) -> String {
     let mut s = input.trim();
-    // `to_ascii_lowercase` preserves exact UTF-8 byte lengths & offsets even with multi-byte chars (e.g. Turkish 'İ').
+    // `to_ascii_lowercase` preserves exact UTF-8 byte lengths & offsets even with multi-byte chars (e.g. Turkish 'Ä°').
     let lower = s.to_ascii_lowercase();
     for marker in ["/u/", "/user/", "/profile/", "/friend-request/", "/add-friend/", "/friend/"] {
         if let Some(pos) = lower.find(marker) {
@@ -130,9 +130,9 @@ fn escape_ilike_literal(input: &str) -> String {
 }
 
 /// Distinct user-facing messages so friend-request toasts never show
-/// "Kullanıcı bulunamadı" for transport or auth faults.
-const PROFILE_UNREACHABLE_MSG: &str = "Profil servisine ulaşılamadı. Bağlantınızı kontrol edin.";
-const PROFILE_AUTH_MSG: &str = "Profil servisi erişiminizi reddetti. Lütfen tekrar oturum açın.";
+/// "KullanÄ±cÄ± bulunamadÄ±" for transport or auth faults.
+const PROFILE_UNREACHABLE_MSG: &str = "Profil servisine ulaÅŸÄ±lamadÄ±. BaÄŸlantÄ±nÄ±zÄ± kontrol edin.";
+const PROFILE_AUTH_MSG: &str = "Profil servisi eriÅŸiminizi reddetti. LÃ¼tfen tekrar oturum aÃ§Ä±n.";
 
 fn map_fetch_error(err: String) -> VeilError {
     let lower = err.to_lowercase();
@@ -170,7 +170,7 @@ async fn select_with_auth_retry<T: for<'de> Deserialize<'de>>(
 /// Authoritative remote profile lookup against Supabase `public.users`.
 /// Returns `Ok(None)` ONLY when Supabase is unconfigured or every lookup strategy
 /// succeeded with zero matching rows; auth/transport/RLS errors ALWAYS propagate
-/// so they are never misreported as "Kullanıcı bulunamadı".
+/// so they are never misreported as "KullanÄ±cÄ± bulunamadÄ±".
 async fn fetch_profile_remotely(
     state: &AppState,
     username_or_id: &str,
@@ -204,7 +204,7 @@ async fn fetch_profile_remotely(
     let clean_enc = url_encode_component(&clean);
     let ilike_enc = url_encode_component(&escape_ilike_literal(&clean));
 
-    // 2. Exact username match (`users.username` is `citext` — case-insensitive & index-backed)
+    // 2. Exact username match (`users.username` is `citext` â€” case-insensitive & index-backed)
     if found_item.is_none() {
         match select_with_auth_retry::<serde_json::Value>(state, "users", &format!("username=eq.{}", clean_enc), None, Some(1)).await {
             Ok(rows) => {
@@ -419,7 +419,7 @@ async fn delete_friendship_pair_remote(
     }
 }
 
-// ── Friends ─────────────────────────────────────────────────────────────────
+// â”€â”€ Friends â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command]
 pub async fn friends_add(
@@ -433,10 +433,10 @@ pub async fn friends_add(
     let clean_username = sanitize_username_input(&input.username);
 
     if clean_username.is_empty() || clean_username.len() > 64 {
-        return Err(VeilError::InvalidInput("Geçerli bir kullanıcı adı girin".into()));
+        return Err(VeilError::InvalidInput("GeÃ§erli bir kullanÄ±cÄ± adÄ± girin".into()));
     }
     if clean_username.eq_ignore_ascii_case(&identity.username) || clean_username == identity.id.to_string() {
-        return Err(VeilError::InvalidInput("Kendine arkadaşlık isteği gönderemezsin".into()));
+        return Err(VeilError::InvalidInput("Kendine arkadaÅŸlÄ±k isteÄŸi gÃ¶nderemezsin".into()));
     }
 
     // Remote-first lookup when Supabase is configured so stale local UUIDs
@@ -458,7 +458,7 @@ pub async fn friends_add(
                 );
                 Some((id, uname, display, avatar))
             }
-            // Every strategy completed cleanly with 0 rows — genuinely not found
+            // Every strategy completed cleanly with 0 rows â€” genuinely not found
             Ok(None) => None,
             // Transport/auth failure must surface distinctly, never as "not found"
             Err(e) => return Err(e),
@@ -469,10 +469,10 @@ pub async fn friends_add(
     };
 
     let (friend_id, friend_uname, _friend_disp, _) = profile.ok_or_else(|| {
-        VeilError::InvalidInput("Kullanıcı bulunamadı. Lütfen kullanıcı adını kontrol edin.".into())
+        VeilError::InvalidInput("KullanÄ±cÄ± bulunamadÄ±. LÃ¼tfen kullanÄ±cÄ± adÄ±nÄ± kontrol edin.".into())
     })?;
     if friend_id == identity.id {
-        return Err(VeilError::InvalidInput("Kendine arkadaşlık isteği gönderemezsin".into()));
+        return Err(VeilError::InvalidInput("Kendine arkadaÅŸlÄ±k isteÄŸi gÃ¶nderemezsin".into()));
     }
 
     // Check existing relationship state (both remote & local) before mutating
@@ -524,7 +524,7 @@ pub async fn friends_add(
 
     if blocked_by_me {
         return Err(VeilError::InvalidInput(
-            "Bu kullanıcıyı engellediniz. İstek göndermek için önce engeli kaldırın.".into(),
+            "Bu kullanÄ±cÄ±yÄ± engellediniz. Ä°stek gÃ¶ndermek iÃ§in Ã¶nce engeli kaldÄ±rÄ±n.".into(),
         ));
     }
 
@@ -535,10 +535,10 @@ pub async fn friends_add(
             let _ = db.upsert_friend(&friend_id, &identity.id, "friends");
         }
         let _ = state.app.emit("friends:changed", serde_json::json!({ "userId": friend_id.to_string() }));
-        return Err(VeilError::InvalidInput(format!("@{} ile zaten arkadaşsınız.", friend_uname)));
+        return Err(VeilError::InvalidInput(format!("@{} ile zaten arkadaÅŸsÄ±nÄ±z.", friend_uname)));
     }
 
-    // Mutual simultaneous request: the peer already sent us a pending request → auto-accept!
+    // Mutual simultaneous request: the peer already sent us a pending request â†’ auto-accept!
     if incoming_pending {
         if config::configured("VEILANON_SUPABASE_URL") {
             update_incoming_friendship_status_remote(&state, &friend_id, &identity.id, "accepted")
@@ -588,12 +588,12 @@ pub async fn friends_add(
         }
         let _ = state.app.emit("friends:changed", serde_json::json!({ "userId": friend_id.to_string() }));
         return Err(VeilError::InvalidInput(format!(
-            "@{} kullanıcısına zaten bekleyen bir arkadaşlık isteğiniz var.",
+            "@{} kullanÄ±cÄ±sÄ±na zaten bekleyen bir arkadaÅŸlÄ±k isteÄŸiniz var.",
             friend_uname
         )));
     }
 
-    // Register outgoing request on Supabase `friendships` FIRST — surface any error
+    // Register outgoing request on Supabase `friendships` FIRST â€” surface any error
     // instead of writing a phantom local row that never reaches the recipient.
     if config::configured("VEILANON_SUPABASE_URL") {
         upsert_own_friendship_remote(&state, &identity, &friend_id, "pending")
@@ -979,7 +979,7 @@ pub async fn friends_list(state: State<'_, AppState>) -> Result<Vec<FriendInfo>,
                         }
                     }
 
-                    // Sync peer presence (90s heartbeat TTL so "Çevrimiçi" tab stays accurate live)
+                    // Sync peer presence (90s heartbeat TTL so "Ã‡evrimiÃ§i" tab stays accurate live)
                     let presence_filter = format!("user_id=in.({})&select=user_id,status,heartbeat_at,last_seen", peer_ids.join(","));
                     if let Ok(presences) = select_with_auth_retry::<serde_json::Value>(&state, "presence", &presence_filter, None, Some(200)).await {
                         let db = state.db.read().await;
@@ -1110,6 +1110,54 @@ fn find_direct_dm_local(
 }
 
 /// Core 1:1 DM open/create helper shared by `dm_open` and single-peer `group_dm_create`.
+/// Make sure a DM channel that already exists locally also exists in
+/// Supabase with both memberships. Older builds returned the local row before
+/// syncing it, so the first message hit a remote FK/RLS failure.
+async fn ensure_remote_dm_channel(
+    state: &AppState,
+    channel_id: Uuid,
+    peer_id: Uuid,
+    name: &str,
+    position: i32,
+) {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return;
+    }
+    super::auth::ensure_supabase_session(state).await;
+    let network = state.network.read().await;
+    if let Err(err) = network
+        .api
+        .upsert(
+            "channels",
+            &serde_json::json!({
+                "id": channel_id.to_string(),
+                "name": name,
+                "channel_type": "dm",
+                "position": position,
+                "is_e2ee": true,
+            }),
+            "id",
+        )
+        .await
+    {
+        warn!("DM channel repair failed for {}: {}", channel_id, err);
+    }
+    if let Err(err) = network
+        .api
+        .rpc_void(
+            "create_dm_channel",
+            &serde_json::json!({
+                "p_channel_id": channel_id.to_string(),
+                "p_peer_user_id": peer_id.to_string(),
+                "p_caller_user_id": state.get_or_restore_identity().await.map(|i| i.id.to_string()).unwrap_or_default(),
+            }),
+        )
+        .await
+    {
+        warn!("DM membership repair failed for {}: {}", channel_id, err);
+    }
+}
+
 async fn dm_open_inner(
     user_id: &str,
     state: &AppState,
@@ -1135,7 +1183,7 @@ async fn dm_open_inner(
             settings.dm_privacy.clone()
         };
         if my_dm_privacy == "nobody" {
-            return Err(VeilError::InvalidInput("Direkt mesaj gönderiminiz gizlilik ayarlarınızda kapalıdır. Ayarlar > Gizlilik bölümünden değiştirebilirsiniz.".into()));
+            return Err(VeilError::InvalidInput("Direkt mesaj gÃ¶nderiminiz gizlilik ayarlarÄ±nÄ±zda kapalÄ±dÄ±r. Ayarlar > Gizlilik bÃ¶lÃ¼mÃ¼nden deÄŸiÅŸtirebilirsiniz.".into()));
         }
 
         let mut target_dm_privacy = "everyone".to_string();
@@ -1153,10 +1201,10 @@ async fn dm_open_inner(
         }
 
         if target_dm_privacy == "nobody" {
-            return Err(VeilError::InvalidInput("Bu kullanıcı direkt mesaj alımını kapatmıştır.".into()));
+            return Err(VeilError::InvalidInput("Bu kullanÄ±cÄ± direkt mesaj alÄ±mÄ±nÄ± kapatmÄ±ÅŸtÄ±r.".into()));
         }
         if target_dm_privacy == "friends" {
-            return Err(VeilError::InvalidInput("Bu kullanıcı yalnızca arkadaşlarından direkt mesaj kabul etmektedir.".into()));
+            return Err(VeilError::InvalidInput("Bu kullanÄ±cÄ± yalnÄ±zca arkadaÅŸlarÄ±ndan direkt mesaj kabul etmektedir.".into()));
         }
         if target_dm_privacy == "same_server" {
             let db = state.db.read().await;
@@ -1167,7 +1215,7 @@ async fn dm_open_inner(
             ).unwrap_or(false);
             drop(db);
             if !same_server {
-                return Err(VeilError::InvalidInput("Bu kullanıcı yalnızca ortak sunucudaki kişilerden direkt mesaj kabul etmektedir.".into()));
+                return Err(VeilError::InvalidInput("Bu kullanÄ±cÄ± yalnÄ±zca ortak sunucudaki kiÅŸilerden direkt mesaj kabul etmektedir.".into()));
             }
         }
     }
@@ -1212,6 +1260,8 @@ async fn dm_open_inner(
             let profile = db.get_profile_by_id(&peer_id).ok().flatten();
             info.avatar_hash = profile.as_ref().and_then(|p| p.2.clone());
             info.online_status = profile.map(|p| p.4);
+            drop(db);
+            ensure_remote_dm_channel(state, info.id.parse().unwrap_or_default(), peer_id, &info.name, info.position).await;
             return Ok(info);
         }
     }
@@ -1264,7 +1314,7 @@ async fn dm_open_inner(
 
         if let Some(matched_cid) = matched_remote_cid {
             let db = state.db.read().await;
-            // Mirror the REAL remote channel id locally and bind the pair key —
+            // Mirror the REAL remote channel id locally and bind the pair key â€”
             // never a fresh UUID, so both clients converge on one channel.
             let row = db.adopt_remote_direct_dm(&matched_cid, &identity.id, &peer_id, &peer_name)?;
             let profile = db.get_profile_by_id(&peer_id).ok().flatten();
@@ -1415,7 +1465,7 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                 }
             }
 
-            // Çift yönlü mutabakat: Sunucudan silinen DM sohbetlerini yerel SQLite'tan da sil
+            // Ã‡ift yÃ¶nlÃ¼ mutabakat: Sunucudan silinen DM sohbetlerini yerel SQLite'tan da sil
             if !remote_cids.is_empty() {
                 remote_cids.sort();
                 remote_cids.dedup();
@@ -1642,7 +1692,7 @@ pub async fn group_dm_create(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?.clone();
 
     if input.member_ids.is_empty() {
-        return Err(VeilError::InvalidInput("Grup sohbeti için en az bir kişi seçmelisin.".into()));
+        return Err(VeilError::InvalidInput("Grup sohbeti iÃ§in en az bir kiÅŸi seÃ§melisin.".into()));
     }
 
     let mut unique_peers: Vec<Uuid> = Vec::new();
@@ -1653,7 +1703,7 @@ pub async fn group_dm_create(
         }
     }
     if unique_peers.is_empty() {
-        return Err(VeilError::InvalidInput("Grup sohbeti için en az bir arkadaş seçmelisin.".into()));
+        return Err(VeilError::InvalidInput("Grup sohbeti iÃ§in en az bir arkadaÅŸ seÃ§melisin.".into()));
     }
 
     // Discord-style UX: if only 1 friend was picked without a custom group name,
@@ -1763,7 +1813,7 @@ pub async fn group_dm_create(
     })
 }
 
-// ── Presence / typing ───────────────────────────────────────────────────────
+// â”€â”€ Presence / typing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command]
 pub async fn presence_update(status: String, state: State<'_, AppState>) -> Result<(), VeilError> {
@@ -1838,7 +1888,7 @@ pub async fn typing_set(input: TypingSetInput, state: State<'_, AppState>) -> Re
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     Uuid::parse_str(&input.channel_id).map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
 
-    // Ephemeral signal over the realtime broadcast channel — never persisted.
+    // Ephemeral signal over the realtime broadcast channel â€” never persisted.
     let realtime = state.network.read().await.realtime.clone();
     realtime.broadcast(serde_json::json!({
         "type": "typing",
@@ -1863,13 +1913,13 @@ pub struct UserProfileResponse {
     pub custom_status: Option<String>,
     pub online_status: String,
     pub friend_status: String,
-    /// Kayıt/hesap açma tarihi (unix saniye). `showJoinDate` kapalıyken
-    /// yalnızca kullanıcının kendi profili için doldurulur.
+    /// KayÄ±t/hesap aÃ§ma tarihi (unix saniye). `showJoinDate` kapalÄ±yken
+    /// yalnÄ±zca kullanÄ±cÄ±nÄ±n kendi profili iÃ§in doldurulur.
     pub created_at: Option<i64>,
 }
 
-/// Kapsamlı profil görünümü: yerel önbellekten okur, bio'yu DB anahtarıyla
-/// çözer, arkadaşlık durumunu ekler. Uzak kullanıcı için de çalışır.
+/// KapsamlÄ± profil gÃ¶rÃ¼nÃ¼mÃ¼: yerel Ã¶nbellekten okur, bio'yu DB anahtarÄ±yla
+/// Ã§Ã¶zer, arkadaÅŸlÄ±k durumunu ekler. Uzak kullanÄ±cÄ± iÃ§in de Ã§alÄ±ÅŸÄ±r.
 /// Query the Supabase `presence` table for a user's real online status,
 /// applying the 90-second heartbeat TTL. Falls back to the locally cached
 /// value when Supabase is unreachable or the row doesn't exist.
@@ -1941,7 +1991,7 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
     let db = state.db.read().await;
     let profile = db.get_profile_full_by_id(&target)?;
     let Some((username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status)) = profile else {
-        // Kendi profili henüz önbelleğe yazılmadıysa (ilk açılış) satırı oluştur.
+        // Kendi profili henÃ¼z Ã¶nbelleÄŸe yazÄ±lmadÄ±ysa (ilk aÃ§Ä±lÄ±ÅŸ) satÄ±rÄ± oluÅŸtur.
         if is_self {
             let _ = db.upsert_profile(
                 &identity.id,
@@ -2046,9 +2096,9 @@ fn profile_revision(
     serde_json::json!([username, display_name, avatar_hash, banner_hash, custom_status]).to_string()
 }
 
-/// Kendi profilini Supabase'ten yetkili olarak yeniden çeker ve yerel durumu
-/// (local_identity + user_profiles + bellek içi identity) günceller; açılışta
-/// ve realtime `user:updated`'da çağrılır — banner/avatar her zaman DB ile senkron kalır.
+/// Kendi profilini Supabase'ten yetkili olarak yeniden Ã§eker ve yerel durumu
+/// (local_identity + user_profiles + bellek iÃ§i identity) gÃ¼nceller; aÃ§Ä±lÄ±ÅŸta
+/// ve realtime `user:updated`'da Ã§aÄŸrÄ±lÄ±r â€” banner/avatar her zaman DB ile senkron kalÄ±r.
 #[tauri::command]
 pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileResponse, VeilError> {
     let identity = state.get_or_restore_identity().await;
@@ -2207,8 +2257,8 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
     })
 }
 
-/// Kullanıcı adından profil çözümleme — `veilanon://u/<username>` derin
-/// bağlantıları ve https://veilanon.com/u/<username> paylaşım linkleri için.
+/// KullanÄ±cÄ± adÄ±ndan profil Ã§Ã¶zÃ¼mleme â€” `veilanon://u/<username>` derin
+/// baÄŸlantÄ±larÄ± ve https://veilanon.com/u/<username> paylaÅŸÄ±m linkleri iÃ§in.
 #[tauri::command]
 pub async fn resolve_username(username: String, state: State<'_, AppState>) -> Result<UserProfileResponse, VeilError> {
     let identity = {
@@ -2274,7 +2324,7 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
         db.get_profile_by_username(&clean_username)?
     };
     let Some((target, target_username, display_name, avatar_hash)) = profile else {
-        return Err(VeilError::InvalidInput("Kullanıcı bulunamadı. Lütfen kullanıcı adını kontrol edin.".into()));
+        return Err(VeilError::InvalidInput("KullanÄ±cÄ± bulunamadÄ±. LÃ¼tfen kullanÄ±cÄ± adÄ±nÄ± kontrol edin.".into()));
     };
 
     let db = state.db.read().await;
@@ -2449,3 +2499,4 @@ mod tests {
         assert_ne!(PROFILE_UNREACHABLE_MSG, PROFILE_AUTH_MSG);
     }
 }
+
