@@ -1004,14 +1004,10 @@ pub async fn update_profile(
         if let Some(ref b) = input.bio {
             payload["bio"] = serde_json::json!(b.trim());
         }
-        let _ = network
-            .api
-            .upsert(
-                "users",
-                &payload,
-                "id",
-            )
-            .await;
+        if let Err(err) = network.api.upsert("users", &payload, "id").await {
+            tracing::warn!("profile remote upsert failed: {err}");
+            return Err(err);
+        }
 
         if let Some(ref cs) = input.custom_status {
             let clean_cs = cs.trim();
@@ -2726,7 +2722,10 @@ pub(crate) async fn read_media_blob(state: &AppState, safe_hash: &str) -> Option
     let data_dir = state.app.path().app_data_dir().ok()?;
     for sub in ["banners", "avatars"] {
         if let Ok(bytes) = std::fs::read(data_dir.join(sub).join(safe_hash)) {
-            return Some(bytes);
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+            let _ = std::fs::remove_file(data_dir.join(sub).join(safe_hash));
         }
     }
     if !config::configured("VEILANON_SUPABASE_URL") {
@@ -2757,6 +2756,9 @@ pub(crate) async fn read_media_blob(state: &AppState, safe_hash: &str) -> Option
             }
         }
         if let Ok(bytes) = fetched {
+            if bytes.is_empty() {
+                continue;
+            }
             if let Ok(dir) = media_dir(&state.app, "avatars") {
                 let _ = write_blob_atomic(&dir, safe_hash, &bytes);
             }
@@ -2851,9 +2853,9 @@ pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<Stri
 
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
-        let _ = network.api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await;
-        let _ = network.api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await;
-        let _ = network
+        network.api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await?;
+        network.api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await?;
+        network
             .api
             .upsert(
                 "users",
@@ -2865,7 +2867,7 @@ pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<Stri
                 }),
                 "id",
             )
-            .await;
+            .await?;
     }
 
     let _ = state.app.emit("user:updated", serde_json::json!({ "userId": identity_id.to_string() }));
@@ -2904,9 +2906,9 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
 
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
-        let _ = network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await;
-        let _ = network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await;
-        let _ = network
+        network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await?;
+        network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await?;
+        network
             .api
             .upsert(
                 "users",
@@ -2918,7 +2920,7 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
                 }),
                 "id",
             )
-            .await;
+            .await?;
     }
 
     let _ = state.app.emit("user:updated", serde_json::json!({ "userId": identity_id.to_string() }));

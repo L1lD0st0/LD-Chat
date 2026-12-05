@@ -1172,6 +1172,32 @@ async fn dm_open_inner(
         }
     }
 
+    // Ensure the peer profile exists locally before naming the DM. Without
+    // this, opening a DM from a member/friend list could only fall back to
+    // "Direkt Mesaj" because dm_open never fetched the remote users row.
+    if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(state).await;
+        let filter = format!(
+            "id=eq.{}&select=username,display_name,avatar_hash,banner_hash,bio,custom_status",
+            peer_id
+        );
+        let row = {
+            let network = state.network.read().await;
+            network.api.select::<serde_json::Value>("users", &filter, None, Some(1)).await.ok()
+                .and_then(|rows| rows.into_iter().next())
+        };
+        if let Some(row) = row {
+            let username = row.get("username").and_then(|v| v.as_str()).unwrap_or("");
+            let display = row.get("display_name").and_then(|v| v.as_str()).unwrap_or(username);
+            let avatar = row.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let banner = row.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let bio = row.get("bio").and_then(|v| v.as_str());
+            let custom = row.get("custom_status").and_then(|v| v.as_str());
+            let db = state.db.read().await;
+            let _ = db.upsert_profile(&peer_id, username, display, avatar, None, None, banner, bio, custom);
+        }
+    }
+
     let peer_name = resolve_peer_name(state, &peer_id).await;
 
     // 1. Existing strictly 1:1 DM channel in local SQLite (never matches a group_dm).
