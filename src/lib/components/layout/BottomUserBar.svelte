@@ -266,6 +266,7 @@
           <button
             type="button"
             class="veil-dock-action"
+            data-soundboard-trigger
             class:on={openMenu === 'soundboard'}
             disabled={!media.isInCall}
             title={media.isInCall ? 'Ses tahtası' : 'Ses tahtası için aramaya katıl'}

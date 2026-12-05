@@ -43,7 +43,25 @@
   let fileInput = $state<HTMLInputElement | null>(null);
   let adding = $state(false);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let popStyle = $state('');
   let activeId = $state<string | null>(null);
+
+  $effect(() => {
+    if (!open) return;
+    const place = () => {
+      const btn = document.querySelector<HTMLElement>('[data-soundboard-trigger][aria-expanded="true"]')
+        ?? document.querySelector<HTMLElement>('[data-soundboard-trigger]');
+      if (!btn) return;
+      const r = btn.getBoundingClientRect();
+      const width = Math.min(460, window.innerWidth - 24);
+      const left = Math.max(12, Math.min(r.left + r.width / 2 - width / 2, window.innerWidth - width - 12));
+      const bottom = Math.max(12, window.innerHeight - r.top + 10);
+      popStyle = `left:${Math.round(left)}px; bottom:${Math.round(bottom)}px; width:${Math.round(width)}px;`;
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  });
 
   onMount(() => {
     initSoundboard();
@@ -129,6 +147,7 @@
 {#if open}
   <div
     class="sb"
+    style={popStyle}
     class:center={align === 'center'}
     class:end={align === 'end'}
     role="dialog"
@@ -220,13 +239,13 @@
       <b>%{Math.round(board.volume * 100)}</b>
     </div>
     <input bind:this={fileInput} type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden onchange={onFilePicked} />
-    <div class="sb-powered">MyInstants • LD Chat</div>
   </div>
 {/if}
 
 <style>
   .sb {
-    position: absolute; bottom: calc(100% + 8px); left: 0;
+    position: fixed;
+    z-index: 9999;
     width: min(460px, calc(100vw - 24px)); max-height: min(560px, calc(100vh - 140px));
     display: flex; flex-direction: column;
     background: #111317; border: 1px solid rgba(255,255,255,.08);

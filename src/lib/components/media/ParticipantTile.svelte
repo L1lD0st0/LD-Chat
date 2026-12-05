@@ -39,6 +39,7 @@
   let menuY = $state(0);
   let menuItems = $state<ContextMenuItem[]>([]);
   let memberAvatars = $state<Record<string, string | null>>({});
+  let memberAvatarsByName = $state<Record<string, string | null>>({});
   let volumePopOpen = $state(false);
   let userVolume = $state(100);
   let isMirrored = $state(true);
@@ -124,8 +125,14 @@
     void memberApi.list(spaceId).then((rows) => {
       if (cancelled) return;
       const map: Record<string, string | null> = {};
-      for (const m of rows) map[m.userId] = m.avatarHash ?? null;
+      const byName: Record<string, string | null> = {};
+      for (const m of rows) {
+        map[m.userId] = m.avatarHash ?? null;
+        if (m.username) byName[m.username.toLowerCase()] = m.avatarHash ?? null;
+        if (m.displayName) byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
+      }
       memberAvatars = map;
+      memberAvatarsByName = byName;
     }).catch(() => {});
     return () => { cancelled = true; };
   });
@@ -138,7 +145,10 @@
         return meta.avatarHash || meta.avatar_hash || null;
       }
     } catch { /* ignored */ }
-    return memberAvatars[participant.identity] ?? null;
+    return memberAvatars[participant.identity]
+      ?? memberAvatars[participant.identity.replace(/^bot-/, '')]
+      ?? memberAvatarsByName[(participant.name ?? '').toLowerCase()]
+      ?? null;
   });
 
   const avatarSize = $derived(compact ? 'md' : '2xl');

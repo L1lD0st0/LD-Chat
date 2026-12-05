@@ -614,6 +614,7 @@
         <button
           type="button"
           class="ld-dock-btn"
+          data-soundboard-trigger
           class:feature-on={deviceMenu === 'soundboard'}
           disabled={!media.isInCall}
           onclick={() => toggleDeviceMenu('soundboard')}

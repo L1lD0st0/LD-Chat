@@ -1135,7 +1135,7 @@
           aria-expanded={pickerOpen}
           onclick={() => (pickerOpen = !pickerOpen)}
         >
-          <Icon name="sparkle" size={17} />
+          <Icon name="smile" size={17} />
         </button>
         {#if pickerOpen}
           <EmojiGifPicker

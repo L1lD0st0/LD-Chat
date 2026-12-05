@@ -24,6 +24,7 @@
   const ui = $derived($uiStore);
   const spaces = $derived($spaceStore);
   let memberAvatars = $state<Record<string, string | null>>({});
+  let memberAvatarsByName = $state<Record<string, string | null>>({});
   const auth = $derived($authStore);
   const media = $derived($mediaStore);
   const friends = $derived($friendsStore);
@@ -37,8 +38,14 @@
     void memberApi.list(spaceId).then((rows) => {
       if (cancelled) return;
       const map: Record<string, string | null> = {};
-      for (const m of rows) map[m.userId] = m.avatarHash ?? null;
+      const byName: Record<string, string | null> = {};
+      for (const m of rows) {
+        map[m.userId] = m.avatarHash ?? null;
+        if (m.username) byName[m.username.toLowerCase()] = m.avatarHash ?? null;
+        if (m.displayName) byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
+      }
       memberAvatars = map;
+      memberAvatarsByName = byName;
     }).catch(() => {});
     return () => { cancelled = true; };
   });
@@ -1043,7 +1050,7 @@
                       title={p.name}
                       oncontextmenu={(e) => openVoiceParticipantMenu(e, p)}
                     >
-                      <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? null} size="sm" speaking={p.isSpeaking} />
+                      <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? memberAvatars[p.id.replace(/^bot-/, '')] ?? memberAvatarsByName[p.name?.toLowerCase()] ?? null} size="sm" speaking={p.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
                       <div class="veil-voice-badges">
                         {#if p.isMuted}
@@ -1100,7 +1107,7 @@
                       title={user.name}
                       oncontextmenu={(e) => openVoiceParticipantMenu(e, user)}
                     >
-                      <Avatar name={user.name} hash={user.avatarHash ?? memberAvatars[user.id] ?? null} size="sm" speaking={user.isSpeaking} />
+                      <Avatar name={user.name} hash={user.avatarHash ?? memberAvatars[user.id] ?? memberAvatars[user.id.replace(/^bot-/, '')] ?? memberAvatarsByName[user.name?.toLowerCase()] ?? null} size="sm" speaking={user.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={user.isSpeaking}>{user.name}</span>
                       {#if user.isBot}
                         <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
