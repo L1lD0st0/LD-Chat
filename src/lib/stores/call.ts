@@ -22,6 +22,8 @@ import { mediaStore } from './media';
 import { authStore } from './auth';
 import { uiStore } from './ui';
 import { toastStore } from './notifications';
+import { settingsApi } from '$lib/api/tauri';
+import { playSound, stopSound } from '$lib/utils/soundEngine';
 
 export interface IncomingCall {
   channelId: string;
@@ -64,7 +66,19 @@ function clearRingTimer() {
 
 function closeBanner() {
   clearRingTimer();
+  // Answer / decline / timeout / remote end all land here: the looping ring
+  // must stop immediately and rewind for the next call.
+  stopSound('call_ring');
   incomingCall.set(null);
+}
+
+async function ringtoneEnabled(): Promise<boolean> {
+  try {
+    const settings = await settingsApi.get();
+    return settings.soundCalls !== false;
+  } catch {
+    return true;
+  }
 }
 
 function sendSignal(
@@ -203,6 +217,13 @@ function handleBroadcast(p: Record<string, unknown> | null | undefined) {
       video,
       sentAt: typeof p.sentAt === 'number' ? p.sentAt : Date.now(),
     });
+    void (async () => {
+      if (!(await ringtoneEnabled())) return;
+      const current = get(incomingCall);
+      if (!current || current.fromUserId !== fromUserId) return;
+      playSound('call_ring');
+    })();
+
     clearRingTimer();
     ringTimer = setTimeout(() => {
       const call = get(incomingCall);

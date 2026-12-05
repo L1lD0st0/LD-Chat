@@ -323,8 +323,16 @@ export const toastStore = {
     const isMention = !!params.isMention;
     const isDm = !!params.isDm;
 
-    // 1. Audio cue — only the SFX engine's own enable flag / volume may gate it.
-    playSound('message', { volume: computeVolume(settings, isMention || isDm ? 1.2 : 1) });
+    // 1. Audio cue — respects the notification-sound toggles and the SFX engine
+    //    master switch/volume.
+    const soundAllowed =
+      (settings?.notificationSound ?? true) &&
+      (isMention || isDm
+        ? (settings?.soundMentions ?? true)
+        : (settings?.soundMessages ?? true));
+    if (soundAllowed) {
+      playSound('message', { volume: computeVolume(settings, isMention || isDm ? 1.2 : 1) });
+    }
 
     // 2. Add to Notification Center history
     const historyTitle = isMention

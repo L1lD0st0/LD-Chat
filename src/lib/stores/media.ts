@@ -1550,6 +1550,23 @@ function createMediaStore() {
           if (track.source === Track.Source.Camera) {
             console.debug('[camera] published remote', track.sid, track.source);
           }
+          // Bots publish with a plain LiveKit token (no MLS media key). The
+          // SDK normally keys the decryptor off the publication's encryption
+          // flag, but force it off for bot identities as a safeguard: running
+          // an SFrame decryptor on unencrypted Opus/PCM is a source of harsh
+          // digital noise. Human participants keep full E2EE.
+          if (participant?.identity?.startsWith('bot:')) {
+            const e2ee = r as unknown as {
+              e2eeManager?: {
+                setParticipantCryptorEnabled?: (enabled: boolean, identity: string) => void;
+              };
+            };
+            try {
+              e2ee.e2eeManager?.setParticipantCryptorEnabled?.(false, participant.identity);
+            } catch (err) {
+              console.warn('[e2ee] bot decryptor bypass failed', err);
+            }
+          }
           attachAudioTrack(track, participant?.sid ?? '');
           refresh();
         });

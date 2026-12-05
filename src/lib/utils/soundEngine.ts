@@ -23,6 +23,7 @@ export type SoundEvent =
   | 'deafen'
   | 'undeafen'
   | 'message'
+  | 'call_ring'
   | 'streamStart'
   | 'streamStop';
 
@@ -87,6 +88,11 @@ const EVENTS: Record<SoundEvent, EventDesign> = {
   message: {
     level: 0.55,
     notes: [{ f: 659.25, at: 0, dur: 0.06 }, { f: 987.77, at: 0.07, dur: 0.07 }],
+  },
+  // fallback only; `/sounds/call_ring.mp3` is preferred when present
+  call_ring: {
+    level: 0.9,
+    notes: [{ f: 659.25, at: 0, dur: 0.12 }, { f: 880.0, at: 0.16, dur: 0.16 }],
   },
   // bright three-note rise related to join (160 ms)
   streamStart: {
@@ -288,6 +294,8 @@ export async function unlockAudio(): Promise<boolean> {
     return false;
   }
   const running = await ensureRunning(c);
+  // Decode the bundled MP3 cues early so the first ring/message has no latency.
+  warmAssets(c);
   console.info('[sfx] unlock', { state: c.state, running });
   // Also warm the fallback path: it is exactly what gets used when Web Audio
   // cannot run, and only a gesture can unlock media playback.
@@ -565,6 +573,113 @@ function primeFallback(): void {
   }
 }
 
+// ── Bundled MP3 cues ───────────────────────────────────────────────────────
+// `static/sounds/*.mp3` is served from `/sounds/...` both in dev and in the
+// packaged build. Missing files simply fall back to the synthesized design,
+// so adding mute.mp3 / deafen.mp3 / undeafen.mp3 later needs no code change.
+const SOUND_FILES: Partial<Record<SoundEvent, string>> = {
+  join: 'voice_join',
+  leave: 'voice_leave',
+  message: 'message',
+  unmute: 'unmute',
+  call_ring: 'call_ring',
+  mute: 'mute',
+  deafen: 'deafen',
+  undeafen: 'undeafen',
+  streamStart: 'stream_start',
+  streamStop: 'stream_stop',
+};
+
+const bufferCache = new Map<string, AudioBuffer | null>();
+const bufferLoading = new Map<string, Promise<AudioBuffer | null>>();
+let ringSource: AudioBufferSourceNode | null = null;
+
+function loadBuffer(c: AudioContext, name: string): Promise<AudioBuffer | null> {
+  if (bufferCache.has(name)) return Promise.resolve(bufferCache.get(name) ?? null);
+  const pending = bufferLoading.get(name);
+  if (pending) return pending;
+
+  const request = (async (): Promise<AudioBuffer | null> => {
+    try {
+      const res = await fetch(`/sounds/${name}.mp3`, { cache: 'force-cache' });
+      if (!res.ok) {
+        bufferCache.set(name, null);
+        return null;
+      }
+      const bytes = await res.arrayBuffer();
+      const buffer = await c.decodeAudioData(bytes);
+      bufferCache.set(name, buffer);
+      return buffer;
+    } catch (err) {
+      bufferCache.set(name, null);
+      console.info('[sfx] özel ses dosyası yok/çözülemedi, sentez kullanılacak', name, err);
+      return null;
+    } finally {
+      bufferLoading.delete(name);
+    }
+  })();
+
+  bufferLoading.set(name, request);
+  return request;
+}
+
+/** Warm the bundled cues after the first successful context/resume. */
+function warmAssets(c: AudioContext): void {
+  for (const name of Object.values(SOUND_FILES)) {
+    if (name) void loadBuffer(c, name);
+  }
+}
+
+/** Play the bundled MP3 cue if it exists; returns false to use synthesis. */
+async function playBundled(event: SoundEvent, c: AudioContext, volume: number): Promise<boolean> {
+  const name = SOUND_FILES[event];
+  if (!name) return false;
+  const buffer = await loadBuffer(c, name);
+  if (!buffer) return false;
+
+  if (event === 'call_ring') stopSound('call_ring');
+  const source = c.createBufferSource();
+  source.buffer = buffer;
+  source.loop = event === 'call_ring';
+  const cueGain = c.createGain();
+  cueGain.gain.value = volume;
+  source.connect(cueGain);
+  const bus = ensureMaster(c);
+  // MP3 cues are already mastered; keep the shared bus transparent for them.
+  // The synthesized path sets the bus gain per note.
+  bus.gain.setValueAtTime(1, c.currentTime);
+  cueGain.connect(bus);
+  source.start();
+  if (event === 'call_ring') {
+    ringSource = source;
+    source.onended = () => {
+      if (ringSource === source) ringSource = null;
+    };
+  }
+  console.info('[sfx] scheduled', event, {
+    mode: 'bundled-mp3',
+    file: `/sounds/${name}.mp3`,
+    loop: source.loop,
+    volume,
+    state: c.state,
+  });
+  return true;
+}
+
+/** Stop a looping cue (currently the incoming-call ring). */
+export function stopSound(event: SoundEvent = 'call_ring'): void {
+  if (event !== 'call_ring') return;
+  if (!ringSource) return;
+  try {
+    ringSource.stop();
+    ringSource.disconnect();
+  } catch {
+    /* already stopped */
+  }
+  ringSource = null;
+  console.info('[sfx] stopped', event);
+}
+
 function playFallback(
   event: SoundEvent,
   design: EventDesign,
@@ -623,6 +738,11 @@ async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOpti
   const sinkId = await ensureSink(c, opts?.sinkId !== undefined ? opts.sinkId : soundSink);
 
   console.info('[sfx]', event, { state: c.state, volume, sinkId });
+
+  if (running && c.state === 'running') {
+    warmAssets(c);
+    if (await playBundled(event, c, volume)) return;
+  }
 
   if (!running || c.state !== 'running') {
     console.warn('[sfx] AudioContext çalışmıyor — WAV yedeğine geçiliyor', event, { state: c.state });
