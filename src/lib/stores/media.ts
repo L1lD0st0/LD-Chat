@@ -1657,12 +1657,18 @@ function createMediaStore() {
           e2eeActive = await ensureRoomE2ee(r);
           if (await abortIfStale()) return;
         }
-        if (!e2eeActive && (keyProvider || e2eeSetupFailed)) {
-          // Never block the call: fall back to transport encryption but make the
-          // badge tell the truth.
-          toastStore.warning(
-            'MLS medya şifrelemesi etkinleştirilemedi — ses taşıma şifrelemesiyle devam ediyor.',
+        if (!keyProvider || !e2eeActive) {
+          // FAIL CLOSED: no media may ever be published without SFrame E2EE.
+          e2eeSetupFailed = true;
+          toastStore.error(
+            'Uçtan uca şifreleme (E2EE) kurulamadığı için arama güvenlik gereği sonlandırıldı.',
           );
+          await r.disconnect().catch(() => {});
+          if (room === r) {
+            room = null;
+            resetState();
+          }
+          return;
         }
 
         update(s => ({
@@ -2443,7 +2449,12 @@ function createMediaStore() {
         // installed; a failed retry still never blocks the call.
         await ensureRoomE2ee(r);
       } catch (err) {
-        console.warn('MLS voice E2EE key rotation skipped:', err);
+        console.error('MLS voice E2EE key rotation failed — disconnecting', err);
+        toastStore.error('Uçtan uca şifreleme (E2EE) anahtarı yenilenemediği için arama sonlandırıldı.');
+        const active = room;
+        room = null;
+        if (active) await active.disconnect().catch(() => {});
+        resetState();
       }
     },
   };
