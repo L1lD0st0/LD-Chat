@@ -4,11 +4,12 @@
   import { authStore } from '$lib/stores/auth';
   import { toastStore } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
-  import { fileApi, messageApi, presenceApi, privacyToolsApi, type GifResult, type LinkPreviewResult } from '$lib/api/tauri';
+  import { fileApi, messageApi, presenceApi, privacyToolsApi, memberApi, type MemberInfo, type GifResult, type LinkPreviewResult } from '$lib/api/tauri';
   import { permissionsStore } from '$lib/stores/permissions';
   import { formatTimeoutRemaining } from '$lib/utils/permissions';
   import { open, type DialogFilter } from '@tauri-apps/plugin-dialog';
   import Icon, { type IconName } from '../ui/Icon.svelte';
+  import Avatar from '../ui/Avatar.svelte';
   import EmojiGifPicker from './EmojiGifPicker.svelte';
   import GifPicker from './GifPicker.svelte';
   import type { GiphyGif } from '$lib/utils/giphy';
@@ -56,6 +57,63 @@
   });
 
   const slashOpen = $derived(slashQuery !== null && !slashDismissed && Boolean(ui.activeSpaceId));
+  // ── @mention autocomplete ──────────────────────────────────────────────
+  let mentionMembers = $state<MemberInfo[]>([]);
+  let mentionIndex = $state(0);
+  let mentionDismissed = $state(false);
+  let mentionLoading = $state(false);
+
+  const mentionToken = $derived.by<{ query: string } | null>(() => {
+    const match = /(^|\s)@([^\s@]{0,40})$/.exec(content);
+    return match ? { query: match[2] } : null;
+  });
+
+  const mentionOpen = $derived(
+    mentionToken !== null && !mentionDismissed && Boolean(ui.activeSpaceId) && !slashOpen,
+  );
+
+  const canMentionEveryone = $derived(
+    $permissionsStore.isOwner || $permissionsStore.isAdmin || $permissionsStore.has('mention_everyone'),
+  );
+
+  const mentionMatches = $derived.by(() => {
+    if (!mentionToken) return [] as Array<{ id: string; username: string; name: string; avatarHash?: string | null; online?: boolean; special?: boolean }>;
+    const q = mentionToken.query.toLowerCase();
+    const specials = canMentionEveryone
+      ? [
+          { id: '@everyone', username: 'everyone', name: 'everyone', special: true, avatarHash: null, online: false },
+          { id: '@here', username: 'here', name: 'here', special: true, avatarHash: null, online: false },
+        ]
+      : [];
+    const people = mentionMembers
+      .filter((m) => {
+        if (!q) return true;
+        return (m.username ?? '').toLowerCase().includes(q) || (m.displayName ?? '').toLowerCase().includes(q);
+      })
+      .map((m) => ({
+        id: m.userId,
+        username: m.username,
+        name: m.displayName || m.username,
+        avatarHash: m.avatarHash ?? null,
+        online: m.onlineStatus !== 'offline',
+        special: false,
+      }));
+    return [...specials, ...people].filter((m) => !q || m.username.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)).slice(0, 8);
+  });
+
+  const mentionActiveIndex = $derived(Math.min(mentionIndex, Math.max(mentionMatches.length - 1, 0)));
+
+  $effect(() => {
+    if (!mentionOpen || mentionMembers.length > 0 || mentionLoading) return;
+    const spaceId = ui.activeSpaceId;
+    if (!spaceId) return;
+    mentionLoading = true;
+    memberApi.list(spaceId)
+      .then((rows) => { mentionMembers = rows; })
+      .catch(() => { mentionMembers = []; })
+      .finally(() => { mentionLoading = false; });
+  });
+
   const slashActiveIndex = $derived(Math.min(slashIndex, Math.max(slashMatches.length - 1, 0)));
 
   $effect(() => {
@@ -360,7 +418,39 @@
     }
   }
 
+  function completeMention(name: string): void {
+    content = content.replace(/(^|\s)@([^\s@]{0,40})$/, (_m, lead) => `${lead}@${name} `);
+    mentionDismissed = true;
+    void tick().then(() => {
+      textareaEl?.focus();
+      resizeTextarea();
+      syncDraft();
+    });
+  }
+
   function onKeydown(e: KeyboardEvent) {
+    if (mentionOpen) {
+      if (e.key === 'ArrowDown' && mentionMatches.length > 0) {
+        e.preventDefault();
+        mentionIndex = (mentionActiveIndex + 1) % mentionMatches.length;
+        return;
+      }
+      if (e.key === 'ArrowUp' && mentionMatches.length > 0) {
+        e.preventDefault();
+        mentionIndex = (mentionActiveIndex - 1 + mentionMatches.length) % mentionMatches.length;
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && mentionMatches.length > 0) {
+        e.preventDefault();
+        completeMention(mentionMatches[mentionActiveIndex].username);
+        return;
+      }
+      if (e.key === 'Escape' || e.key === ' ') {
+        if (e.key === 'Escape') e.preventDefault();
+        mentionDismissed = true;
+        return;
+      }
+    }
     if (slashOpen) {
       if (e.key === 'ArrowDown' && slashMatches.length > 0) {
         e.preventDefault();
@@ -410,6 +500,8 @@
   }
 
   function onInput() {
+    mentionDismissed = false;
+    mentionIndex = 0;
     resizeTextarea();
     syncDraft();
     if (content.trim().length > 0) {
@@ -915,6 +1007,36 @@
       </div>
     {/if}
   </div>
+
+  {#if mentionOpen}
+    <div class="veil-mention-menu" role="listbox" aria-label="Etiketleme önerileri">
+      {#if mentionMatches.length === 0}
+        <div class="veil-mention-empty">{mentionLoading ? 'Üyeler yükleniyor…' : 'Eşleşen üye yok'}</div>
+      {:else}
+        {#each mentionMatches as item, i (item.id)}
+          <button
+            type="button"
+            role="option"
+            aria-selected={i === mentionActiveIndex}
+            class="veil-mention-item"
+            class:active={i === mentionActiveIndex}
+            onmousedown={(e) => { e.preventDefault(); completeMention(item.username); }}
+          >
+            {#if item.special}
+              <span class="veil-mention-special">@</span>
+            {:else}
+              <Avatar name={item.name} size="sm" hash={item.avatarHash} presence={item.online ? 'online' : 'offline'} />
+            {/if}
+            <span class="veil-mention-text">
+              <b>{item.special ? `@${item.username}` : item.name}</b>
+              <small>{item.special ? (item.username === 'everyone' ? 'Bu kanaldaki tüm üyelere bildirim gönderir' : 'Şu anda çevrimiçi olan üyelere bildirim gönderir') : `@${item.username}`}</small>
+            </span>
+            {#if !item.special && item.online}<span class="veil-mention-dot"></span>{/if}
+          </button>
+        {/each}
+      {/if}
+    </div>
+  {/if}
 
   {#if isRecordingVoice}
     <div class="veil-voice-recording-bar" role="region" aria-label="Ses kaydı yapılıyor">
@@ -1660,4 +1782,36 @@
   .veil-clp-close:hover {
     color: var(--veil-text-primary);
   }
+
+  .veil-mention-menu {
+    position: absolute;
+    left: 10px;
+    bottom: calc(100% + 6px);
+    width: min(320px, calc(100% - 20px));
+    max-height: 250px;
+    overflow-y: auto;
+    padding: 5px;
+    border-radius: 10px;
+    border: 1px solid #252b36;
+    background: #14181f;
+    box-shadow: 0 16px 40px rgba(0,0,0,.5);
+    z-index: 60;
+  }
+  .veil-mention-item {
+    display: flex; align-items: center; gap: 8px; width: 100%;
+    padding: 5px 7px; border: 0; border-radius: 7px;
+    background: transparent; color: #d4d4d8; text-align: left; cursor: pointer;
+  }
+  .veil-mention-item.active { background: rgba(16,185,129,.12); }
+  .veil-mention-text { display: flex; flex-direction: column; min-width: 0; }
+  .veil-mention-text b { font-size: 12px; font-weight: 600; color: #f4f4f5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .veil-mention-text small { font-size: 10px; color: #71717a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .veil-mention-special {
+    width: 22px; height: 22px; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: rgba(245,158,11,.14); color: #fbbf24; font-weight: 700; font-size: 12px;
+  }
+  .veil-mention-dot { width: 6px; height: 6px; border-radius: 999px; background: #10b981; flex: 0 0 auto; }
+  .veil-mention-empty { padding: 14px; text-align: center; font-size: 11px; color: #71717a; }
+
 </style>

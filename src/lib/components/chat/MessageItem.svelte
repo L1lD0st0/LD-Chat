@@ -1,4 +1,4 @@
-<script lang="ts" module>
+﻿<script lang="ts" module>
   import type { LinkPreviewResult } from '$lib/api/tauri';
   import type { MediaCard } from '$lib/api/cards';
 
@@ -18,7 +18,7 @@
     linkPreviewCache.set(url, value);
   }
 
-  // ── Zengin medya kartı (Steam / AniList) ──────────────────────────────────
+  // â”€â”€ Zengin medya kartÄ± (Steam / AniList) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const MEDIA_CARD_URL_PATTERN =
     /^https?:\/\/(?:store\.steampowered\.com\/(?:agecheck\/)?app\/\d+|anilist\.co\/(?:anime|manga)\/\d+)(?:[/?#]|$)/i;
   const mediaCardCache = new Map<string, MediaCard | null>();
@@ -36,10 +36,10 @@
     mediaCardCache.set(url, card);
   }
 
-  /** Mesaj başına çeviri sonucu — bileşen yeniden bağlansa da korunur. */
+  /** Mesaj baÅŸÄ±na Ã§eviri sonucu â€” bileÅŸen yeniden baÄŸlansa da korunur. */
   const translationCache = new Map<string, string>();
 
-  // ── GIF algılama ──────────────────────────────────────────────────────────
+  // â”€â”€ GIF algÄ±lama â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const URL_PATTERN = /https?:\/\/[^\s<>"'()]+/gi;
   const MARKDOWN_IMAGE_PATTERN = /!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/;
 
@@ -49,7 +49,7 @@
     return /\.(?:gif|webp)(?:[?#]|$)/.test(lower);
   }
 
-  /** giphy.com/gifs/<slug>-<id> sayfa bağlantısı ise doğrudan medya URL'ine çevirir. */
+  /** giphy.com/gifs/<slug>-<id> sayfa baÄŸlantÄ±sÄ± ise doÄŸrudan medya URL'ine Ã§evirir. */
   function gifImageUrl(url: string): string {
     const page = url.match(/^https?:\/\/(?:www\.)?giphy\.com\/gifs\/(?:[^/?#]+\/)?([^/?#]+)/i);
     if (page) {
@@ -99,7 +99,7 @@
     return null;
   }
 
-  // ── ldchat://invite davet bağlantıları ──────────────────────────────────
+  // â”€â”€ ldchat://invite davet baÄŸlantÄ±larÄ± â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const INVITE_LINK_PATTERN = /ldchat:\/\/invite\/([A-Za-z0-9_-]+)\/?/gi;
   const MAX_INVITE_CARDS = 3;
 
@@ -110,8 +110,8 @@
   }
 
   /**
-   * Metindeki davet bağlantılarını bulur. Kod blokları ve satır içi kod
-   * aynı uzunlukta maskelendiği için içlerindeki bağlantılar yok sayılır.
+   * Metindeki davet baÄŸlantÄ±larÄ±nÄ± bulur. Kod bloklarÄ± ve satÄ±r iÃ§i kod
+   * aynÄ± uzunlukta maskelendiÄŸi iÃ§in iÃ§lerindeki baÄŸlantÄ±lar yok sayÄ±lÄ±r.
    */
   function findInviteLinks(content: string): InviteLinkHit[] {
     if (!content || !content.toLowerCase().includes('ldchat://invite')) return [];
@@ -125,7 +125,7 @@
     return hits;
   }
 
-  /** Tekrarsız davet kodları (en fazla 3 kart). */
+  /** TekrarsÄ±z davet kodlarÄ± (en fazla 3 kart). */
   function inviteCodesFrom(content: string): string[] {
     const codes: string[] = [];
     for (const hit of findInviteLinks(content)) {
@@ -135,7 +135,7 @@
     return codes;
   }
 
-  /** Ham bağlantıyı metinden çıkarır — yerine kart çizilir. */
+  /** Ham baÄŸlantÄ±yÄ± metinden Ã§Ä±karÄ±r â€” yerine kart Ã§izilir. */
   function stripInviteLinks(content: string): string {
     const hits = findInviteLinks(content);
     if (hits.length === 0) return content;
@@ -171,6 +171,7 @@
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
   import { copyText } from '$lib/utils/clipboard';
   import { isMentionForMe } from '$lib/utils/mentions';
+  import { memberApi } from '$lib/api/tauri';
   import { isDevMode } from '$lib/utils/devMode';
   import type { Message } from '$lib/stores/messages';
   import { detectDomains } from '$lib/utils/domainDetector';
@@ -200,7 +201,7 @@
   const auth = $derived($authStore);
 
   // Message deletion: own messages, plus server moderators (owner /
-  // ADMINISTRATOR / manage_messages) for everyone's messages — bots included.
+  // ADMINISTRATOR / manage_messages) for everyone's messages â€” bots included.
   const mentionedMe = $derived(
     isMentionForMe(message.content ?? '', {
       username: auth.identity?.username,
@@ -242,7 +243,7 @@
     }
 
     return {
-      name: 'Kullanıcı',
+      name: 'KullanÄ±cÄ±',
       username: '',
       avatarHash: message.senderAvatarHash ?? null,
       roleColor: message.senderRoleColor ?? null,
@@ -255,11 +256,11 @@
   let menuItems = $state<ContextMenuItem[]>([]);
   let reactOpen = $state(false);
 
-  // ── Çeviri durumu (bu mesaja özel) ─────────────────────────────────────
+  // â”€â”€ Ã‡eviri durumu (bu mesaja Ã¶zel) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   let translated = $state<string | null>(null);
   let translating = $state(false);
 
-  // ── Inline düzenleme durumu (Discord tarzı) ────────────────────────────
+  // â”€â”€ Inline dÃ¼zenleme durumu (Discord tarzÄ±) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   let editing = $state(false);
   let editDraft = $state('');
   let editTextarea = $state<HTMLTextAreaElement | null>(null);
@@ -275,8 +276,8 @@
   }
 
   async function handleDelete() {
-    const ok = await uiStore.confirm('Bu mesajı silmek istediğine emin misin?', {
-      title: 'Mesajı Sil',
+    const ok = await uiStore.confirm('Bu mesajÄ± silmek istediÄŸine emin misin?', {
+      title: 'MesajÄ± Sil',
       confirmLabel: 'Sil',
       danger: true,
     });
@@ -284,24 +285,24 @@
     await messageStore.deleteMessage(message.channelId, message.id);
   }
 
-  /** "Gönderilemedi • Tekrar dene" — resend the same content/attachments. */
+  /** "GÃ¶nderilemedi â€¢ Tekrar dene" â€” resend the same content/attachments. */
   async function retryFailed() {
     if (!isOwn) return;
     try {
       await messageStore.retrySend(message.channelId, message);
     } catch {
-      toastStore.error('Mesaj gönderilemedi. Tekrar deneyin.');
+      toastStore.error('Mesaj gÃ¶nderilemedi. Tekrar deneyin.');
     }
   }
 
   async function handleCopy() {
     if (message.content) {
       await copyText(message.content);
-      toastStore.success('Kopyalandı');
+      toastStore.success('KopyalandÄ±');
     }
   }
 
-  /** Türkçeye çevir — sonuç yalnızca bu mesajın altında gösterilir. */
+  /** TÃ¼rkÃ§eye Ã§evir â€” sonuÃ§ yalnÄ±zca bu mesajÄ±n altÄ±nda gÃ¶sterilir. */
   async function translateMessage() {
     if (translating) return;
     const text = (message.content ?? '').trim();
@@ -317,7 +318,7 @@
       translationCache.set(message.id, result.translatedText);
       translated = result.translatedText;
     } catch {
-      toastStore.error('Çeviri alınamadı.');
+      toastStore.error('Ã‡eviri alÄ±namadÄ±.');
     } finally {
       translating = false;
     }
@@ -325,7 +326,7 @@
 
   async function copyMessageLink() {
     await copyText(`https://ttmadethat.shop/message/${message.channelId}/${message.id}`);
-    toastStore.success('Mesaj bağlantısı kopyalandı.');
+    toastStore.success('Mesaj baÄŸlantÄ±sÄ± kopyalandÄ±.');
   }
 
   function startReply() {
@@ -338,7 +339,7 @@
   }
 
   async function beginEdit() {
-    // message.content null ise boş string ile başlat
+    // message.content null ise boÅŸ string ile baÅŸlat
     editDraft = message.content ?? '';
     editing = true;
     await tick();
@@ -356,26 +357,26 @@
     const originalContent = (message.content ?? '').trim();
     const hasAttachments = Array.isArray(message.attachments) && message.attachments.length > 0;
 
-    // Hiçbir değişiklik yoksa iptal et
+    // HiÃ§bir deÄŸiÅŸiklik yoksa iptal et
     if (next === originalContent) {
       cancelEdit();
       return;
     }
-    // Ek yoksa boş içerik kaydedilemez; ek varsa başlık/altyazı boşaltılabilir.
+    // Ek yoksa boÅŸ iÃ§erik kaydedilemez; ek varsa baÅŸlÄ±k/altyazÄ± boÅŸaltÄ±labilir.
     if (!next && !hasAttachments) {
       cancelEdit();
       return;
     }
     try {
       const edited = await messageApi.edit(message.id, next);
-      toastStore.success('Mesaj düzenlendi.');
+      toastStore.success('Mesaj dÃ¼zenlendi.');
       messageStore.patchMessage(message.channelId, message.id, {
         content: edited?.content !== undefined ? edited.content : next,
         editedAt: edited?.editedAt ?? Math.floor(Date.now() / 1000),
       });
       editing = false;
     } catch {
-      toastStore.error('Mesaj düzenlenemedi.');
+      toastStore.error('Mesaj dÃ¼zenlenemedi.');
     }
   }
 
@@ -388,14 +389,14 @@
     try {
       if (message.pinned) {
         await messageApi.unpin(message.id);
-        toastStore.success('Sabitleme kaldırıldı.');
+        toastStore.success('Sabitleme kaldÄ±rÄ±ldÄ±.');
       } else {
         await messageApi.pin(message.id);
         toastStore.success('Mesaj sabitlendi.');
       }
       messageStore.patchMessage(message.channelId, message.id, { pinned: !message.pinned });
     } catch {
-      toastStore.error('İşlem başarısız.');
+      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
     }
   }
 
@@ -405,7 +406,7 @@
       const custom = await uiStore.promptInput('Tepki emojisi:', {
         title: 'Tepki Ekle',
         confirmLabel: 'Ekle',
-        defaultValue: 'ğŸ‘',
+        defaultValue: 'ÄŸÅ¸â€˜Â',
       });
       if (!custom) return;
       emoji = custom.trim();
@@ -423,7 +424,7 @@
       await messageApi.removeReaction(message.id, emoji);
       messageStore.patchReaction(message.channelId, message.id, emoji, false);
     } catch {
-      toastStore.error('Tepki kaldırılamadı.');
+      toastStore.error('Tepki kaldÄ±rÄ±lamadÄ±.');
     }
   }
 
@@ -438,12 +439,12 @@
 
     const items: ContextMenuItem[] = [
       { label: 'Kopyala', icon: 'copy', onClick: handleCopy },
-      { label: 'Mesaj bağlantısı', icon: 'link', onClick: copyMessageLink },
+      { label: 'Mesaj baÄŸlantÄ±sÄ±', icon: 'link', onClick: copyMessageLink },
     ];
 
     if (!isDeleted && !gifMessage && (message.content ?? '').trim()) {
       items.push({
-        label: translating ? 'Çevriliyor…' : 'Türkçeye Çevir',
+        label: translating ? 'Ã‡evriliyorâ€¦' : 'TÃ¼rkÃ§eye Ã‡evir',
         icon: 'globe',
         disabled: translating,
         onClick: () => void translateMessage(),
@@ -452,7 +453,7 @@
 
     if (canSend) {
       items.push({ label: '', separator: true });
-      items.push({ label: 'Yanıtla', icon: 'arrow-left', onClick: startReply });
+      items.push({ label: 'YanÄ±tla', icon: 'arrow-left', onClick: startReply });
     }
 
     if (canReact) {
@@ -460,13 +461,13 @@
     }
 
     if (canPin) {
-      items.push({ label: message.pinned ? 'Sabitlemeyi kaldır' : 'Sabitle', icon: 'pin', onClick: togglePin });
+      items.push({ label: message.pinned ? 'Sabitlemeyi kaldÄ±r' : 'Sabitle', icon: 'pin', onClick: togglePin });
     }
 
     if (isOwn || canDelete) {
       items.push({ label: '', separator: true });
       if (isOwn) {
-        items.push({ label: 'Düzenle', icon: 'edit', onClick: beginEdit });
+        items.push({ label: 'DÃ¼zenle', icon: 'edit', onClick: beginEdit });
       }
       if (canDelete) {
         items.push({ label: 'Sil', icon: 'trash', danger: true, onClick: handleDelete });
@@ -476,6 +477,29 @@
     menuX = e.clientX;
     menuY = e.clientY;
     menuOpen = true;
+  }
+
+  async function openMentionProfile(name: string): Promise<void> {
+    if (name === 'everyone' || name === 'here') return;
+    const spaceId = $uiStore.activeSpaceId;
+    if (!spaceId) return;
+    try {
+      const members = await memberApi.list(spaceId);
+      const member = members.find((m) => m.username.toLowerCase() === name.toLowerCase());
+      if (!member) {
+        toastStore.info(`@${name} bu sunucuda bulunamadÄ±.`);
+        return;
+      }
+      uiStore.openModal('user-profile', {
+        userId: member.userId,
+        username: member.username,
+        displayName: member.displayName,
+        avatarHash: member.avatarHash,
+        onlineStatus: member.onlineStatus,
+      });
+    } catch {
+      toastStore.error('Profil aÃ§Ä±lamadÄ±.');
+    }
   }
 
   function openUserProfile(e?: MouseEvent | KeyboardEvent) {
@@ -494,25 +518,25 @@
     e.preventDefault();
     e.stopPropagation();
     const items: ContextMenuItem[] = [
-      { label: 'Profili gör', icon: 'user', onClick: () => openUserProfile(e) },
+      { label: 'Profili gÃ¶r', icon: 'user', onClick: () => openUserProfile(e) },
       {
-        label: 'Profil bağlantısını kopyala',
+        label: 'Profil baÄŸlantÄ±sÄ±nÄ± kopyala',
         icon: 'link',
         onClick: async () => {
           const u = resolvedAuthor.username || resolvedAuthor.name;
           await copyText(`https://ttmadethat.shop/u/${u}`);
-          toastStore.success('Profil bağlantısı kopyalandı.');
+          toastStore.success('Profil baÄŸlantÄ±sÄ± kopyalandÄ±.');
         },
       },
-      { label: 'Etiketi kopyala', icon: 'copy', onClick: async () => { await copyText(`@${resolvedAuthor.name}`); toastStore.success('Etiket kopyalandı.'); } },
+      { label: 'Etiketi kopyala', icon: 'copy', onClick: async () => { await copyText(`@${resolvedAuthor.name}`); toastStore.success('Etiket kopyalandÄ±.'); } },
     ];
     if (isDevMode()) {
       items.push({
-        label: 'Kullanıcı ID Kopyala',
+        label: 'KullanÄ±cÄ± ID Kopyala',
         icon: 'copy',
         onClick: async () => {
-          if (await copyText(message.senderId)) toastStore.success('Kullanıcı ID kopyalandı.');
-          else toastStore.error('Kopyalanamadı.');
+          if (await copyText(message.senderId)) toastStore.success('KullanÄ±cÄ± ID kopyalandÄ±.');
+          else toastStore.error('KopyalanamadÄ±.');
         },
       });
     }
@@ -535,14 +559,14 @@
       await spaceStore.loadDms();
       uiStore.navigateDm(channel.id);
     } catch {
-      toastStore.error('DM kanalı açılamadı.');
+      toastStore.error('DM kanalÄ± aÃ§Ä±lamadÄ±.');
     }
   }
 
   async function blockUser() {
     try {
       await friendApi.block(message.senderId);
-      toastStore.success('Kullanıcı engellendi.');
+      toastStore.success('KullanÄ±cÄ± engellendi.');
     } catch {
       toastStore.error('Engellenemedi.');
     }
@@ -551,14 +575,14 @@
   async function downloadAttachment(att: Attachment) {
     const realName = att.fileName?.trim();
     const path = await save({
-      title: 'Dosyayı kaydet',
+      title: 'DosyayÄ± kaydet',
       defaultPath: realName ? realName : `veilanon-dosya-${att.fileId.slice(0, 8)}.bin`,
-      filters: [{ name: 'Tüm dosyalar', extensions: ['*'] }],
+      filters: [{ name: 'TÃ¼m dosyalar', extensions: ['*'] }],
     });
     if (!path) return;
     try {
       await fileApi.download({ fileId: att.fileId, destinationPath: path });
-      toastStore.success('Dosya indirildi ve çözüldü.');
+      toastStore.success('Dosya indirildi ve Ã§Ã¶zÃ¼ldÃ¼.');
     } catch {
       toastStore.error('Dosya indirilemedi.');
     }
@@ -568,7 +592,7 @@
   const displayContent = $derived(isDeleted ? '[Mesaj silindi]' : stripInviteLinks(message.content ?? ''));
   const inviteCodes = $derived(isDeleted ? [] : inviteCodesFrom(message.content ?? ''));
 
-  // ── Bot mesajı: yazar rozeti, embed kartı ve etkileşim butonları ────────
+  // â”€â”€ Bot mesajÄ±: yazar rozeti, embed kartÄ± ve etkileÅŸim butonlarÄ± â”€â”€â”€â”€â”€â”€â”€â”€
   const isBotAuthor = $derived.by(() => {
     // The edge function sends `author_is_bot`; Rust's MessageInfo uses camelCase.
     const raw = message as Message & { author_is_bot?: boolean; senderIsBot?: boolean };
@@ -587,9 +611,9 @@
         channelId: message.channelId,
         customId,
       });
-      toastStore.success('Etkileşim gönderildi.');
+      toastStore.success('EtkileÅŸim gÃ¶nderildi.');
     } catch {
-      toastStore.error('Bot yanıt vermedi');
+      toastStore.error('Bot yanÄ±t vermedi');
     } finally {
       setTimeout(() => {
         if (interactionBusy === customId) interactionBusy = null;
@@ -597,7 +621,7 @@
     }
   }
 
-  // ── GIF mesajı (kart olarak çizilir) ────────────────────────────────────
+  // â”€â”€ GIF mesajÄ± (kart olarak Ã§izilir) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const gifMessage = $derived(isDeleted ? null : extractGifMessage(message.content ?? ''));
   const gifFavorite = $derived.by(() => {
     const id = gifMessage?.url ?? '';
@@ -620,11 +644,11 @@
 
   onMount(() => {
     ensureGifFavoritesLoaded();
-    // Bileşen yeniden bağlanırsa daha önce alınmış çeviri kaybolmasın.
+    // BileÅŸen yeniden baÄŸlanÄ±rsa daha Ã¶nce alÄ±nmÄ±ÅŸ Ã§eviri kaybolmasÄ±n.
     translated = translationCache.get(message.id) ?? null;
   });
 
-  // ── Kaybolan Mesaj Geri Sayım Sayacı (paylaşımlı tek saat deposu) ──────
+  // â”€â”€ Kaybolan Mesaj Geri SayÄ±m SayacÄ± (paylaÅŸÄ±mlÄ± tek saat deposu) â”€â”€â”€â”€â”€â”€
   let countdown = $state<number | null>(null);
 
   $effect(() => {
@@ -675,7 +699,7 @@
     return 'var(--veil-text-muted)';
   }
 
-  // ── Link Önizleme ────────────────────────────────────────────────────────
+  // â”€â”€ Link Ã–nizleme â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   const detectedUrls = $derived.by<string[]>(() => {
     if (!message.content) return [];
     const domains = detectDomains(message.content);
@@ -701,7 +725,7 @@
     }
   }
 
-  // ── Zengin medya kartı: Steam / AniList ─────────────────────────────────
+  // â”€â”€ Zengin medya kartÄ±: Steam / AniList â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   let mediaCard = $state<MediaCard | null>(null);
 
   const mediaCardUrl = $derived.by<string | null>(() => {
@@ -727,7 +751,7 @@
       })
       .catch(() => {
         if (cancelled) return;
-        // Başarısız sonuç da önbellekte: aynı bağlantı için tekrar denenmez.
+        // BaÅŸarÄ±sÄ±z sonuÃ§ da Ã¶nbellekte: aynÄ± baÄŸlantÄ± iÃ§in tekrar denenmez.
         cacheMediaCard(url, null);
       });
     return () => {
@@ -815,16 +839,16 @@
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openUserProfile(e); } }}
         >{resolvedAuthor.name}</span>
         {#if isBotAuthor}
-          <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
+          <span class="veil-bot-badge" title="Bot hesabÄ±">BOT</span>
         {/if}
         <time class="veil-message-time" datetime={isoTime}>
           {formattedTime}
         </time>
         {#if message.editedAt}
-          <span class="veil-message-edited">(düzenlendi)</span>
+          <span class="veil-message-edited">(dÃ¼zenlendi)</span>
         {/if}
         {#if message.pinned}
-          <span class="veil-message-pinned" title="Sabitlenmiş mesaj"><Icon name="pin" size={11} /></span>
+          <span class="veil-message-pinned" title="SabitlenmiÅŸ mesaj"><Icon name="pin" size={11} /></span>
         {/if}
         {#if countdown !== null && message.disappearsAt}
           <span
@@ -845,8 +869,8 @@
                 <Icon name="key" size={11} /> Anahtar bekleniyor
               </span>
             {:else if message.status === 'queued'}
-              <span class="veil-status-waiting" title="Bağlantı bekleniyor">
-                <Icon name="clock" size={11} /> Sırada
+              <span class="veil-status-waiting" title="BaÄŸlantÄ± bekleniyor">
+                <Icon name="clock" size={11} /> SÄ±rada
               </span>
             {:else if message.status === 'failed'}
               <button
@@ -855,7 +879,7 @@
                 onclick={retryFailed}
                 title={message.sendError ? `Tekrar dene\n${message.sendError}` : 'Tekrar dene'}
               >
-                Gönderilemedi • Tekrar dene
+                GÃ¶nderilemedi â€¢ Tekrar dene
               </button>
             {:else if message.status === 'read'}
               <span class="veil-status-read"><Icon name="check-double" size={13} /></span>
@@ -879,8 +903,8 @@
     <!-- Reply bar -->
     {#if message.replyToId}
       <div class="veil-reply-bar">
-        <span>â†©</span>
-        <span class="veil-reply-author">Yanıt</span>
+        <span>Ã¢â€ Â©</span>
+        <span class="veil-reply-author">YanÄ±t</span>
         <span>bir mesaja</span>
       </div>
     {/if}
@@ -895,16 +919,16 @@
             class="veil-message-edit-input"
             maxlength="4000"
             rows={Math.min(6, Math.max(2, Math.ceil((editDraft.length || 1) / 80)))}
-            aria-label="Mesaj düzenleme"
+            aria-label="Mesaj dÃ¼zenleme"
             onkeydown={(e) => {
               if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
               if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void saveEdit(); }
             }}
           ></textarea>
           <div class="veil-message-edit-actions">
-            <span class="veil-message-edit-hint">Esc ile vazgeç · Enter ile kaydet</span>
+            <span class="veil-message-edit-hint">Esc ile vazgeÃ§ Â· Enter ile kaydet</span>
             <div class="veil-message-edit-btns">
-              <button type="button" class="btn btn-ghost btn-sm" onclick={cancelEdit}>Vazgeç</button>
+              <button type="button" class="btn btn-ghost btn-sm" onclick={cancelEdit}>VazgeÃ§</button>
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
@@ -921,7 +945,7 @@
         {displayContent}
       {:else if gifMessage}
         {#if gifMessage.rest}
-          <Markdown content={gifMessage.rest} />
+          <Markdown content={gifMessage.rest} onMention={openMentionProfile} />
         {/if}
         <div class="veil-gif-card">
           <img
@@ -936,23 +960,23 @@
             class="veil-gif-fav"
             class:on={gifFavorite}
             aria-pressed={gifFavorite}
-            title={gifFavorite ? 'Favorilerden çıkar' : 'Favorilere ekle'}
-            aria-label={gifFavorite ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+            title={gifFavorite ? 'Favorilerden Ã§Ä±kar' : 'Favorilere ekle'}
+            aria-label={gifFavorite ? 'Favorilerden Ã§Ä±kar' : 'Favorilere ekle'}
             onclick={toggleGifCardFavorite}
           >
             <Icon name="star" size={13} />
           </button>
         </div>
       {:else if message.content}
-        <Markdown content={displayContent} />
+        <Markdown content={displayContent} onMention={openMentionProfile} />
       {:else if message.status === 'locked' && !isBotAuthor}
         <span class="veil-message-locked">
-          <Icon name="lock" size={12} /> Şifreli mesaj — anahtar bekleniyor
+          <Icon name="lock" size={12} /> Åifreli mesaj â€” anahtar bekleniyor
         </span>
       {/if}
     </div>
 
-    <!-- ldchat://invite davet kartları (ham bağlantı metinden çıkarılır) -->
+    <!-- ldchat://invite davet kartlarÄ± (ham baÄŸlantÄ± metinden Ã§Ä±karÄ±lÄ±r) -->
     {#if inviteCodes.length > 0}
       {#each inviteCodes as code (code)}
         <InviteCard {code} />
@@ -963,7 +987,7 @@
     {#if grouped && !isDeleted}
       {#if message.status === 'failed'}
         <div class="veil-message-delivery veil-delivery-failed">
-          <span>Gönderilemedi</span>
+          <span>GÃ¶nderilemedi</span>
           <button
             type="button"
             onclick={retryFailed}
@@ -980,7 +1004,7 @@
       {/if}
     {/if}
 
-    <!-- Türkçe çeviri (orijinal mesaj dokunulmadan) -->
+    <!-- TÃ¼rkÃ§e Ã§eviri (orijinal mesaj dokunulmadan) -->
     {#if translated}
       <div class="veil-translation">
         <p class="veil-translation-text">{translated}</p>
@@ -988,11 +1012,11 @@
       </div>
     {:else if translating}
       <div class="veil-translation">
-        <p class="veil-translation-text">Çevriliyor…</p>
+        <p class="veil-translation-text">Ã‡evriliyorâ€¦</p>
       </div>
     {/if}
 
-    <!-- Bot embed kartı + butonlar -->
+    <!-- Bot embed kartÄ± + butonlar -->
     {#if botEmbed}
       <div class="veil-embed" style="border-left-color: {botEmbed.color}; --embed-accent: {botEmbed.color};">
         <div class="veil-embed-body">
@@ -1053,7 +1077,7 @@
         <img
           class="veil-embed-image"
           src={botEmbed.image}
-          alt={botEmbed.title ?? 'Bot görseli'}
+          alt={botEmbed.title ?? 'Bot gÃ¶rseli'}
           loading="lazy"
           onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
         />
@@ -1061,7 +1085,7 @@
     {/if}
 
     {#if botRows.length > 0}
-      <div class="veil-components" role="group" aria-label="Bot butonları">
+      <div class="veil-components" role="group" aria-label="Bot butonlarÄ±">
         {#each botRows as row, rowIndex (`row-${rowIndex}`)}
           <div class="veil-component-row">
             {#each row.buttons as button (button.customId)}
@@ -1089,7 +1113,7 @@
         class:anilist={mediaCard.kind !== 'steam'}
         role="link"
         tabindex="0"
-        aria-label="{mediaCard.title} — {mediaCardUrl}"
+        aria-label="{mediaCard.title} â€” {mediaCardUrl}"
         onclick={openMediaCard}
         onkeydown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -1145,14 +1169,14 @@
           class="veil-link-preview-card"
           role="link"
           tabindex="0"
-          aria-label="Bağlantı önizleme: {linkPreview.title || detectedUrls[0]}"
+          aria-label="BaÄŸlantÄ± Ã¶nizleme: {linkPreview.title || detectedUrls[0]}"
           onclick={() => openExternalLink(detectedUrls[0])}
         >
           {#if linkPreview.image}
             <img
               class="veil-link-preview-img"
               src={linkPreview.image}
-              alt={linkPreview.title ?? 'Önizleme'}
+              alt={linkPreview.title ?? 'Ã–nizleme'}
               loading="lazy"
               onerror={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
             />
@@ -1168,7 +1192,7 @@
               <p class="veil-link-preview-desc">{linkPreview.description.slice(0, 160)}</p>
             {/if}
             {#if detectedUrls[0]}
-              <span class="veil-link-preview-url">{String(detectedUrls[0]).slice(0, 60)}{String(detectedUrls[0]).length > 60 ? '…' : ''}</span>
+              <span class="veil-link-preview-url">{String(detectedUrls[0]).slice(0, 60)}{String(detectedUrls[0]).length > 60 ? 'â€¦' : ''}</span>
             {/if}
           </div>
         </div>
@@ -1192,7 +1216,7 @@
             class="veil-reaction"
             class:own={reaction.userIds.includes('self')}
             aria-label="{reaction.emoji} {reaction.count}"
-            title="{reaction.count} kişi tepki verdi"
+            title="{reaction.count} kiÅŸi tepki verdi"
             onclick={() => reaction.userIds.includes('self') ? removeReaction(reaction.emoji) : addReaction(reaction.emoji)}
           >
             {reaction.emoji}
@@ -1207,19 +1231,19 @@
   </div>
 
   <!-- Message actions (appear on hover) -->
-  <div class="veil-message-actions" role="toolbar" aria-label="Mesaj işlemleri">
-    <button class="btn-icon" onclick={handleCopy} title="Kopyala" aria-label="Mesajı kopyala"><Icon name="copy" size={14} /></button>
+  <div class="veil-message-actions" role="toolbar" aria-label="Mesaj iÅŸlemleri">
+    <button class="btn-icon" onclick={handleCopy} title="Kopyala" aria-label="MesajÄ± kopyala"><Icon name="copy" size={14} /></button>
     <button class="btn-icon" onclick={() => (reactOpen = !reactOpen)} title="Tepki ekle" aria-label="Tepki ekle"><Icon name="sparkle" size={14} /></button>
-    <button class="btn-icon" onclick={startReply} title="Yanıtla" aria-label="Mesaja yanıt ver"><span class="veil-reply-flip"><Icon name="arrow-left" size={14} /></span></button>
+    <button class="btn-icon" onclick={startReply} title="YanÄ±tla" aria-label="Mesaja yanÄ±t ver"><span class="veil-reply-flip"><Icon name="arrow-left" size={14} /></span></button>
     {#if isOwn}
-      <button class="btn-icon" onclick={beginEdit} title="Düzenle" aria-label="Mesajı düzenle"><Icon name="edit" size={14} /></button>
+      <button class="btn-icon" onclick={beginEdit} title="DÃ¼zenle" aria-label="MesajÄ± dÃ¼zenle"><Icon name="edit" size={14} /></button>
     {/if}
     {#if canDeleteAnyMessage}
       <button
         class="btn-icon"
         style="color: var(--veil-danger);"
         title="Sil"
-        aria-label="Mesajı sil"
+        aria-label="MesajÄ± sil"
         onclick={handleDelete}
       ><Icon name="trash" size={14} /></button>
     {/if}
@@ -1227,13 +1251,13 @@
 
   <!-- Quick reaction popover -->
   {#if reactOpen}
-    <div class="veil-react-pop veil-pop-in" role="menu" aria-label="Hızlı tepkiler">
+    <div class="veil-react-pop veil-pop-in" role="menu" aria-label="HÄ±zlÄ± tepkiler">
       {#each COMMON_EMOJI as emoji (emoji)}
         <button type="button" role="menuitem" aria-label={emoji} onclick={() => addReaction(emoji)}>
           {emoji}
         </button>
       {/each}
-      <button type="button" class="veil-react-custom" aria-label="Özel tepki" title="Özel emoji" onclick={() => addReaction('')}>
+      <button type="button" class="veil-react-custom" aria-label="Ã–zel tepki" title="Ã–zel emoji" onclick={() => addReaction('')}>
         <Icon name="plus" size={12} />
       </button>
     </div>
@@ -1360,7 +1384,7 @@
   .veil-reply-flip { display: inline-flex; transform: scaleX(-1); }
   .veil-message-pinned { color: var(--veil-warning); display: inline-flex; }
 
-  /* ── BOT rozeti ──────────────────────────────────────────────── */
+  /* â”€â”€ BOT rozeti â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-bot-badge {
     background: rgba(16, 185, 129, 0.15);
     color: #10B981;
@@ -1375,7 +1399,7 @@
     flex-shrink: 0;
   }
 
-  /* ── Bot embed kartı ─────────────────────────────────────────── */
+  /* â”€â”€ Bot embed kartÄ± â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-embed {
     display: flex;
     gap: 12px;
@@ -1493,7 +1517,7 @@
     object-fit: cover;
   }
 
-  /* ── Bot etkileşim butonları ─────────────────────────────────── */
+  /* â”€â”€ Bot etkileÅŸim butonlarÄ± â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-components {
     display: flex;
     flex-direction: column;
@@ -1531,7 +1555,7 @@
     margin-top: var(--space-2);
   }
 
-  /* ── GIF mesaj kartı ─────────────────────────────────────────── */
+  /* â”€â”€ GIF mesaj kartÄ± â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-gif-card {
     position: relative;
     display: inline-block;
@@ -1612,7 +1636,7 @@
     color: var(--veil-text-muted);
   }
 
-  /* ── Disappearing Message Countdown ─────────────────────────── */
+  /* â”€â”€ Disappearing Message Countdown â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-disappear-countdown {
     display: inline-flex;
     align-items: center;
@@ -1629,7 +1653,7 @@
     flex-shrink: 0;
   }
 
-  /* ── Link Preview Card ───────────────────────────────────────── */
+  /* â”€â”€ Link Preview Card â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-link-preview-loading {
     margin-top: var(--space-2);
     max-width: 420px;
@@ -1786,7 +1810,7 @@
     gap: var(--space-2);
   }
 
-  /* ── Türkçe çeviri bloğu ──────────────────────────────────────── */
+  /* â”€â”€ TÃ¼rkÃ§e Ã§eviri bloÄŸu â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-translation {
     border-left: 2px solid rgba(16, 185, 129, 0.5);
     padding-left: 10px;
@@ -1811,7 +1835,7 @@
   }
   .veil-translation-hide:hover { text-decoration: underline; }
 
-  /* ── Steam / AniList zengin kartı ──────────────────────────────── */
+  /* â”€â”€ Steam / AniList zengin kartÄ± â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
   .veil-media-card {
     display: flex;
     flex-direction: column;
@@ -1900,3 +1924,4 @@
   }
 
 </style>
+
