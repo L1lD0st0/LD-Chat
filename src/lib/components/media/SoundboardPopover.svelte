@@ -8,8 +8,7 @@
     initSoundboard,
     playExternal,
     removeCustomSound,
-    setIncomingGain,
-    setOutgoingGain,
+    setSoundboardVolume,
     soundboardState,
     soundboardFavorites,
     soundboardStats,
@@ -44,12 +43,9 @@
   let fileInput = $state<HTMLInputElement | null>(null);
   let adding = $state(false);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
-  let mutedIncoming = $state(false);
-  let lastIncomingGain = $state(0.8);
+  let activeId = $state<string | null>(null);
 
   onMount(() => {
-    mutedIncoming = $soundboardState.incomingGain === 0;
-    lastIncomingGain = $soundboardState.incomingGain > 0 ? $soundboardState.incomingGain : 0.8;
     initSoundboard();
     void loadTab('top');
     void loadTab('trending');
@@ -84,6 +80,7 @@
 
   function play(sound: ExternalSound) {
     if (!inCall) { toastStore.warning('Ses tahtası için önce sesli kanala katıl.'); return; }
+    activeId = sound.id;
     void playExternal(sound);
   }
 
@@ -93,17 +90,6 @@
 
   function toggleFavorite(sound: ExternalSound) {
     toggleSoundboardFavorite(sound.id, sound.name, sound.url);
-  }
-
-  function toggleIncomingMute(): void {
-    if (mutedIncoming) {
-      mutedIncoming = false;
-      setIncomingGain(lastIncomingGain > 0 ? lastIncomingGain : 0.8);
-    } else {
-      lastIncomingGain = board.incomingGain > 0 ? board.incomingGain : 0.8;
-      mutedIncoming = true;
-      setIncomingGain(0);
-    }
   }
 
   function openFilePicker() { fileInput?.click(); }
@@ -195,9 +181,9 @@
         <div class="sb2-grid">
           {#each board.custom as sound (sound.id)}
             <div class="sb2-card">
-              <button class="sb2-card-main" onclick={() => { if (!inCall) return; void triggerCustom(sound.id); }} title={sound.name}>
+              <button class="sb2-card-main" onclick={() => { if (!inCall) return; activeId = sound.id; void triggerCustom(sound.id); }} title={sound.name}>
                 <span class="sb2-name">{sound.name}</span>
-                <span class="sb2-count">â–¶ {stats[sound.id]?.count ?? 0}</span>
+                <span class="sb2-count">▶ {stats[sound.id]?.count ?? 0}</span>
               </button>
               <button class="sb2-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>★</button>
               <button class="sb2-del" title="Kaldır" onclick={() => removeCustomSound(sound.id)}><Icon name="x" size={11} /></button>
@@ -212,10 +198,10 @@
       {:else}
         <div class="sb2-grid">
           {#each activeList as sound (sound.id)}
-            <div class="sb2-card">
+            <div class="sb2-card" class:active={activeId === sound.id}>
               <button class="sb2-card-main" onclick={() => play(sound)} title={sound.name}>
                 <span class="sb2-name">{sound.name}</span>
-                <span class="sb2-count">â–¶ {stats[sound.id]?.count ?? 0}</span>
+                <span class="sb2-count">▶ {stats[sound.id]?.count ?? 0}</span>
               </button>
               <button
                 class="sb2-star"
@@ -229,22 +215,13 @@
       {/if}
     </div>
 
-    <div class="sb2-gains">
-      <label>
-        <span>Benim Sesim</span>
-        <input type="range" min="0" max="100" value={Math.round(board.outgoingGain * 100)}
-          oninput={(e) => setOutgoingGain(Number((e.currentTarget as HTMLInputElement).value) / 100)} />
-        <b>%{Math.round(board.outgoingGain * 100)}</b>
-      </label>
-      <label>
-        <span>Diğerlerinin Sesi</span>
-        <input type="range" min="0" max="100" value={Math.round(board.incomingGain * 100)}
-          oninput={(e) => { mutedIncoming = false; setIncomingGain(Number((e.currentTarget as HTMLInputElement).value) / 100); }} />
-        <b>%{Math.round(board.incomingGain * 100)}</b>
-        <button type="button" class="sb2-mute" class:on={mutedIncoming} title={mutedIncoming ? 'Gelen sesi aç' : 'Gelen sesi sustur'} onclick={toggleIncomingMute}>
-          <Icon name={mutedIncoming ? 'volume-x' : 'volume'} size={12} />
-        </button>
-      </label>
+    <div class="sb2-footer">
+      <Icon name={board.volume === 0 ? 'volume-x' : 'volume'} size={14} />
+      <input type="range" min="0" max="100" value={Math.round(board.volume * 100)}
+        aria-label="Ses seviyesi"
+        oninput={(e) => setSoundboardVolume(Number((e.currentTarget as HTMLInputElement).value) / 100)} />
+      <b>%{Math.round(board.volume * 100)}</b>
+      <span class="sb2-powered">MyInstants</span>
     </div>
     <input bind:this={fileInput} type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden onchange={onFilePicked} />
     <div class="sb2-powered">MyInstants • LD Chat</div>
@@ -294,22 +271,24 @@
   .sb2-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 0 10px; }
   .sb2-tab {
     height: 30px; border: 0; background: transparent; color: #9ca3af;
-    font-size: 10.5px; font-weight: 600; border-radius: 6px 6px 0 0; cursor: pointer;
+    font-size: 9.5px; font-weight: 600; border-radius: 6px 6px 0 0; cursor: pointer;
+    padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .sb2-tab.active { color: #10b981; background: rgba(16,185,129,.08); border-bottom: 2px solid #10b981; }
   .sb2-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px; }
   .sb2-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
   .sb2-card {
-    position: relative; display: flex; align-items: stretch;
-    background: #0e1116; border: 1px solid #1e2430; border-radius: 8px; overflow: hidden;
+    position: relative; display: flex; align-items: stretch; height: 68px;
+    background: #161920; border: 1px solid rgba(255,255,255,.07); border-radius: 9px; overflow: hidden;
   }
-  .sb2-card:hover { border-color: #10b981; }
+  .sb2-card:hover { background: #1e222b; border-color: rgba(255,255,255,.12); }
+  .sb2-card.active { border-color: rgba(16,185,129,.6); background: rgba(16,185,129,.1); }
   .sb2-card-main {
     flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between;
     gap: 4px; padding: 8px 6px 6px; text-align: left; background: transparent; border: 0; color: inherit; cursor: pointer;
   }
   .sb2-name { font-size: 11px; line-height: 1.25; max-height: 2.5em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
-  .sb2-count { font-size: 9.5px; color: #6b7280; }
+  .sb2-count { font-size: 11px; color: #71717a; }
   .sb2-star {
     position: absolute; top: 2px; right: 2px; width: 18px; height: 18px;
     border: 0; background: transparent; color: #4b5563; font-size: 12px; cursor: pointer;
@@ -324,18 +303,14 @@
   }
   .sb2-add:hover { border-color: #10b981; color: #10b981; }
   .sb2-empty { padding: 30px 10px; text-align: center; font-size: 12px; color: #6b7280; }
-  .sb2-gains { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px; border-top: 1px solid #1e2430; background: #0e1116; }
-  .sb2-gains label { display: grid; grid-template-columns: 100px 1fr 36px 24px; align-items: center; gap: 8px; font-size: 11px; color: #9ca3af; }
-  .sb2-gains input[type='range'] { accent-color: #10b981; width: 100%; }
-  .sb2-gains b { text-align: right; color: #e5e7eb; font-size: 10.5px; }
-  .sb2-mute {
-    width: 22px; height: 22px; border-radius: 5px;
-    border: 1px solid #252b36; background: transparent; color: #9ca3af;
-    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  .sb2-footer {
+    display: flex; align-items: center; gap: 8px;
+    padding: 9px 14px; border-top: 1px solid #1e2430; background: #0e1116;
+    color: #9ca3af;
   }
-  .sb2-mute:hover { color: #e5e7eb; }
-  .sb2-mute.on { color: #f59e0b; border-color: #3a2c14; background: rgba(245,158,11,.08); }
-  .sb2-powered { text-align: center; font-size: 9px; letter-spacing: .08em; color: #4b5563; padding: 0 0 8px; background: #0e1116; }
+  .sb2-footer input[type='range'] { flex: 1; accent-color: #10b981; }
+  .sb2-footer b { font-size: 10.5px; color: #e5e7eb; min-width: 32px; text-align: right; }
+  .sb2-footer .sb2-powered { margin-left: auto; padding: 0; background: transparent; font-size: 9px; color: #4b5563; letter-spacing: .08em; }
   @keyframes spin { to { transform: rotate(360deg); } }
 </style>
 

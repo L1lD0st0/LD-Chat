@@ -261,13 +261,13 @@ function createSpaceStore() {
       }));
     },
 
-    applySpace(space: SpaceInfo) {
+    applySpace(space: SpaceInfo, opts?: { clearBanner?: boolean }) {
       update(s => ({
         ...s,
         spaces: s.spaces.map(sp => (sp.id === space.id
           // Partial backend payloads (e.g. an icon/name patch) must never drop
           // the banner of an already-known space.
-          ? { ...sp, ...space, bannerHash: space.bannerHash !== undefined ? space.bannerHash : (sp.bannerHash ?? null) }
+          ? { ...sp, ...space, bannerHash: opts?.clearBanner ? null : (space.bannerHash ?? sp.bannerHash ?? null) }
           : sp)),
       }));
     },

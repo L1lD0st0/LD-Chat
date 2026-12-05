@@ -516,6 +516,7 @@ interface SoundboardPayload {
   name: string;
   url?: string;
   dataBase64?: string;
+  gain?: number;
 }
 
 async function publish(payload: SoundboardPayload): Promise<void> {
@@ -576,9 +577,9 @@ export async function playExternal(item: ExternalSound): Promise<void> {
   }
   // Local preview obeys "Benim Sesim"; remote playback uses the receiver's
   // incoming gain (see handlePayload).
-  playUrl(item.url, board.outgoingGain, false);
+  playUrl(item.url, board.volume, false);
   registerSoundboardPlay(item.id);
-  await publish({ type: 'soundboard', id: item.id, name: item.name, url: item.url });
+  await publish({ type: 'soundboard', id: item.id, name: item.name, url: item.url, gain: board.volume });
 }
 
 export async function triggerCustom(id: string): Promise<void> {
@@ -591,9 +592,9 @@ export async function triggerCustom(id: string): Promise<void> {
     return;
   }
   const dataBase64 = sound.dataUrl.slice(sound.dataUrl.indexOf(',') + 1);
-  playClip(dataBase64, board.outgoingGain);
+  playClip(dataBase64, board.volume);
   registerSoundboardPlay(sound.id);
-  await publish({ type: 'soundboard', id: sound.id, name: sound.name, dataBase64 });
+  await publish({ type: 'soundboard', id: sound.id, name: sound.name, dataBase64, gain: board.volume });
 }
 
 function handlePayload(payload: unknown): void {
@@ -601,7 +602,7 @@ function handlePayload(payload: unknown): void {
   const data = payload as Partial<SoundboardPayload>;
   if (data.type !== 'soundboard' || typeof data.id !== 'string') return;
   if (!get(soundboardState).enabled) return;
-  const incomingGain = get(soundboardState).incomingGain;
+  const incomingGain = typeof data.gain === 'number' ? Math.min(1, Math.max(0, data.gain)) : get(soundboardState).volume;
   if (typeof data.url === 'string' && /^https?:\/\//.test(data.url)) {
     playUrl(data.url, incomingGain, true);
     return;

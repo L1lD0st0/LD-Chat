@@ -386,7 +386,7 @@
       // Explicit clear flag: a missing bannerHash means "keep", never "remove".
       const updated = await spaceApi.update({ id: spaceId, clearBanner: true });
       if (space?.bannerHash) removeBannerCache(space.bannerHash);
-      spaceStore.applySpace(updated);
+      spaceStore.applySpace(updated, { clearBanner: true });
       toastStore.success('Banner kaldırıldı.');
     } catch {
       toastStore.error('Banner kaldırılamadı.');

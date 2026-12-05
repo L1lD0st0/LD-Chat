@@ -119,7 +119,7 @@
   onmouseleave={() => { hoverAnimated = false; }}
 >
   <div class="veil-banner-fallback" aria-hidden="true"></div>
-  {#if displaySrc}
+  {#if displaySrc && !(imgBroken && !lastGoodSrc)}
     <img
       src={displaySrc}
       {alt}
