@@ -1,7 +1,7 @@
 //! Space (community), channel, role, invite and member IPC commands
 //! 
 //! Local-first: every mutation is persisted locally before any network sync.
-//! Supabase sync is best-effort — network failures never fail the command.
+//! Supabase sync is best-effort â€” network failures never fail the command.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -21,7 +21,7 @@ use tauri::{Emitter, State};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
-// ── IPC shapes ──────────────────────────────────────────────────────────────
+// â”€â”€ IPC shapes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,11 +94,11 @@ pub struct MemberInfo {
     pub avatar_hash: Option<String>,
     pub role_ids: Vec<String>,
     pub online_status: String,
-    /// Bot platform account — MemberList renders the BOT badge from `isBot`.
+    /// Bot platform account â€” MemberList renders the BOT badge from `isBot`.
     pub is_bot: bool,
 }
 
-// ── Inputs (Tauri maps camelCase JS keys onto these snake_case fields) ───────
+// â”€â”€ Inputs (Tauri maps camelCase JS keys onto these snake_case fields) â”€â”€â”€â”€â”€â”€â”€
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,7 +135,7 @@ pub struct ChannelCreateInput {
     pub name: String,
     pub channel_type: String,
     pub position: Option<i32>,
-    /// Legacy optional field — ignored; all channels are always E2EE.
+    /// Legacy optional field â€” ignored; all channels are always E2EE.
     #[allow(dead_code)]
     pub e2ee: Option<bool>,
 }
@@ -228,11 +228,11 @@ pub struct BanInput {
 pub struct TimeoutInput {
     pub space_id: String,
     pub user_id: String,
-    /// Unix saniye; 0 veya geçmiş bir değer susturmayı kaldırır.
+    /// Unix saniye; 0 veya geÃ§miÅŸ bir deÄŸer susturmayÄ± kaldÄ±rÄ±r.
     pub until: Option<i64>,
 }
 
-// ── Mapping helpers ─────────────────────────────────────────────────────────
+// â”€â”€ Mapping helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 fn to_space_info(row: &SpaceRow) -> SpaceInfo {
     SpaceInfo {
@@ -317,7 +317,7 @@ fn to_member_info(row: &MemberRow) -> MemberInfo {
         display_name: row.display_name.clone(),
         avatar_hash: row.avatar_hash.clone(),
         role_ids: row.role_ids.iter().map(|r| r.to_string()).collect(),
-        // Bots have no presence heartbeat — they are online whenever installed.
+        // Bots have no presence heartbeat â€” they are online whenever installed.
         online_status: if row.is_bot {
             "online".to_string()
         } else {
@@ -349,7 +349,7 @@ fn to_ban_info(row: &BanRow) -> BanInfo {
     }
 }
 
-/// Moderasyon yetkisi: sahip veya ilgili izne sahip bir rol üyesi (Administrator dahil).
+/// Moderasyon yetkisi: sahip veya ilgili izne sahip bir rol Ã¼yesi (Administrator dahil).
 pub(crate) fn can_moderate(
     db: &crate::db::Database,
     space_id: &Uuid,
@@ -373,8 +373,8 @@ pub(crate) fn can_moderate(
     Ok(false)
 }
 
-/// Kullanıcının sunucudaki en yüksek rol seviyesini döndürür.
-/// Sunucu sahibi için i32::MAX döner.
+/// KullanÄ±cÄ±nÄ±n sunucudaki en yÃ¼ksek rol seviyesini dÃ¶ndÃ¼rÃ¼r.
+/// Sunucu sahibi iÃ§in i32::MAX dÃ¶ner.
 fn get_user_highest_role_position(
     db: &crate::db::Database,
     space_id: &Uuid,
@@ -398,8 +398,8 @@ fn get_user_highest_role_position(
     Ok(highest)
 }
 
-/// Hiyerarşik moderasyon kontrolü:
-/// Çağıran üye hedef üyeyi atabilir / susturabilir / yasaklayabilir / rolünü değiştirebilir mi?
+/// HiyerarÅŸik moderasyon kontrolÃ¼:
+/// Ã‡aÄŸÄ±ran Ã¼ye hedef Ã¼yeyi atabilir / susturabilir / yasaklayabilir / rolÃ¼nÃ¼ deÄŸiÅŸtirebilir mi?
 fn can_moderate_target(
     db: &crate::db::Database,
     space_id: &Uuid,
@@ -412,10 +412,10 @@ fn can_moderate_target(
         return Ok(false); // Kendi kendini atamaz/yasaklayamaz
     }
     if space.owner_id == *target_id {
-        return Ok(false); // Sahibe hiçbir işlem yapılamaz
+        return Ok(false); // Sahibe hiÃ§bir iÅŸlem yapÄ±lamaz
     }
     if space.owner_id == *caller_id {
-        return Ok(true); // Sahip herkesi yönetebilir
+        return Ok(true); // Sahip herkesi yÃ¶netebilir
     }
     if !can_moderate(db, space_id, caller_id, required_permission)? {
         return Ok(false);
@@ -425,8 +425,8 @@ fn can_moderate_target(
     Ok(caller_rank > target_rank)
 }
 
-/// Rol yönetimi hiyerarşi kontrolü:
-/// Çağıran kişi belirli pozisyondaki bir rolü düzenleyebilir / silebilir / oluşturabilir mi?
+/// Rol yÃ¶netimi hiyerarÅŸi kontrolÃ¼:
+/// Ã‡aÄŸÄ±ran kiÅŸi belirli pozisyondaki bir rolÃ¼ dÃ¼zenleyebilir / silebilir / oluÅŸturabilir mi?
 fn can_manage_role_position(
     db: &crate::db::Database,
     space_id: &Uuid,
@@ -463,7 +463,7 @@ fn parse_channel_type(s: &str) -> VeilResult<ChannelType> {
     }
 }
 
-/// Best-effort Supabase push — never fails the command; skipped entirely when
+/// Best-effort Supabase push â€” never fails the command; skipped entirely when
 /// the Supabase URL env var is not configured.
 async fn best_effort_insert(state: &AppState, table: &str, payload: serde_json::Value) {
     if !config::configured("VEILANON_SUPABASE_URL") {
@@ -484,7 +484,7 @@ async fn best_effort_insert(state: &AppState, table: &str, payload: serde_json::
     };
     super::auth::ensure_supabase_session(state).await;
     // Plain insert, not upsert: PostgREST `on_conflict` + RLS rejects
-    // rows where the conflict column differs from auth.uid() (403) —
+    // rows where the conflict column differs from auth.uid() (403) â€”
     // e.g. spaces.id vs owner_id. Clients always mint fresh UUIDs, so
     // the 409 collision window is effectively zero.
     let first = {
@@ -499,7 +499,7 @@ async fn best_effort_insert(state: &AppState, table: &str, payload: serde_json::
     }
 }
 
-/// Best-effort Supabase update — never fails the command.
+/// Best-effort Supabase update â€” never fails the command.
 async fn best_effort_update(state: &AppState, table: &str, payload: &serde_json::Value, filter: &str) {
     if !config::configured("VEILANON_SUPABASE_URL") {
         return;
@@ -517,7 +517,7 @@ async fn best_effort_update(state: &AppState, table: &str, payload: &serde_json:
     }
 }
 
-/// Best-effort Supabase delete — never fails the command.
+/// Best-effort Supabase delete â€” never fails the command.
 async fn best_effort_delete(state: &AppState, table: &str, filter: &str) {
     if !config::configured("VEILANON_SUPABASE_URL") {
         return;
@@ -535,7 +535,7 @@ async fn best_effort_delete(state: &AppState, table: &str, filter: &str) {
     }
 }
 
-// ── Remote channel/role reconciliation ─────────────────────────────────────
+// â”€â”€ Remote channel/role reconciliation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// PostgREST caps a select at 500 rows. A page shorter than the cap is
 /// provably complete; a full page is treated as possibly truncated, so a
@@ -543,7 +543,7 @@ async fn best_effort_delete(state: &AppState, table: &str, filter: &str) {
 const REMOTE_PAGE_LIMIT: u32 = 500;
 
 const BANNED_JOIN_MESSAGE: &str =
-    "Bu topluluktan yasaklandınız. Yasak kaldırılmadan topluluğa katılamazsınız.";
+    "Bu topluluktan yasaklandÄ±nÄ±z. Yasak kaldÄ±rÄ±lmadan topluluÄŸa katÄ±lamazsÄ±nÄ±z.";
 
 /// One reconciled page of remote channels plus whether the page is complete.
 struct RemoteChannelPage {
@@ -570,7 +570,7 @@ fn remote_channel_from_value(ch: &serde_json::Value) -> Option<RemoteChannel> {
 }
 
 /// Fetch a space's channels. `None` means the fetch did not succeed (offline,
-/// auth error, …) and the caller must leave local rows untouched.
+/// auth error, â€¦) and the caller must leave local rows untouched.
 async fn fetch_remote_channels(state: &AppState, space_id: Uuid) -> Option<RemoteChannelPage> {
     if !config::configured("VEILANON_SUPABASE_URL") {
         return None;
@@ -676,7 +676,7 @@ async fn fetch_remote_membership_ids(state: &AppState, space_id: Uuid) -> Option
 /// Authoritative ban check before a join. The local `banned_members` cache can
 /// be stale (or cleared by another device), so a configured control plane is
 /// queried too; a match is cached locally and refused. When the remote check
-/// cannot be completed we fail closed — otherwise a banned user could bypass
+/// cannot be completed we fail closed â€” otherwise a banned user could bypass
 /// the ban simply by going offline.
 async fn remote_ban_guard(
     state: &AppState,
@@ -717,14 +717,14 @@ async fn remote_ban_guard(
         Err(e) => {
             warn!("Remote ban check failed for space {}: {}", space_id, e);
             Err(VeilError::Network(
-                "Yasak durumu doğrulanamadığı için katılım durduruldu. Lütfen tekrar dene."
+                "Yasak durumu doÄŸrulanamadÄ±ÄŸÄ± iÃ§in katÄ±lÄ±m durduruldu. LÃ¼tfen tekrar dene."
                     .into(),
             ))
         }
     }
 }
 
-// ── Spaces ──────────────────────────────────────────────────────────────────
+// â”€â”€ Spaces â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command]
 pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, VeilError> {
@@ -734,7 +734,7 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
         identity.id
     };
 
-    // Remote sync: üye olunan veya sahip olunan sunucuları Supabase'den çek.
+    // Remote sync: Ã¼ye olunan veya sahip olunan sunucularÄ± Supabase'den Ã§ek.
     if config::configured("VEILANON_SUPABASE_URL") {
         let membership_filter = format!("user_id=eq.{}&select=space_id", user_id);
         let owner_filter = format!("owner_id=eq.{}&select=id", user_id);
@@ -979,8 +979,8 @@ pub async fn spaces_create(
         let info = to_space_info(&row);
         drop(db);
 
-        // Varsayılan kanallar: her topluluk #genel metin + Genel ses kanalıyla
-        // açılır (Discord konvansiyonu). Sahibi isteyen silebilir.
+        // VarsayÄ±lan kanallar: her topluluk #genel metin + Genel ses kanalÄ±yla
+        // aÃ§Ä±lÄ±r (Discord konvansiyonu). Sahibi isteyen silebilir.
         let db_key = state.get_db_key().await;
         let default_channels = [
             (Uuid::new_v4(), "genel".to_string(), ChannelType::Text),
@@ -1150,14 +1150,14 @@ pub async fn spaces_transfer_ownership(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&input.space_id)?;
     let new_owner_id = Uuid::parse_str(&input.new_owner_id)
-        .map_err(|_| VeilError::InvalidInput("Geçersiz hedef kullanıcı ID".into()))?;
+        .map_err(|_| VeilError::InvalidInput("GeÃ§ersiz hedef kullanÄ±cÄ± ID".into()))?;
 
     if new_owner_id == identity.id {
-        return Err(VeilError::InvalidInput("Zaten bu topluluğun kurucu sahibisiniz".into()));
+        return Err(VeilError::InvalidInput("Zaten bu topluluÄŸun kurucu sahibisiniz".into()));
     }
 
     let db = state.db.read().await;
-    let row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Topluluk bulunamadı".into()))?;
+    let row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Topluluk bulunamadÄ±".into()))?;
     if row.owner_id != identity.id {
         return Err(VeilError::PermissionDenied);
     }
@@ -1177,7 +1177,7 @@ pub async fn spaces_transfer_ownership(
     }
 
     if !is_member {
-        return Err(VeilError::InvalidInput("Yeni sahip bu topluluğun bir üyesi olmalıdır".into()));
+        return Err(VeilError::InvalidInput("Yeni sahip bu topluluÄŸun bir Ã¼yesi olmalÄ±dÄ±r".into()));
     }
 
     let db = state.db.read().await;
@@ -1212,10 +1212,10 @@ fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilErro
     if path_or_data.starts_with("data:image/") {
         let (header, b64) = path_or_data
             .split_once(',')
-            .ok_or_else(|| VeilError::InvalidInput("Geçersiz data URL".into()))?;
+            .ok_or_else(|| VeilError::InvalidInput("GeÃ§ersiz data URL".into()))?;
         let bytes = B64
             .decode(b64)
-            .map_err(|_| VeilError::InvalidInput("Geçersiz base64 görsel verisi".into()))?;
+            .map_err(|_| VeilError::InvalidInput("GeÃ§ersiz base64 gÃ¶rsel verisi".into()))?;
         let ext = if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") || header.contains("gif") {
             "gif"
         } else if (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP") || header.contains("webp") {
@@ -1361,7 +1361,7 @@ pub async fn spaces_delete(space_id: String, state: State<'_, AppState>) -> Resu
     db.delete_space(&space_id)?;
     drop(db);
 
-    // Supabase: space'i sil, ilişkili kanalları, üyeleri ve davetleri temizle
+    // Supabase: space'i sil, iliÅŸkili kanallarÄ±, Ã¼yeleri ve davetleri temizle
     best_effort_delete(&state, "memberships", &format!("space_id=eq.{}", space_id)).await;
     best_effort_delete(&state, "channels", &format!("space_id=eq.{}", space_id)).await;
     let space_roles = {
@@ -1381,7 +1381,7 @@ pub async fn spaces_delete(space_id: String, state: State<'_, AppState>) -> Resu
     Ok(())
 }
 
-/// Topluluktan ayrıl (sahip olmayan üyeler için)
+/// Topluluktan ayrÄ±l (sahip olmayan Ã¼yeler iÃ§in)
 #[tauri::command]
 pub async fn spaces_leave(space_id: String, state: State<'_, AppState>) -> Result<(), VeilError> {
     let identity = state.get_or_restore_identity().await;
@@ -1392,7 +1392,7 @@ pub async fn spaces_leave(space_id: String, state: State<'_, AppState>) -> Resul
         let db = state.db.read().await;
         if let Ok(Some(sp)) = db.get_space(&space_id) {
             if sp.owner_id == identity.id {
-                return Err(VeilError::InvalidInput("Topluluk sahibi sunucudan ayrılamaz. Önce sahipliği devredin veya sunucuyu silin.".into()));
+                return Err(VeilError::InvalidInput("Topluluk sahibi sunucudan ayrÄ±lamaz. Ã–nce sahipliÄŸi devredin veya sunucuyu silin.".into()));
             }
         }
         let _ = db.remove_space_member(&space_id, &identity.id);
@@ -1411,7 +1411,7 @@ pub async fn spaces_leave(space_id: String, state: State<'_, AppState>) -> Resul
     Ok(())
 }
 
-// ── Channels ────────────────────────────────────────────────────────────────
+// â”€â”€ Channels â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command]
 pub async fn channels_list(
@@ -1597,7 +1597,7 @@ pub async fn channels_reorder(
     let space_id = parse_space_id(&input.space_id)?;
 
     if input.channel_ids.is_empty() {
-        return Err(VeilError::InvalidInput("Kanal listesi boş olamaz".into()));
+        return Err(VeilError::InvalidInput("Kanal listesi boÅŸ olamaz".into()));
     }
 
     let ordered: Vec<Uuid> = input
@@ -1606,9 +1606,10 @@ pub async fn channels_reorder(
         .filter_map(|s| Uuid::parse_str(s).ok())
         .collect();
     if ordered.len() != input.channel_ids.len() {
-        return Err(VeilError::InvalidInput("Geçersiz kanal kimliği".into()));
+        return Err(VeilError::InvalidInput("GeÃ§ersiz kanal kimliÄŸi".into()));
     }
 
+    let previous_order: Vec<Uuid>;
     {
         let db = state.db.read().await;
         let space = db
@@ -1623,23 +1624,40 @@ pub async fn channels_reorder(
 
         // Every reordered channel must belong to this space.
         let existing = db.get_channels_for_space(&space_id)?;
+        previous_order = existing.iter().map(|c| c.id).collect();
         let existing_ids: std::collections::HashSet<String> =
             existing.iter().map(|c| c.id.to_string()).collect();
         if !ordered.iter().all(|id| existing_ids.contains(&id.to_string())) {
-            return Err(VeilError::InvalidInput("Kanal bu sunucuya ait değil".into()));
+            return Err(VeilError::InvalidInput("Kanal bu sunucuya ait deÄŸil".into()));
         }
 
         db.reorder_channels(&space_id, &ordered)?;
     }
 
-    for (idx, channel_id) in ordered.iter().enumerate() {
-        best_effort_update(
-            &state,
-            "channels",
-            &serde_json::json!({ "position": idx as i32 }),
-            &format!("id=eq.{}", channel_id),
-        )
-        .await;
+    if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(&state).await;
+        for (idx, channel_id) in ordered.iter().enumerate() {
+            let res = {
+                let network = state.network.read().await;
+                network
+                    .api
+                    .update(
+                        "channels",
+                        &format!("id=eq.{}&space_id=eq.{}", channel_id, space_id),
+                        &serde_json::json!({ "position": idx as i32 }),
+                    )
+                    .await
+            };
+            if let Err(err) = res {
+                let db = state.db.read().await;
+                let _ = db.reorder_channels(&space_id, &previous_order);
+                drop(db);
+                let _ = state
+                    .app
+                    .emit("channels:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
+                return Err(err);
+            }
+        }
     }
 
     let db = state.db.read().await;
@@ -1687,7 +1705,7 @@ pub async fn channels_delete(channel_id: String, state: State<'_, AppState>) -> 
     Ok(())
 }
 
-// ── Roles ───────────────────────────────────────────────────────────────────
+// â”€â”€ Roles â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command]
 pub async fn roles_list(space_id: String, state: State<'_, AppState>) -> Result<Vec<RoleInfo>, VeilError> {
@@ -1878,12 +1896,14 @@ pub async fn roles_reorder(
         || role_uuids.iter().any(|id| !before.iter().any(|r| r.id == *id))
     {
         return Err(VeilError::InvalidInput(
-            "Rol sırası güncel değil; ayarları yenileyip tekrar dene.".into(),
+            "Rol sÄ±rasÄ± gÃ¼ncel deÄŸil; ayarlarÄ± yenileyip tekrar dene.".into(),
         ));
     }
     let old_order: Vec<Uuid> = before.iter().map(|r| r.id).collect();
+    let old_positions: Vec<(Uuid, i32)> = before.iter().map(|r| (r.id, r.position)).collect();
 
     db.reorder_roles(&space_id, &role_uuids)?;
+    drop(db);
 
     // Persist to Supabase as well: local-only reordering used to be reverted on
     // the next settings reload (roles are re-read from the remote table).
@@ -1912,10 +1932,10 @@ pub async fn roles_reorder(
                 }
             }
             if failure.is_some() {
-                // Best-effort remote rollback of the positions already written.
-                let old_positions: Vec<i32> = before.iter().map(|r| r.position).collect();
-                for (idx, (role_id, _)) in applied.iter().enumerate() {
-                    if let Some(old_pos) = old_positions.get(idx) {
+                // Remote rollback keyed by role id: the applied order is the NEW
+                // order, so indexing into `old_positions` by position is wrong.
+                for (role_id, _) in &applied {
+                    if let Some((_, old_pos)) = old_positions.iter().find(|(id, _)| id == role_id) {
                         let _ = network
                             .api
                             .update(
@@ -1929,7 +1949,7 @@ pub async fn roles_reorder(
             }
         }
         if let Some(err) = failure {
-            // Restore the local order immediately so the UI does not lie.
+            let db = state.db.read().await;
             let _ = db.reorder_roles(&space_id, &old_order);
             let _ = state.app.emit("roles:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
             let _ = state.app.emit("members:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
@@ -1939,6 +1959,7 @@ pub async fn roles_reorder(
 
     let _ = state.app.emit("roles:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
     let _ = state.app.emit("members:changed", serde_json::json!({ "spaceId": space_id.to_string() }));
+    let db = state.db.read().await;
     let updated_rows = db.list_roles(&space_id)?;
     Ok(updated_rows.iter().map(to_role_info).collect())
 }
@@ -1962,7 +1983,7 @@ pub async fn roles_delete(role_id: String, state: State<'_, AppState>) -> Result
 
         db.delete_role(&role_id)?;
 
-        // Rolü taşıyan üyelerin atamalarını temizle (JSON dizisinden çıkar).
+        // RolÃ¼ taÅŸÄ±yan Ã¼yelerin atamalarÄ±nÄ± temizle (JSON dizisinden Ã§Ä±kar).
         let members = db.list_space_members(&role.space_id)?;
         for member in members {
             if member.role_ids.contains(&role_id) {
@@ -1992,7 +2013,7 @@ pub async fn roles_delete(role_id: String, state: State<'_, AppState>) -> Result
     Ok(())
 }
 
-// ── Channel Overrides ────────────────────────────────────────────────────────
+// â”€â”€ Channel Overrides â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command]
 pub async fn channels_update_overrides(
@@ -2071,7 +2092,7 @@ pub async fn channels_get_overrides(
     Ok(items)
 }
 
-// ── Invites ─────────────────────────────────────────────────────────────────
+// â”€â”€ Invites â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 #[tauri::command]
 pub async fn invites_create(
@@ -2102,7 +2123,7 @@ pub async fn invites_create(
         None
     };
 
-    // 8 bytes of entropy → 16 hex chars, uppercase, no ambiguous characters
+    // 8 bytes of entropy â†’ 16 hex chars, uppercase, no ambiguous characters
     let code = hex::encode_upper(crate::crypto::random_bytes(8)?);
     let id = Uuid::new_v4();
 
@@ -2288,7 +2309,7 @@ pub async fn invites_revoke(
     let space_id = parse_space_id(&space_id)?;
     let clean_code = code.trim().to_uppercase();
     if clean_code.is_empty() {
-        return Err(VeilError::InvalidInput("Geçersiz davet kodu".into()));
+        return Err(VeilError::InvalidInput("GeÃ§ersiz davet kodu".into()));
     }
 
     // Verify permission: server owner, admin/manage_invites/manage_space, or invite creator
@@ -2296,7 +2317,7 @@ pub async fn invites_revoke(
         let db = state.db.read().await;
         let space = db
             .get_space(&space_id)?
-            .ok_or(VeilError::InvalidInput("Topluluk bulunamadı".into()))?;
+            .ok_or(VeilError::InvalidInput("Topluluk bulunamadÄ±".into()))?;
         let is_owner = space.owner_id == identity.id || space.is_owner;
         let has_manage_perm = can_moderate(&db, &space_id, &identity.id, "manage_invites")?
             || can_moderate(&db, &space_id, &identity.id, "manage_space")?;
@@ -2389,15 +2410,45 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
     let mut matched_invite_code: Option<(String, u32)> = None;
     let now = chrono::Utc::now();
 
-    // 1. Önce yerel veritabanını kontrol et
+    // RLS-safe redemption: the SECURITY DEFINER RPC validates the code, the ban
+    // state and the usage counter, then inserts the membership. This must run
+    // BEFORE any `spaces` read, because private spaces are no longer readable by
+    // non-members.
+    if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(&state).await;
+        let redeem = {
+            let network = state.network.read().await;
+            network
+                .api
+                .rpc::<serde_json::Value>(
+                    "redeem_space_invite",
+                    &serde_json::json!({ "p_code": clean_code }),
+                )
+                .await
+        };
+        match redeem {
+            Ok(value) => {
+                if let Some(sid) = value.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+                    space_id_opt = Some(sid);
+                    // The RPC already incremented used_count atomically.
+                    matched_invite_code = None;
+                }
+            }
+            Err(e) => {
+                tracing::debug!("redeem_space_invite RPC unavailable/failed: {}", e);
+            }
+        }
+    }
+
+    // 1. Ã–nce yerel veritabanÄ±nÄ± kontrol et
     {
         let db = state.db.read().await;
         if let Ok(Some(inv)) = db.get_invite_by_code(clean_code) {
             if inv.expires_at.map(|exp| exp <= now).unwrap_or(false) {
-                return Err(VeilError::InvalidInput("Bu davet bağlantısının süresi dolmuş".into()));
+                return Err(VeilError::InvalidInput("Bu davet baÄŸlantÄ±sÄ±nÄ±n sÃ¼resi dolmuÅŸ".into()));
             }
             if inv.max_uses.map(|max| max > 0 && inv.used_count >= max).unwrap_or(false) {
-                return Err(VeilError::InvalidInput("Bu davet bağlantısı kullanım limitine ulaşmış".into()));
+                return Err(VeilError::InvalidInput("Bu davet baÄŸlantÄ±sÄ± kullanÄ±m limitine ulaÅŸmÄ±ÅŸ".into()));
             }
             space_id_opt = Some(inv.space_id);
             matched_invite_code = Some((inv.code.clone(), inv.used_count));
@@ -2410,7 +2461,7 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
         }
     }
 
-    // 2. Yerelde bulunamadıysa Supabase üzerinden sorgula
+    // 2. Yerelde bulunamadÄ±ysa Supabase Ã¼zerinden sorgula
     if space_id_opt.is_none() && config::configured("VEILANON_SUPABASE_URL") {
         // A. invites tablosunda ara
         let inv_filter = format!(
@@ -2429,12 +2480,12 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
             if let Some(row) = rows.first() {
                 let exp = row.get("expires_at").and_then(parse_remote_timestamp);
                 if exp.map(|e| e <= now).unwrap_or(false) {
-                    return Err(VeilError::InvalidInput("Bu davet bağlantısının süresi dolmuş".into()));
+                    return Err(VeilError::InvalidInput("Bu davet baÄŸlantÄ±sÄ±nÄ±n sÃ¼resi dolmuÅŸ".into()));
                 }
                 let max_uses = row.get("max_uses").and_then(|v| v.as_u64()).filter(|&m| m > 0).map(|m| m as u32);
                 let used_count = row.get("used_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 if max_uses.map(|max| used_count >= max).unwrap_or(false) {
-                    return Err(VeilError::InvalidInput("Bu davet bağlantısı kullanım limitine ulaşmış".into()));
+                    return Err(VeilError::InvalidInput("Bu davet baÄŸlantÄ±sÄ± kullanÄ±m limitine ulaÅŸmÄ±ÅŸ".into()));
                 }
                 if let Some(sid_str) = row.get("space_id").and_then(|v| v.as_str()) {
                     if let Ok(sid) = Uuid::parse_str(sid_str) {
@@ -2477,7 +2528,7 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
         }
     }
 
-    let space_id = space_id_opt.ok_or_else(|| VeilError::InvalidInput("Geçersiz veya süresi dolmuş davet kodu".into()))?;
+    let space_id = space_id_opt.ok_or_else(|| VeilError::InvalidInput("GeÃ§ersiz veya sÃ¼resi dolmuÅŸ davet kodu".into()))?;
 
     // Ban check BEFORE any join write. The local cache alone can be stale (or
     // wiped on another device), so a configured control plane is asked too.
@@ -2490,7 +2541,7 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
     remote_ban_guard(&state, &space_id, &identity.id).await?;
 
     // 3. Uzak sunucudan topluluk, kanal ve rol bilgilerini indir.
-    // Eksik tek bir satır katılmayı engellemez; o satır atlanır.
+    // Eksik tek bir satÄ±r katÄ±lmayÄ± engellemez; o satÄ±r atlanÄ±r.
     let mut join_space: Option<JoinSpace> = None;
     let mut join_channels: Vec<JoinChannel> = Vec::new();
     let mut join_roles: Vec<JoinRole> = Vec::new();
@@ -2537,7 +2588,7 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
         }
     }
 
-    // Yerel satır (çevrimdışı davet ya da uzak satır okunamadıysa) tek başına yeterli.
+    // Yerel satÄ±r (Ã§evrimdÄ±ÅŸÄ± davet ya da uzak satÄ±r okunamadÄ±ysa) tek baÅŸÄ±na yeterli.
     if join_space.is_none() {
         let db = state.db.read().await;
         if let Some(sp) = db.get_space(&space_id)? {
@@ -2545,10 +2596,10 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
         }
     }
     let join_space = join_space.ok_or_else(|| {
-        VeilError::Network("Topluluk bilgileri alınamadı, lütfen tekrar dene.".into())
+        VeilError::Network("Topluluk bilgileri alÄ±namadÄ±, lÃ¼tfen tekrar dene.".into())
     })?;
 
-    // 4. Yerel yazma: uzay + roller + kanallar + üyelik TEK transaction'da.
+    // 4. Yerel yazma: uzay + roller + kanallar + Ã¼yelik TEK transaction'da.
     {
         let db = state.db.read().await;
         let bundle = JoinBundle {
@@ -2566,12 +2617,12 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
                 "local join write failed"
             );
             VeilError::Network(
-                "Sunucuya katılırken yerel veritabanı hatası oluştu, lütfen tekrar dene.".into(),
+                "Sunucuya katÄ±lÄ±rken yerel veritabanÄ± hatasÄ± oluÅŸtu, lÃ¼tfen tekrar dene.".into(),
             )
         })?;
     }
 
-    // 5. Supabase membership kaydını ekle ve davet kullanım sayacını artır
+    // 5. Supabase membership kaydÄ±nÄ± ekle ve davet kullanÄ±m sayacÄ±nÄ± artÄ±r
     if config::configured("VEILANON_SUPABASE_URL") {
         best_effort_insert(
             &state,
@@ -2615,11 +2666,11 @@ pub struct SetCustomLinkInput {
     pub link: String,
 }
 
-/// Topluluğa özel, bir kez alınabilen kısa bağlantı (sahip). `veilanon.com/join/<link>`
-/// ve `veilanon://join/<link>` biçimleriyle davet yerine kullanılabilir.
-/// Bağlantı zaten alınmışsa değiştirilemez; boşaltılamaz — bu bilinçli bir
-/// tasarım kararıdır (bağlantıyı paylaşanların erişiminin sürpriz biçimde
-/// kesilmemesi için).
+/// TopluluÄŸa Ã¶zel, bir kez alÄ±nabilen kÄ±sa baÄŸlantÄ± (sahip). `veilanon.com/join/<link>`
+/// ve `veilanon://join/<link>` biÃ§imleriyle davet yerine kullanÄ±labilir.
+/// BaÄŸlantÄ± zaten alÄ±nmÄ±ÅŸsa deÄŸiÅŸtirilemez; boÅŸaltÄ±lamaz â€” bu bilinÃ§li bir
+/// tasarÄ±m kararÄ±dÄ±r (baÄŸlantÄ±yÄ± paylaÅŸanlarÄ±n eriÅŸiminin sÃ¼rpriz biÃ§imde
+/// kesilmemesi iÃ§in).
 #[tauri::command]
 pub async fn spaces_set_custom_link(
     input: SetCustomLinkInput,
@@ -2632,7 +2683,7 @@ pub async fn spaces_set_custom_link(
     let link = input.link.trim().to_lowercase();
     if link.is_empty() || link.len() < 2 || link.len() > 32 {
         return Err(VeilError::InvalidInput(
-            "Bağlantı 2-32 karakter olmalı (küçük harf, rakam, tire)".into(),
+            "BaÄŸlantÄ± 2-32 karakter olmalÄ± (kÃ¼Ã§Ã¼k harf, rakam, tire)".into(),
         ));
     }
     if !link
@@ -2640,7 +2691,7 @@ pub async fn spaces_set_custom_link(
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     {
         return Err(VeilError::InvalidInput(
-            "Bağlantı yalnızca küçük harf, rakam ve tire içerebilir".into(),
+            "BaÄŸlantÄ± yalnÄ±zca kÃ¼Ã§Ã¼k harf, rakam ve tire iÃ§erebilir".into(),
         ));
     }
 
@@ -2651,23 +2702,23 @@ pub async fn spaces_set_custom_link(
             return Err(VeilError::PermissionDenied);
         }
 
-        // Aynı link başka bir toplulukta kullanılmış olmasın (local unique + Supabase unique).
+        // AynÄ± link baÅŸka bir toplulukta kullanÄ±lmÄ±ÅŸ olmasÄ±n (local unique + Supabase unique).
         if let Some(other) = db.get_space_by_custom_link(&link)? {
             if other.id != space_id {
-                return Err(VeilError::InvalidInput("Bu bağlantı zaten alınmış".into()));
+                return Err(VeilError::InvalidInput("Bu baÄŸlantÄ± zaten alÄ±nmÄ±ÅŸ".into()));
             }
         }
 
         if !db.set_custom_link(&space_id, &link)? {
             return Err(VeilError::InvalidInput(
-                "Bu topluluğun özel bağlantısı zaten var ve bir kez alınabilir".into(),
+                "Bu topluluÄŸun Ã¶zel baÄŸlantÄ±sÄ± zaten var ve bir kez alÄ±nabilir".into(),
             ));
         }
         db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?
     };
 
-    // Kontrol düzlemine yansıt (best-effort; unique index orada da korur).
-    // DB guard'ı bıraktıktan sonra ağ çağrısı yapılır.
+    // Kontrol dÃ¼zlemine yansÄ±t (best-effort; unique index orada da korur).
+    // DB guard'Ä± bÄ±raktÄ±ktan sonra aÄŸ Ã§aÄŸrÄ±sÄ± yapÄ±lÄ±r.
     best_effort_update(
         &state,
         "spaces",
@@ -2679,7 +2730,7 @@ pub async fn spaces_set_custom_link(
     Ok(to_space_info(&row))
 }
 
-// ── Members ─────────────────────────────────────────────────────────────────
+// â”€â”€ Members â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /// Reads the space's installed bots.
 ///
@@ -2831,7 +2882,7 @@ fn bot_install_ids(rows: &[serde_json::Value]) -> Vec<Uuid> {
 async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
     let Some(install_rows) = select_bot_install_rows(state, space_id).await else {
         // Control plane unreachable: keep the state the last successful sync
-        // persisted — the offline path still lists those bots.
+        // persisted â€” the offline path still lists those bots.
         return;
     };
 
@@ -2897,7 +2948,7 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
         // Role ids are optional. `Some` means the read succeeded, so a bot whose
         // roles were removed on the control plane is reset instead of keeping
         // the stale ids; `None` leaves local role ids untouched. Only bots whose
-        // profile was actually mirrored take part — no profile-less member rows.
+        // profile was actually mirrored take part â€” no profile-less member rows.
         if let Some(bot_roles) = fetch_bot_role_ids(state, space_id, &installed).await {
             let by_user: std::collections::HashMap<Uuid, Vec<Uuid>> = bot_roles.into_iter().collect();
             let mirrored: Vec<Uuid> = user_rows
@@ -2917,7 +2968,7 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
     }
 
     // Retire local bots whose install was removed on the control plane. Reaching
-    // this point means the install list was read successfully — an empty list is
+    // this point means the install list was read successfully â€” an empty list is
     // authoritative too, so the last uninstalled bot disappears as well.
     {
         let db = state.db.read().await;
@@ -3137,14 +3188,14 @@ pub async fn members_update(
         let db = state.db.read().await;
         let space = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
 
-        // Moderasyon ve hiyerarşi kontrolü
+        // Moderasyon ve hiyerarÅŸi kontrolÃ¼
         let is_owner = space.owner_id == identity.id || space.is_owner;
         if !is_owner {
             if !can_moderate_target(&db, &space_id, &identity.id, &user_id, "manage_roles")? {
                 return Err(VeilError::PermissionDenied);
             }
 
-            // Çağıran kişi kendi en yüksek rolünden eşit veya daha yüksek bir rolü veremez/alamaz (sahip hariç)
+            // Ã‡aÄŸÄ±ran kiÅŸi kendi en yÃ¼ksek rolÃ¼nden eÅŸit veya daha yÃ¼ksek bir rolÃ¼ veremez/alamaz (sahip hariÃ§)
             let caller_rank = get_user_highest_role_position(&db, &space_id, &identity.id)?;
             let all_roles = db.list_roles(&space_id)?;
             for role in &all_roles {
@@ -3203,9 +3254,9 @@ pub async fn members_update(
     Ok(())
 }
 
-// ── Moderation (kick / ban / timeout) ────────────────────────────────────────
+// â”€â”€ Moderation (kick / ban / timeout) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-/// Üyeyi topluluktan çıkarır (sahip veya kick_members izni + hiyerarşi üstünlüğü).
+/// Ãœyeyi topluluktan Ã§Ä±karÄ±r (sahip veya kick_members izni + hiyerarÅŸi Ã¼stÃ¼nlÃ¼ÄŸÃ¼).
 #[tauri::command]
 pub async fn spaces_kick_member(
     input: BanInput,
@@ -3216,19 +3267,19 @@ pub async fn spaces_kick_member(
     let space_id = parse_space_id(&input.space_id)?;
     let user_id = Uuid::parse_str(&input.user_id).map_err(|_| VeilError::InvalidInput("Invalid user ID".into()))?;
     if user_id == identity.id {
-        return Err(VeilError::InvalidInput("Kendi kendini atamazsın".into()));
+        return Err(VeilError::InvalidInput("Kendi kendini atamazsÄ±n".into()));
     }
 
     let db = state.db.read().await;
     let space = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
     if space.owner_id == user_id {
-        return Err(VeilError::InvalidInput("Sahip atılamaz".into()));
+        return Err(VeilError::InvalidInput("Sahip atÄ±lamaz".into()));
     }
     if !can_moderate_target(&db, &space_id, &identity.id, &user_id, "kick_members")? {
         return Err(VeilError::PermissionDenied);
     }
     if !db.is_space_member(&space_id, &user_id)? {
-        return Err(VeilError::InvalidInput("Bu kullanıcı üye değil".into()));
+        return Err(VeilError::InvalidInput("Bu kullanÄ±cÄ± Ã¼ye deÄŸil".into()));
     }
     db.remove_space_member(&space_id, &user_id)?;
     drop(db);
@@ -3238,7 +3289,7 @@ pub async fn spaces_kick_member(
     Ok(())
 }
 
-/// Üyeyi yasaklar: üyelik silinir + ban listesine eklenir (davetle bile dönemez).
+/// Ãœyeyi yasaklar: Ã¼yelik silinir + ban listesine eklenir (davetle bile dÃ¶nemez).
 #[tauri::command]
 pub async fn spaces_ban_member(
     input: BanInput,
@@ -3249,7 +3300,7 @@ pub async fn spaces_ban_member(
     let space_id = parse_space_id(&input.space_id)?;
     let user_id = Uuid::parse_str(&input.user_id).map_err(|_| VeilError::InvalidInput("Invalid user ID".into()))?;
     if user_id == identity.id {
-        return Err(VeilError::InvalidInput("Kendi kendini yasaklayamazsın".into()));
+        return Err(VeilError::InvalidInput("Kendi kendini yasaklayamazsÄ±n".into()));
     }
 
     let db = state.db.read().await;
@@ -3282,7 +3333,7 @@ pub async fn spaces_ban_member(
     Ok(())
 }
 
-/// Banı kaldırır (sahip veya ban_members izni).
+/// BanÄ± kaldÄ±rÄ±r (sahip veya ban_members izni).
 #[tauri::command]
 pub async fn spaces_unban_member(
     input: BanInput,
@@ -3306,8 +3357,8 @@ pub async fn spaces_unban_member(
     Ok(())
 }
 
-/// Geçici susturma: belirtilen süreye kadar mesaj gönderimi engellenir.
-/// `until` = 0 veya geçmiş bir değer susturmayı kaldırır.
+/// GeÃ§ici susturma: belirtilen sÃ¼reye kadar mesaj gÃ¶nderimi engellenir.
+/// `until` = 0 veya geÃ§miÅŸ bir deÄŸer susturmayÄ± kaldÄ±rÄ±r.
 #[tauri::command]
 pub async fn spaces_timeout_member(
     input: TimeoutInput,
@@ -3318,13 +3369,13 @@ pub async fn spaces_timeout_member(
     let space_id = parse_space_id(&input.space_id)?;
     let user_id = Uuid::parse_str(&input.user_id).map_err(|_| VeilError::InvalidInput("Invalid user ID".into()))?;
     if user_id == identity.id {
-        return Err(VeilError::InvalidInput("Kendi kendine süre veremezsin".into()));
+        return Err(VeilError::InvalidInput("Kendi kendine sÃ¼re veremezsin".into()));
     }
 
     let db = state.db.read().await;
     let space = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
     if space.owner_id == user_id {
-        return Err(VeilError::InvalidInput("Sahibe süre verilemez".into()));
+        return Err(VeilError::InvalidInput("Sahibe sÃ¼re verilemez".into()));
     }
     if !can_moderate_target(&db, &space_id, &identity.id, &user_id, "timeout_members")? {
         return Err(VeilError::PermissionDenied);
@@ -3347,7 +3398,7 @@ pub async fn spaces_timeout_member(
     Ok(())
 }
 
-/// Yasaklı üyelerin listesi (sahip veya ban_members izni).
+/// YasaklÄ± Ã¼yelerin listesi (sahip veya ban_members izni).
 #[tauri::command]
 pub async fn spaces_bans_list(
     space_id: String,
@@ -3366,7 +3417,7 @@ pub async fn spaces_bans_list(
     Ok(rows.iter().map(to_ban_info).collect())
 }
 
-/// Keşfet & Arama: Toplulukları arama ve listeleme (Yerel + Supabase)
+/// KeÅŸfet & Arama: TopluluklarÄ± arama ve listeleme (Yerel + Supabase)
 #[tauri::command]
 pub async fn spaces_search_public(
     query: Option<String>,
@@ -3448,7 +3499,7 @@ pub async fn spaces_search_public(
     Ok(result)
 }
 
-/// Yerel `spaces` satırını katılma paketinin uzay parçasına çevir.
+/// Yerel `spaces` satÄ±rÄ±nÄ± katÄ±lma paketinin uzay parÃ§asÄ±na Ã§evir.
 fn join_space_from_row(sp: &SpaceRow) -> JoinSpace {
     JoinSpace {
         id: sp.id,
@@ -3462,8 +3513,8 @@ fn join_space_from_row(sp: &SpaceRow) -> JoinSpace {
     }
 }
 
-/// Supabase `spaces` satırından katılma paketinin uzay parçası. Eksik alan
-/// varsayılana düşer — tek eksik kolon katılmayı engellemez.
+/// Supabase `spaces` satÄ±rÄ±ndan katÄ±lma paketinin uzay parÃ§asÄ±. Eksik alan
+/// varsayÄ±lana dÃ¼ÅŸer â€” tek eksik kolon katÄ±lmayÄ± engellemez.
 fn join_space_from_remote(id: Uuid, s: &serde_json::Value, fallback_owner: &Uuid) -> JoinSpace {
     let owner_id = s
         .get("owner_id")
@@ -3487,7 +3538,7 @@ fn join_space_from_remote(id: Uuid, s: &serde_json::Value, fallback_owner: &Uuid
     }
 }
 
-/// Uzak kanal satırı; eksik `id`/`name` satırı atlar, diğer alanlar varsayılana düşer.
+/// Uzak kanal satÄ±rÄ±; eksik `id`/`name` satÄ±rÄ± atlar, diÄŸer alanlar varsayÄ±lana dÃ¼ÅŸer.
 fn join_channel_from_remote(ch: &serde_json::Value) -> Option<JoinChannel> {
     let id = Uuid::parse_str(ch.get("id")?.as_str()?).ok()?;
     let name = ch.get("name")?.as_str()?.to_string();
@@ -3504,7 +3555,7 @@ fn join_channel_from_remote(ch: &serde_json::Value) -> Option<JoinChannel> {
     })
 }
 
-/// Uzak rol satırı; eksik `id`/`name` satırı atlar.
+/// Uzak rol satÄ±rÄ±; eksik `id`/`name` satÄ±rÄ± atlar.
 fn join_role_from_remote(r: &serde_json::Value) -> Option<JoinRole> {
     let id = Uuid::parse_str(r.get("id")?.as_str()?).ok()?;
     let name = r.get("name")?.as_str()?.to_string();
@@ -3519,7 +3570,7 @@ fn join_role_from_remote(r: &serde_json::Value) -> Option<JoinRole> {
     })
 }
 
-/// Açık / Özel bağlantı ile topluluğa katıl
+/// AÃ§Ä±k / Ã–zel baÄŸlantÄ± ile topluluÄŸa katÄ±l
 #[tauri::command]
 pub async fn spaces_join_public(
     space_id_or_link: String,
@@ -3541,7 +3592,7 @@ pub async fn spaces_join_public(
     let mut space_id_opt: Option<Uuid> = None;
     let mut join_space: Option<JoinSpace> = None;
 
-    // 1. Önce yerel veritabanında ara
+    // 1. Ã–nce yerel veritabanÄ±nda ara
     {
         let db = state.db.read().await;
         let found = if let Ok(uuid) = Uuid::parse_str(trimmed) {
@@ -3558,7 +3609,7 @@ pub async fn spaces_join_public(
         }
     }
 
-    // 2. Yerelde bulunamazsa Supabase üzerinden sorgula
+    // 2. Yerelde bulunamazsa Supabase Ã¼zerinden sorgula
     if space_id_opt.is_none() && config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
         let filter = if let Ok(uuid) = Uuid::parse_str(trimmed) {
@@ -3571,7 +3622,7 @@ pub async fn spaces_join_public(
                 let is_pub = s.get("is_public").and_then(|v| v.as_bool()).unwrap_or(true);
                 let owner_str = s.get("owner_id").and_then(|v| v.as_str()).unwrap_or("");
                 if !is_pub && owner_str != identity.id.to_string() {
-                    return Err(VeilError::InvalidInput("Bu topluluk yalnızca davet bağlantısı ile katılıma açıktır.".into()));
+                    return Err(VeilError::InvalidInput("Bu topluluk yalnÄ±zca davet baÄŸlantÄ±sÄ± ile katÄ±lÄ±ma aÃ§Ä±ktÄ±r.".into()));
                 }
                 if let Some(sid_str) = s.get("id").and_then(|v| v.as_str()) {
                     if let Ok(sid) = Uuid::parse_str(sid_str) {
@@ -3583,9 +3634,9 @@ pub async fn spaces_join_public(
         }
     }
 
-    let space_id = space_id_opt.ok_or_else(|| VeilError::InvalidInput("Topluluk bulunamadı veya bağlantı geçersiz".into()))?;
+    let space_id = space_id_opt.ok_or_else(|| VeilError::InvalidInput("Topluluk bulunamadÄ± veya baÄŸlantÄ± geÃ§ersiz".into()))?;
     let join_space = join_space.ok_or_else(|| {
-        VeilError::Network("Topluluk bilgileri alınamadı, lütfen tekrar dene.".into())
+        VeilError::Network("Topluluk bilgileri alÄ±namadÄ±, lÃ¼tfen tekrar dene.".into())
     })?;
 
     // Ban check BEFORE any join write. The local cache alone can be stale (or
@@ -3598,7 +3649,7 @@ pub async fn spaces_join_public(
     }
     remote_ban_guard(&state, &space_id, &identity.id).await?;
 
-    // 3. Kanalları ve rolleri Supabase'den indir (eksik satır katılmayı engellemez)
+    // 3. KanallarÄ± ve rolleri Supabase'den indir (eksik satÄ±r katÄ±lmayÄ± engellemez)
     let mut join_channels: Vec<JoinChannel> = Vec::new();
     let mut join_roles: Vec<JoinRole> = Vec::new();
     if config::configured("VEILANON_SUPABASE_URL") {
@@ -3614,8 +3665,8 @@ pub async fn spaces_join_public(
         }
     }
 
-    // 4. Yerel yazma: topluluk + roller + kanallar + üyelik TEK transaction'da.
-    // Üyelik ve uzay yazımı burada bölünemez.
+    // 4. Yerel yazma: topluluk + roller + kanallar + Ã¼yelik TEK transaction'da.
+    // Ãœyelik ve uzay yazÄ±mÄ± burada bÃ¶lÃ¼nemez.
     {
         let db = state.db.read().await;
         let bundle = JoinBundle {
@@ -3633,12 +3684,12 @@ pub async fn spaces_join_public(
                 "local join write failed"
             );
             VeilError::Network(
-                "Sunucuya katılırken yerel veritabanı hatası oluştu, lütfen tekrar dene.".into(),
+                "Sunucuya katÄ±lÄ±rken yerel veritabanÄ± hatasÄ± oluÅŸtu, lÃ¼tfen tekrar dene.".into(),
             )
         })?;
     }
 
-    // 5. Supabase membership kaydı
+    // 5. Supabase membership kaydÄ±
     if config::configured("VEILANON_SUPABASE_URL") {
         best_effort_insert(
             &state,
@@ -3655,7 +3706,7 @@ pub async fn spaces_join_public(
     }
 
     let db = state.db.read().await;
-    let updated_row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Topluluk bulunamadı".into()))?;
+    let updated_row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Topluluk bulunamadÄ±".into()))?;
     let _ = state.app.emit("spaces:changed", ());
     info!("Joined space {}", space_id);
     Ok(to_space_info(&updated_row))
@@ -3783,4 +3834,5 @@ mod tests {
         assert!(bot_install_ids(&[serde_json::json!({ "permissions": 1 })]).is_empty());
     }
 }
+
 

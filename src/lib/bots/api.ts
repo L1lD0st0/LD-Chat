@@ -573,15 +573,30 @@ export function parseSlashCommand(
 
   const tokens = rest ? rest.split(/\s+/) : [];
   const args: Record<string, unknown> = {};
+  let cursor = 0;
+
   registered.options.forEach((option, index) => {
-    const token = tokens[index];
+    const isLast = index === registered.options.length - 1;
+    const type = (option.type ?? '').toUpperCase();
+    const isString = type === 'STRING' || type === 'TEXT' || type === '';
+
+    // Free-text commands such as `/play never gonna give you up` must receive
+    // the whole remainder in `sorgu`, not just the first word.
+    if (isLast && isString) {
+      const value = tokens.slice(cursor).join(' ');
+      if (value) args[option.name] = value;
+      cursor = tokens.length;
+      return;
+    }
+
+    const token = tokens[cursor];
     if (token === undefined) return;
-    const numeric = option.type === 'integer' || option.type === 'number';
-    args[option.name] = numeric && token.trim() !== '' && Number.isFinite(Number(token))
-      ? Number(token)
-      : token;
+    cursor += 1;
+    const numeric = type === 'INTEGER' || type === 'NUMBER';
+    args[option.name] = numeric && Number.isFinite(Number(token)) ? Number(token) : token;
   });
-  const freeText = tokens.slice(registered.options.length).join(' ');
+
+  const freeText = tokens.slice(cursor).join(' ');
   if (freeText) args.input = freeText;
   else if (registered.options.length === 0 && rest) args.input = rest;
 

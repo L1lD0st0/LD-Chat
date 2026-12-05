@@ -121,7 +121,6 @@ const LOCAL_UNCONFIRMED_STATUSES: ReadonlySet<Message['status']> = new Set([
 ]);
 
 /** Commands whose server side must purge messages (mirrors bot-api). */
-const DESTRUCTIVE_SLASH_COMMANDS: ReadonlySet<string> = new Set(['clear', 'purge', 'nuke']);
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -266,80 +265,56 @@ function serverIdForChannel(channelId: string): string | null {
 }
 
 /**
- * A `/command` message is E2EE, so the server never sees it. This runs *after*
- * the message is confirmed and separately from the send: the bot call is
- * fire-and-forget and can never fail or delay the message itself. A 404 (no bot
- * registered the command) surfaces as a small toast.
+ * A `/command` is E2EE, so the server never sees it. This parses the command
+ * before sending and calls `POST /bot-command`; a recognized command is never
+ * stored as a raw chat message. Returns true when the slash command belongs to
+ * an installed bot (whether delivery succeeded or not), false for normal text.
  */
-async function dispatchSlashCommand(
-  channelId: string,
-  content: string,
-  messageId: string,
-): Promise<{ delivered: number; purged?: number; destructive: boolean } | null> {
-  if (!content.trim().startsWith('/')) return null;
+async function dispatchSlashCommand(channelId: string, content: string): Promise<boolean> {
+  if (!content.trim().startsWith('/')) return false;
   const serverId = serverIdForChannel(channelId);
-  if (!serverId) return null;
+  if (!serverId) return false;
 
   let commands: BotCommand[] = [];
   try {
     commands = await listCommands(serverId);
   } catch {
-    // Bot service unreachable: fall back to any `/word` and let the server
-    // answer. A bot outage must never turn into a chat error.
-    commands = [];
+    // Bot service unreachable: keep the text as ordinary chat and let the
+    // user retry when the service is back.
+    return false;
   }
 
   let parsed = parseSlashCommand(content, commands);
   if (!parsed && commands.length > 0) {
     // The session cache can predate a bot install / command registration.
-    // Refresh once before treating `/name` as ordinary chat text.
     try {
       commands = await listCommands(serverId, { force: true });
       parsed = parseSlashCommand(content, commands);
     } catch { /* keep parsed === null */ }
   }
-  if (!parsed) return null;
+  if (!parsed) return false;
 
-  const destructive = DESTRUCTIVE_SLASH_COMMANDS.has(parsed.command);
   try {
-    // bot-api now reports the synchronous fallback purge count. The older
-    // return type predates it, so widen it locally (no wire change needed).
-    const delivery = (await dispatchBotCommand({
+    const delivery = await dispatchBotCommand({
       serverId,
       channelId,
       command: parsed.command,
       args: parsed.args,
-      messageId,
-    })) as { delivered: number; purged?: number };
+    });
     if (delivery.delivered === 0) {
       toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
     }
-    return {
-      delivered: delivery.delivered,
-      purged: typeof delivery.purged === 'number' ? delivery.purged : undefined,
-      destructive,
-    };
   } catch (err) {
     if (err instanceof BotApiError && err.status === 404) {
       toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
-      return null;
-    }
-    if (destructive) {
-      // The user asked to delete data: never hide why it did not happen.
-      const reason = err instanceof BotApiError && err.unavailable
-        ? botErrorMessage(err)
-        : shortSendError(err);
-      toastStore.error(reason || `/${parsed.command} uygulanamadı.`);
-      return null;
-    }
-    if (err instanceof BotApiError && (err.status === 403 || err.unavailable)) {
+    } else if (err instanceof BotApiError && (err.status === 403 || err.unavailable)) {
       toastStore.info(botErrorMessage(err));
-      return null;
+    } else {
+      toastStore.error(`/${parsed.command} gönderilemedi.`);
+      console.warn('[messages] bot komutu gönderilemedi:', err);
     }
-    // Anything else (transport hiccup, timeout) stays out of the user's way.
-    console.warn('[messages] bot komutu gönderilemedi:', err);
-    return null;
   }
+  return true;
 }
 
 function createMessageStore() {
@@ -1049,6 +1024,13 @@ function createMessageStore() {
         await this.purgeChannel(channelId, clearCommand.count);
         return;
       }
+
+      // Recognized bot commands are dispatched as commands, not chat messages:
+      // `/play <query>` must never create a visible raw message bubble.
+      if (content.trim().startsWith('/') && (await dispatchSlashCommand(channelId, content))) {
+        return;
+      }
+
       // Optimistic update
       let currentUser: { id: string; displayName: string; username: string; avatarHash: string | null } | null = null;
       try {
@@ -1184,21 +1166,6 @@ function createMessageStore() {
           };
         });
 
-        // The message is already sent and visible. `/command` text is E2EE, so
-        // the server cannot parse it — dispatch the parsed command to installed
-        // bots now, fire-and-forget, after the send has fully resolved.
-        if (content.trim().startsWith('/')) {
-          void dispatchSlashCommand(channelId, content, sent.id).then((result) => {
-            if (!result || typeof result.purged !== 'number') return;
-            // The server fallback already tombstoned the rows. Refresh now so
-            // the bubbles disappear immediately even if realtime lagged. A
-            // poll may have won the `syncInFlight` slot before the purge, so
-            // run one more pass after it settles (idempotent, tombstone query
-            // now runs on every sync).
-            toastStore.success(`${result.purged} mesaj temizlendi`);
-            void this.syncChannel(channelId).then(() => this.syncChannel(channelId));
-          });
-        }
       } catch (err) {
         const errMsg = shortSendError(err);
         const pending = isMlsPendingError(err);
@@ -1363,26 +1330,28 @@ function createMessageStore() {
       }));
     },
 
-    /** Permission-gated bulk tombstone used by `/clear [n|all]`. */
+    /** Permission-gated bulk tombstone used by `/clear [n|all]`. The backend is
+     *  the authority; partial clears remove only the returned ids. */
     async purgeChannel(channelId: string, count: number) {
-      const { permissionsStore } = await import('./permissions');
-      const perms = get(permissionsStore);
-      if (!(perms.isOwner || perms.isAdmin || perms.has('manage_messages'))) {
-        toastStore.error('`/clear` için sunucu sahibi, yönetici veya Mesajları Yönet izni gerekli.');
-        return;
-      }
       try {
-        const deleted = await invoke<number>('purge_channel_messages', {
+        const deletedIds = await invoke<string[]>('purge_channel_messages', {
           channelId,
           count: count > 0 ? count : 0,
         });
+        const removed = new Set(deletedIds ?? []);
         update(s => {
-          saveChannelCache(channelId, []);
-          return { ...s, byChannel: { ...s.byChannel, [channelId]: [] } };
+          const current = s.byChannel[channelId] ?? [];
+          const nextList = count === 0
+            ? []
+            : current.filter((m: Message) => !removed.has(m.id));
+          saveChannelCache(channelId, nextList);
+          return { ...s, byChannel: { ...s.byChannel, [channelId]: nextList } };
         });
         spaceStore.markRead(channelId);
         toastStore.success(
-          count > 0 ? `${deleted} mesaj temizlendi.` : `Kanal temizlendi (${deleted} mesaj).`
+          count > 0
+            ? `${removed.size} mesaj temizlendi.`
+            : `Kanal temizlendi (${removed.size} mesaj).`
         );
         if (count > 0) void this.syncChannel(channelId);
       } catch (err) {

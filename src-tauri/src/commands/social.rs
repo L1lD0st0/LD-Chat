@@ -1377,7 +1377,7 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
             "channel_members",
             &filter,
             None,
-            Some(200),
+            Some(1000),
         )
         .await
         {
@@ -1389,17 +1389,6 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
             }
 
             // Çift yönlü mutabakat: Sunucudan silinen DM sohbetlerini yerel SQLite'tan da sil
-            {
-                let db = state.db.read().await;
-                if let Ok(local_dms) = db.list_dm_channels() {
-                    for ldm in local_dms {
-                        if !remote_cids.contains(&ldm.id.to_string()) {
-                            let _ = db.delete_channel(&ldm.id);
-                        }
-                    }
-                }
-            }
-
             if !remote_cids.is_empty() {
                 remote_cids.sort();
                 remote_cids.dedup();
@@ -1413,6 +1402,18 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                 )
                 .await
                 {
+                    // Delete only when BOTH remote reads succeeded and the
+                    // membership page is provably complete (< 1000 rows).
+                    if memberships.len() < 1000 {
+                        let db = state.db.read().await;
+                        if let Ok(local_dms) = db.list_dm_channels() {
+                            for ldm in local_dms {
+                                if !remote_cids.contains(&ldm.id.to_string()) {
+                                    let _ = db.delete_channel(&ldm.id);
+                                }
+                            }
+                        }
+                    }
                     for ch in channels {
                         if let (Some(cid_str), Some(cname)) = (
                             ch.get("id").and_then(|v| v.as_str()),

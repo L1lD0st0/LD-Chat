@@ -2399,59 +2399,37 @@ pub async fn delete_message(
         }
     }
 
-    db.soft_delete_message(&msg_uuid)?;
-    drop(db);
-
+    // Remote first: never tombstone locally if the server write is rejected.
     if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(&state).await;
         let network = state.network.read().await;
-        let _ = network
+        network
             .api
             .update(
                 "messages",
                 &format!("id=eq.{}", message_id),
                 &serde_json::json!({ "deleted_at": Utc::now().to_rfc3339() }),
             )
-            .await;
+            .await?;
     }
+
+    db.soft_delete_message(&msg_uuid)?;
+    drop(db);
 
     info!("Message deleted");
     Ok(())
 }
 
-/// Admin purge for `/clear`: permission-gated, bot-independent bulk tombstone.
-/// `count = 0` means "everything"; positive values are batched remotely so
-/// `/clear 5000` actually completes instead of hitting a single-request cap.
-#[tauri::command]
-pub async fn purge_channel_messages(
-    channel_id: String,
-    count: Option<u32>,
-    state: State<'_, AppState>,
-) -> Result<u32, VeilError> {
-    let ch_uuid = Uuid::parse_str(&channel_id)
-        .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
-    let identity = state
-        .get_or_restore_identity()
-        .await
-        .clone()
-        .ok_or(VeilError::Unauthenticated)?;
+/// Shared remote-first purge. Returns the deleted message ids.
+async fn purge_channel_impl(
+    state: &AppState,
+    ch_uuid: &Uuid,
+    limit: u32,
+) -> VeilResult<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
 
-    let db = state.db.read().await;
-    let channel = db
-        .get_channel(&ch_uuid, None)?
-        .ok_or_else(|| VeilError::InvalidInput("Kanal bulunamadı.".into()))?;
-    let space_id = channel
-        .space_id
-        .ok_or_else(|| VeilError::PermissionDenied)?;
-    if !super::spaces::can_moderate(&db, &space_id, &identity.id, "manage_messages")? {
-        return Err(VeilError::PermissionDenied);
-    }
-    let limit = count.unwrap_or(100);
-    let local_deleted = db.tombstone_recent_messages(&ch_uuid, limit)? as u32;
-    drop(db);
-
-    let mut remote_deleted = 0u32;
     if config::configured("VEILANON_SUPABASE_URL") {
-        super::auth::ensure_supabase_session(&state).await;
+        super::auth::ensure_supabase_session(state).await;
         let batch: u32 = 1000;
         let mut remaining = if limit == 0 { u32::MAX } else { limit };
         loop {
@@ -2472,27 +2450,21 @@ pub async fn purge_channel_messages(
                         None,
                         Some(take),
                     )
-                    .await
+                    .await?
             };
-            let ids: Vec<String> = match rows {
-                Ok(rows) => rows
-                    .into_iter()
-                    .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(str::to_string))
-                    .collect(),
-                Err(e) => {
-                    warn!("Purge select failed for {}: {}", ch_uuid, e);
-                    break;
-                }
-            };
-            if ids.is_empty() {
+            let batch_ids: Vec<String> = rows
+                .into_iter()
+                .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+            if batch_ids.is_empty() {
                 break;
             }
             let filter = format!(
                 "channel_id=eq.{}&id=in.({})&deleted_at=is.null",
                 ch_uuid,
-                ids.join(",")
+                batch_ids.join(",")
             );
-            let res = {
+            {
                 let network = state.network.read().await;
                 network
                     .api
@@ -2506,35 +2478,76 @@ pub async fn purge_channel_messages(
                             "components": null,
                         }),
                     )
-                    .await
-            };
-            if let Err(e) = res {
-                warn!("Purge update failed for {}: {}", ch_uuid, e);
-                return Err(e);
+                    .await?;
             }
-            remote_deleted += ids.len() as u32;
+            ids.extend(batch_ids.iter().cloned());
             if limit != 0 {
-                remaining = remaining.saturating_sub(ids.len() as u32);
+                remaining = remaining.saturating_sub(batch_ids.len() as u32);
             }
         }
     }
 
+    // Remote succeeded (or is not configured): apply the same deletion locally.
+    let db = state.db.read().await;
+    let local_ids = db.live_message_ids(ch_uuid, limit)?;
+    let local_uuids: Vec<Uuid> = local_ids
+        .iter()
+        .filter(|id| !ids.contains(&id.to_string()))
+        .copied()
+        .collect();
+    let _ = db.tombstone_messages_by_ids(ch_uuid, &local_uuids)?;
+    drop(db);
+    for id in local_uuids {
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
+/// Admin purge for `/clear`: permission-gated, bot-independent bulk tombstone.
+/// `count = 0` means "everything"; positive values are batched remotely so
+/// `/clear 5000` actually completes instead of hitting a single-request cap.
+#[tauri::command]
+pub async fn purge_channel_messages(
+    channel_id: String,
+    count: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, VeilError> {
+    let ch_uuid = Uuid::parse_str(&channel_id)
+        .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
+
+    {
+        let db = state.db.read().await;
+        let channel = db
+            .get_channel(&ch_uuid, None)?
+            .ok_or_else(|| VeilError::InvalidInput("Kanal bulunamadı.".into()))?;
+        let space_id = channel
+            .space_id
+            .ok_or_else(|| VeilError::PermissionDenied)?;
+        if !super::spaces::can_moderate(&db, &space_id, &identity.id, "manage_messages")? {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
+    let ids = purge_channel_impl(&state, &ch_uuid, count.unwrap_or(100)).await?;
     let _ = state.app.emit(
         "veilanon:realtime-resync",
         serde_json::json!({ "reason": "purge", "channelId": channel_id }),
     );
     let _ = state.app.emit(
         "messages:purged",
-        serde_json::json!({ "channelId": channel_id, "deleted": local_deleted.max(remote_deleted) }),
+        serde_json::json!({ "channelId": channel_id, "deleted": ids.len() }),
     );
-    info!(
-        "Channel purged: {} local={} remote={}",
-        channel_id, local_deleted, remote_deleted
-    );
-    Ok(local_deleted.max(remote_deleted))
+    info!("Channel purged: {} deleted={}", channel_id, ids.len());
+    Ok(ids)
 }
 
-/// Clear all messages in a channel (local soft delete + remote tombstone)
+/// Clear all messages in a channel (permission-gated, remote-first, same purge
+/// path as `/clear all`).
 #[tauri::command]
 pub async fn clear_channel_messages(
     channel_id: String,
@@ -2542,25 +2555,56 @@ pub async fn clear_channel_messages(
 ) -> Result<(), VeilError> {
     let ch_uuid = Uuid::parse_str(&channel_id)
         .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
-
-    let db = state.db.read().await;
-    db.clear_channel_messages(&ch_uuid)?;
-    drop(db);
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .update(
-                "messages",
-                &format!("channel_id=eq.{}", channel_id),
-                &serde_json::json!({ "deleted_at": Utc::now().to_rfc3339() }),
-            )
-            .await;
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
+    {
+        let db = state.db.read().await;
+        let channel = db
+            .get_channel(&ch_uuid, None)?
+            .ok_or_else(|| VeilError::InvalidInput("Kanal bulunamadı.".into()))?;
+        let space_id = channel
+            .space_id
+            .ok_or_else(|| VeilError::PermissionDenied)?;
+        if !super::spaces::can_moderate(&db, &space_id, &identity.id, "manage_messages")? {
+            return Err(VeilError::PermissionDenied);
+        }
     }
-
-    info!("Channel messages cleared: {}", channel_id);
+    let _ = purge_channel_impl(&state, &ch_uuid, 0).await?;
+    let _ = state.app.emit(
+        "veilanon:realtime-resync",
+        serde_json::json!({ "reason": "purge", "channelId": channel_id }),
+    );
     Ok(())
+}
+
+/// Reaction toggle RPC (SECURITY DEFINER, only touches messages.reactions).
+/// Returns `None` when Supabase is not configured (local-only mode).
+async fn toggle_reaction_remote(
+    state: &AppState,
+    msg_uuid: &Uuid,
+    emoji: &str,
+) -> VeilResult<Option<Vec<Reaction>>> {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(None);
+    }
+    super::auth::ensure_supabase_session(state).await;
+    let network = state.network.read().await;
+    let value: serde_json::Value = network
+        .api
+        .rpc(
+            "toggle_message_reaction",
+            &serde_json::json!({
+                "p_message_id": msg_uuid.to_string(),
+                "p_emoji": emoji,
+            }),
+        )
+        .await?;
+    let reactions: Vec<Reaction> =
+        serde_json::from_value(value).map_err(|_| VeilError::SerializationError)?;
+    Ok(Some(reactions))
 }
 
 /// Add a reaction
@@ -2575,34 +2619,28 @@ pub async fn add_reaction(
     if emoji.is_empty() {
         return Err(VeilError::InvalidInput("Emoji cannot be empty".into()));
     }
-
     let identity = state.get_or_restore_identity().await;
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let actor_id = identity.id;
 
-    let db = state.db.read().await;
-    let msg = db
-        .get_message(&msg_uuid)?
-        .ok_or(VeilError::InvalidInput("Message not found".into()))?;
-
-    let mut reactions = msg.reactions;
-    mutate_reactions(&mut reactions, &emoji, actor_id, true);
-    db.update_message_reactions(&msg_uuid, &reactions)?;
-    let reactions_val = serde_json::to_value(&reactions).unwrap_or(serde_json::json!([]));
-    drop(db);
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .update(
-                "messages",
-                &format!("id=eq.{}", message_id),
-                &serde_json::json!({ "reactions": reactions_val }),
-            )
-            .await;
+    match toggle_reaction_remote(&state, &msg_uuid, &emoji).await? {
+        Some(remote) => {
+            let db = state.db.read().await;
+            if db.get_message(&msg_uuid)?.is_some() {
+                db.update_message_reactions(&msg_uuid, &remote)?;
+            }
+        }
+        None => {
+            let db = state.db.read().await;
+            let msg = db
+                .get_message(&msg_uuid)?
+                .ok_or(VeilError::InvalidInput("Message not found".into()))?;
+            let mut reactions = msg.reactions;
+            mutate_reactions(&mut reactions, &emoji, actor_id, true);
+            db.update_message_reactions(&msg_uuid, &reactions)?;
+        }
     }
-
+    let _ = state.app.emit("messages:reactions-changed", serde_json::json!({ "messageId": message_id }));
     Ok(())
 }
 
@@ -2615,34 +2653,28 @@ pub async fn remove_reaction(
 ) -> Result<(), VeilError> {
     let msg_uuid = Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
-
     let identity = state.get_or_restore_identity().await;
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let actor_id = identity.id;
 
-    let db = state.db.read().await;
-    let msg = db
-        .get_message(&msg_uuid)?
-        .ok_or(VeilError::InvalidInput("Message not found".into()))?;
-
-    let mut reactions = msg.reactions;
-    mutate_reactions(&mut reactions, &emoji, actor_id, false);
-    db.update_message_reactions(&msg_uuid, &reactions)?;
-    let reactions_val = serde_json::to_value(&reactions).unwrap_or(serde_json::json!([]));
-    drop(db);
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .update(
-                "messages",
-                &format!("id=eq.{}", message_id),
-                &serde_json::json!({ "reactions": reactions_val }),
-            )
-            .await;
+    match toggle_reaction_remote(&state, &msg_uuid, &emoji).await? {
+        Some(remote) => {
+            let db = state.db.read().await;
+            if db.get_message(&msg_uuid)?.is_some() {
+                db.update_message_reactions(&msg_uuid, &remote)?;
+            }
+        }
+        None => {
+            let db = state.db.read().await;
+            let msg = db
+                .get_message(&msg_uuid)?
+                .ok_or(VeilError::InvalidInput("Message not found".into()))?;
+            let mut reactions = msg.reactions;
+            mutate_reactions(&mut reactions, &emoji, actor_id, false);
+            db.update_message_reactions(&msg_uuid, &reactions)?;
+        }
     }
-
+    let _ = state.app.emit("messages:reactions-changed", serde_json::json!({ "messageId": message_id }));
     Ok(())
 }
 

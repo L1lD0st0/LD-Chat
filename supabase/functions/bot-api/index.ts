@@ -33,6 +33,317 @@ type Db = ReturnType<typeof createClient>;
 const SUPABASE_URL = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/+$/, "");
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const LIVEKIT_API_KEY = (Deno.env.get("LIVEKIT_API_KEY") ?? "").trim();
+const LIVEKIT_API_SECRET = (Deno.env.get("LIVEKIT_API_SECRET") ?? "").trim();
+const RAW_LIVEKIT_URL = (Deno.env.get("LIVEKIT_URL") ?? "").trim();
+
+// ---------------------------------------------------------------------------
+// LiveKit helpers — bot voice rooms.
+//
+// The bot process never sees the LiveKit API secret. This function mints a
+// room-scoped publish-only token for the bot and uses a short-lived admin token
+// only for RoomService calls (list/remove participant).
+// ---------------------------------------------------------------------------
+
+function livekitHttpBase(): string | null {
+  if (!RAW_LIVEKIT_URL) return null;
+  const raw = RAW_LIVEKIT_URL.replace(/\/+$/, "");
+  if (raw.startsWith("wss://")) return `https://${raw.slice("wss://".length)}`;
+  if (raw.startsWith("ws://")) return `http://${raw.slice("ws://".length)}`;
+  if (raw.startsWith("https://") || raw.startsWith("http://")) return raw;
+  return `https://${raw}`;
+}
+
+function livekitClientUrl(): string | null {
+  const base = livekitHttpBase();
+  if (!base) return null;
+  return base.replace(/^https:\/\//, "wss://").replace(/^http:\/\//, "ws://");
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlEncodeJson(value: unknown): string {
+  return base64UrlEncode(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+async function signLivekitJwt(claims: Record<string, unknown>): Promise<string> {
+  const header = base64UrlEncodeJson({ alg: "HS256", typ: "JWT" });
+  const payload = base64UrlEncodeJson(claims);
+  const signingInput = `${header}.${payload}`;
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(LIVEKIT_API_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const signature = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(signingInput),
+  );
+  return `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`;
+}
+
+async function livekitAdminToken(room?: string): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  return signLivekitJwt({
+    iss: LIVEKIT_API_KEY,
+    sub: "ld-bot-api",
+    nbf: now - 10,
+    exp: now + 600,
+    video: {
+      roomList: true,
+      roomAdmin: true,
+      ...(room ? { room } : {}),
+    },
+  });
+}
+
+async function livekitRoomService<T>(
+  method: "ListRooms" | "ListParticipants" | "RemoveParticipant",
+  body: Record<string, unknown>,
+): Promise<T> {
+  const base = livekitHttpBase();
+  if (!base) throw new Error("livekit_not_configured");
+  const room = typeof body.room === "string" ? body.room : undefined;
+  const token = await livekitAdminToken(room);
+  const response = await fetch(`${base}/twirp/livekit.RoomService/${method}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+  if (!response.ok) {
+    console.error(`[bot-api] livekit ${method} status=${response.status}`);
+    throw new Error(`livekit_${method}_${response.status}`);
+  }
+  return parsed as T;
+}
+
+interface LivekitRoom {
+  name?: string;
+  num_participants?: number;
+}
+
+interface LivekitParticipant {
+  identity?: string;
+  name?: string;
+}
+
+interface VoiceChannelRow {
+  id: string;
+  space_id: string | null;
+  channel_type: string;
+}
+
+async function channelForVoice(
+  db: Db,
+  channelId: string,
+  serverId: string,
+): Promise<VoiceChannelRow | null> {
+  const { data } = await db
+    .from("channels")
+    .select("id, space_id, channel_type")
+    .eq("id", channelId)
+    .eq("space_id", serverId)
+    .eq("channel_type", "voice")
+    .maybeSingle();
+  return (data as VoiceChannelRow | null) ?? null;
+}
+
+async function livekitUserChannel(
+  db: Db,
+  serverId: string,
+  userId: string,
+): Promise<VoiceChannelRow | null> {
+  const rooms = await livekitRoomService<{ rooms?: LivekitRoom[] }>("ListRooms", {});
+  const channelIds = (rooms.rooms ?? [])
+    .map((room) => (typeof room.name === "string" && room.name.startsWith("channel-") ? room.name.slice(8) : null))
+    .filter((id): id is string => Boolean(id));
+  if (channelIds.length === 0) return null;
+
+  const { data: channels } = await db
+    .from("channels")
+    .select("id, space_id, channel_type")
+    .in("id", channelIds)
+    .eq("space_id", serverId)
+    .eq("channel_type", "voice");
+
+  for (const channel of (channels ?? []) as VoiceChannelRow[]) {
+    const roomName = `channel-${channel.id}`;
+    const participants = await livekitRoomService<{ participants?: LivekitParticipant[] }>(
+      "ListParticipants",
+      { room: roomName },
+    );
+    if ((participants.participants ?? []).some((p) => p.identity === userId)) {
+      return channel;
+    }
+  }
+  return null;
+}
+
+async function botVoiceJoin(db: Db, bot: BotContext, req: Request): Promise<Response> {
+  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET || !livekitHttpBase()) {
+    return fail(503, "livekit_not_configured", req);
+  }
+
+  const body = await readJson(req);
+  if (!body) return fail(400, "invalid_body", req);
+  const serverId = asString(body.server_id ?? body.serverId);
+  const userId = asString(body.user_id ?? body.userId);
+  const channelId = asString(body.channel_id ?? body.channelId);
+
+  if (!isUuid(serverId)) return fail(400, "invalid_server_id", req);
+  if (!isUuid(userId)) return fail(400, "invalid_user_id", req);
+  if (channelId !== null && !isUuid(channelId)) return fail(400, "invalid_channel_id", req);
+
+  if (!hasPermission(bot, serverId, BOT_PERMISSIONS.CONNECT_VOICE)) {
+    return fail(403, "missing_connect_voice", req);
+  }
+  if (!hasPermission(bot, serverId, BOT_PERMISSIONS.SPEAK_VOICE)) {
+    return fail(403, "missing_speak_voice", req);
+  }
+  if (!(await isServerMember(db, serverId, userId))) {
+    return fail(404, "member_not_found", req);
+  }
+
+  let channel: VoiceChannelRow | null = null;
+  try {
+    if (channelId) {
+      channel = await channelForVoice(db, channelId, serverId);
+      if (!channel) return fail(404, "voice_channel_not_found", req);
+      const participants = await livekitRoomService<{ participants?: LivekitParticipant[] }>(
+        "ListParticipants",
+        { room: `channel-${channel.id}` },
+      );
+      if (!(participants.participants ?? []).some((p) => p.identity === userId)) {
+        return fail(400, "user_not_in_voice", req, { message: "Kullanıcı bir ses kanalında değil" });
+      }
+    } else {
+      channel = await livekitUserChannel(db, serverId, userId);
+      if (!channel) {
+        return fail(400, "user_not_in_voice", req, { message: "Kullanıcı bir ses kanalında değil" });
+      }
+    }
+  } catch (error) {
+    console.error(`[bot-api] voice room lookup failed code=${error instanceof Error ? error.message : "unknown"}`);
+    return fail(502, "livekit_unavailable", req);
+  }
+
+  if (!channel) {
+    return fail(400, "user_not_in_voice", req, { message: "Kullanıcı bir ses kanalında değil" });
+  }
+
+  const roomName = `channel-${channel.id}`;
+  const identity = `bot:${bot.id}`;
+  const now = Math.floor(Date.now() / 1000);
+  let token: string;
+  try {
+    token = await signLivekitJwt({
+      iss: LIVEKIT_API_KEY,
+      sub: identity,
+      name: bot.display_name || bot.username,
+      nbf: now - 10,
+      exp: now + 2 * 60 * 60,
+      metadata: JSON.stringify({ bot_id: bot.id, is_bot: true }),
+      video: {
+        room: roomName,
+        roomJoin: true,
+        canPublish: true,
+        canSubscribe: false,
+        canPublishData: false,
+      },
+    });
+  } catch (error) {
+    console.error(`[bot-api] livekit token mint failed code=${error instanceof Error ? error.message : "unknown"}`);
+    return fail(500, "livekit_token_failed", req);
+  }
+
+  log(`voice join server=${serverId} channel=${channel.id} bot=${bot.id} user=${userId}`);
+  return json(
+    {
+      livekitUrl: livekitClientUrl(),
+      token,
+      roomName,
+      channelId: channel.id,
+    },
+    200,
+    req,
+  );
+}
+
+async function botVoiceLeave(db: Db, bot: BotContext, req: Request): Promise<Response> {
+  if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET || !livekitHttpBase()) {
+    return fail(503, "livekit_not_configured", req);
+  }
+
+  const body = (await readJson(req)) ?? {};
+  const serverId = asString(body.server_id ?? body.serverId);
+  const channelId = asString(body.channel_id ?? body.channelId);
+  if (!isUuid(serverId)) return fail(400, "invalid_server_id", req);
+  if (channelId !== null && !isUuid(channelId)) return fail(400, "invalid_channel_id", req);
+  if (!hasPermission(bot, serverId, BOT_PERMISSIONS.CONNECT_VOICE)) {
+    return fail(403, "missing_connect_voice", req);
+  }
+
+  const identity = `bot:${bot.id}`;
+  const rooms: string[] = [];
+
+  try {
+    if (channelId) {
+      const channel = await channelForVoice(db, channelId, serverId);
+      if (!channel) return fail(404, "voice_channel_not_found", req);
+      rooms.push(`channel-${channel.id}`);
+    } else {
+      const listed = await livekitRoomService<{ rooms?: LivekitRoom[] }>("ListRooms", {});
+      const channelIds = (listed.rooms ?? [])
+        .map((room) => (typeof room.name === "string" && room.name.startsWith("channel-") ? room.name.slice(8) : null))
+        .filter((id): id is string => Boolean(id));
+      if (channelIds.length > 0) {
+        const { data: channels } = await db
+          .from("channels")
+          .select("id")
+          .in("id", channelIds)
+          .eq("space_id", serverId)
+          .eq("channel_type", "voice");
+        for (const channel of channels ?? []) rooms.push(`channel-${channel.id}`);
+      }
+    }
+
+    for (const room of rooms) {
+      try {
+        await livekitRoomService("RemoveParticipant", { room, identity });
+      } catch (error) {
+        // The bot may already have disconnected; cleanup must stay idempotent.
+        console.error(`[bot-api] voice remove skipped room=${room} code=${error instanceof Error ? error.message : "unknown"}`);
+      }
+    }
+  } catch (error) {
+    console.error(`[bot-api] voice leave failed code=${error instanceof Error ? error.message : "unknown"}`);
+    return fail(502, "livekit_unavailable", req);
+  }
+
+  log(`voice leave server=${serverId} bot=${bot.id} rooms=${rooms.length}`);
+  return json({ ok: true, rooms }, 200, req);
+}
+
 
 // ---------------------------------------------------------------------------
 // Permission bitmask — mirrors the SQL comment in
@@ -2379,6 +2690,20 @@ async function handle(req: Request): Promise<Response> {
     const auth = await authenticateBot(db, req);
     if (!auth.ok) return auth.response;
     return botMe(auth.bot, req);
+  }
+
+  // POST /bot/voice/join — mint a publish-only LiveKit token for the bot.
+  if (method === "POST" && path === "/bot/voice/join") {
+    const auth = await authenticateBot(db, req);
+    if (!auth.ok) return auth.response;
+    return botVoiceJoin(db, auth.bot, req);
+  }
+
+  // POST /bot/voice/leave — remove the bot participant from its voice room.
+  if (method === "POST" && path === "/bot/voice/leave") {
+    const auth = await authenticateBot(db, req);
+    if (!auth.ok) return auth.response;
+    return botVoiceLeave(db, auth.bot, req);
   }
 
   // GET /bot/events/stream?after=<id>

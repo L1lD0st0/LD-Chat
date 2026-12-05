@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { messageStore } from '$lib/stores/messages';
+  import { permissionsStore } from '$lib/stores/permissions';
   import { spaceStore } from '$lib/stores/spaces';
   import { uiStore } from '$lib/stores/ui';
   import { authStore } from '$lib/stores/auth';
@@ -473,7 +474,7 @@
           {/if}
         </div>
       {/if}
-      {#if !isVoiceChannel && channelMessages.length > 0}
+      {#if !isVoiceChannel && channelMessages.length > 0 && ($permissionsStore.isOwner || $permissionsStore.isAdmin || $permissionsStore.has('manage_messages'))}
         <button
           class="btn-icon"
           title="Sohbeti Temizle"

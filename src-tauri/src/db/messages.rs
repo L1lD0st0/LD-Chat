@@ -313,6 +313,38 @@ impl Database {
     }
 
     /// Mark message as deleted (soft delete — cryptographic delete on server)
+    /// IDs of live (not tombstoned) messages, newest first. `limit=0` → all.
+    pub fn live_message_ids(&self, channel_id: &Uuid, limit: u32) -> VeilResult<Vec<Uuid>> {
+        let sql_all = "SELECT id FROM messages WHERE channel_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC";
+        let sql_limited = "SELECT id FROM messages WHERE channel_id = ?1 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ?2";
+        let rows: Vec<String> = if limit == 0 {
+            self.query_map(sql_all, rusqlite::params![channel_id.to_string()], |r| r.get(0))?
+        } else {
+            self.query_map(
+                sql_limited,
+                rusqlite::params![channel_id.to_string(), limit as i64],
+                |r| r.get(0),
+            )?
+        };
+        Ok(rows.into_iter().filter_map(|s| Uuid::parse_str(&s).ok()).collect())
+    }
+
+    /// Tombstone an explicit id set (used by remote-first purge).
+    pub fn tombstone_messages_by_ids(&self, channel_id: &Uuid, ids: &[Uuid]) -> VeilResult<usize> {
+        let mut n = 0usize;
+        for id in ids {
+            n += self.execute(
+                "UPDATE messages SET deleted_at = ?1, content = NULL, embed = NULL, components = NULL WHERE channel_id = ?2 AND id = ?3 AND deleted_at IS NULL",
+                rusqlite::params![
+                    chrono::Utc::now().to_rfc3339(),
+                    channel_id.to_string(),
+                    id.to_string()
+                ],
+            )?;
+        }
+        Ok(n)
+    }
+
     /// Tombstone up to `limit` newest live messages in a channel (`limit=0` → all).
     pub fn tombstone_recent_messages(&self, channel_id: &Uuid, limit: u32) -> VeilResult<usize> {
         let now = chrono::Utc::now().to_rfc3339();
