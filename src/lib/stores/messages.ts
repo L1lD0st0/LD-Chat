@@ -295,6 +295,9 @@ async function dispatchSlashCommand(channelId: string, content: string): Promise
   }
   if (!parsed) return false;
 
+  const notice = (text: string, ttlMs = 6000) =>
+    messageStore.addLocalNotice(channelId, text, ttlMs);
+
   try {
     const delivery = await dispatchBotCommand({
       serverId,
@@ -303,17 +306,23 @@ async function dispatchSlashCommand(channelId: string, content: string): Promise
       args: parsed.args,
     });
     if (delivery.delivered === 0) {
-      toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
+      const detail = `/${parsed.command} komutunu işleyen bir bot yok.`;
+      toastStore.info(detail);
+      notice(`Komut iletilemedi: ${detail}`, 10_000);
+    } else {
+      notice(`/${parsed.command} LD Bot'a iletildi. Yanıt bekleniyor…`, 5000);
+      toastStore.success(`/${parsed.command} LD Bot'a iletildi.`);
     }
   } catch (err) {
-    if (err instanceof BotApiError && err.status === 404) {
-      toastStore.info(`/${parsed.command} komutunu işleyen bir bot yok.`);
-    } else if (err instanceof BotApiError && (err.status === 403 || err.unavailable)) {
-      toastStore.info(botErrorMessage(err));
-    } else {
-      toastStore.error(`/${parsed.command} gönderilemedi.`);
-      console.warn('[messages] bot komutu gönderilemedi:', err);
-    }
+    const detail =
+      err instanceof BotApiError
+        ? botErrorMessage(err)
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    toastStore.error(`Komut iletilemedi: ${detail}`);
+    notice(`Komut iletilemedi: ${detail}`, 10_000);
+    console.warn('[messages] bot komutu gönderilemedi:', err);
   }
   return true;
 }
@@ -1014,6 +1023,59 @@ function createMessageStore() {
           byChannel: { ...s.byChannel, [channelId]: nextList },
         };
       });
+    },
+
+    /**
+     * Local-only system notice (command delivery feedback). It is never written
+     * to the server or the channel cache and disappears after `ttlMs`.
+     */
+    addLocalNotice(channelId: string, content: string, ttlMs = 6000) {
+      const id = `local-notice-${crypto.randomUUID()}`;
+      const notice: Message = {
+        id,
+        channelId,
+        senderId: 'system',
+        senderName: 'LD Bot',
+        senderAvatarHash: null,
+        content,
+        messageType: 'system',
+        status: 'sent',
+        replyToId: null,
+        pinned: false,
+        reactions: [],
+        attachments: [],
+        editedAt: null,
+        createdAt: Date.now() / 1000,
+        disappearsAt: null,
+        isOwn: false,
+      };
+
+      update((s) => {
+        const list = s.byChannel[channelId] ?? [];
+        return {
+          ...s,
+          byChannel: {
+            ...s.byChannel,
+            [channelId]: [...list, notice],
+          },
+        };
+      });
+
+      if (ttlMs > 0) {
+        setTimeout(() => {
+          update((s) => {
+            const list = s.byChannel[channelId];
+            if (!list?.some((message) => message.id === id)) return s;
+            return {
+              ...s,
+              byChannel: {
+                ...s.byChannel,
+                [channelId]: list.filter((message) => message.id !== id),
+              },
+            };
+          });
+        }, ttlMs);
+      }
     },
 
     /**

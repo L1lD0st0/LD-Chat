@@ -1,4 +1,7 @@
 <script lang="ts" module>
+  // Public bucket origin. Banners are public by design, so this URL is a
+  // synchronous, dependency-free render path beside the IPC/local cache.
+  const PUBLIC_BANNER_BASE = 'https://api.80-253-246-50.sslip.io/storage/v1/object/public/banners';
   const bannerMemoryCache = new Map<string, string>();
 
   export function cacheBanner(hash: string, dataUrl: string) {
@@ -44,7 +47,12 @@
   const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
   const isAnimated = $derived(!!resolvedSrc && isAnimatedGifUrl(resolvedSrc));
   const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
-  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : stillSrc);
+  const directPublicSrc = $derived(
+    hash && typeof hash === 'string' && !/^(data:|https?:)/.test(hash.trim())
+      ? `${PUBLIC_BANNER_BASE}/${encodeURIComponent(hash.trim())}`
+      : null,
+  );
+  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : (stillSrc ?? directPublicSrc));
 
   /** Current image failed to decode: re-ask the backend once (cache-busted),
    *  then fall back to the last image that did load. The hash is never cleared. */
@@ -106,6 +114,12 @@
 
     // Keep the current banner visible while fetching the new one — no flicker.
     let cancelled = false;
+    // The IPC resolver can stay pending indefinitely on a cold WebView2 IPC
+    // channel. Race it with the public bucket URL so <img> always gets a src.
+    const publicFallback = setTimeout(() => {
+      if (cancelled || resolvedSrc) return;
+      tryPublicBanner(cleanHash, () => {});
+    }, 1200);
     const load = (attempt: number) => {
       identityApi.getAvatar(cleanHash, attempt > 0).then((dataUrl) => {
         if (cancelled || !dataUrl) return;
@@ -125,7 +139,7 @@
       });
     };
     load(0);
-    return () => { cancelled = true; };
+    return () => { cancelled = true; clearTimeout(publicFallback); };
   });
 </script>
 
@@ -136,7 +150,7 @@
   onmouseleave={() => { hoverAnimated = false; }}
 >
   <div class="veil-banner-fallback" aria-hidden="true"></div>
-  {#if displaySrc && !(imgBroken && !lastGoodSrc)}
+  {#if displaySrc}
     <img
       src={displaySrc}
       {alt}

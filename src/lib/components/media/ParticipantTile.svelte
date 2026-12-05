@@ -6,7 +6,7 @@
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
-  import { settingsApi } from '$lib/api/tauri';
+  import { settingsApi, memberApi } from '$lib/api/tauri';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
@@ -38,6 +38,7 @@
   let menuX = $state(0);
   let menuY = $state(0);
   let menuItems = $state<ContextMenuItem[]>([]);
+  let memberAvatars = $state<Record<string, string | null>>({});
   let volumePopOpen = $state(false);
   let userVolume = $state(100);
   let isMirrored = $state(true);
@@ -115,6 +116,20 @@
       : (participant.name ?? participant.identity)
   );
 
+  $effect(() => {
+    if (isLocal) return;
+    const spaceId = $uiStore.activeSpaceId;
+    if (!spaceId) return;
+    let cancelled = false;
+    void memberApi.list(spaceId).then((rows) => {
+      if (cancelled) return;
+      const map: Record<string, string | null> = {};
+      for (const m of rows) map[m.userId] = m.avatarHash ?? null;
+      memberAvatars = map;
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  });
+
   const avatarHash = $derived.by(() => {
     if (isLocal) return auth.identity?.avatarHash ?? null;
     try {
@@ -123,7 +138,7 @@
         return meta.avatarHash || meta.avatar_hash || null;
       }
     } catch { /* ignored */ }
-    return null;
+    return memberAvatars[participant.identity] ?? null;
   });
 
   const avatarSize = $derived(compact ? 'md' : '2xl');

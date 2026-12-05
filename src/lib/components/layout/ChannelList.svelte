@@ -9,7 +9,7 @@
   import { friendsStore } from '$lib/stores/friends';
   import { toastStore } from '$lib/stores/notifications';
   import { channelNameFor } from '$lib/utils/channel';
-  import { channelApi, spaceApi } from '$lib/api/tauri';
+  import { channelApi, spaceApi, memberApi } from '$lib/api/tauri';
   import { permissionsStore } from '$lib/stores/permissions';
   import { streamerMode, maskDmText } from '$lib/stores/streamerMode';
   import Avatar from '../ui/Avatar.svelte';
@@ -23,11 +23,25 @@
 
   const ui = $derived($uiStore);
   const spaces = $derived($spaceStore);
+  let memberAvatars = $state<Record<string, string | null>>({});
   const auth = $derived($authStore);
   const media = $derived($mediaStore);
   const friends = $derived($friendsStore);
 
   const currentSpace = $derived(spaces.spaces.find(s => s.id === ui.activeSpaceId) ?? null);
+
+  $effect(() => {
+    const spaceId = currentSpace?.id;
+    if (!spaceId) return;
+    let cancelled = false;
+    void memberApi.list(spaceId).then((rows) => {
+      if (cancelled) return;
+      const map: Record<string, string | null> = {};
+      for (const m of rows) map[m.userId] = m.avatarHash ?? null;
+      memberAvatars = map;
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  });
 
   $effect(() => {
     const space = currentSpace;
@@ -1029,7 +1043,7 @@
                       title={p.name}
                       oncontextmenu={(e) => openVoiceParticipantMenu(e, p)}
                     >
-                      <Avatar name={p.name} hash={p.avatarHash} size="sm" speaking={p.isSpeaking} />
+                      <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? null} size="sm" speaking={p.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
                       <div class="veil-voice-badges">
                         {#if p.isMuted}
@@ -1086,7 +1100,7 @@
                       title={user.name}
                       oncontextmenu={(e) => openVoiceParticipantMenu(e, user)}
                     >
-                      <Avatar name={user.name} hash={user.avatarHash} size="sm" speaking={user.isSpeaking} />
+                      <Avatar name={user.name} hash={user.avatarHash ?? memberAvatars[user.id] ?? null} size="sm" speaking={user.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={user.isSpeaking}>{user.name}</span>
                       {#if user.isBot}
                         <span class="veil-bot-badge" title="Bot hesabı">BOT</span>

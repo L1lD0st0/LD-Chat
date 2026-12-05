@@ -810,6 +810,9 @@
   aria-label="Mesaj"
   oncontextmenu={openMenu}
 >
+  {#if message.messageType === 'system'}
+    <div class="veil-system-notice" role="status">{message.content}</div>
+  {:else}
   <!-- Avatar (hidden when grouped) -->
   <div class="veil-message-avatar" aria-hidden="true">
     {#if !grouped}
@@ -1262,6 +1265,7 @@
       </button>
     </div>
   {/if}
+  {/if}
 </article>
 
 <!-- Global context menu for this message (mounted lazily only when open) -->
@@ -1397,6 +1401,23 @@
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
+  }
+
+  /* ── Yerel komut bildirimi ──────────────────────────────────── */
+  .veil-system-notice {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0 4px 2px;
+    padding: 7px 11px;
+    border: 1px solid var(--veil-border-subtle);
+    border-radius: var(--radius-full);
+    background: var(--veil-bg-raised);
+    color: var(--veil-text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    box-shadow: var(--shadow-sm);
   }
 
   /* ── Bot embed kartı ─────────────────────────────────────────── */
