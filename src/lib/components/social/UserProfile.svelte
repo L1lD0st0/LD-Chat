@@ -1,4 +1,4 @@
-﻿<script lang="ts">
+<script lang="ts">
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
@@ -72,7 +72,7 @@
   let mutualSpaces = $state<MutualSpace[]>([]);
   let mutualLoading = $state(false);
 
-  // Sunucuya Ã¶zel roller: profil, aktif topluluÄŸun Ã¼ye listesinden Ã§Ã¶zÃ¼lÃ¼r.
+  // Sunucuya özel roller: profil, aktif topluluğun üye listesinden çözülür.
   let serverRoles = $state<RoleInfo[]>([]);
   let allSpaceRoles = $state<RoleInfo[]>([]);
   let canManageRoles = $state(false);
@@ -90,11 +90,11 @@
   );
 
   const PRESENCE_LABELS: Record<string, string> = {
-    online: 'Ã‡evrimiÃ§i',
-    away: 'BoÅŸta',
-    dnd: 'RahatsÄ±z Etme',
-    offline: 'Ã‡evrimdÄ±ÅŸÄ±',
-    invisible: 'GÃ¶rÃ¼nmez',
+    online: 'Çevrimiçi',
+    away: 'Boşta',
+    dnd: 'Rahatsız Etme',
+    offline: 'Çevrimdışı',
+    invisible: 'Görünmez',
   };
 
   function formatJoinDate(ts: number): string {
@@ -128,7 +128,7 @@
       const member = members.find(m => m.userId === profile!.userId);
       if (member) {
         serverRoles = roles.filter(r => member.roleIds.includes(r.id));
-        // Covers openers that only pass a user id (message author, mentionâ€¦).
+        // Covers openers that only pass a user id (message author, mention…).
         if (member.isBot) spaceSaysBot = true;
       } else {
         serverRoles = [];
@@ -177,9 +177,9 @@
       allSpaceRoles = roles;
       const member = members.find(m => m.userId === profile!.userId);
       serverRoles = member ? roles.filter(r => member.roleIds.includes(r.id)) : [];
-      toastStore.success('Roller gÃ¼ncellendi.');
+      toastStore.success('Roller güncellendi.');
     } catch (err) {
-      toastStore.error(`Rol gÃ¼ncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(`Rol güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
     }
   }
 
@@ -191,7 +191,7 @@
       try {
         full = await socialApi.getUserProfile(profile.userId);
       } catch {
-        // Profil Ã¶nbellekte yoksa temel verilerle devam et.
+        // Profil önbellekte yoksa temel verilerle devam et.
       } finally {
         loading = false;
       }
@@ -233,12 +233,12 @@
       : (full?.bannerHash ?? null)
   );
 
-  // Bots describe themselves instead of having a "HakkÄ±mda": use the cached
+  // Bots describe themselves instead of having a "Hakkımda": use the cached
   // description/bio, or whatever the opener passed when the profile is not
   // cached yet.
   const description = $derived(isBot ? (bio ?? profile?.botDescription ?? null) : bio);
 
-  /** "Åu An Dinliyor / Oynuyor" â€” kendi aktivitem ya da eÅŸin yayÄ±nladÄ±ÄŸÄ± aktivite. */
+  /** "Şu An Dinliyor / Oynuyor" — kendi aktivitem ya da eşin yayınladığı aktivite. */
   const activity = $derived<LocalActivity | null>(
     isSelf ? $localActivity : ($peerActivity.get(profile?.userId ?? '') ?? null)
   );
@@ -260,9 +260,9 @@
     try {
       await friendsStore.add(username);
       full = full ? { ...full, friendStatus: 'pending_outgoing' } : full;
-      toastStore.success('ArkadaÅŸlÄ±k isteÄŸi gÃ¶nderildi.');
+      toastStore.success('Arkadaşlık isteği gönderildi.');
     } catch {
-      toastStore.error('Ä°stek gÃ¶nderilemedi.');
+      toastStore.error('İstek gönderilemedi.');
     }
   }
 
@@ -271,33 +271,33 @@
     try {
       await friendsStore.accept(profile.userId);
       full = full ? { ...full, friendStatus: 'friends' } : full;
-      toastStore.success('ArkadaÅŸlÄ±k isteÄŸi kabul edildi.');
+      toastStore.success('Arkadaşlık isteği kabul edildi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
   async function removeFriend(): Promise<void> {
     if (!profile) return;
-    const ok = await uiStore.confirm(`${displayName} adlÄ± kullanÄ±cÄ±yÄ± arkadaÅŸ listenden Ã§Ä±karmak istiyor musun?`, {
-      title: 'ArkadaÅŸÄ± Ã‡Ä±kar',
-      confirmLabel: 'Ã‡Ä±kar',
+    const ok = await uiStore.confirm(`${displayName} adlı kullanıcıyı arkadaş listenden çıkarmak istiyor musun?`, {
+      title: 'Arkadaşı Çıkar',
+      confirmLabel: 'Çıkar',
       danger: true,
     });
     if (!ok) return;
     try {
       await invoke('friends_remove', { userId: profile.userId });
-      toastStore.success('ArkadaÅŸ listenden Ã§Ä±karÄ±ldÄ±.');
+      toastStore.success('Arkadaş listenden çıkarıldı.');
       uiStore.closeModal();
     } catch (err) {
-      toastStore.error(`Ã‡Ä±karÄ±lamadÄ±: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(`Çıkarılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
     }
   }
 
   async function block() {
     if (!profile) return;
-    const ok = await uiStore.confirm(`${displayName} adlÄ± kullanÄ±cÄ±yÄ± engellemek istediÄŸine emin misin?`, {
-      title: 'KullanÄ±cÄ±yÄ± Engelle',
+    const ok = await uiStore.confirm(`${displayName} adlı kullanıcıyı engellemek istediğine emin misin?`, {
+      title: 'Kullanıcıyı Engelle',
       confirmLabel: 'Engelle',
       danger: true,
     });
@@ -305,9 +305,9 @@
     try {
       await friendsStore.block(profile.userId);
       full = full ? { ...full, friendStatus: 'blocked' } : full;
-      toastStore.success('KullanÄ±cÄ± engellendi.');
+      toastStore.success('Kullanıcı engellendi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -316,9 +316,9 @@
     try {
       await friendsStore.unblock(profile.userId);
       full = full ? { ...full, friendStatus: 'none' } : full;
-      toastStore.success('Engel kaldÄ±rÄ±ldÄ±.');
+      toastStore.success('Engel kaldırıldı.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -326,9 +326,9 @@
     if (!profile) return;
     try {
       await friendsStore.reject(profile.userId);
-      toastStore.info('Ä°stek reddedildi.');
+      toastStore.info('İstek reddedildi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -337,9 +337,9 @@
     try {
       await friendsStore.cancel(profile.userId);
       full = full ? { ...full, friendStatus: 'none' } : full;
-      toastStore.info('Ä°stek iptal edildi.');
+      toastStore.info('İstek iptal edildi.');
     } catch {
-      toastStore.error('Ä°ÅŸlem baÅŸarÄ±sÄ±z.');
+      toastStore.error('İşlem başarısız.');
     }
   }
 
@@ -351,7 +351,7 @@
       uiStore.navigateDm(channel.id);
     } catch (err) {
       const msg = String(err).replace(/^Error:\s*/, '');
-      toastStore.error(msg || 'Ã–zel sohbet aÃ§Ä±lamadÄ±.');
+      toastStore.error(msg || 'Özel sohbet açılamadı.');
     }
   }
 
@@ -376,14 +376,14 @@
     } catch (err) {
       const msg = String(err).replace(/^Error:\s*/, '');
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
-        toastStore.error(msg || 'Arama baÅŸlatÄ±lamadÄ±.');
+        toastStore.error(msg || 'Arama başlatılamadı.');
       }
     }
   }
 
   async function copyProfileLink() {
     await copyText(`https://ttmadethat.shop/u/${username}`);
-    toastStore.success('Profil linki kopyalandÄ±.');
+    toastStore.success('Profil linki kopyalandı.');
   }
 
   function openFriendProfile(f: MutualFriend) {
@@ -403,9 +403,9 @@
   async function changeAvatarDirect() {
     if (profileEditBusy || !isSelf) return;
     const selected = await open({
-      title: 'Profil fotoÄŸrafÄ± seÃ§',
+      title: 'Profil fotoğrafı seç',
       multiple: false,
-      filters: [{ name: 'GÃ¶rseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      filters: [{ name: 'Görseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
     });
     if (!selected || typeof selected !== 'string') return;
     avatarCropSrc = await readLocalImageAsDataUrl(selected);
@@ -418,9 +418,9 @@
       const hash = await identityApi.setAvatar(croppedDataUrl);
       cacheAvatar(hash, croppedDataUrl);
       authStore.updateIdentity({ avatarHash: hash });
-      toastStore.success('Profil fotoÄŸrafÄ± gÃ¼ncellendi.');
+      toastStore.success('Profil fotoğrafı güncellendi.');
     } catch {
-      toastStore.error('Profil fotoÄŸrafÄ± gÃ¼ncellenemedi.');
+      toastStore.error('Profil fotoğrafı güncellenemedi.');
     } finally {
       profileEditBusy = false;
     }
@@ -429,9 +429,9 @@
   async function changeBannerDirect() {
     if (profileEditBusy || !isSelf) return;
     const selected = await open({
-      title: 'Profil bannerÄ± seÃ§',
+      title: 'Profil bannerı seç',
       multiple: false,
-      filters: [{ name: 'GÃ¶rseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
+      filters: [{ name: 'Görseller', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'] }],
     });
     if (!selected || typeof selected !== 'string') return;
     bannerCropSrc = await readLocalImageAsDataUrl(selected);
@@ -444,9 +444,9 @@
       const hash = await identityApi.setBanner(croppedDataUrl);
       cacheBanner(hash, croppedDataUrl);
       authStore.updateIdentity({ bannerHash: hash });
-      toastStore.success('Profil bannerÄ± gÃ¼ncellendi.');
+      toastStore.success('Profil bannerı güncellendi.');
     } catch {
-      toastStore.error('Profil bannerÄ± gÃ¼ncellenemedi.');
+      toastStore.error('Profil bannerı güncellenemedi.');
     } finally {
       profileEditBusy = false;
     }
@@ -457,7 +457,7 @@
     void uiStore.navigateSpace(s.id);
   }
 
-  // â”€â”€ GeliÅŸtirici modu: kullanÄ±cÄ± ID'sini kopyala â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  // ── Geliştirici modu: kullanıcı ID'sini kopyala ─────────────────────────
   let menuOpen = $state(false);
   let menuX = $state(0);
   let menuY = $state(0);
@@ -470,11 +470,11 @@
     const userId = profile.userId;
     menuItems = [
       {
-        label: 'KullanÄ±cÄ± ID Kopyala',
+        label: 'Kullanıcı ID Kopyala',
         icon: 'copy',
         onClick: async () => {
-          if (await copyText(userId)) toastStore.success('KullanÄ±cÄ± ID kopyalandÄ±.');
-          else toastStore.error('KopyalanamadÄ±.');
+          if (await copyText(userId)) toastStore.success('Kullanıcı ID kopyalandı.');
+          else toastStore.error('Kopyalanamadı.');
         },
       },
     ];
@@ -485,7 +485,7 @@
 </script>
 
 {#if profile}
-  <div class="ldp" role="dialog" aria-label="KullanÄ±cÄ± profili">
+  <div class="ldp" role="dialog" aria-label="Kullanıcı profili">
     <div
       class="ldp-banner"
       style={bannerHash ? '' : `background:linear-gradient(135deg, hsl(${(profile.userId.charCodeAt(0) * 7) % 360} 35% 18%), hsl(${(profile.userId.charCodeAt(1) * 11) % 360} 40% 10%));`}
@@ -496,8 +496,8 @@
       <div class="ldp-banner-fade"></div>
       <div class="ldp-banner-actions">
         {#if isSelf}
-          <button type="button" class="ldp-glass" onclick={changeBannerDirect} disabled={profileEditBusy} title="Profili dÃ¼zenle">
-            <Icon name="settings" size={13} /><span>Profili DÃ¼zenle</span>
+          <button type="button" class="ldp-glass" onclick={changeBannerDirect} disabled={profileEditBusy} title="Profili düzenle">
+            <Icon name="settings" size={13} /><span>Profili Düzenle</span>
           </button>
         {/if}
         <button type="button" class="ldp-glass ldp-close" onclick={() => uiStore.closeModal()} aria-label="Kapat" title="Kapat">
@@ -510,7 +510,7 @@
       <div class="ldp-avatar" oncontextmenu={openIdMenu} role="presentation">
         <Avatar name={displayName} size="2xl" hash={avatarHash} presence={onlineStatus} animate={true} />
         {#if isSelf}
-          <button type="button" class="ldp-avatar-edit" onclick={changeAvatarDirect} disabled={profileEditBusy} title="FotoÄŸrafÄ± deÄŸiÅŸtir">
+          <button type="button" class="ldp-avatar-edit" onclick={changeAvatarDirect} disabled={profileEditBusy} title="Fotoğrafı değiştir">
             <Icon name="user" size={13} />
           </button>
         {/if}
@@ -521,12 +521,12 @@
       <div class="ldp-name-row">
         <span class="ldp-name">{displayName}</span>
         <span class="ldp-presence" class:on={onlineStatus === 'online' || onlineStatus === 'dnd' || onlineStatus === 'away'}>
-          {onlineStatus === 'online' ? 'Ã‡evrimiÃ§i' : onlineStatus === 'dnd' ? 'RahatsÄ±z Etme' : onlineStatus === 'away' ? 'Uzakta' : 'Ã‡evrimdÄ±ÅŸÄ±'}
+          {onlineStatus === 'online' ? 'Çevrimiçi' : onlineStatus === 'dnd' ? 'Rahatsız Etme' : onlineStatus === 'away' ? 'Uzakta' : 'Çevrimdışı'}
         </span>
         {#if isBot}<span class="ldp-bot">BOT</span>{/if}
-        <span class="ldp-e2ee" title="UÃ§tan uca ÅŸifreli mesajlaÅŸma"><Icon name="lock" size={10} /></span>
+        <span class="ldp-e2ee" title="Uçtan uca şifreli mesajlaşma"><Icon name="lock" size={10} /></span>
       </div>
-      <div class="ldp-username">@{profile.username || profile.displayName || 'kullanÄ±cÄ±'}</div>
+      <div class="ldp-username">@{profile.username || profile.displayName || 'kullanıcı'}</div>
       {#if description}<p class="ldp-bio">{description}</p>{/if}
 
       {#if !isSelf && !isBot}
@@ -538,38 +538,38 @@
             <button class="ldp-btn primary" onclick={accept}><Icon name="check" size={14} /><span>Kabul Et</span></button>
             <button class="ldp-btn" onclick={startDm}><Icon name="chat" size={14} /><span>Mesaj</span></button>
           {:else if status === 'pending_outgoing'}
-            <button class="ldp-btn" onclick={cancelOutgoing}><Icon name="clock" size={14} /><span>Ä°stek GÃ¶nderildi</span></button>
+            <button class="ldp-btn" onclick={cancelOutgoing}><Icon name="clock" size={14} /><span>İstek Gönderildi</span></button>
           {:else if status === 'blocked'}
-            <button class="ldp-btn" onclick={unblock}><Icon name="unlock" size={14} /><span>Engeli KaldÄ±r</span></button>
+            <button class="ldp-btn" onclick={unblock}><Icon name="unlock" size={14} /><span>Engeli Kaldır</span></button>
           {:else}
-            <button class="ldp-btn primary" onclick={addFriend}><Icon name="users" size={14} /><span>ArkadaÅŸ Ekle</span></button>
+            <button class="ldp-btn primary" onclick={addFriend}><Icon name="users" size={14} /><span>Arkadaş Ekle</span></button>
           {/if}
           <button
             type="button"
             class="ldp-btn ldp-more"
             title="Daha fazla"
-            aria-label="Daha fazla iÅŸlem"
+            aria-label="Daha fazla işlem"
             onclick={(e) => {
               const items: ContextMenuItem[] = [
-                { label: 'KullanÄ±cÄ± ID Kopyala', icon: 'copy', onClick: async () => { await copyText(profile.userId); toastStore.success('KullanÄ±cÄ± ID kopyalandÄ±.'); } },
-                { label: 'Profil BaÄŸlantÄ±sÄ±nÄ± Kopyala', icon: 'link', onClick: copyProfileLink },
+                { label: 'Kullanıcı ID Kopyala', icon: 'copy', onClick: async () => { await copyText(profile.userId); toastStore.success('Kullanıcı ID kopyalandı.'); } },
+                { label: 'Profil Bağlantısını Kopyala', icon: 'link', onClick: copyProfileLink },
               ];
-              if (status === 'friends') items.unshift({ label: 'ArkadaÅŸÄ± Ã‡Ä±kar', icon: 'users', onClick: removeFriend });
+              if (status === 'friends') items.unshift({ label: 'Arkadaşı Çıkar', icon: 'users', onClick: removeFriend });
               if (!isBot) items.push({ label: 'Engelle', icon: 'shield', danger: true, onClick: block });
               menuItems = items;
               menuX = (e.currentTarget as HTMLElement).getBoundingClientRect().left;
               menuY = (e.currentTarget as HTMLElement).getBoundingClientRect().bottom + 4;
               menuOpen = true;
             }}
-          >â‹¯</button>
+          >⋯</button>
         </div>
       {/if}
 
       {#if !isSelf && !isBot}
         <div class="ldp-tabs" role="tablist">
-          <button class="ldp-tab" class:active={activeTab === 'overview'} onclick={() => (activeTab = 'overview')} role="tab">Genel BakÄ±ÅŸ</button>
+          <button class="ldp-tab" class:active={activeTab === 'overview'} onclick={() => (activeTab = 'overview')} role="tab">Genel Bakış</button>
           <button class="ldp-tab" class:active={activeTab === 'mutual_friends'} onclick={() => (activeTab = 'mutual_friends')} role="tab">
-            Ortak ArkadaÅŸlar{#if mutualFriends.length > 0}<em>{mutualFriends.length}</em>{/if}
+            Ortak Arkadaşlar{#if mutualFriends.length > 0}<em>{mutualFriends.length}</em>{/if}
           </button>
           <button class="ldp-tab" class:active={activeTab === 'mutual_spaces'} onclick={() => (activeTab = 'mutual_spaces')} role="tab">
             Ortak Sunucular{#if mutualSpaces.length > 0}<em>{mutualSpaces.length}</em>{/if}
@@ -594,11 +594,11 @@
                   {#if role.color}<i style="background:{role.color}"></i>{/if}
                   {role.name}
                   {#if canManageRoles}
-                    <button type="button" title="{role.name} rolÃ¼nÃ¼ kaldÄ±r" onclick={() => toggleRole(role.id)}>Ã—</button>
+                    <button type="button" title="{role.name} rolünü kaldır" onclick={() => toggleRole(role.id)}>×</button>
                   {/if}
                 </span>
               {/each}
-              {#if serverRoles.length === 0}<span class="ldp-muted">HenÃ¼z rol atanmamÄ±ÅŸ</span>{/if}
+              {#if serverRoles.length === 0}<span class="ldp-muted">Henüz rol atanmamış</span>{/if}
             </div>
             {#if showRolePicker && canManageRoles}
               <div class="ldp-picker">
@@ -614,7 +614,7 @@
 
         <div class="ldp-divider"></div>
         <div class="ldp-meta">
-          <div class="ldp-meta-row"><span>LD Chat'e KatÄ±lÄ±m</span><b>{full?.createdAt ? formatJoinDate(full.createdAt) : 'Bilinmiyor'}</b></div>
+          <div class="ldp-meta-row"><span>LD Chat'e Katılım</span><b>{full?.createdAt ? formatJoinDate(full.createdAt) : 'Bilinmiyor'}</b></div>
           {#if activity}
             <div class="ldp-meta-row"><span>{activity.kind === 'listening' ? 'Dinliyor' : 'Oynuyor'}</span><b>{activityDetail(activity)}</b></div>
           {/if}
@@ -627,7 +627,7 @@
               <span>{friend.displayName || friend.username}</span>
             </button>
           {/each}
-          {#if mutualFriends.length === 0}<div class="ldp-muted ldp-empty">Ortak arkadaÅŸ yok.</div>{/if}
+          {#if mutualFriends.length === 0}<div class="ldp-muted ldp-empty">Ortak arkadaş yok.</div>{/if}
         </div>
       {:else if activeTab === 'mutual_spaces'}
         <div class="ldp-list">
@@ -650,7 +650,7 @@
       src={avatarCropSrc}
       shape="circle"
       aspectRatio={1}
-      title="Profil FotoÄŸrafÄ±nÄ± Ayarla"
+      title="Profil Fotoğrafını Ayarla"
       onSave={handleAvatarCropSave}
       onClose={() => { avatarCropSrc = null; }}
     />
@@ -660,7 +660,7 @@
     <BannerCropModal
       src={bannerCropSrc}
       aspectRatio={3}
-      title="Profil BannerÄ±nÄ± Ayarla"
+      title="Profil Bannerını Ayarla"
       hasAvatarPreview={true}
       avatarName={displayName}
       avatarHash={avatarHash}
@@ -669,13 +669,13 @@
     />
   {/if}
 {:else}
-  <p class="veil-empty-inline">Profil bulunamadÄ±.</p>
+  <p class="veil-empty-inline">Profil bulunamadı.</p>
 {/if}
 
 <style>
   .veil-empty-inline { padding: 24px; text-align: center; color: #8b8b93; }
 
-  /* â”€â”€ 2026 compact profile â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */
+  /* ── 2026 compact profile ─────────────────────────────────────────── */
   .ldp {
     width: 100%;
     max-width: 520px;
@@ -720,6 +720,7 @@
     background: #111317;
   }
   .ldp-avatar :global(.avatar), .ldp-avatar :global(> *) { width: 112px; height: 112px; }
+  .ldp-avatar :global(.veil-avatar-fallback) { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; }
   .ldp-avatar-edit {
     position: absolute; right: 2px; bottom: 2px;
     width: 28px; height: 28px; border-radius: 999px;

@@ -1,4 +1,4 @@
-﻿<script lang="ts">
+<script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import Icon from '../ui/Icon.svelte';
   import { toastStore } from '$lib/stores/notifications';
@@ -83,7 +83,7 @@
   }
 
   function play(sound: ExternalSound) {
-    if (!inCall) { toastStore.warning('Ses tahtasÄ± iÃ§in Ã¶nce sesli kanala katÄ±l.'); return; }
+    if (!inCall) { toastStore.warning('Ses tahtası için önce sesli kanala katıl.'); return; }
     void playExternal(sound);
   }
 
@@ -146,7 +146,7 @@
     class:center={align === 'center'}
     class:end={align === 'end'}
     role="dialog"
-    aria-label="Ses TahtasÄ±"
+    aria-label="Ses Tahtası"
     tabindex="-1"
     data-popover-root
     onmousedown={(e) => e.stopPropagation()}
@@ -154,7 +154,7 @@
     <div class="sb2-head">
       <span class="sb2-title"><Icon name="music" size={15} /> SES TAHTASI</span>
       <div class="sb2-head-actions">
-        <button type="button" class="sb2-ghost" title="Ã‡alan sesi durdur" onclick={() => stopExternalPreview()}>
+        <button type="button" class="sb2-ghost" title="Çalan sesi durdur" onclick={() => stopExternalPreview()}>
           <Icon name="square" size={13} /> Durdur
         </button>
         <button type="button" class="sb2-icon" title="Kapat" aria-label="Kapat" onclick={onclose}>
@@ -167,7 +167,7 @@
       <Icon name="search" size={14} />
       <input
         type="search"
-        placeholder="Ses araâ€¦"
+        placeholder="Ses ara…"
         value={query}
         oninput={(e) => onSearchInput((e.currentTarget as HTMLInputElement).value)}
       />
@@ -176,10 +176,10 @@
 
     {#if !query.trim()}
       <div class="sb2-tabs" role="tablist">
-        <button class="sb2-tab" class:active={tab === 'top'} onclick={() => selectTab('top')}>En Ã‡ok KullanÄ±lanlar</button>
+        <button class="sb2-tab" class:active={tab === 'top'} onclick={() => selectTab('top')}>En Çok Kullanılanlar</button>
         <button class="sb2-tab" class:active={tab === 'favorites'} onclick={() => selectTab('favorites')}>Favorilerim</button>
         <button class="sb2-tab" class:active={tab === 'trending'} onclick={() => selectTab('trending')}>Trendler</button>
-        <button class="sb2-tab" class:active={tab === 'custom'} onclick={() => selectTab('custom')}>Ã–zel Sesler</button>
+        <button class="sb2-tab" class:active={tab === 'custom'} onclick={() => selectTab('custom')}>Özel Sesler</button>
       </div>
     {/if}
 
@@ -187,10 +187,10 @@
       {#if error}
         <div class="sb2-empty">{error}</div>
       {:else if loading || searching}
-        <div class="sb2-empty">YÃ¼kleniyorâ€¦</div>
+        <div class="sb2-empty">Yükleniyor…</div>
       {:else if tab === 'custom' && !query.trim()}
         <button type="button" class="sb2-add" onclick={openFilePicker} disabled={adding}>
-          <Icon name="plus" size={14} /> {adding ? 'Ekleniyorâ€¦' : 'Ã–zel Ses Ekle (.mp3 / .wav)'}
+          <Icon name="plus" size={14} /> {adding ? 'Ekleniyor…' : 'Özel Ses Ekle (.mp3 / .wav)'}
         </button>
         <div class="sb2-grid">
           {#each board.custom as sound (sound.id)}
@@ -199,15 +199,15 @@
                 <span class="sb2-name">{sound.name}</span>
                 <span class="sb2-count">â–¶ {stats[sound.id]?.count ?? 0}</span>
               </button>
-              <button class="sb2-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>â˜…</button>
-              <button class="sb2-del" title="KaldÄ±r" onclick={() => removeCustomSound(sound.id)}><Icon name="x" size={11} /></button>
+              <button class="sb2-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>★</button>
+              <button class="sb2-del" title="Kaldır" onclick={() => removeCustomSound(sound.id)}><Icon name="x" size={11} /></button>
             </div>
           {/each}
         </div>
-        {#if board.custom.length === 0}<div class="sb2-empty">HenÃ¼z Ã¶zel ses eklenmedi.</div>{/if}
+        {#if board.custom.length === 0}<div class="sb2-empty">Henüz özel ses eklenmedi.</div>{/if}
       {:else if activeList.length === 0}
         <div class="sb2-empty">
-          {tab === 'favorites' && !query.trim() ? 'HenÃ¼z favori ses yok.' : 'SonuÃ§ bulunamadÄ±.'}
+          {tab === 'favorites' && !query.trim() ? 'Henüz favori ses yok.' : 'Sonuç bulunamadı.'}
         </div>
       {:else}
         <div class="sb2-grid">
@@ -222,7 +222,7 @@
                 class:on={isFavorite(sound.id)}
                 title="Favori"
                 onclick={() => toggleFavorite(sound)}
-              >â˜…</button>
+              >★</button>
             </div>
           {/each}
         </div>
@@ -247,7 +247,7 @@
       </label>
     </div>
     <input bind:this={fileInput} type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden onchange={onFilePicked} />
-    <div class="sb2-powered">MyInstants â€¢ LD Chat</div>
+    <div class="sb2-powered">MyInstants • LD Chat</div>
   </div>
 {/if}
 
@@ -256,8 +256,8 @@
     position: absolute;
     bottom: calc(100% + 8px);
     left: 0;
-    width: 460px;
-    max-height: 560px;
+    width: min(460px, calc(100vw - 24px));
+    max-height: min(560px, calc(100vh - 140px));
     display: flex;
     flex-direction: column;
     background: #14181f;
@@ -268,8 +268,8 @@
     overflow: hidden;
     color: #d1d5db;
   }
-  .sb2.center { left: 50%; transform: translateX(-50%); }
-  .sb2.end { left: auto; right: 0; }
+  .sb2.center { left: 0; transform: none; }
+  .sb2.end { left: 0; right: auto; }
   .sb2-head {
     display: flex; align-items: center; justify-content: space-between;
     padding: 12px 14px 8px; gap: 8px;

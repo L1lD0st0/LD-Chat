@@ -1,4 +1,4 @@
-﻿<script lang="ts">
+<script lang="ts">
   import { onMount, onDestroy, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import Icon from '$lib/components/ui/Icon.svelte';
@@ -69,7 +69,7 @@
       setupVideo();
       if (announce) void publish('WATCH_START');
     } catch (err) {
-      error = String(err).replace(/^Error:\s*/, '') || 'Video aÃ§Ä±lamadÄ±.';
+      error = String(err).replace(/^Error:\s*/, '') || 'Video açılamadı.';
     } finally {
       loading = false;
     }
@@ -196,7 +196,7 @@
 
   function resync(): void {
     publish('WATCH_SEEK');
-    toastStore.info('Senkronizasyon isteÄŸi gÃ¶nderildi.');
+    toastStore.info('Senkronizasyon isteği gönderildi.');
   }
 
   function closePlayer(announce = true): void {
@@ -215,7 +215,7 @@
   async function copyLink(): Promise<void> {
     if (!sourceUrl) return;
     await copyText(sourceUrl);
-    toastStore.success('BaÄŸlantÄ± kopyalandÄ±.');
+    toastStore.success('Bağlantı kopyalandı.');
   }
 
   function onVideoEvent(type: 'play' | 'pause' | 'seeked' | 'ratechange'): void {
@@ -230,13 +230,13 @@
 <div class="wt">
   <div class="wt-head">
     <div class="wt-info">
-      <strong>{title || 'Birlikte Ä°zle'}</strong>
-      <span class="wt-meta">{hostUserId ? `@${hostUserId.slice(0, 8)} â€¢ ` : ''}{isLive ? 'CanlÄ±' : 'Video'}</span>
-      <span class="wt-sync" class:on={synced}>â— {synced ? 'Senkronize' : 'BaÄŸlanÄ±yor'}</span>
+      <strong>{title || 'Birlikte İzle'}</strong>
+      <span class="wt-meta">{hostUserId ? `@${hostUserId.slice(0, 8)} • ` : ''}{isLive ? 'Canlı' : 'Video'}</span>
+      <span class="wt-sync" class:on={synced}>● {synced ? 'Senkronize' : 'Bağlanıyor'}</span>
     </div>
     <div class="wt-actions">
       <button type="button" class="wt-btn" onclick={resync} title="Yeniden senkronize et"><Icon name="refresh-cw" size={13} /></button>
-      <button type="button" class="wt-btn" onclick={copyLink} title="BaÄŸlantÄ±yÄ± kopyala"><Icon name="link" size={13} /></button>
+      <button type="button" class="wt-btn" onclick={copyLink} title="Bağlantıyı kopyala"><Icon name="link" size={13} /></button>
       <button type="button" class="wt-btn" onclick={() => closePlayer()} title="Kapat"><Icon name="x" size={14} /></button>
     </div>
   </div>
@@ -244,12 +244,12 @@
   <div class="wt-input">
     <input
       type="url"
-      placeholder="YouTube / Twitch / .mp4 / .m3u8 baÄŸlantÄ±sÄ±â€¦"
+      placeholder="YouTube / Twitch / .mp4 / .m3u8 bağlantısı…"
       bind:value={urlInput}
       onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void openUrl(urlInput); urlInput = ''; } }}
     />
     <button type="button" disabled={loading} onclick={() => { void openUrl(urlInput); urlInput = ''; }}>
-      {loading ? 'Ã‡Ã¶zÃ¼mleniyorâ€¦' : 'AÃ§'}
+      {loading ? 'Çözümleniyor…' : 'Aç'}
     </button>
   </div>
 
@@ -268,11 +268,11 @@
         onratechange={() => onVideoEvent('ratechange')}
       ></video>
       <div class="wt-controls">
-        <button type="button" onclick={togglePlay}>â–¶ / â¸</button>
-        <button type="button" onclick={() => seek(-10)}>âˆ’10s</button>
+        <button type="button" onclick={togglePlay}>▶ / ⏸</button>
+        <button type="button" onclick={() => seek(-10)}>−10s</button>
         <button type="button" onclick={() => seek(10)}>+10s</button>
         {#each [0.75, 1, 1.25, 1.5, 2] as r (r)}
-          <button type="button" class:active={rate === r} onclick={() => setRate(r)}>{r}Ã—</button>
+          <button type="button" class:active={rate === r} onclick={() => setRate(r)}>{r}×</button>
         {/each}
         <label class="wt-vol">
           <Icon name="volume" size={13} />
@@ -282,7 +282,7 @@
         </label>
       </div>
     {:else}
-      <div class="wt-empty">{inCall ? 'Bir baÄŸlantÄ± yapÄ±ÅŸtÄ±rÄ±p â€œAÃ§â€ de.' : 'Birlikte izlemek iÃ§in Ã¶nce sesli kanala katÄ±l.'}</div>
+      <div class="wt-empty">{inCall ? 'Bir bağlantı yapıştırıp "Aç" de.' : 'Birlikte izlemek için önce sesli kanala katıl.'}</div>
     {/if}
   </div>
 </div>

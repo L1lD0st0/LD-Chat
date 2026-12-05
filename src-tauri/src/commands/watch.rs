@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -27,11 +29,22 @@ struct CacheEntry {
 }
 
 static CACHE: Lazy<Mutex<HashMap<String, CacheEntry>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static INFLIGHT: Lazy<Mutex<std::collections::HashSet<String>>> = Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
 const TTL: Duration = Duration::from_secs(15 * 60);
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn ytdlp_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
 fn find_ytdlp() -> Option<String> {
     for candidate in ["yt-dlp", "yt-dlp.exe"] {
-        if Command::new(candidate).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        if ytdlp_command(candidate).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
             return Some(candidate.to_string());
         }
     }
@@ -62,13 +75,13 @@ fn resolve_sync(url: &str) -> VeilResult<WatchMedia> {
         )
     })?;
 
-    let output = Command::new(&bin)
+    let output = ytdlp_command(&bin)
         .args([
             "--no-warnings",
             "--no-playlist",
             "-j",
             "-f",
-            "best[ext=mp4][height<=1080]/best[height<=1080]/best",
+            "b[height<=1080]/b/best",
             url,
         ])
         .output()
@@ -92,6 +105,7 @@ fn resolve_sync(url: &str) -> VeilResult<WatchMedia> {
                 .and_then(|v| v.as_array())
                 .and_then(|arr| arr.iter().find_map(|f| f.get("url").and_then(|u| u.as_str())))
         })
+        .or_else(|| json.get("manifest_url").and_then(|v| v.as_str()))
         .ok_or_else(|| VeilError::Network("Video akışı bulunamadı.".into()))?
         .to_string();
     let title = json
@@ -125,11 +139,31 @@ pub async fn resolve_watch_media(url: String) -> Result<WatchMedia, VeilError> {
         }
     }
 
+    // Deduplicate concurrent resolves for the same URL.
+    let already_inflight = {
+        let mut inflight = INFLIGHT.lock().unwrap();
+        !inflight.insert(trimmed.clone())
+    };
+    if already_inflight {
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(cache) = CACHE.lock() {
+                if let Some(hit) = cache.get(&trimmed) {
+                    if hit.at.elapsed() < TTL {
+                        return Ok(hit.value.clone());
+                    }
+                }
+            }
+        }
+    }
     let key = trimmed.clone();
     let resolved = tauri::async_runtime::spawn_blocking(move || resolve_sync(&key))
         .await
         .map_err(|_| VeilError::Network("Video çözümleme iptal edildi.".into()))??;
 
+    if let Ok(mut inflight) = INFLIGHT.lock() {
+        inflight.remove(&trimmed);
+    }
     if let Ok(mut cache) = CACHE.lock() {
         if cache.len() > 100 {
             cache.clear();

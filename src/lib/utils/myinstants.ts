@@ -1,4 +1,6 @@
-/** MyInstants proxy API (ttmadethat.shop) — cached on our VPS. */
+/** MyInstants sounds via the Tauri Rust bridge (VPS cache + direct scrape fallback). */
+import { invoke } from '@tauri-apps/api/core';
+
 export interface MyInstantsSound {
   id: string;
   name: string;
@@ -6,26 +8,24 @@ export interface MyInstantsSound {
   slug?: string;
 }
 
-const BASE = 'https://ttmadethat.shop/api/myinstants';
+type Endpoint = 'trending' | 'best' | 'search';
 
-async function get(path: string, params: Record<string, string>): Promise<MyInstantsSound[]> {
-  const qs = new URLSearchParams(params).toString();
-  const res = await fetch(`${BASE}${path}?${qs}`);
-  if (!res.ok) throw new Error(`MyInstants ${res.status}`);
-  const json = (await res.json()) as { items?: MyInstantsSound[] };
-  return Array.isArray(json.items)
-    ? json.items.filter((i) => i && typeof i.id === 'string' && typeof i.url === 'string')
-    : [];
+function get(endpoint: Endpoint, query: string, page = 1): Promise<MyInstantsSound[]> {
+  return invoke<MyInstantsSound[]>('fetch_myinstants', {
+    endpoint,
+    query,
+    page,
+  });
 }
 
 export function fetchTrending(page = 1): Promise<MyInstantsSound[]> {
-  return get('/trending', { q: 'tr', page: String(page) });
+  return get('trending', 'tr', page);
 }
 
 export function fetchBest(page = 1): Promise<MyInstantsSound[]> {
-  return get('/best', { q: 'tr', page: String(page) });
+  return get('best', 'tr', page);
 }
 
 export function searchSounds(query: string, page = 1): Promise<MyInstantsSound[]> {
-  return get('/search', { q: query, page: String(page) });
+  return get('search', query, page);
 }

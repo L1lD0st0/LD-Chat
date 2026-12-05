@@ -1,4 +1,4 @@
-﻿/**
+/**
  * veilanon — 25 Premium Theme Presets Catalog
  * Handcrafted, zero-AI-slop design tokens for 25 unique themes (Dark + Light variants).
  * High-contrast, WCAG 4.5:1 compliant, with automatic brand foreground calculation.

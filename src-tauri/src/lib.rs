@@ -517,6 +517,7 @@ pub fn run() {
             soundboard::soundboard_register_play,
             soundboard::soundboard_toggle_favorite,
             soundboard::soundboard_favorites,
+            soundboard::fetch_myinstants,
             watch::resolve_watch_media,
             spaces::channels_update_overrides,
             spaces::channels_get_overrides,

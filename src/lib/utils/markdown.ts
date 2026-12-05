@@ -1,11 +1,11 @@
 /**
- * veilanon â€” SAFE markdown renderer.
+ * veilanon — SAFE markdown renderer.
  *
  * SECURITY CONTRACT:
  *  - Never renders raw HTML from message content. Every token of user text is escaped.
  *  - Only our own spans/links are emitted; hrefs are restricted to http:/https:.
- *  - Spoilers toggle via CSS class (`.revealed`) â€” content stays hidden until clicked.
- *  - Render with `{@html renderMarkdown(content)}` â€” safe because all user text is escaped.
+ *  - Spoilers toggle via CSS class (`.revealed`) — content stays hidden until clicked.
+ *  - Render with `{@html renderMarkdown(content)}` — safe because all user text is escaped.
  */
 
 import { trustedDomainsStore } from '$lib/stores/trustedDomains';
@@ -25,7 +25,7 @@ export function escapeHtml(text: string): string {
 
 /**
  * Restrict links to http/https + bare domains; anything else renders as plain text.
- * Universal domain detection â€” covers ALL TLDs worldwide (ccTLD, gTLD, new gTLD, multi-level).
+ * Universal domain detection — covers ALL TLDs worldwide (ccTLD, gTLD, new gTLD, multi-level).
  */
 function sanitizeUrl(url: string): string | null {
   const trimmed = url.trim();
@@ -95,7 +95,7 @@ function renderToken(token: Token): string {
     case 'italic':
       return `<em>${text}</em>`;
     case 'inline_code': {
-      // Code block vs inline: multi-line â†’ block container.
+      // Code block vs inline: multi-line → block container.
       if (token.text.includes('\n')) {
         return `<pre class="veil-code-block">${escapeHtml(token.text.trim())}</pre>`;
       }

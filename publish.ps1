@@ -69,7 +69,7 @@ if ([string]::IsNullOrWhiteSpace($Notes)) {
 }
 
 # 3. Derleme ve İmzalama (npm run tauri build)
-$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "C:\Users\lildosto\.cargo_targets\ld-chat" }
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "D:\cargo_targets\ld-chat" }
 $targetBase = Join-Path $targetRoot "release"
 $nsisExe = Join-Path $targetBase "bundle\nsis\LD Chat_${version}_x64-setup.exe"
 $nsisSig = Join-Path $targetBase "bundle\nsis\LD Chat_${version}_x64-setup.exe.sig"

@@ -52,7 +52,7 @@
 
   const activeDmChannel = $derived(spaces.dmChannels.find(d => d.id === ui.activeDmId) ?? null);
   const isGroupDm = $derived(activeDmChannel?.channelType === 'group_dm');
-  // MemberList yalnızca Sunucularda veya Grup DM'lerde açılır; 1:1 DM'de asla açılmaz.
+  // MemberList yalnÄ±zca Sunucularda veya Grup DM'lerde aÃ§Ä±lÄ±r; 1:1 DM'de asla aÃ§Ä±lmaz.
   const canShowMembers = $derived(Boolean(ui.activeChannelId) || (Boolean(ui.activeDmId) && isGroupDm));
   const shouldRenderMembers = $derived(ui.showMemberList && canShowMembers);
 
@@ -464,7 +464,7 @@
           disabled={retryingMls}
           onclick={() => void retryActiveMlsHandshake()}
         >
-          {retryingMls ? 'Kontrol ediliyor…' : 'Yenile'}
+          {retryingMls ? 'Kontrol ediliyorâ€¦' : 'Yenile'}
         </button>
       </div>
     {/if}
@@ -496,11 +496,11 @@
 {#if ui.openModal === 'settings'}
   <SettingsModal />
 {:else if ui.openModal === 'create-space'}
-  <Modal open title="Topluluk Oluştur" onClose={closeModal}>
+  <Modal open title="Topluluk OluÅŸtur" onClose={closeModal}>
     <CreateSpace />
   </Modal>
 {:else if ui.openModal === 'create-channel'}
-  <Modal open title="Kanal Oluştur" onClose={closeModal}>
+  <Modal open title="Kanal OluÅŸtur" onClose={closeModal}>
     <CreateChannelModal />
   </Modal>
 {:else if ui.openModal === 'create-group-dm'}
@@ -512,20 +512,20 @@
     <InviteModal />
   </Modal>
 {:else if ui.openModal === 'user-profile'}
-  <Modal open title={profileTitle} onClose={closeModal}>
+  <Modal open onClose={closeModal}>
     <UserProfile />
   </Modal>
 {:else if ui.openModal === 'channel-edit'}
-  <Modal open title="Kanal Ayarları & İzinler" size="xl" onClose={closeModal}>
+  <Modal open title="Kanal AyarlarÄ± & Ä°zinler" size="xl" onClose={closeModal}>
     <ChannelSettingsModal />
   </Modal>
 {:else if ui.openModal === 'channel-settings' || ui.openModal === 'space-settings'}
   {#if modalData?.channelId}
-    <Modal open title="Kanal Ayarları & İzinler" size="xl" onClose={closeModal}>
+    <Modal open title="Kanal AyarlarÄ± & Ä°zinler" size="xl" onClose={closeModal}>
       <ChannelSettingsModal />
     </Modal>
   {:else}
-    <Modal open title={spaceModalTitle ?? 'Topluluk Ayarları'} size="xl" onClose={closeModal}>
+    <Modal open title={spaceModalTitle ?? 'Topluluk AyarlarÄ±'} size="xl" onClose={closeModal}>
       <SpaceSettings />
     </Modal>
   {/if}
@@ -535,9 +535,9 @@
   </Modal>
 {/if}
 
-<!-- Custom confirmation dialog — replaces browser/webview confirm() -->
+<!-- Custom confirmation dialog â€” replaces browser/webview confirm() -->
 <ConfirmDialog />
-<!-- Custom input dialog — replaces browser/webview prompt() -->
+<!-- Custom input dialog â€” replaces browser/webview prompt() -->
 <InputDialog />
 
 <style>
@@ -589,3 +589,4 @@
     50% { opacity: 1; transform: scale(1.15); }
   }
 </style>
+

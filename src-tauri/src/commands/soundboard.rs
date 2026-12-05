@@ -133,3 +133,107 @@ pub async fn soundboard_toggle_favorite(
     )?;
     Ok(favorite)
 }
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyInstantsSound {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+}
+
+fn enc(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn decode_entities(value: &str) -> String {
+    value
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#x27;", "'")
+}
+
+fn scrape_myinstants(html: &str) -> Vec<MyInstantsSound> {
+    static PLAY_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"onclick="play\('([^']+)'\s*,\s*'[^']*'\s*,\s*'([^']+)'\)"#).unwrap()
+    });
+    static NAME_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"instant-link[^>]*>([^<]+)<"#).unwrap()
+    });
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for chunk in html.split("<div class=\"instant\">").skip(1) {
+        let (Some(play), Some(name)) = (PLAY_RE.captures(chunk), NAME_RE.captures(chunk)) else { continue };
+        let path = play.get(1).map(|m| m.as_str()).unwrap_or("");
+        let slug = play.get(2).map(|m| m.as_str()).unwrap_or("");
+        if slug.is_empty() || !seen.insert(slug.to_string()) { continue; }
+        out.push(MyInstantsSound {
+            id: slug.to_string(),
+            name: decode_entities(name.get(1).map(|m| m.as_str()).unwrap_or("Ses").trim()),
+            url: format!("https://www.myinstants.com{}", if path.starts_with('/') { path.to_string() } else { format!("/{path}") }),
+        });
+        if out.len() >= 42 { break; }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn fetch_myinstants(
+    endpoint: String,
+    query: String,
+    page: u32,
+) -> Result<Vec<MyInstantsSound>, crate::error::VeilError> {
+    let endpoint = match endpoint.as_str() {
+        "trending" | "best" | "search" => endpoint,
+        _ => return Err(crate::error::VeilError::InvalidInput("Geçersiz MyInstants ucu".into())),
+    };
+    let page = page.max(1);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) LD-Chat/1.0")
+        .build()
+        .map_err(|e| crate::error::VeilError::Network(e.to_string()))?;
+
+    // 1) Our cached VPS proxy.
+    let proxy_url = format!(
+        "https://ttmadethat.shop/api/myinstants/{}?q={}&page={}",
+        endpoint,
+        enc(&query),
+        page
+    );
+    if let Ok(res) = client.get(&proxy_url).send().await {
+        if res.status().is_success() {
+            if let Ok(json) = res.json::<serde_json::Value>().await {
+                if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
+                    let parsed: Vec<MyInstantsSound> = items.iter().filter_map(|item| {
+                        Some(MyInstantsSound {
+                            id: item.get("id")?.as_str()?.to_string(),
+                            name: item.get("name")?.as_str()?.to_string(),
+                            url: item.get("url")?.as_str()?.to_string(),
+                        })
+                    }).collect();
+                    if !parsed.is_empty() { return Ok(parsed); }
+                }
+            }
+        }
+    }
+
+    // 2) Direct scrape fallback; never surface a "Failed to fetch" to the UI.
+    let direct = match endpoint.as_str() {
+        "search" => format!("https://www.myinstants.com/search/?name={}&page={}", enc(&query), page),
+        "best" => format!("https://www.myinstants.com/index/tr/?sort=best&page={}", page),
+        _ => format!("https://www.myinstants.com/index/tr/?page={}", page),
+    };
+    let html = client
+        .get(&direct)
+        .send()
+        .await
+        .map_err(|e| crate::error::VeilError::Network(e.to_string()))?
+        .text()
+        .await
+        .map_err(|e| crate::error::VeilError::Network(e.to_string()))?;
+    Ok(scrape_myinstants(&html))
+}

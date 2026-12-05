@@ -1,5 +1,5 @@
 /**
- * veilanon â€” Trusted Domains & Safe Link Redirect Manager
+ * veilanon — Trusted Domains & Safe Link Redirect Manager
  * Handles whitelist of safe domains, confirmation prompts, and preferences.
  */
 import { writable, get } from 'svelte/store';

@@ -389,7 +389,7 @@
   {#if loading}
     <div class="veil-spinner" style="margin:3rem auto;"></div>
   {:else if settings}
-    <!-- ── ZERO-LEAK OTOMATİK EKRAN PAYLAÅIMI KALKANI ──────────────────────── -->
+    <!-- ── ZERO-LEAK OTOMATİK EKRAN PAYLAŞIMI KALKANI ──────────────────────── -->
     <div class="veil-settings-group privacy-shield-box">
       <div class="veil-settings-group-label shield-header">
         <div class="shield-header-left">
@@ -549,14 +549,14 @@
       {/if}
     </div>
 
-    <!-- ── AÄ & BAÄLANTI GİZLİLİÄİ (KOMPAKT) ────────────────────────────── -->
+    <!-- ── AĞ & BAĞLANTI GİZLİLİĞİ (KOMPAKT) ────────────────────────────── -->
     {@const netPriv = getNetworkPrivacy()}
     {@const netLevel = levelFromMode(netPriv.mode)}
     <div class="veil-settings-group compact-card">
       <div class="compact-head">
         <div class="compact-head-left">
           <Icon name="globe-lock" size={16} />
-          <span class="compact-title">Trafik Åifreleme Seviyesi</span>
+          <span class="compact-title">Trafik Şifreleme Seviyesi</span>
         </div>
         <span class="compact-state" class:on={netPriv.mode !== 'direct'}>• {netModeLabel(netPriv.mode)}</span>
       </div>
@@ -722,7 +722,7 @@
       {/if}
     </div>
 
-    <!-- ── BAÄLANTI KONTROLÜ (KOMPAKT) ───────────────────────────────────── -->
+    <!-- ── BAĞLANTI KONTROLÜ (KOMPAKT) ───────────────────────────────────── -->
     <div class="veil-settings-group compact-card">
       <div class="compact-head">
         <div class="compact-head-left">
@@ -738,7 +738,7 @@
         <span class="conn-dot" class:warn={censorshipDetected}></span>
         <span>
           {#if !hasTested && !proxyTestResult && !asnResult}
-            Bağlantıyı test etmek için “Test Et” düğmesine bas.
+            Bağlantıyı test etmek için "Test Et" düğmesine bas.
           {:else if censorshipDetected}
             İnternetinde kısıtlama algılandı. Daha stabil bağlantı için Orta (Shadowsocks), Yüksek (WireGuard) veya Güçlü (Tor) modunu seçebilirsin.
           {:else}
@@ -790,7 +790,7 @@
       </div>
     </div>
 
-    <!-- ── MESAJLAR & ETKİLEÅİM ───────────────────────────────────────────── -->
+    <!-- ── MESAJLAR & ETKİLEŞİM ───────────────────────────────────────────── -->
     <div class="veil-settings-group">
       <div class="veil-settings-group-label">Mesajlar & Etkileşim</div>
       
@@ -838,7 +838,7 @@
       </div>
     </div>
 
-    <!-- ── MEDYA & BAÄLANTILAR ────────────────────────────────────────────── -->
+    <!-- ── MEDYA & BAĞLANTILAR ────────────────────────────────────────────── -->
     <div class="veil-settings-group">
       <div class="veil-settings-group-label">Medya & Bağlantılar</div>
       <div class="veil-settings-row">
