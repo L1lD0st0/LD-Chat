@@ -984,18 +984,41 @@
     {#if botEmbed}
       <div class="veil-embed" style="border-left-color: {botEmbed.color};">
         <div class="veil-embed-body">
+          {#if botEmbed.authorName}
+            <div class="veil-embed-author">
+              {#if botEmbed.authorIcon}
+                <img
+                  class="veil-embed-author-icon"
+                  src={botEmbed.authorIcon}
+                  alt=""
+                  loading="lazy"
+                  onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+                />
+              {/if}
+              {#if botEmbed.authorUrl}
+                <a
+                  class="veil-embed-author-name"
+                  href={botEmbed.authorUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                >{botEmbed.authorName}</a>
+              {:else}
+                <span class="veil-embed-author-name">{botEmbed.authorName}</span>
+              {/if}
+            </div>
+          {/if}
           {#if botEmbed.title}
             <div class="veil-embed-title">{botEmbed.title}</div>
           {/if}
           {#if botEmbed.description}
-            <div class="veil-embed-desc">{botEmbed.description}</div>
+            <div class="veil-embed-desc"><Markdown content={botEmbed.description} /></div>
           {/if}
           {#if botEmbed.fields.length > 0}
             <div class="veil-embed-fields">
               {#each botEmbed.fields as field, i (`${i}:${field.name}`)}
                 <div class="veil-embed-field" class:full={!field.inline}>
                   <div class="veil-embed-field-name">{field.name}</div>
-                  <div class="veil-embed-field-value">{field.value}</div>
+                  <div class="veil-embed-field-value"><Markdown content={field.value} /></div>
                 </div>
               {/each}
             </div>

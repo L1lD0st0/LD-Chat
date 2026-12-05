@@ -157,6 +157,9 @@ export interface BotEmbed {
   title: string | null;
   description: string | null;
   color: string;
+  authorName: string | null;
+  authorIcon: string | null;
+  authorUrl: string | null;
   thumbnail: string | null;
   image: string | null;
   fields: BotEmbedField[];
@@ -667,10 +670,21 @@ export function asEmbed(value: unknown): BotEmbed | null {
     })
     .filter((field) => field.name || field.value);
 
+  const author = record(embed.author);
+  const authorName =
+    typeof embed.author === 'string'
+      ? nullableText(embed.author)
+      : nullableText(author.name);
+  const authorIcon = nullableText(author.icon_url ?? author.iconUrl ?? author.iconURL);
+  const authorUrl = nullableText(author.url);
+
   return {
     title: nullableText(embed.title),
     description: nullableText(embed.description),
     color: embedColor(embed.color),
+    authorName,
+    authorIcon,
+    authorUrl,
     thumbnail: nullableText(embed.thumbnail),
     image: nullableText(embed.image),
     fields,

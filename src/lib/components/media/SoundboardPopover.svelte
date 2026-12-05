@@ -11,6 +11,7 @@
     setIncomingGain,
     setOutgoingGain,
     soundboardState,
+    soundboardFavorites,
     soundboardStats,
     stopExternalPreview,
     toggleSoundboardFavorite,
@@ -29,6 +30,7 @@
   type Tab = 'top' | 'favorites' | 'trending' | 'custom';
   const board = $derived($soundboardState);
   const stats = $derived($soundboardStats);
+  const favorites = $derived($soundboardFavorites);
   const inCall = $derived($mediaStore.isInCall);
 
   let tab = $state<Tab>('top');
@@ -39,29 +41,11 @@
   let trending: MyInstantsSound[] = $state([]);
   let best: MyInstantsSound[] = $state([]);
   let results: MyInstantsSound[] = $state([]);
-  let favorites = $state<ExternalSound[]>([]);
   let fileInput = $state<HTMLInputElement | null>(null);
   let adding = $state(false);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const FAV_KEY = 'ldchat_soundboard_favorites_v1';
-
-  function loadFavorites(): ExternalSound[] {
-    if (typeof localStorage === 'undefined') return [];
-    try {
-      const raw = localStorage.getItem(FAV_KEY);
-      const arr = raw ? JSON.parse(raw) : [];
-      return Array.isArray(arr) ? arr.filter((x) => x && typeof x.id === 'string' && typeof x.url === 'string') : [];
-    } catch {
-      return [];
-    }
-  }
-  function saveFavorites(list: ExternalSound[]) {
-    favorites = list;
-    try { localStorage.setItem(FAV_KEY, JSON.stringify(list)); } catch { /* quota */ }
-  }
   onMount(() => {
-    favorites = loadFavorites();
     initSoundboard();
     void loadTab('top');
     void loadTab('trending');
@@ -104,13 +88,7 @@
   }
 
   function toggleFavorite(sound: ExternalSound) {
-    toggleSoundboardFavorite(sound.id);
-    if (isFavorite(sound.id)) {
-      saveFavorites(favorites.filter((f) => f.id !== sound.id));
-    } else {
-      const exists = favorites.some((f) => f.id === sound.id);
-      if (!exists) saveFavorites([{ id: sound.id, name: sound.name, url: sound.url }, ...favorites].slice(0, 100));
-    }
+    toggleSoundboardFavorite(sound.id, sound.name, sound.url);
   }
 
   function openFilePicker() { fileInput?.click(); }

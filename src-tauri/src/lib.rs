@@ -1,4 +1,4 @@
-﻿//! veilanon â€” Privacy-first, open-source desktop communication platform
+//! veilanon â€” Privacy-first, open-source desktop communication platform
 //! Copyright Â© 2026 aegisSoft â€” https://www.aegissoft.com.tr/
 //! AGPL-3.0 License â€” https://github.com/MrSpy00/veilanon
 //!
@@ -516,6 +516,7 @@ pub fn run() {
             soundboard::soundboard_stats,
             soundboard::soundboard_register_play,
             soundboard::soundboard_toggle_favorite,
+            soundboard::soundboard_favorites,
             spaces::channels_update_overrides,
             spaces::channels_get_overrides,
             spaces::invites_create,
@@ -660,4 +661,5 @@ pub(crate) fn default_log_dir() -> std::path::PathBuf {
     }
     std::path::PathBuf::from("logs")
 }
+
 

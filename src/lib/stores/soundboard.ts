@@ -120,6 +120,7 @@ function readStats(): Record<string, SoundStat> {
 }
 
 export const soundboardStats = writable<Record<string, SoundStat>>(readStats());
+export const soundboardFavorites = writable<ExternalSound[]>([]);
 
 function persistStats(next: Record<string, SoundStat>) {
   if (typeof window === 'undefined') return;
@@ -137,7 +138,7 @@ export function registerSoundboardPlay(id: string): void {
   void invoke<number>('soundboard_register_play', { id }).catch(() => {});
 }
 
-export function toggleSoundboardFavorite(id: string): boolean {
+export function toggleSoundboardFavorite(id: string, name?: string, url?: string): boolean {
   let favorite = false;
   soundboardStats.update((stats) => {
     const prev = stats[id] ?? { count: 0, favorite: false };
@@ -146,7 +147,15 @@ export function toggleSoundboardFavorite(id: string): boolean {
     persistStats(next);
     return next;
   });
-  void invoke<boolean>('soundboard_toggle_favorite', { id }).catch(() => {});
+  void invoke<boolean>('soundboard_toggle_favorite', { id, name: name ?? null, url: url ?? null })
+    .then((nextFavorite) => {
+      soundboardFavorites.update((list) => {
+        if (!nextFavorite) return list.filter((f) => f.id !== id);
+        if (list.some((f) => f.id === id) || !name || !url) return list;
+        return [{ id, name, url }, ...list];
+      });
+    })
+    .catch(() => {});
   return favorite;
 }
 
@@ -608,6 +617,11 @@ export function initSoundboard(): void {
   if (initialized) return;
   initialized = true;
   mediaStore.onRoomData((payload) => handlePayload(payload));
+  void invoke<Array<{ id: string; name: string; url: string }>>('soundboard_favorites')
+    .then((rows) => {
+      if (Array.isArray(rows)) soundboardFavorites.set(rows.map((r) => ({ id: r.id, name: r.name, url: r.url })));
+    })
+    .catch(() => {});
   void invoke<Array<{ id: string; playCount: number; favorite: boolean }>>('soundboard_stats')
     .then((rows) => {
       if (!Array.isArray(rows) || rows.length === 0) return;
