@@ -2376,7 +2376,29 @@ pub async fn delete_message(
 ) -> Result<(), VeilError> {
     let msg_uuid = Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
     let db = state.db.read().await;
+
+    // Permission gate: own messages always, otherwise a server space requires
+    // owner / administrator / manage_messages. DM messages stay author-only.
+    let msg = db
+        .get_message(&msg_uuid)?
+        .ok_or_else(|| VeilError::InvalidInput("Mesaj bulunamadı.".into()))?;
+    if msg.sender_id != identity.id {
+        let channel = db.get_channel(&msg.channel_id, None).ok().flatten();
+        let space_id = channel.and_then(|c| c.space_id);
+        let Some(space_id) = space_id else {
+            return Err(VeilError::PermissionDenied);
+        };
+        if !super::spaces::can_moderate(&db, &space_id, &identity.id, "manage_messages")? {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
     db.soft_delete_message(&msg_uuid)?;
     drop(db);
 

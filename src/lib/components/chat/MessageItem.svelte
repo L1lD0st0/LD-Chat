@@ -198,6 +198,15 @@
 
   const auth = $derived($authStore);
 
+  // Message deletion: own messages, plus server moderators (owner /
+  // ADMINISTRATOR / manage_messages) for everyone's messages — bots included.
+  const canDeleteAnyMessage = $derived(
+    isOwn ||
+    $permissionsStore.isOwner ||
+    $permissionsStore.isAdmin ||
+    $permissionsStore.has('manage_messages')
+  );
+
   const resolvedAuthor = $derived.by(() => {
     if (isOwn || message.senderId === 'self' || message.senderId === auth.identity?.id) {
       return {
@@ -411,7 +420,7 @@
     e.stopPropagation();
     const perms = $permissionsStore;
     const canPin = perms.isOwner || perms.has('pin_messages') || perms.has('manage_messages');
-    const canDelete = isOwn || perms.isOwner || perms.has('manage_messages');
+    const canDelete = canDeleteAnyMessage || perms.isOwner || perms.isAdmin || perms.has('manage_messages');
     const canReact = perms.isOwner || perms.has('add_reactions');
     const canSend = perms.isOwner || perms.has('send_messages');
 
@@ -1169,6 +1178,8 @@
     <button class="btn-icon" onclick={startReply} title="Yanıtla" aria-label="Mesaja yanıt ver"><span class="veil-reply-flip"><Icon name="arrow-left" size={14} /></span></button>
     {#if isOwn}
       <button class="btn-icon" onclick={beginEdit} title="Düzenle" aria-label="Mesajı düzenle"><Icon name="edit" size={14} /></button>
+    {/if}
+    {#if canDeleteAnyMessage}
       <button
         class="btn-icon"
         style="color: var(--veil-danger);"

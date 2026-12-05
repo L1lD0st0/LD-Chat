@@ -350,7 +350,7 @@ fn to_ban_info(row: &BanRow) -> BanInfo {
 }
 
 /// Moderasyon yetkisi: sahip veya ilgili izne sahip bir rol üyesi (Administrator dahil).
-fn can_moderate(
+pub(crate) fn can_moderate(
     db: &crate::db::Database,
     space_id: &Uuid,
     user_id: &Uuid,
