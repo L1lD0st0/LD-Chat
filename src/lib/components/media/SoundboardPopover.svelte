@@ -161,11 +161,11 @@
     </div>
 
     {#if !query.trim()}
-      <div class="sb2-tabs" role="tablist">
-        <button class="sb2-tab" class:active={tab === 'top'} onclick={() => selectTab('top')}>En Çok Kullanılanlar</button>
-        <button class="sb2-tab" class:active={tab === 'favorites'} onclick={() => selectTab('favorites')}>Favorilerim</button>
-        <button class="sb2-tab" class:active={tab === 'trending'} onclick={() => selectTab('trending')}>Trendler</button>
-        <button class="sb2-tab" class:active={tab === 'custom'} onclick={() => selectTab('custom')}>Özel Sesler</button>
+      <div class="sb2-segments" role="tablist">
+        <button class="sb2-seg" class:active={tab === 'top'} onclick={() => selectTab('top')}>Popüler</button>
+        <button class="sb2-seg" class:active={tab === 'favorites'} onclick={() => selectTab('favorites')}>Favoriler</button>
+        <button class="sb2-seg" class:active={tab === 'trending'} onclick={() => selectTab('trending')}>Trendler</button>
+        <button class="sb2-seg" class:active={tab === 'custom'} onclick={() => selectTab('custom')}>Özel</button>
       </div>
     {/if}
 
@@ -180,35 +180,30 @@
         </button>
         <div class="sb2-grid">
           {#each board.custom as sound (sound.id)}
-            <div class="sb2-card">
+            <div class="sb2-card" class:active={activeId === sound.id}>
               <button class="sb2-card-main" onclick={() => { if (!inCall) return; activeId = sound.id; void triggerCustom(sound.id); }} title={sound.name}>
+                <span class="sb2-icon" class:playing={activeId === sound.id}><Icon name={activeId === sound.id ? 'volume' : 'play'} size={13} /></span>
                 <span class="sb2-name">{sound.name}</span>
-                <span class="sb2-count">▶ {stats[sound.id]?.count ?? 0}</span>
               </button>
+              {#if (stats[sound.id]?.count ?? 0) > 0}<span class="sb2-count">{stats[sound.id]?.count}</span>{/if}
               <button class="sb2-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>★</button>
-              <button class="sb2-del" title="Kaldır" onclick={() => removeCustomSound(sound.id)}><Icon name="x" size={11} /></button>
+              <button class="sb2-del" title="Kaldır" onclick={() => removeCustomSound(sound.id)}>×</button>
             </div>
           {/each}
         </div>
         {#if board.custom.length === 0}<div class="sb2-empty">Henüz özel ses eklenmedi.</div>{/if}
       {:else if activeList.length === 0}
-        <div class="sb2-empty">
-          {tab === 'favorites' && !query.trim() ? 'Henüz favori ses yok.' : 'Sonuç bulunamadı.'}
-        </div>
+        <div class="sb2-empty">{tab === 'favorites' && !query.trim() ? 'Henüz favori ses yok.' : 'Sonuç bulunamadı.'}</div>
       {:else}
         <div class="sb2-grid">
           {#each activeList as sound (sound.id)}
             <div class="sb2-card" class:active={activeId === sound.id}>
               <button class="sb2-card-main" onclick={() => play(sound)} title={sound.name}>
+                <span class="sb2-icon" class:playing={activeId === sound.id}><Icon name={activeId === sound.id ? 'volume' : 'play'} size={13} /></span>
                 <span class="sb2-name">{sound.name}</span>
-                <span class="sb2-count">▶ {stats[sound.id]?.count ?? 0}</span>
               </button>
-              <button
-                class="sb2-star"
-                class:on={isFavorite(sound.id)}
-                title="Favori"
-                onclick={() => toggleFavorite(sound)}
-              >★</button>
+              {#if (stats[sound.id]?.count ?? 0) > 0}<span class="sb2-count">{stats[sound.id]?.count}</span>{/if}
+              <button class="sb2-star" class:on={isFavorite(sound.id)} title="Favori" onclick={() => toggleFavorite(sound)}>★</button>
             </div>
           {/each}
         </div>
@@ -216,12 +211,13 @@
     </div>
 
     <div class="sb2-footer">
-      <Icon name={board.volume === 0 ? 'volume-x' : 'volume'} size={14} />
+      <button type="button" class="sb2-volicon" onclick={() => setSoundboardVolume(board.volume > 0 ? 0 : 0.8)} aria-label="Sesi aç/kapat">
+        <Icon name={board.volume === 0 ? 'volume-x' : 'volume'} size={14} />
+      </button>
       <input type="range" min="0" max="100" value={Math.round(board.volume * 100)}
         aria-label="Ses seviyesi"
         oninput={(e) => setSoundboardVolume(Number((e.currentTarget as HTMLInputElement).value) / 100)} />
       <b>%{Math.round(board.volume * 100)}</b>
-      <span class="sb2-powered">MyInstants</span>
     </div>
     <input bind:this={fileInput} type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden onchange={onFilePicked} />
     <div class="sb2-powered">MyInstants • LD Chat</div>
@@ -268,13 +264,7 @@
   }
   .sb2-search input { flex: 1; background: transparent; border: 0; outline: 0; color: #e5e7eb; font-size: 13px; }
   .sb2-spin { width: 12px; height: 12px; border: 2px solid #2f3745; border-top-color: #10b981; border-radius: 50%; animation: spin .8s linear infinite; }
-  .sb2-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 0 10px; }
-  .sb2-tab {
-    height: 30px; border: 0; background: transparent; color: #9ca3af;
-    font-size: 9.5px; font-weight: 600; border-radius: 6px 6px 0 0; cursor: pointer;
-    padding: 0 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .sb2-tab.active { color: #10b981; background: rgba(16,185,129,.08); border-bottom: 2px solid #10b981; }
+
   .sb2-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px; }
   .sb2-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
   .sb2-card {
@@ -294,7 +284,8 @@
     border: 0; background: transparent; color: #4b5563; font-size: 12px; cursor: pointer;
   }
   .sb2-star.on { color: #f59e0b; }
-  .sb2-del { position: absolute; bottom: 2px; right: 2px; width: 16px; height: 16px; border: 0; background: transparent; color: #6b7280; cursor: pointer; }
+  .sb2-del { flex: 0 0 14px; width: 14px; height: 16px; border: 0; background: transparent; color: #52525b; cursor: pointer; font-size: 12px; padding: 0; }
+  .sb2-del:hover { color: #ef4444; }
   .sb2-del:hover { color: #ef4444; }
   .sb2-add {
     display: flex; align-items: center; justify-content: center; gap: 6px;
@@ -310,7 +301,7 @@
   }
   .sb2-footer input[type='range'] { flex: 1; accent-color: #10b981; }
   .sb2-footer b { font-size: 10.5px; color: #e5e7eb; min-width: 32px; text-align: right; }
-  .sb2-footer .sb2-powered { margin-left: auto; padding: 0; background: transparent; font-size: 9px; color: #4b5563; letter-spacing: .08em; }
+
   @keyframes spin { to { transform: rotate(360deg); } }
 </style>
 

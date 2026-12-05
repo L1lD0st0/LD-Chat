@@ -17,6 +17,7 @@ use crate::error::{VeilError, VeilResult};
 #[serde(rename_all = "camelCase")]
 pub struct WatchMedia {
     pub stream_url: String,
+    pub audio_url: Option<String>,
     pub title: String,
     pub is_live: bool,
     pub duration: Option<f64>,
@@ -62,6 +63,7 @@ fn resolve_sync(url: &str) -> VeilResult<WatchMedia> {
     if url.ends_with(".mp4") || url.ends_with(".webm") || url.ends_with(".m3u8") || url.ends_with(".ogg") {
         return Ok(WatchMedia {
             stream_url: url.to_string(),
+            audio_url: None,
             title: url.rsplit('/').next().unwrap_or("Video").to_string(),
             is_live: url.ends_with(".m3u8"),
             duration: None,
@@ -79,9 +81,9 @@ fn resolve_sync(url: &str) -> VeilResult<WatchMedia> {
         .args([
             "--no-warnings",
             "--no-playlist",
-            "-j",
-            "-f",
-            "b[height<=1080]/b/best",
+            "--extractor-args",
+            "youtube:player_client=tv,ios,mweb",
+            "-J",
             url,
         ])
         .output()
@@ -97,17 +99,36 @@ fn resolve_sync(url: &str) -> VeilResult<WatchMedia> {
 
     let json: Value = serde_json::from_slice(&output.stdout)
         .map_err(|_| VeilError::SerializationError)?;
-    let stream_url = json
-        .get("url")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            json.get("requested_formats")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.iter().find_map(|f| f.get("url").and_then(|u| u.as_str())))
-        })
-        .or_else(|| json.get("manifest_url").and_then(|v| v.as_str()))
-        .ok_or_else(|| VeilError::Network("Video akışı bulunamadı.".into()))?
-        .to_string();
+    let url_of = |f: &Value| f.get("url").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")).map(str::to_string);
+    let formats = json.get("formats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let combined = formats.iter().find(|f| {
+        f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+            && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+            && url_of(f).is_some()
+    });
+    let manifest = json.get("manifest_url").and_then(|v| v.as_str()).filter(|u| u.starts_with("http"));
+    let mut audio_url: Option<String> = None;
+    let stream_url = if let Some(u) = json.get("url").and_then(|v| v.as_str()).filter(|u| u.starts_with("http")) {
+        u.to_string()
+    } else if let Some(f) = combined {
+        url_of(f).unwrap()
+    } else if let Some(m) = manifest {
+        m.to_string()
+    } else {
+        let video = formats.iter().filter(|f| {
+            f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") == "none"
+        }).max_by_key(|f| f.get("height").and_then(|v| v.as_i64()).unwrap_or(0));
+        let audio = formats.iter().filter(|f| {
+            f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") == "none"
+                && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+        }).max_by_key(|f| f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64);
+        let Some(video_url) = video.and_then(url_of) else {
+            return Err(VeilError::Network("Oynatılabilir video akışı bulunamadı.".into()));
+        };
+        audio_url = audio.and_then(url_of);
+        video_url
+    };
     let title = json
         .get("title")
         .and_then(|v| v.as_str())
@@ -118,6 +139,7 @@ fn resolve_sync(url: &str) -> VeilResult<WatchMedia> {
 
     Ok(WatchMedia {
         stream_url,
+        audio_url,
         title,
         is_live,
         duration,

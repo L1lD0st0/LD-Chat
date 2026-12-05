@@ -11,7 +11,7 @@
   interface Props { onclose?: () => void }
   let { onclose }: Props = $props();
 
-  interface WatchMedia { streamUrl: string; title: string; isLive: boolean; duration?: number; webpageUrl: string }
+  interface WatchMedia { streamUrl: string; audioUrl?: string | null; title: string; isLive: boolean; duration?: number; webpageUrl: string }
   interface WatchSync {
     type: 'WATCH_START' | 'WATCH_PLAY' | 'WATCH_PAUSE' | 'WATCH_SEEK' | 'WATCH_RATE' | 'WATCH_STOP' | 'WATCH_SYNC_STATE' | 'yt_sync';
     sessionId?: string;
@@ -39,6 +39,8 @@
   let loading = $state(false);
   let error = $state('');
   let videoEl = $state<HTMLVideoElement | null>(null);
+  let audioEl: HTMLAudioElement | null = null;
+  let dualAudioUrl: string | null = null;
   let volume = $state(Number(localStorage.getItem('ldchat_watch_volume') ?? '0.8'));
   let rate = $state(1);
   let synced = $state(false);
@@ -62,6 +64,7 @@
       const resolved = await invoke<WatchMedia>('resolve_watch_media', { url: value });
       sourceUrl = value;
       streamUrl = resolved.streamUrl;
+      dualAudioUrl = resolved.audioUrl ?? null;
       title = resolved.title;
       isLive = resolved.isLive;
       sessionId = sessionId || newSession();
@@ -80,6 +83,11 @@
     if (!el) return;
     el.volume = volume;
     el.playbackRate = rate;
+    if (dualAudioUrl) {
+      el.muted = true;
+      audioEl = new Audio(dualAudioUrl);
+      audioEl.volume = volume;
+    }
     if (streamUrl.includes('.m3u8')) {
       void import('hls.js').then(({ default: Hls }) => {
         if (!Hls.isSupported() || !videoEl) return;
@@ -130,8 +138,8 @@
     }
     if (Math.abs(el.currentTime - target) > 1.2) el.currentTime = target;
     const shouldPlay = data.isPlaying ?? data.playing ?? false;
-    if (shouldPlay && el.paused) void el.play().catch(() => {});
-    if (!shouldPlay && !el.paused) el.pause();
+    if (shouldPlay && el.paused) { void el.play().catch(() => {}); void audioEl?.play().catch(() => {}); }
+    if (!shouldPlay && !el.paused) { el.pause(); audioEl?.pause(); }
     synced = true;
     setTimeout(() => { applyingRemote = false; }, 600);
     lastApplyAt = Date.now();
@@ -161,6 +169,7 @@
   // Host heartbeat keeps late joiners and reconnects in sync.
   const heartbeat = setInterval(() => {
     if (!streamUrl || !inCall) return;
+    if (audioEl && videoEl && Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.35) audioEl.currentTime = videoEl.currentTime;
     if (Date.now() - lastPublishAt > 3500) publish('WATCH_SYNC_STATE');
   }, 4000);
 
@@ -180,17 +189,20 @@
     const el = videoEl;
     if (!el) return;
     el.currentTime = Math.max(0, el.currentTime + delta);
+    if (audioEl) audioEl.currentTime = el.currentTime;
   }
 
   function setRate(next: number): void {
     rate = next;
     if (videoEl) videoEl.playbackRate = next;
+    if (audioEl) audioEl.playbackRate = next;
     publish('WATCH_RATE');
   }
 
   function setVolume(next: number): void {
     volume = Math.min(1, Math.max(0, next));
     if (videoEl) videoEl.volume = volume;
+    if (audioEl) audioEl.volume = volume;
     try { localStorage.setItem('ldchat_watch_volume', String(volume)); } catch { /* */ }
   }
 
@@ -203,6 +215,9 @@
     if (announce) publish('WATCH_STOP');
     hls?.destroy();
     hls = null;
+    audioEl?.pause();
+    audioEl = null;
+    dualAudioUrl = null;
     streamUrl = '';
     sourceUrl = '';
     title = '';
@@ -220,10 +235,10 @@
 
   function onVideoEvent(type: 'play' | 'pause' | 'seeked' | 'ratechange'): void {
     if (applyingRemote || !streamUrl) return;
-    if (type === 'play') publish('WATCH_PLAY');
-    else if (type === 'pause') publish('WATCH_PAUSE');
-    else if (type === 'seeked') publish('WATCH_SEEK');
-    else publish('WATCH_RATE');
+    if (type === 'play') { void audioEl?.play().catch(() => {}); publish('WATCH_PLAY'); }
+    else if (type === 'pause') { audioEl?.pause(); publish('WATCH_PAUSE'); }
+    else if (type === 'seeked') { if (audioEl && videoEl) audioEl.currentTime = videoEl.currentTime; publish('WATCH_SEEK'); }
+    else { if (audioEl && videoEl) audioEl.playbackRate = videoEl.playbackRate; publish('WATCH_RATE'); }
   }
 </script>
 
