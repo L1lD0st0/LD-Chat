@@ -1326,7 +1326,7 @@ async fn dm_open_inner(
             )
             .await;
         if let Err(e) = &ch_result {
-            debug!("DM channel sync to Supabase failed: {}", e);
+            warn!("DM channel sync to Supabase failed: {}", e);
         }
 
         let cm_result = network
@@ -1336,6 +1336,7 @@ async fn dm_open_inner(
                 &serde_json::json!({
                     "p_channel_id": channel_id.to_string(),
                     "p_peer_user_id": peer_id.to_string(),
+                    "p_caller_user_id": identity.id.to_string(),
                 }),
             )
             .await;
@@ -1428,18 +1429,11 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                 )
                 .await
                 {
-                    // Delete only when BOTH remote reads succeeded and the
-                    // membership page is provably complete (< 1000 rows).
-                    if memberships.len() < 1000 {
-                        let db = state.db.read().await;
-                        if let Ok(local_dms) = db.list_dm_channels() {
-                            for ldm in local_dms {
-                                if !remote_cids.contains(&ldm.id.to_string()) {
-                                    let _ = db.delete_channel(&ldm.id);
-                                }
-                            }
-                        }
-                    }
+                    // Do not delete local DMs just because a membership row is
+                    // missing: new DMs can be created locally while the remote
+                    // membership/channel sync is still propagating. Stale
+                    // entries are hidden explicitly by the UI instead.
+                    let _ = memberships.len();
                     for ch in channels {
                         if let (Some(cid_str), Some(cname)) = (
                             ch.get("id").and_then(|v| v.as_str()),
