@@ -826,7 +826,26 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
 
                     let icon = s.get("icon_hash").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
                     let link = s.get("custom_link").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
-                    let banner = s.get("banner_hash").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+                    let remote_banner = s.get("banner_hash").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_string);
+                    let recent_local_change = {
+                        let modified = state.spaces_modified.read().await;
+                        modified
+                            .get(&id.to_string())
+                            .map(|last_mod| last_mod.elapsed().as_secs() < 15)
+                            .unwrap_or(false)
+                    };
+                    // A fresh local banner must win over a stale/null remote row
+                    // until the remote write has visible propagated.
+                    let local_banner = {
+                        let local = state.db.read().await.get_space(&id).ok().flatten();
+                        local.and_then(|sp| sp.banner_hash)
+                    };
+                    let banner: Option<String> = if recent_local_change {
+                        local_banner.clone().or(remote_banner.clone())
+                    } else {
+                        remote_banner.clone()
+                    };
+                    let heal_banner = remote_banner.is_none() && local_banner.is_some();
                     let desc = s.get("description").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
                     let is_public = s.get("is_public").and_then(|v| v.as_bool()).unwrap_or(true);
                     let remote_owner_id = s
@@ -866,7 +885,7 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
                         name,
                         icon,
                         &effective_owner,
-                        banner,
+                        banner.as_deref(),
                         desc,
                         link,
                         is_public,
@@ -899,6 +918,20 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
                         }
                     }
                     drop(db);
+
+                    if heal_banner {
+                        if let Some(banner_hash) = local_banner.as_deref() {
+                            // Remote row lost a banner the local DB still has
+                            // (old best-effort write / reinstall): push it back.
+                            best_effort_update(
+                                &state,
+                                "spaces",
+                                &serde_json::json!({ "banner_hash": banner_hash }),
+                                &format!("id=eq.{}", id),
+                            )
+                            .await;
+                        }
+                    }
                 }
 
                 // Role members for the current user (one remote read, then a
@@ -1270,7 +1303,11 @@ pub async fn spaces_set_banner(
         return Err(VeilError::PermissionDenied);
     }
 
+    let previous_banner = row.banner_hash.clone();
     let (bytes, ext) = resolve_image_bytes(&path)?;
+    if bytes.is_empty() {
+        return Err(VeilError::InvalidInput("Banner görseli boş.".into()));
+    }
 
     let banners_dir = super::auth::media_dir(&state.app, "banners")?;
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
@@ -1278,20 +1315,50 @@ pub async fn spaces_set_banner(
 
     db.update_space(&space_id, None, None, Some(Some(&hash)), None)?;
     drop(db);
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await;
-        let _ = network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await;
+    {
+        let mut modified = state.spaces_modified.write().await;
+        modified.insert(space_id.to_string(), Instant::now());
     }
 
-    best_effort_update(
-        &state,
-        "spaces",
-        &serde_json::json!({ "banner_hash": hash }),
-        &format!("id=eq.{}", space_id),
-    )
-    .await;
+    // Upload + remote write must succeed together. Swallowing either error left
+    // the local/remote banner hashes pointing at different objects, and the next
+    // `spaces_list` sync replaced a fresh local banner with a stale remote hash.
+    if config::configured("VEILANON_SUPABASE_URL") {
+        let remote_result = async {
+            {
+                let network = state.network.read().await;
+                network
+                    .api
+                    .upload_blob(&format!("banners/{}", hash), bytes.clone())
+                    .await?;
+                network
+                    .api
+                    .upload_blob(&format!("files/banners/{}", hash), bytes.clone())
+                    .await?;
+            }
+            let network = state.network.read().await;
+            network
+                .api
+                .update(
+                    "spaces",
+                    &format!("id=eq.{}", space_id),
+                    &serde_json::json!({ "banner_hash": hash }),
+                )
+                .await
+        }
+        .await;
+
+        if let Err(err) = remote_result {
+            // Roll back the local change: a banner that only exists locally is
+            // exactly what looked like "the banner deleted itself" after reload.
+            let db = state.db.read().await;
+            let _ = db.update_space(&space_id, None, None, Some(previous_banner.as_deref()), None);
+            drop(db);
+            let _ = state.app.emit("spaces:changed", ());
+            warn!("Space banner upload/sync failed for {}: {}", space_id, err);
+            return Err(err);
+        }
+    }
 
     let _ = state.app.emit("space:updated", serde_json::json!({ "spaceId": space_id.to_string() }));
     let _ = state.app.emit("spaces:changed", ());

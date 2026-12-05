@@ -96,12 +96,14 @@
         bannerMemoryCache.set(cleanHash, dataUrl);
         resolvedSrc = dataUrl;
         imgBroken = false;
-      }).catch(() => {
+      }).catch((error) => {
         if (cancelled) return;
         // Transient IPC/network/file error: keep the hash and the previous
         // image, retry once. It must never clear the banner or its cache.
         if (attempt === 0) {
           setTimeout(() => { if (!cancelled) load(1); }, 800);
+        } else {
+          console.warn('[banner] could not resolve banner hash', cleanHash, error);
         }
       });
     };
