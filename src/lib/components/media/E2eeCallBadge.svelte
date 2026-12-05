@@ -96,7 +96,7 @@
     position: relative;
     display: inline-flex;
     align-items: center;
-    z-index: 100;
+    z-index: var(--z-popover);
   }
 
   .veil-e2ee-badge.off {
@@ -143,7 +143,7 @@
   .veil-e2ee-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 105;
+    z-index: var(--z-popover);
   }
 
   .veil-e2ee-popover {
@@ -156,7 +156,7 @@
     border-radius: 10px;
     padding: 10px 12px;
     box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
-    z-index: 110;
+    z-index: var(--z-popover);
     display: flex;
     flex-direction: column;
     gap: 8px;

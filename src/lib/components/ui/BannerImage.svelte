@@ -190,7 +190,7 @@
     background:
       radial-gradient(120% 160% at 15% 0%, var(--veil-brand-subtle, rgba(88, 101, 242, 0.15)), transparent 55%),
       linear-gradient(160deg, var(--veil-bg-surface, #2b2d31), var(--veil-bg-void, #111214));
-    z-index: 1;
+    z-index: var(--z-base);
   }
   .veil-banner-wrapper img {
     position: absolute;
@@ -201,13 +201,13 @@
     object-position: center;
     display: block;
     opacity: 1;
-    z-index: 2;
+    z-index: var(--z-base);
     transition: opacity 0.2s ease;
   }
   .veil-banner-gradient {
     position: absolute;
     inset: 0;
-    z-index: 3;
+    z-index: var(--z-base);
     pointer-events: none;
     background: linear-gradient(to top, rgba(20, 24, 31, 0.8), transparent);
   }

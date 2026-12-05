@@ -552,7 +552,7 @@
     color: var(--veil-text-primary, #eef2ff);
     font-size: 12.5px;
     line-height: 1.35;
-    z-index: 20;
+    z-index: var(--z-header);
   }
   .veil-mls-pending-dot {
     width: 8px;

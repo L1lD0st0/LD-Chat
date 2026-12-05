@@ -58,7 +58,7 @@
     color: var(--veil-brand-foreground, #ffffff);
     font-size: 12px;
     font-weight: 500;
-    z-index: 900;
+    z-index: var(--z-popover);
     box-shadow: 0 4px 14px var(--veil-theme-glow, rgba(0, 0, 0, 0.2));
     border-bottom: 1px solid var(--veil-brand-border, rgba(255, 255, 255, 0.2));
     backdrop-filter: blur(12px);

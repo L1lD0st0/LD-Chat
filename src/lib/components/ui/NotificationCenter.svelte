@@ -228,7 +228,7 @@
   .veil-notif-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 9999;
+    z-index: var(--z-toast);
     background: rgba(0, 0, 0, 0.45);
     backdrop-filter: blur(4px);
     display: flex;

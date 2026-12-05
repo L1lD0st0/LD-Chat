@@ -404,7 +404,7 @@
 
   .ld-auth-left > * {
     position: relative;
-    z-index: 1;
+    z-index: var(--z-base);
   }
 
   .ld-brand-lockup {

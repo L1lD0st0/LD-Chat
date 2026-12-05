@@ -515,7 +515,7 @@
 
   .veil-sidebar-tooltip {
     position: fixed;
-    z-index: 9500;
+    z-index: var(--z-modal);
     pointer-events: none;
     transform: translateY(-50%);
     display: inline-flex;

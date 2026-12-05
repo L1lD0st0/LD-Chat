@@ -570,6 +570,29 @@
   let audioPopOpen = $state(false);
   let masterVolume = $state(100);
 
+  function voiceRowId(id: string): string {
+    return id.replace(/^bot-/, '');
+  }
+
+  function openVoiceProfile(p: { id: string; name: string; avatarHash?: string | null }, event?: MouseEvent): void {
+    event?.preventDefault();
+    event?.stopPropagation();
+    const userId = voiceRowId(p.id);
+    if (!userId || userId.length < 8) return;
+    const avatar = p.avatarHash
+      ?? memberAvatars[p.id]
+      ?? memberAvatars[userId]
+      ?? memberAvatarsByName[p.name?.toLowerCase()]
+      ?? null;
+    uiStore.openModal('user-profile', {
+      userId,
+      username: p.name,
+      displayName: p.name,
+      avatarHash: avatar,
+      onlineStatus: 'online',
+    });
+  }
+
   function openVoiceParticipantMenu(e: MouseEvent, p: { id: string; name: string; avatarHash?: string | null }) {
     e.preventDefault();
     e.stopPropagation();
@@ -1044,11 +1067,15 @@
               {#if media.isInCall && media.channelId === ch.id}
                 <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each media.participants as p (p.id)}
-                    <div
+                    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+<div
                       class="veil-voice-member"
-                      role="listitem"
+                      role="button"
+                      tabindex="0"
+                      onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
                       title={p.name}
                       oncontextmenu={(e) => openVoiceParticipantMenu(e, p)}
+                      onclick={(e) => openVoiceProfile(p, e)}
                     >
                       <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? memberAvatars[p.id.replace(/^bot-/, '')] ?? memberAvatarsByName[p.name?.toLowerCase()] ?? null} size="sm" speaking={p.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
@@ -1068,10 +1095,14 @@
                       </div>
                     </div>
                   {/each}
-                  <div
+                  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+<div
                     class="veil-voice-member"
-                    role="listitem"
+                    role="button"
+                    tabindex="0"
+                    onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
                     oncontextmenu={openVoiceSelfMenu}
+                    onclick={(e) => { e.stopPropagation(); const id = auth.identity?.id; if (id) uiStore.openModal('user-profile', { userId: id, username: auth.identity?.username, displayName: auth.identity?.displayName, avatarHash: auth.identity?.avatarHash, onlineStatus: 'online' }); }}
                   >
                     <Avatar
                       name={auth.identity?.displayName || auth.identity?.username || 'Sen'}
@@ -1101,11 +1132,15 @@
               {:else if (remoteVoiceUsers[ch.id]?.length ?? 0) > 0}
                 <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each remoteVoiceUsers[ch.id] as user (user.id)}
-                    <div
+                    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
+<div
                       class="veil-voice-member"
-                      role="listitem"
+                      role="button"
+                      tabindex="0"
+                      onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
                       title={user.name}
                       oncontextmenu={(e) => openVoiceParticipantMenu(e, user)}
+                      onclick={(e) => openVoiceProfile(user, e)}
                     >
                       <Avatar name={user.name} hash={user.avatarHash ?? memberAvatars[user.id] ?? memberAvatars[user.id.replace(/^bot-/, '')] ?? memberAvatarsByName[user.name?.toLowerCase()] ?? null} size="sm" speaking={user.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={user.isSpeaking}>{user.name}</span>
@@ -1474,6 +1509,7 @@
     padding: 4px 8px 4px 28px;
   }
   .veil-voice-member {
+    cursor: pointer;
     display: flex;
     align-items: center;
     gap: var(--space-2);

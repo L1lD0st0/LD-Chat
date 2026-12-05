@@ -76,7 +76,7 @@
     padding: 7px 14px;
     background: #12161d;
     border-bottom: 1px solid #222732;
-    z-index: 90;
+    z-index: var(--z-popover);
     flex-shrink: 0;
   }
 

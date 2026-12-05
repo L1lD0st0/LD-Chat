@@ -280,7 +280,16 @@
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'f' || e.key === 'F') {
+        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+        if (!tag || !['input', 'textarea', 'select'].includes(tag)) {
+          e.preventDefault();
+          void toggleFullscreen();
+        }
+        return;
+      }
       if (e.key === 'Escape') {
+        if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); }
         if (deviceMenu) {
           deviceMenu = null;
           return;
@@ -434,15 +443,6 @@
           </button>
         {/if}
 
-        <button
-          type="button"
-          class="veil-topbar-action-btn"
-          onclick={toggleFullscreen}
-          title={isFullscreen ? 'Tam Ekrandan Çık' : 'Tam Ekran Yap'}
-          aria-label={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran yap'}
-        >
-          <Icon name={isFullscreen ? 'minimize-2' : 'maximize-2'} size={15} />
-        </button>
       </div>
     </header>
   {/if}
@@ -708,20 +708,19 @@
         </button>
       {/if}
 
-      <!-- Fullscreen Toggle in dock when in fullscreen -->
-      {#if isFullscreen}
-        <button
-          type="button"
-          class="ld-dock-btn feature-on"
-          onclick={toggleFullscreen}
-          title="Tam Ekrandan Çık"
-          aria-label="Tam ekrandan çık"
-        >
-          <Icon name="minimize-2" size={17} />
-        </button>
-      {/if}
 
       <span class="ld-dock-divider" aria-hidden="true"></span>
+
+      <!-- Single true-fullscreen control -->
+      <button
+        type="button"
+        class="ld-dock-btn"
+        onclick={() => void toggleFullscreen()}
+        title={isFullscreen ? 'Tam Ekrandan Çık (F)' : 'Tam Ekran (F)'}
+        aria-label={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}
+      >
+        <Icon name={isFullscreen ? 'minimize-2' : 'maximize-2'} size={17} />
+      </button>
 
       <!-- Disconnect / End Call Button (sole solid red button) -->
       <button
@@ -784,7 +783,7 @@
   }
 
   .veil-vc-dock-wrap {
-    z-index: 100;
+    z-index: var(--z-popover);
   }
   .veil-audio-pop-processing {
     margin-top: 10px;
@@ -809,7 +808,7 @@
     inset: 0;
     width: 100vw;
     height: 100vh;
-    z-index: 9999;
+    z-index: var(--z-modal);
   }
 
   .veil-vc-topbar {
@@ -822,7 +821,7 @@
     border-bottom: 1px solid #191d26;
     background: #0b0d11;
     flex-shrink: 0;
-    z-index: 30;
+    z-index: var(--z-dock);
     transition: opacity 0.2s ease, transform 0.2s ease;
   }
 
@@ -924,25 +923,6 @@
     color: #0b0d11;
   }
 
-  .veil-topbar-action-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 6px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: #9ca3af;
-    cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
-  }
-
-  .veil-topbar-action-btn:hover {
-    color: #f3f4f6;
-    background: #1a1f28;
-  }
-
   .veil-vc-content {
     flex: 1;
     min-height: 0;
@@ -950,11 +930,12 @@
     display: flex;
     flex-direction: column;
     width: 100%;
-    height: 100%;
+    height: auto;
     position: relative;
     overflow: hidden;
   }
 
+  .veil-video-call.is-fullscreen .veil-vc-grid { padding-bottom: 88px; }
   .veil-vc-grid {
     flex: 1;
     min-height: 0;
@@ -969,13 +950,13 @@
     align-items: center;
     justify-content: center;
     padding: 6px 16px 16px;
-    z-index: 40;
+    z-index: var(--z-popover);
     transition: opacity 0.2s ease, transform 0.2s ease;
   }
 
   .veil-video-call.is-fullscreen .veil-vc-dock-wrap {
     position: absolute;
-    bottom: 18px;
+    bottom: 16px;
     left: 50%;
     transform: translateX(-50%);
     padding: 0;
@@ -1083,7 +1064,7 @@
   .veil-audio-pop-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 250;
+    z-index: var(--z-modal);
   }
 
   .veil-audio-pop {
@@ -1097,7 +1078,7 @@
     border-radius: 12px;
     padding: 12px 14px;
     box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6);
-    z-index: 260;
+    z-index: var(--z-modal);
     display: flex;
     flex-direction: column;
     gap: 10px;

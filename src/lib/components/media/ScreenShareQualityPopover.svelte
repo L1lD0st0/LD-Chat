@@ -97,7 +97,7 @@
     border: 1px solid #252b36;
     border-radius: 12px;
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-    z-index: 9999;
+    z-index: var(--z-popover);
     display: flex;
     flex-direction: column;
     gap: 6px;

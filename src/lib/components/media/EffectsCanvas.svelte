@@ -112,7 +112,7 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
-    z-index: 5;
+    z-index: var(--z-base);
     pointer-events: none;
     border-radius: inherit;
     transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1);
@@ -124,7 +124,7 @@
     position: absolute;
     top: 8px;
     right: 8px;
-    z-index: 6;
+    z-index: var(--z-base);
     background: rgba(124, 58, 237, 0.85);
     backdrop-filter: blur(8px);
     border-radius: 6px;

@@ -740,7 +740,7 @@
     position: absolute;
     top: 12px;
     right: 16px;
-    z-index: 20;
+    z-index: var(--z-header);
     display: flex;
     align-items: center;
     gap: 8px;
@@ -754,7 +754,7 @@
     position: absolute;
     top: 8px;
     right: 12px;
-    z-index: 20;
+    z-index: var(--z-header);
   }
   .veil-dm-expand-btn {
     width: 28px;
@@ -937,7 +937,7 @@
     position: absolute;
     top: calc(100% + 8px);
     right: 0;
-    z-index: 70;
+    z-index: var(--z-popover);
     width: 320px;
     max-width: calc(100vw - var(--space-4));
     background: var(--veil-bg-raised);

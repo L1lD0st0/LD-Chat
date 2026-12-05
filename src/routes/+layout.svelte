@@ -532,7 +532,7 @@
     align-content: center;
     justify-content: center;
     background: var(--veil-bg-void);
-    z-index: 99990;
+    z-index: var(--z-toast);
     margin: 0;
     padding: 0;
     text-align: center;
@@ -562,7 +562,7 @@
     top: 0;
     left: 0;
     right: 0;
-    z-index: 99990;
+    z-index: var(--z-toast);
     background: color-mix(in srgb, var(--veil-warning) 90%, black);
     color: #fff;
     font-size: var(--text-xs);

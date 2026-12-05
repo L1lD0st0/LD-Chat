@@ -31,7 +31,7 @@
   .veil-tooltip-wrap::after {
     content: attr(data-tip);
     position: absolute;
-    z-index: 200;
+    z-index: var(--z-tooltip);
     padding: 5px 9px;
     font-size: var(--text-xs);
     font-weight: 500;
@@ -58,7 +58,7 @@
   .veil-tooltip-wrap::before {
     content: '';
     position: absolute;
-    z-index: 199;
+    z-index: var(--z-tooltip);
     width: 8px;
     height: 8px;
     background: var(--veil-bg-void);

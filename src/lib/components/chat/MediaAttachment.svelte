@@ -850,7 +850,7 @@
     border: none !important;
     position: fixed !important;
     inset: 0 !important;
-    z-index: 99999 !important;
+    z-index: var(--z-toast) !important;
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
@@ -899,7 +899,7 @@
     justify-content: center;
     cursor: pointer;
     transition: transform 0.15s, background 0.15s;
-    z-index: 2;
+    z-index: var(--z-base);
   }
   .veil-video-center-play:hover {
     transform: translate(-50%, -50%) scale(1.08);
@@ -914,7 +914,7 @@
     padding: 20px 10px 8px;
     opacity: 0;
     transition: opacity 0.22s;
-    z-index: 3;
+    z-index: var(--z-base);
   }
   .veil-video-custom-wrap.controls-visible .veil-video-controls,
   .veil-video-custom-wrap:hover .veil-video-controls {
@@ -1005,7 +1005,7 @@
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.15s ease 0.12s, transform 0.15s cubic-bezier(0.22, 1, 0.36, 1) 0.12s;
-    z-index: 20;
+    z-index: var(--z-header);
   }
   .veil-vc-vol-pop::after {
     content: '';

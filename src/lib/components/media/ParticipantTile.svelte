@@ -1,4 +1,4 @@
-<script lang="ts">
+﻿<script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
   import type { Participant, Room, Track as TrackType, TrackPublication } from 'livekit-client';
@@ -226,7 +226,7 @@
       );
     }
 
-    // Enabled publication ⇒ show the video box even before frames arrive: a
+    // Enabled publication â‡’ show the video box even before frames arrive: a
     // display:none element also keeps adaptiveStream from resuming the stream.
     remoteVideoActive = !pub.isMuted;
 
@@ -236,7 +236,7 @@
     }
 
     // Attach only when the track SID changes, so participant updates never
-    // detach → re-attach (black frame).
+    // detach â†’ re-attach (black frame).
     const sid = track.sid ?? track.mediaStreamTrack?.id ?? null;
     if (attachedTrack !== track || attachedNode !== node || attachedSid !== sid) {
       if (attachedTrack && attachedNode) {
@@ -256,7 +256,7 @@
     }
 
     // Only the local preview is muted (feedback). A remote camera carries no
-    // audio — remote audio plays through the store's own <audio> elements — and
+    // audio â€” remote audio plays through the store's own <audio> elements â€” and
     // muting the remote <video> is what can keep frames from being rendered.
     node.muted = isLocal;
     node.autoplay = true;
@@ -271,7 +271,7 @@
     }
   }
 
-  // Event-driven reactive sync — zero setInterval polling!
+  // Event-driven reactive sync â€” zero setInterval polling!
   $effect(() => {
     const node = videoEl;
     const currentRoom = room;
@@ -344,6 +344,17 @@
     return !!el.closest('button, input, a, .veil-vol-pop, .veil-vol-pop-backdrop');
   }
 
+  function openParticipantProfile(event: MouseEvent): void {
+    event.stopPropagation();
+    uiStore.openModal('user-profile', {
+      userId: participant.identity.replace(/^bot-/, ''),
+      username: participant.name ?? participant.identity,
+      displayName: participant.name ?? participant.identity,
+      avatarHash,
+      onlineStatus: 'online',
+    });
+  }
+
   function handleTileClick(e: MouseEvent) {
     if (!onSelect || isInteractiveTarget(e.target)) return;
     if (onDoubleClick) {
@@ -393,7 +404,7 @@
     const focusMenuItems: ContextMenuItem[] = onSelect
       ? [
           {
-            label: focused ? 'Odaktan Çık' : 'Odağa Al',
+            label: focused ? 'Odaktan Ã‡Ä±k' : 'OdaÄŸa Al',
             icon: focused ? 'minimize-2' : 'maximize-2',
             onClick: () => onSelect(),
           },
@@ -405,36 +416,36 @@
       menuItems = [
         ...focusMenuItems,
         {
-          label: media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat',
+          label: media.isMuted ? 'Mikrofonu AÃ§' : 'Mikrofonu Kapat',
           icon: media.isMuted ? 'mic-off' : 'mic',
           onClick: () => void mediaStore.toggleMute(),
         },
         {
-          label: media.isCameraOn ? 'Kamerayı Kapat' : 'Kamerayı Aç',
+          label: media.isCameraOn ? 'KamerayÄ± Kapat' : 'KamerayÄ± AÃ§',
           icon: media.isCameraOn ? 'camera' : 'video-off',
           onClick: () => void mediaStore.toggleCamera(),
         },
         {
-          label: isMirrored ? 'Kamera Aynalamayı Kapat' : 'Kamerayı Aynala',
+          label: isMirrored ? 'Kamera AynalamayÄ± Kapat' : 'KamerayÄ± Aynala',
           icon: 'camera',
           onClick: () => void toggleMirror(),
         },
         {
-          label: media.isDeafened ? 'Kulaklığı Aç' : 'Kulaklığı Kapat',
+          label: media.isDeafened ? 'KulaklÄ±ÄŸÄ± AÃ§' : 'KulaklÄ±ÄŸÄ± Kapat',
           icon: 'volume',
           onClick: () => void mediaStore.toggleDeafen(),
         },
         { label: '', separator: true },
         {
-          label: 'Kullanıcı Adını Kopyala',
+          label: 'KullanÄ±cÄ± AdÄ±nÄ± Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(`@${auth.identity?.username || participantName}`);
-            toastStore.success('Kullanıcı adı kopyalandı.');
+            toastStore.success('KullanÄ±cÄ± adÄ± kopyalandÄ±.');
           },
         },
         {
-          label: 'Ses & Görüntü Ayarları',
+          label: 'Ses & GÃ¶rÃ¼ntÃ¼ AyarlarÄ±',
           icon: 'settings',
           onClick: () => uiStore.openModal('settings'),
         },
@@ -443,7 +454,7 @@
       menuItems = [
         ...focusMenuItems,
         {
-          label: 'Kullanıcı Sesi',
+          label: 'KullanÄ±cÄ± Sesi',
           icon: 'volume',
           isSlider: true,
           sliderValue: userVolume,
@@ -454,13 +465,13 @@
           },
         },
         {
-          label: userVolume === 0 ? 'Sesi Aç' : 'Kullanıcıyı Sustur',
+          label: userVolume === 0 ? 'Sesi AÃ§' : 'KullanÄ±cÄ±yÄ± Sustur',
           icon: userVolume === 0 ? 'volume' : 'volume-x',
           onClick: () => applyVolume(userVolume === 0 ? 100 : 0),
         },
         { label: '', separator: true },
         {
-          label: 'Profili Gör',
+          label: 'Profili GÃ¶r',
           icon: 'user',
           onClick: () => {
             uiStore.openModal('user-profile', {
@@ -472,19 +483,19 @@
           },
         },
         {
-          label: 'Kullanıcı Adını Kopyala',
+          label: 'KullanÄ±cÄ± AdÄ±nÄ± Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(`@${participant.name ?? participant.identity}`);
-            toastStore.success('Kullanıcı adı kopyalandı.');
+            toastStore.success('KullanÄ±cÄ± adÄ± kopyalandÄ±.');
           },
         },
         {
-          label: 'Kullanıcı ID\'sini Kopyala',
+          label: 'KullanÄ±cÄ± ID\'sini Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(participant.identity);
-            toastStore.success('Kullanıcı ID\'si kopyalandı.');
+            toastStore.success('KullanÄ±cÄ± ID\'si kopyalandÄ±.');
           },
         },
       ];
@@ -509,7 +520,7 @@
   oncontextmenu={openContextMenu}
   role={onSelect ? 'button' : 'region'}
   tabindex={onSelect ? 0 : undefined}
-  aria-label={focused ? `${participantName} (odakta — çıkmak için tıkla, tam ekran için çift tıkla)` : `${participantName}${onSelect ? ' — odaklamak için tıkla' : ''}`}
+  aria-label={focused ? `${participantName} (odakta â€” Ã§Ä±kmak iÃ§in tÄ±kla, tam ekran iÃ§in Ã§ift tÄ±kla)` : `${participantName}${onSelect ? ' â€” odaklamak iÃ§in tÄ±kla' : ''}`}
 >
   <video
     class="veil-tile-video"
@@ -524,11 +535,13 @@
 
   <div class="veil-tile-fallback" aria-hidden="true">
     <div class="veil-tile-avatar-wrap" class:speaking={isSpeaking} class:focused-avatar={focused}>
-      <Avatar
-        name={participantName}
-        size={avatarSize}
-        hash={avatarHash}
-      />
+      <button type="button" class="veil-tile-avatar-hit" onclick={openParticipantProfile} title="Profili gÃ¶r">
+        <Avatar
+          name={participantName}
+          size={avatarSize}
+          hash={avatarHash}
+        />
+      </button>
     </div>
   </div>
 
@@ -542,11 +555,11 @@
   <div class="veil-tile-meta">
     <span class="veil-tile-name">
       {#if isSpeaking}
-        <span class="veil-tile-speaking-dot" title="Konuşuyor" aria-label="Konuşuyor"></span>
+        <span class="veil-tile-speaking-dot" title="KonuÅŸuyor" aria-label="KonuÅŸuyor"></span>
       {/if}
-      <span class="veil-tile-label">{isLocal ? 'Sen' : participantName}</span>
+      <span class="veil-tile-label" role="button" tabindex="0" onclick={openParticipantProfile} onkeydown={(e) => { if (e.key === 'Enter') openParticipantProfile(e as any); }}>{isLocal ? 'Sen' : participantName}</span>
       {#if !isMicOn}
-        <span class="veil-tile-muted" title="Sesi kapalı" aria-label="Sesi kapalı">
+        <span class="veil-tile-muted" title="Sesi kapalÄ±" aria-label="Sesi kapalÄ±">
           <Icon name="mic-off" size={12} />
         </span>
       {/if}
@@ -558,7 +571,7 @@
 
   {#if volumePopOpen}
     <div class="veil-vol-pop-backdrop" onclick={() => (volumePopOpen = false)} aria-hidden="true"></div>
-    <div class="veil-vol-pop" role="dialog" aria-label="Ses seviyesi ayarı">
+    <div class="veil-vol-pop" role="dialog" aria-label="Ses seviyesi ayarÄ±">
       <div class="veil-vol-pop-title">{participantName} Ses Seviyesi</div>
       <div class="veil-vol-pop-row">
         <input
@@ -680,7 +693,7 @@
     position: absolute;
     top: 10px;
     right: 10px;
-    z-index: 8;
+    z-index: var(--z-base);
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -712,10 +725,14 @@
     border-radius: 6px;
     font-size: 12px;
     color: #f3f4f6;
-    z-index: 10;
+    z-index: var(--z-sidebar);
     pointer-events: none;
   }
 
+  .veil-tile-avatar-hit {
+    display: inline-flex; padding: 0; border: 0; background: transparent; cursor: pointer;
+  }
+  .veil-tile-label { cursor: pointer; }
   .veil-tile-name {
     display: flex;
     align-items: center;
@@ -762,7 +779,7 @@
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
-    z-index: 100;
+    z-index: var(--z-popover);
     background: var(--veil-bg-surface, #1e2230);
     border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.12));
     border-radius: var(--radius-lg, 10px);
@@ -791,7 +808,7 @@
   .veil-vol-pop-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 99;
+    z-index: var(--z-popover);
   }
 
   .veil-vol-pop-val {
@@ -811,3 +828,4 @@
     font-size: 11px;
   }
 </style>
+

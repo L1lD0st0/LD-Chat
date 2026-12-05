@@ -349,15 +349,6 @@
             </div>
           {/if}
 
-          <button
-            type="button"
-            class="veil-screen-btn"
-            onclick={(e) => { e.stopPropagation(); toggleFit(); }}
-            title={objectFit === 'contain' ? 'Ekranı Doldur' : 'Orijinal Boyuta Sığdır'}
-            aria-label="Boyutlandırma modunu değiştir"
-          >
-            <Icon name={objectFit === 'contain' ? 'maximize' : 'minimize'} size={14} />
-          </button>
 
           {#if onToggleHideOthers && otherCount > 0}
             <button
@@ -387,15 +378,6 @@
             </button>
           {/if}
 
-          <button
-            type="button"
-            class="veil-screen-btn"
-            onclick={(e) => { e.stopPropagation(); void handleToggleFullscreen(); }}
-            title={isFullscreenActive ? 'Tam Ekrandan Çık' : 'Tam Ekran Yap'}
-            aria-label={isFullscreenActive ? 'Tam ekrandan çık' : 'Tam ekran yap'}
-          >
-            <Icon name={isFullscreenActive ? 'minimize-2' : 'maximize-2'} size={14} />
-          </button>
         </div>
       </div>
     {:else}
@@ -481,7 +463,7 @@
     inset: 0;
     width: 100vw;
     height: 100vh;
-    z-index: 9999;
+    z-index: var(--z-modal);
     border-radius: 0;
     border: none;
   }
@@ -509,7 +491,7 @@
     padding: 12px 14px;
     background: linear-gradient(to bottom, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.25) 68%, transparent 100%);
     pointer-events: none;
-    z-index: 10;
+    z-index: var(--z-sidebar);
     opacity: 0;
     transition: opacity 0.18s ease;
   }
@@ -647,7 +629,7 @@
     position: absolute;
     top: 8px;
     right: 8px;
-    z-index: 8;
+    z-index: var(--z-base);
     display: flex;
     align-items: center;
     gap: 6px;
@@ -705,7 +687,7 @@
     color: #fff;
     font-size: var(--text-xs, 12px);
     font-weight: 600;
-    z-index: 8;
+    z-index: var(--z-base);
     pointer-events: none;
   }
 

@@ -418,15 +418,16 @@
     background: var(--veil-bg-void, #090b0e);
     border-top: 1px solid #1b1f27;
     border-right: 1px solid #1b1f27;
-    z-index: 60;
+    z-index: var(--z-dock);
     width: 100%;
     box-sizing: border-box;
     padding: 8px;
   }
 
   .veil-dock-card {
-    width: 340px;
-    max-width: calc(100%);
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
     background: #12161e;
     border: 1px solid #222834;
     border-radius: 12px;

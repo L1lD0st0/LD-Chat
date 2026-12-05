@@ -188,7 +188,7 @@
     left: 0;
     min-width: 100%;
     width: 100%;
-    z-index: 1200;
+    z-index: var(--z-modal);
     background: color-mix(in srgb, var(--veil-bg-raised) 92%, transparent);
     backdrop-filter: blur(18px) saturate(1.4);
     -webkit-backdrop-filter: blur(18px) saturate(1.4);

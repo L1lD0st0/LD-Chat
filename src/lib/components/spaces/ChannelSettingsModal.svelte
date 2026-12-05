@@ -838,7 +838,7 @@
     top: 38px;
     left: var(--space-2);
     right: var(--space-2);
-    z-index: 50;
+    z-index: var(--z-popover);
     background: var(--veil-bg-surface);
     border: 1px solid var(--veil-border);
     border-radius: var(--radius-md);

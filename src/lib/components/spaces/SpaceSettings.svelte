@@ -2138,7 +2138,7 @@
     align-items: flex-end;
     gap: var(--space-4);
     padding: var(--space-4) var(--space-5);
-    z-index: 2;
+    z-index: var(--z-base);
   }
   .veil-space-hero-overlay :global(.veil-avatar) {
     border: 3px solid rgba(255, 255, 255, 0.25);
@@ -2282,7 +2282,7 @@
   /* Rol atama paneli (üye satırından açılır) */
   .veil-role-assign {
     position: fixed;
-    z-index: 1200;
+    z-index: var(--z-modal);
     right: var(--space-5);
     bottom: var(--space-5);
     width: 320px;

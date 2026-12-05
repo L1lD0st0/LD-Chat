@@ -275,7 +275,7 @@
     height: 430px;
     display: flex;
     flex-direction: column;
-    z-index: 60;
+    z-index: var(--z-popover);
     background: #14181f;
     border: 1px solid #252b36;
     border-radius: 12px;

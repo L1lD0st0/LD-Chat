@@ -1637,7 +1637,7 @@
 
   .veil-react-pop {
     position: fixed;
-    z-index: 9999;
+    z-index: var(--z-popover);
     display: grid;
     grid-template-columns: repeat(6, 1fr);
     gap: 2px;

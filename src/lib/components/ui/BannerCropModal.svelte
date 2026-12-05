@@ -379,7 +379,7 @@
   .veil-crop-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 10000;
+    z-index: var(--z-modal);
     background: rgba(0, 0, 0, 0.75);
     backdrop-filter: blur(8px);
     display: flex;
@@ -516,7 +516,7 @@
     bottom: var(--space-2);
     left: var(--space-4);
     pointer-events: none;
-    z-index: 10;
+    z-index: var(--z-modal);
   }
   .veil-crop-avatar-circle {
     width: 54px;

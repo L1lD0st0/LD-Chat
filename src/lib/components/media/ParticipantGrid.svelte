@@ -304,17 +304,6 @@
                 </button>
               {/if}
 
-              {#if onToggleFullscreen}
-                <button
-                  type="button"
-                  class="veil-stage-icon-btn"
-                  onclick={(e) => { e.stopPropagation(); onToggleFullscreen(); }}
-                  title={isFullscreen ? 'Tam Ekrandan Çık' : 'Tam Ekran Yap'}
-                  aria-label={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran yap'}
-                >
-                  <Icon name={isFullscreen ? 'minimize-2' : 'maximize-2'} size={14} />
-                </button>
-              {/if}
             </div>
           </div>
         {/if}
@@ -521,7 +510,7 @@
     padding: 12px 14px;
     background: linear-gradient(to bottom, rgba(0, 0, 0, 0.76) 0%, rgba(0, 0, 0, 0.24) 68%, transparent 100%);
     pointer-events: none;
-    z-index: 15;
+    z-index: var(--z-header);
     opacity: 0;
     transition: opacity 0.18s ease;
   }
@@ -591,32 +580,12 @@
     color: #0b0d11;
   }
 
-  .veil-stage-icon-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 32px;
-    background: rgba(11, 13, 17, 0.86);
-    border: 1px solid #222732;
-    border-radius: 6px;
-    color: #e5e7eb;
-    cursor: pointer;
-    transition: background 0.15s ease, border-color 0.15s ease;
-  }
-
-  .veil-stage-icon-btn:hover {
-    background: #1d222b;
-    border-color: #363e4d;
-    color: #ffffff;
-  }
-
   /* Floating reveal pill when other participants are hidden */
   .veil-reveal-others-pill {
     position: absolute;
     bottom: 14px;
     right: 14px;
-    z-index: 16;
+    z-index: var(--z-header);
     display: inline-flex;
     align-items: center;
     gap: 6px;

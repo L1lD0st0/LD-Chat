@@ -1234,7 +1234,7 @@
     border: 1px solid #252B36;
     border-radius: 12px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-    z-index: 50;
+    z-index: var(--z-popover);
   }
   .veil-slash-state {
     display: flex;
@@ -1346,7 +1346,7 @@
     position: absolute;
     bottom: calc(100% + 8px);
     left: 0;
-    z-index: 60;
+    z-index: var(--z-popover);
     min-width: 180px;
     background: color-mix(in srgb, var(--veil-bg-raised) 92%, transparent);
     backdrop-filter: blur(14px);
@@ -1463,7 +1463,7 @@
     opacity: 0;
     visibility: hidden;
     transition: opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1), transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.18s;
-    z-index: 1000;
+    z-index: var(--z-modal);
     display: flex;
     flex-direction: column;
     gap: 3px;
@@ -1795,7 +1795,7 @@
     border: 1px solid #252b36;
     background: #14181f;
     box-shadow: 0 16px 40px rgba(0,0,0,.5);
-    z-index: 60;
+    z-index: var(--z-popover);
   }
   .veil-mention-item {
     display: flex; align-items: center; gap: 8px; width: 100%;

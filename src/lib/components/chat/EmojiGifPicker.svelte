@@ -367,7 +367,7 @@
     position: absolute;
     bottom: calc(100% + 8px);
     right: 0;
-    z-index: 60;
+    z-index: var(--z-popover);
     width: 372px;
     max-width: calc(100vw - var(--space-4));
     background: color-mix(in srgb, var(--veil-bg-raised) 94%, transparent);
@@ -519,7 +519,7 @@
     border: 1px solid var(--veil-border);
     color: var(--veil-text-muted);
     cursor: pointer;
-    z-index: 2;
+    z-index: var(--z-popover);
   }
   .veil-eg-fav.on { display: inline-flex; color: var(--veil-warning); border-color: hsl(38 92% 50% / 0.4); }
   .veil-eg-emoji:hover .veil-eg-fav { display: inline-flex; }

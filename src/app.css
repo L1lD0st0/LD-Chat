@@ -5,6 +5,17 @@
 
 /* ── Color Tokens ──────────────────────────────────────────── */
 :root {
+  /* Central stacking layers — never hard-code z-index in components. */
+  --z-base: 1;
+  --z-sidebar: 10;
+  --z-header: 20;
+  --z-dock: 30;
+  --z-popover: 100;
+  --z-dropdown: 150;
+  --z-modal: 200;
+  --z-tooltip: 300;
+  --z-toast: 400;
+
   /* Primary brand — LD Chat mat zümrüt vurgu rengi */
   --veil-brand:          #10b981;
   --veil-brand-hover:    #059669;
@@ -365,7 +376,7 @@ textarea,
   align-content: center;
   justify-content: center;
   background: var(--veil-bg-void);
-  z-index: 99990;
+  z-index: var(--z-toast);
   margin: 0;
   padding: 0;
   text-align: center;
@@ -637,7 +648,7 @@ textarea,
   border-radius: var(--radius-full);
   border: 2px solid var(--veil-bg-base, #111217);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
-  z-index: 25;
+  z-index: var(--z-header);
   pointer-events: none;
   box-sizing: border-box;
 }
@@ -1233,6 +1244,19 @@ textarea,
 
 .veil-chat-header .btn-icon { -webkit-app-region: no-drag; }
 
+.veil-chat-title-group { flex: 1; min-width: 0; }
+.veil-chat-title {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.veil-chat-title > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .veil-chat-title {
   font-size: var(--text-md);
   font-weight: 600;
@@ -1330,7 +1354,7 @@ textarea,
   padding: 2px;
   gap: 2px;
   box-shadow: var(--shadow-md);
-  z-index: 10;
+  z-index: var(--z-sidebar);
 }
 .veil-message:hover .veil-message-actions { display: flex; }
 
@@ -1643,7 +1667,7 @@ textarea,
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 1000;
+  z-index: var(--z-modal);
   padding: var(--space-4);
 }
 
@@ -1930,7 +1954,7 @@ textarea,
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  z-index: 9999;
+  z-index: var(--z-modal);
   pointer-events: none;
 }
 
@@ -2055,7 +2079,7 @@ textarea,
     --member-list-width: 0px;
   }
   .veil-channel-list { display: none; }
-  .veil-channel-list.open { display: flex; position: fixed; z-index: 100; height: 100dvh; top: 0; left: var(--sidebar-width); }
+  .veil-channel-list.open { display: flex; position: fixed; z-index: var(--z-popover); height: 100dvh; top: 0; left: var(--sidebar-width); }
 }
 
 /* ── Selection ─────────────────────────────────────────────── */
@@ -2267,7 +2291,7 @@ select:-webkit-autofill {
   padding: var(--space-1) var(--space-2);
   width: 30px;
   height: 30px;
-  z-index: 1;
+  z-index: var(--z-base);
 }
 .veil-pass-toggle:hover {
   transform: translateY(-50%) scale(1.06);
@@ -2567,7 +2591,7 @@ select:-webkit-autofill {
 
 .veil-status-menu {
   position: fixed;
-  z-index: 900;
+  z-index: var(--z-popover);
   width: 248px;
   max-width: calc(100vw - var(--space-4));
   background: var(--veil-bg-raised);
@@ -2788,7 +2812,7 @@ select:-webkit-autofill {
 .veil-media-bg {
   position: fixed;
   inset: 0;
-  z-index: 0;
+  z-index: var(--z-base);
   pointer-events: none;
   overflow: hidden;
   user-select: none;

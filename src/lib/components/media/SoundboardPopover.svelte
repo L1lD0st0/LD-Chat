@@ -237,7 +237,7 @@
 <style>
   .sb {
     position: fixed;
-    z-index: 9999;
+    z-index: var(--z-popover);
     width: min(490px, calc(100vw - 24px));
     max-height: min(560px, calc(100vh - 100px));
     display: flex;

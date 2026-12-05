@@ -1407,7 +1407,7 @@
   .ds-overlay {
     position: fixed;
     inset: 0;
-    z-index: 400;
+    z-index: var(--z-toast);
     display: flex;
     align-items: center;
     justify-content: center;

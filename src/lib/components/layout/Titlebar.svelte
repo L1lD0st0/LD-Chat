@@ -148,7 +148,7 @@
     user-select: none;
     -webkit-user-select: none;
     position: relative;
-    z-index: 100000;
+    z-index: var(--z-toast);
     flex-shrink: 0;
   }
 

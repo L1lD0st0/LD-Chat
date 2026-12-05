@@ -668,7 +668,7 @@
   }
   .veil-community-card-banner {
     position: relative;
-    z-index: 0;
+    z-index: var(--z-base);
     isolation: isolate;
     width: 100%;
     height: 104px;
@@ -700,7 +700,7 @@
   }
   .veil-community-card-avatar-wrap {
     position: relative;
-    z-index: 10;
+    z-index: var(--z-sidebar);
     width: 56px;
     height: 56px;
     flex-shrink: 0;
@@ -726,7 +726,7 @@
   }
   .veil-community-name {
     position: relative;
-    z-index: 1;
+    z-index: var(--z-base);
     display: block;
     min-width: 0;
     font-size: 14px;
