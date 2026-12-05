@@ -44,8 +44,12 @@
   let fileInput = $state<HTMLInputElement | null>(null);
   let adding = $state(false);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let mutedIncoming = $state(false);
+  let lastIncomingGain = $state(0.8);
 
   onMount(() => {
+    mutedIncoming = $soundboardState.incomingGain === 0;
+    lastIncomingGain = $soundboardState.incomingGain > 0 ? $soundboardState.incomingGain : 0.8;
     initSoundboard();
     void loadTab('top');
     void loadTab('trending');
@@ -89,6 +93,17 @@
 
   function toggleFavorite(sound: ExternalSound) {
     toggleSoundboardFavorite(sound.id, sound.name, sound.url);
+  }
+
+  function toggleIncomingMute(): void {
+    if (mutedIncoming) {
+      mutedIncoming = false;
+      setIncomingGain(lastIncomingGain > 0 ? lastIncomingGain : 0.8);
+    } else {
+      lastIncomingGain = board.incomingGain > 0 ? board.incomingGain : 0.8;
+      mutedIncoming = true;
+      setIncomingGain(0);
+    }
   }
 
   function openFilePicker() { fileInput?.click(); }
@@ -222,10 +237,13 @@
         <b>%{Math.round(board.outgoingGain * 100)}</b>
       </label>
       <label>
-        <span>DiÄŸerlerinin Sesi</span>
+        <span>Diğerlerinin Sesi</span>
         <input type="range" min="0" max="100" value={Math.round(board.incomingGain * 100)}
-          oninput={(e) => setIncomingGain(Number((e.currentTarget as HTMLInputElement).value) / 100)} />
+          oninput={(e) => { mutedIncoming = false; setIncomingGain(Number((e.currentTarget as HTMLInputElement).value) / 100); }} />
         <b>%{Math.round(board.incomingGain * 100)}</b>
+        <button type="button" class="sb2-mute" class:on={mutedIncoming} title={mutedIncoming ? 'Gelen sesi aç' : 'Gelen sesi sustur'} onclick={toggleIncomingMute}>
+          <Icon name={mutedIncoming ? 'volume-x' : 'volume'} size={12} />
+        </button>
       </label>
     </div>
     <input bind:this={fileInput} type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden onchange={onFilePicked} />
@@ -238,8 +256,8 @@
     position: absolute;
     bottom: calc(100% + 8px);
     left: 0;
-    width: 440px;
-    max-height: 540px;
+    width: 460px;
+    max-height: 560px;
     display: flex;
     flex-direction: column;
     background: #14181f;
@@ -307,9 +325,16 @@
   .sb2-add:hover { border-color: #10b981; color: #10b981; }
   .sb2-empty { padding: 30px 10px; text-align: center; font-size: 12px; color: #6b7280; }
   .sb2-gains { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px; border-top: 1px solid #1e2430; background: #0e1116; }
-  .sb2-gains label { display: grid; grid-template-columns: 100px 1fr 36px; align-items: center; gap: 8px; font-size: 11px; color: #9ca3af; }
+  .sb2-gains label { display: grid; grid-template-columns: 100px 1fr 36px 24px; align-items: center; gap: 8px; font-size: 11px; color: #9ca3af; }
   .sb2-gains input[type='range'] { accent-color: #10b981; width: 100%; }
   .sb2-gains b { text-align: right; color: #e5e7eb; font-size: 10.5px; }
+  .sb2-mute {
+    width: 22px; height: 22px; border-radius: 5px;
+    border: 1px solid #252b36; background: transparent; color: #9ca3af;
+    display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .sb2-mute:hover { color: #e5e7eb; }
+  .sb2-mute.on { color: #f59e0b; border-color: #3a2c14; background: rgba(245,158,11,.08); }
   .sb2-powered { text-align: center; font-size: 9px; letter-spacing: .08em; color: #4b5563; padding: 0 0 8px; background: #0e1116; }
   @keyframes spin { to { transform: rotate(360deg); } }
 </style>
