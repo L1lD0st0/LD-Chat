@@ -1,6 +1,6 @@
-//! veilanon — Privacy-first, open-source desktop communication platform
-//! Copyright © 2026 aegisSoft — https://www.aegissoft.com.tr/
-//! AGPL-3.0 License — https://github.com/MrSpy00/veilanon
+﻿//! veilanon â€” Privacy-first, open-source desktop communication platform
+//! Copyright Â© 2026 aegisSoft â€” https://www.aegissoft.com.tr/
+//! AGPL-3.0 License â€” https://github.com/MrSpy00/veilanon
 //!
 //! Security boundary: ALL cryptographic operations, key management,
 //! local encrypted storage, and sensitive network logic MUST remain
@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, auth, bots, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
+use commands::{activity, auth, bots, soundboard, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -38,7 +38,7 @@ pub fn run() {
     init_logging();
 
     tauri::Builder::default()
-        // ── Plugins ──────────────────────────────────────────────────────────
+        // â”€â”€ Plugins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_fs::init())
@@ -53,8 +53,8 @@ pub fn run() {
             Some(vec![]),
         ))
         .plugin(tauri_plugin_deep_link::init())
-        // Tek örnek: ikinci bir başlatmada (örn. `ldchat://` deep link) yeni
-        // pencere açılmaz; pencere öne getirilir ve URL mevcut örneğe iletilir.
+        // Tek Ã¶rnek: ikinci bir baÅŸlatmada (Ã¶rn. `ldchat://` deep link) yeni
+        // pencere aÃ§Ä±lmaz; pencere Ã¶ne getirilir ve URL mevcut Ã¶rneÄŸe iletilir.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -69,13 +69,13 @@ pub fn run() {
                 }
             }
         }))
-        // ── Application State ─────────────────────────────────────────────────
+        // â”€â”€ Application State â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .setup(|app| {
             let app_state = AppState::new(app.handle().clone())?;
             app.manage(app_state);
             info!("LD Chat setup complete");
 
-            // `register_all` Windows registry + Linux xdg-mime üzerinde
+            // `register_all` Windows registry + Linux xdg-mime Ã¼zerinde
             // `ldchat://`'yu OS handler olarak kaydeder; sadece `init()` yetmez.
             #[cfg(any(windows, target_os = "linux"))]
             {
@@ -89,17 +89,17 @@ pub fn run() {
                 }
             }
 
-            // Şifreli secrets store (OS keychain korumalı) + bir kerelik .env migration'ı.
+            // Åifreli secrets store (OS keychain korumalÄ±) + bir kerelik .env migration'Ä±.
             let data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             secrets::init(&data_dir);
 
-            // İlk örnek bir deep link URL'siyle başlatıldıysa (Windows/Linux'ta
-            // CLI argümanı olarak gelir) arayüze ilet — frontend onOpenUrl ile
-            // yakalar. Kısa gecikme, WebView dinleyicisinin hazır olmasını
-            // garanti eder (event kaçarsa kullanıcı bağlantıyı yine de kopyalar).
+            // Ä°lk Ã¶rnek bir deep link URL'siyle baÅŸlatÄ±ldÄ±ysa (Windows/Linux'ta
+            // CLI argÃ¼manÄ± olarak gelir) arayÃ¼ze ilet â€” frontend onOpenUrl ile
+            // yakalar. KÄ±sa gecikme, WebView dinleyicisinin hazÄ±r olmasÄ±nÄ±
+            // garanti eder (event kaÃ§arsa kullanÄ±cÄ± baÄŸlantÄ±yÄ± yine de kopyalar).
             let mut first_url: Option<String> = None;
             for arg in std::env::args().skip(1) {
                 if arg.starts_with("ldchat://") || arg.starts_with("veilanon://") || arg.contains("veilanon.com") {
@@ -118,7 +118,7 @@ pub fn run() {
 
             // WebView2 media permissions (Windows): auto-allow microphone,
             // camera and screen capture so the WebView2 permission dialog never
-            // appears — the app owns these choices via its settings UI.
+            // appears â€” the app owns these choices via its settings UI.
             #[cfg(windows)]
             {
                 if let Some(window) = app.get_webview_window("main") {
@@ -132,10 +132,10 @@ pub fn run() {
                     use webview2_com::PermissionRequestedEventHandler;
                     use windows_core::Interface;
 
-                    // webview2-com-sys 0.38.2, ekran yakalama sabitlerini henüz
-                    // üretmez (SDK 1.0.2792+); resmi CoreWebView2PermissionKind
-                    // numaraları kullanılır: 15=SCREEN_CAPTURE, 16=WITH_AUDIO,
-                    // 17=WITHOUT_AUDIO. Yeni SDK'larla eşleşir.
+                    // webview2-com-sys 0.38.2, ekran yakalama sabitlerini henÃ¼z
+                    // Ã¼retmez (SDK 1.0.2792+); resmi CoreWebView2PermissionKind
+                    // numaralarÄ± kullanÄ±lÄ±r: 15=SCREEN_CAPTURE, 16=WITH_AUDIO,
+                    // 17=WITHOUT_AUDIO. Yeni SDK'larla eÅŸleÅŸir.
                     const COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE: COREWEBVIEW2_PERMISSION_KIND =
                         COREWEBVIEW2_PERMISSION_KIND(15);
                     const COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE_WITH_AUDIO: COREWEBVIEW2_PERMISSION_KIND =
@@ -147,16 +147,16 @@ pub fn run() {
                         let controller = webview.controller();
                         unsafe {
                             if let Ok(core) = controller.CoreWebView2() {
-                                // Tarayıcı otomatik doldurma ("kaydedilmiş bilgiler")
-                                // ve parola kaydı asla gösterilmez — uygulama kendi
-                                // kimlik akışını kullanır.
+                                // TarayÄ±cÄ± otomatik doldurma ("kaydedilmiÅŸ bilgiler")
+                                // ve parola kaydÄ± asla gÃ¶sterilmez â€” uygulama kendi
+                                // kimlik akÄ±ÅŸÄ±nÄ± kullanÄ±r.
                                 if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
                                     if let Ok(profile) = core13.Profile() {
                                         if let Ok(p6) = profile.cast::<ICoreWebView2Profile6>() {
                                             p6.SetIsGeneralAutofillEnabled(false).ok();
                                             p6.SetIsPasswordAutosaveEnabled(false).ok();
                                         }
-                                        // İzinler uygulama orijini için kalıcı önceden tanımlanır.
+                                        // Ä°zinler uygulama orijini iÃ§in kalÄ±cÄ± Ã¶nceden tanÄ±mlanÄ±r.
                                         if let Ok(p7) =
                                             profile.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7>()
                                         {
@@ -269,7 +269,7 @@ pub fn run() {
                 }
             });
 
-            // ── Presence Heartbeat — sends "online" presence every 30s ────────
+            // â”€â”€ Presence Heartbeat â€” sends "online" presence every 30s â”€â”€â”€â”€â”€â”€â”€â”€
             // Without a heartbeat, if the Supabase realtime connection drops
             // and reconnects, other clients won't see our presence again until
             // the next message. This ensures presence is always fresh.
@@ -295,23 +295,23 @@ pub fn run() {
                 }
             });
 
-            // ── System Tray Icon Setup (Tauri v2) ──────────────────────────────
+            // â”€â”€ System Tray Icon Setup (Tauri v2) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-            let show_item = MenuItemBuilder::with_id("show", "LD Chat'i Aç").build(app)?;
+            let show_item = MenuItemBuilder::with_id("show", "LD Chat'i AÃ§").build(app)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let status_online = MenuItemBuilder::with_id("status_online", "🟢 Çevrimiçi").build(app)?;
-            let status_away = MenuItemBuilder::with_id("status_away", "🟡 Boşta").build(app)?;
-            let status_dnd = MenuItemBuilder::with_id("status_dnd", "🔴 Rahatsız Etmeyin").build(app)?;
-            let status_invisible = MenuItemBuilder::with_id("status_invisible", "⚪ Görünmez").build(app)?;
+            let status_online = MenuItemBuilder::with_id("status_online", "ğŸŸ¢ Ã‡evrimiÃ§i").build(app)?;
+            let status_away = MenuItemBuilder::with_id("status_away", "ğŸŸ¡ BoÅŸta").build(app)?;
+            let status_dnd = MenuItemBuilder::with_id("status_dnd", "ğŸ”´ RahatsÄ±z Etmeyin").build(app)?;
+            let status_invisible = MenuItemBuilder::with_id("status_invisible", "âšª GÃ¶rÃ¼nmez").build(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let mute_item = MenuItemBuilder::with_id("toggle_mute", "🎙 Mikrofonu Sustur / Aç").build(app)?;
-            let deafen_item = MenuItemBuilder::with_id("toggle_deafen", "🎧 Kulaklığı Kapat / Aç").build(app)?;
-            let leave_voice_item = MenuItemBuilder::with_id("leave_voice", "📞 Sesten Ayrıl").build(app)?;
-            let settings_item = MenuItemBuilder::with_id("settings", "⚙️ Ayarlar").build(app)?;
+            let mute_item = MenuItemBuilder::with_id("toggle_mute", "ğŸ™ Mikrofonu Sustur / AÃ§").build(app)?;
+            let deafen_item = MenuItemBuilder::with_id("toggle_deafen", "ğŸ§ KulaklÄ±ÄŸÄ± Kapat / AÃ§").build(app)?;
+            let leave_voice_item = MenuItemBuilder::with_id("leave_voice", "ğŸ“ Sesten AyrÄ±l").build(app)?;
+            let settings_item = MenuItemBuilder::with_id("settings", "âš™ï¸ Ayarlar").build(app)?;
             let sep3 = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "❌ Çıkış").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "âŒ Ã‡Ä±kÄ±ÅŸ").build(app)?;
 
             let tray_menu = MenuBuilder::new(app)
                 .item(&show_item)
@@ -329,8 +329,8 @@ pub fn run() {
                 .item(&quit_item)
                 .build()?;
 
-            // Kapatma (X) uygulamayı sonlandırmaz: pencere tepsiye küçülür.
-            // Gerçek çıkış yalnızca tepsi menüsündeki "Çıkış" ile olur.
+            // Kapatma (X) uygulamayÄ± sonlandÄ±rmaz: pencere tepsiye kÃ¼Ã§Ã¼lÃ¼r.
+            // GerÃ§ek Ã§Ä±kÄ±ÅŸ yalnÄ±zca tepsi menÃ¼sÃ¼ndeki "Ã‡Ä±kÄ±ÅŸ" ile olur.
             if let Some(main_window) = app.get_webview_window("main") {
                 let window_for_close = main_window.clone();
                 main_window.on_window_event(move |event| {
@@ -417,7 +417,7 @@ pub fn run() {
 
             Ok(())
         })
-        // ── IPC Commands (narrow surface — no raw key/plaintext exposure) ─────
+        // â”€â”€ IPC Commands (narrow surface â€” no raw key/plaintext exposure) â”€â”€â”€â”€â”€
         .invoke_handler(tauri::generate_handler![
             // Auth
             auth::create_identity,
@@ -513,6 +513,9 @@ pub fn run() {
             spaces::roles_update,
             spaces::roles_delete,
             spaces::roles_reorder,
+            soundboard::soundboard_stats,
+            soundboard::soundboard_register_play,
+            soundboard::soundboard_toggle_favorite,
             spaces::channels_update_overrides,
             spaces::channels_get_overrides,
             spaces::invites_create,
@@ -627,7 +630,7 @@ fn init_logging() {
             // Keep the non-blocking writer alive for the whole process lifetime.
             std::mem::forget(guard);
             info!(
-                "LD Chat logging initialized — log file: {}/ld-chat.YYYY-MM-DD.log",
+                "LD Chat logging initialized â€” log file: {}/ld-chat.YYYY-MM-DD.log",
                 log_dir.display()
             );
             return;
@@ -657,3 +660,4 @@ pub(crate) fn default_log_dir() -> std::path::PathBuf {
     }
     std::path::PathBuf::from("logs")
 }
+

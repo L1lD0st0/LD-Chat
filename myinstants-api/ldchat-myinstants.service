@@ -1,0 +1,17 @@
+﻿[Unit]
+Description=LD Chat MyInstants API
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/myinstants-api
+ExecStart=/usr/bin/node /opt/myinstants-api/server.js
+Restart=always
+RestartSec=3
+Environment=PORT=3117
+User=www-data
+Group=www-data
+
+[Install]
+WantedBy=multi-user.target
+

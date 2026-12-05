@@ -13,6 +13,7 @@ import { writable, get } from 'svelte/store';
 import { mediaStore } from '$lib/stores/media';
 import { toastStore } from '$lib/stores/notifications';
 import { settingsApi } from '$lib/api/tauri';
+import { invoke } from '@tauri-apps/api/core';
 
 export interface SoundboardEffect {
   id: string;
@@ -29,24 +30,20 @@ export interface SoundboardState {
   custom: CustomSound[];
   enabled: boolean;
   volume: number;
+  outgoingGain: number;
+  incomingGain: number;
 }
 
 const CUSTOM_KEY = 'ldchat_soundboard_custom';
 const VOLUME_KEY = 'ldchat_soundboard_volume';
+const OUT_KEY = 'ldchat_soundboard_out_gain';
+const IN_KEY = 'ldchat_soundboard_in_gain';
+const STATS_KEY = 'ldchat_soundboard_stats';
 const ENABLED_KEY = 'ldchat_soundboard_enabled';
 
 export const MAX_CUSTOM_BYTES = 400 * 1024;
 export const MAX_CUSTOM_SECONDS = 5;
 export const SEND_COOLDOWN_MS = 3000;
-
-export const BUILTIN_EFFECTS: SoundboardEffect[] = [
-  { id: 'airhorn', name: 'Airhorn' },
-  { id: 'drumroll', name: 'Bateri' },
-  { id: 'applause', name: 'Alkış' },
-  { id: 'rimshot', name: 'Rimshot' },
-  { id: 'bruh', name: 'Bruh' },
-  { id: 'ding', name: 'Ding' },
-];
 
 /* ── persistence ─────────────────────────────────────────────────────────── */
 
@@ -99,10 +96,78 @@ function persistCustom(list: CustomSound[]): void {
   }
 }
 
+function readGain(key: string): number {
+  if (typeof window === 'undefined') return 0.8;
+  try {
+    const parsed = parseFloat(localStorage.getItem(key) ?? '');
+    return Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : 0.8;
+  } catch {
+    return 0.8;
+  }
+}
+
+export interface SoundStat { count: number; favorite: boolean }
+
+function readStats(): Record<string, SoundStat> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(STATS_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export const soundboardStats = writable<Record<string, SoundStat>>(readStats());
+
+function persistStats(next: Record<string, SoundStat>) {
+  if (typeof window === 'undefined') return;
+  try { localStorage.setItem(STATS_KEY, JSON.stringify(next)); } catch { /* quota */ }
+}
+
+export function registerSoundboardPlay(id: string): void {
+  soundboardStats.update((stats) => {
+    const prev = stats[id] ?? { count: 0, favorite: false };
+    const next = { ...stats, [id]: { ...prev, count: prev.count + 1 } };
+    persistStats(next);
+    return next;
+  });
+  // SQLite is the source of truth; localStorage above keeps the UI instant/offline.
+  void invoke<number>('soundboard_register_play', { id }).catch(() => {});
+}
+
+export function toggleSoundboardFavorite(id: string): boolean {
+  let favorite = false;
+  soundboardStats.update((stats) => {
+    const prev = stats[id] ?? { count: 0, favorite: false };
+    favorite = !prev.favorite;
+    const next = { ...stats, [id]: { ...prev, favorite } };
+    persistStats(next);
+    return next;
+  });
+  void invoke<boolean>('soundboard_toggle_favorite', { id }).catch(() => {});
+  return favorite;
+}
+
+export function setOutgoingGain(value: number): void {
+  const next = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.8;
+  soundboardState.update((s) => ({ ...s, outgoingGain: next }));
+  try { localStorage.setItem(OUT_KEY, String(next)); } catch { /* */ }
+}
+
+export function setIncomingGain(value: number): void {
+  const next = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.8;
+  soundboardState.update((s) => ({ ...s, incomingGain: next }));
+  try { localStorage.setItem(IN_KEY, String(next)); } catch { /* */ }
+}
+
 export const soundboardState = writable<SoundboardState>({
   custom: readCustom(),
   enabled: readEnabled(),
   volume: readVolume(),
+  outgoingGain: readGain(OUT_KEY),
+  incomingGain: readGain(IN_KEY),
 });
 
 /** Timestamp (ms) until which the local sender is rate-limited. */
@@ -374,7 +439,7 @@ function cleanupAudio(audio: HTMLAudioElement, url: string): void {
   }
 }
 
-function playClip(dataBase64: string): void {
+function playClip(dataBase64: string, gain = 1): void {
   const volume = get(soundboardState).volume;
   if (volume <= 0 || typeof window === 'undefined') return;
   let bytes: Uint8Array;
@@ -393,7 +458,7 @@ function playClip(dataBase64: string): void {
   const blob = new Blob([bytes], { type: isWav ? 'audio/wav' : 'audio/mpeg' });
   const url = URL.createObjectURL(blob);
   const audio = new Audio(url);
-  audio.volume = Math.min(1, Math.max(0, volume));
+  audio.volume = Math.min(1, Math.max(0, volume * gain));
   activeAudio.add(audio);
   activeUrls.add(url);
 
@@ -440,6 +505,7 @@ interface SoundboardPayload {
   type: 'soundboard';
   id: string;
   name: string;
+  url?: string;
   dataBase64?: string;
 }
 
@@ -459,28 +525,65 @@ async function publish(payload: SoundboardPayload): Promise<void> {
   }
 }
 
-export async function triggerBuiltin(id: string): Promise<void> {
-  const effect = BUILTIN_EFFECTS.find((e) => e.id === id);
-  if (!effect) return;
-  if (!get(soundboardState).enabled) return;
+export interface ExternalSound {
+  id: string;
+  name: string;
+  url: string;
+}
+
+let previewAudio: HTMLAudioElement | null = null;
+
+export function stopExternalPreview(): void {
+  if (!previewAudio) return;
+  try { previewAudio.pause(); previewAudio.currentTime = 0; } catch { /* */ }
+  previewAudio = null;
+}
+
+function playUrl(url: string, volume: number, incoming: boolean): void {
+  if (previewAudio) {
+    try { previewAudio.pause(); } catch { /* */ }
+  }
+  const audio = new Audio(url);
+  previewAudio = audio;
+  audio.volume = Math.min(1, Math.max(0, volume));
+  void resolveSink().then((sink) => {
+    const setter = (audio as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }).setSinkId;
+    if (sink && typeof setter === 'function') void setter.call(audio, sink).catch(() => {});
+  });
+  audio.onended = () => { if (previewAudio === audio) previewAudio = null; };
+  audio.onerror = () => {
+    if (previewAudio === audio) previewAudio = null;
+    if (!incoming) toastStore.error('Ses çalınamadı.');
+  };
+  void audio.play().catch(() => {});
+}
+
+export async function playExternal(item: ExternalSound): Promise<void> {
+  const board = get(soundboardState);
+  if (!board.enabled) return;
   if (get(mediaStore).isInCall && cooldownRemainingMs() > 0) {
     toastStore.info(`Ses tahtası bekleme süresi: ${Math.ceil(cooldownRemainingMs() / 1000)} sn`);
     return;
   }
-  playRecipe(effect.id);
-  await publish({ type: 'soundboard', id: effect.id, name: effect.name });
+  // Local preview obeys "Benim Sesim"; remote playback uses the receiver's
+  // incoming gain (see handlePayload).
+  playUrl(item.url, board.outgoingGain, false);
+  registerSoundboardPlay(item.id);
+  await publish({ type: 'soundboard', id: item.id, name: item.name, url: item.url });
 }
 
 export async function triggerCustom(id: string): Promise<void> {
   const sound = get(soundboardState).custom.find((s) => s.id === id);
   if (!sound) return;
-  if (!get(soundboardState).enabled) return;
+  const board = get(soundboardState);
+  if (!board.enabled) return;
   if (get(mediaStore).isInCall && cooldownRemainingMs() > 0) {
     toastStore.info(`Ses tahtası bekleme süresi: ${Math.ceil(cooldownRemainingMs() / 1000)} sn`);
     return;
   }
   const dataBase64 = sound.dataUrl.slice(sound.dataUrl.indexOf(',') + 1);
-  playClip(dataBase64);
+  playClip(dataBase64, board.outgoingGain);
+  registerSoundboardPlay(sound.id);
   await publish({ type: 'soundboard', id: sound.id, name: sound.name, dataBase64 });
 }
 
@@ -489,13 +592,14 @@ function handlePayload(payload: unknown): void {
   const data = payload as Partial<SoundboardPayload>;
   if (data.type !== 'soundboard' || typeof data.id !== 'string') return;
   if (!get(soundboardState).enabled) return;
-  if (RECIPES[data.id]) {
-    playRecipe(data.id);
+  const incomingGain = get(soundboardState).incomingGain;
+  if (typeof data.url === 'string' && /^https?:\/\//.test(data.url)) {
+    playUrl(data.url, incomingGain, true);
     return;
   }
   if (typeof data.dataBase64 === 'string' && data.dataBase64.length > 0) {
     if (data.dataBase64.length > MAX_CUSTOM_BYTES * 1.5) return;
-    playClip(data.dataBase64);
+    playClip(data.dataBase64, incomingGain);
   }
 }
 
@@ -504,6 +608,20 @@ export function initSoundboard(): void {
   if (initialized) return;
   initialized = true;
   mediaStore.onRoomData((payload) => handlePayload(payload));
+  void invoke<Array<{ id: string; playCount: number; favorite: boolean }>>('soundboard_stats')
+    .then((rows) => {
+      if (!Array.isArray(rows) || rows.length === 0) return;
+      soundboardStats.update((stats) => {
+        const next = { ...stats };
+        for (const row of rows) {
+          if (!row || typeof row.id !== 'string') continue;
+          next[row.id] = { count: row.playCount ?? 0, favorite: !!row.favorite };
+        }
+        persistStats(next);
+        return next;
+      });
+    })
+    .catch(() => {});
   if (typeof window !== 'undefined') {
     // Output device changed in settings — re-read the sink on the next clip.
     window.addEventListener('veilanon:settings-updated', () => {

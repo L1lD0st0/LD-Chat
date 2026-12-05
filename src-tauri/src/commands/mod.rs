@@ -15,6 +15,7 @@ pub mod mls;
 pub mod privacy_tools;
 pub mod settings;
 pub mod social;
+pub mod soundboard;
 pub mod spaces;
 pub mod updater;
 pub mod media_scrape;

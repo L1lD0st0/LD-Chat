@@ -1,59 +1,119 @@
-<script lang="ts">
-  import { onMount } from 'svelte';
-  import Icon from '$lib/components/ui/Icon.svelte';
-  import { mediaStore } from '$lib/stores/media';
+﻿<script lang="ts">
+  import { onMount, onDestroy } from 'svelte';
+  import Icon from '../ui/Icon.svelte';
   import { toastStore } from '$lib/stores/notifications';
+  import { mediaStore } from '$lib/stores/media';
   import {
-    BUILTIN_EFFECTS,
     addCustomSound,
     initSoundboard,
+    playExternal,
     removeCustomSound,
-    setSoundboardEnabled,
-    setSoundboardVolume,
-    soundboardCooldownUntil,
+    setIncomingGain,
+    setOutgoingGain,
     soundboardState,
-    triggerBuiltin,
+    soundboardStats,
+    stopExternalPreview,
+    toggleSoundboardFavorite,
     triggerCustom,
-    MAX_CUSTOM_BYTES,
-    MAX_CUSTOM_SECONDS,
+    type ExternalSound,
   } from '$lib/stores/soundboard';
+  import { fetchBest, fetchTrending, searchSounds, type MyInstantsSound } from '$lib/utils/myinstants';
 
   interface Props {
     open: boolean;
     onclose?: () => void;
     align?: 'start' | 'center' | 'end';
   }
-
   let { open, onclose, align = 'start' }: Props = $props();
 
-  const media = $derived($mediaStore);
+  type Tab = 'top' | 'favorites' | 'trending' | 'custom';
   const board = $derived($soundboardState);
-  const inCall = $derived(media.isInCall);
+  const stats = $derived($soundboardStats);
+  const inCall = $derived($mediaStore.isInCall);
 
-  let nowTick = $state(Date.now());
+  let tab = $state<Tab>('top');
+  let query = $state('');
+  let searching = $state(false);
+  let loading = $state(false);
+  let error = $state<string | null>(null);
+  let trending: MyInstantsSound[] = $state([]);
+  let best: MyInstantsSound[] = $state([]);
+  let results: MyInstantsSound[] = $state([]);
+  let favorites = $state<ExternalSound[]>([]);
   let fileInput = $state<HTMLInputElement | null>(null);
   let adding = $state(false);
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const cooldownLeft = $derived(Math.max(0, $soundboardCooldownUntil - nowTick));
-  const disabled = $derived(!inCall || cooldownLeft > 0);
+  const FAV_KEY = 'ldchat_soundboard_favorites_v1';
 
+  function loadFavorites(): ExternalSound[] {
+    if (typeof localStorage === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(FAV_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x) => x && typeof x.id === 'string' && typeof x.url === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+  function saveFavorites(list: ExternalSound[]) {
+    favorites = list;
+    try { localStorage.setItem(FAV_KEY, JSON.stringify(list)); } catch { /* quota */ }
+  }
   onMount(() => {
+    favorites = loadFavorites();
     initSoundboard();
-    const timer = setInterval(() => {
-      nowTick = Date.now();
-    }, 250);
-    return () => clearInterval(timer);
+    void loadTab('top');
+    void loadTab('trending');
   });
+  onDestroy(() => { if (searchTimer) clearTimeout(searchTimer); });
 
-  function playBuiltin(id: string) {
-    if (disabled) return;
-    void triggerBuiltin(id);
+  async function loadTab(next: Tab) {
+    if (next === 'top' && best.length === 0) {
+      loading = true;
+      try { best = await fetchBest(); } catch (e) { error = String(e); } finally { loading = false; }
+    }
+    if (next === 'trending' && trending.length === 0) {
+      loading = true;
+      try { trending = await fetchTrending(); } catch (e) { error = String(e); } finally { loading = false; }
+    }
   }
 
-  function playCustom(id: string) {
-    if (disabled) return;
-    void triggerCustom(id);
+  function selectTab(next: Tab) {
+    tab = next;
+    if (next === 'top' || next === 'trending') void loadTab(next);
   }
+
+  function onSearchInput(value: string) {
+    query = value;
+    if (searchTimer) clearTimeout(searchTimer);
+    if (!value.trim()) { results = []; searching = false; return; }
+    searching = true;
+    searchTimer = setTimeout(async () => {
+      try { results = await searchSounds(value.trim()); error = null; } catch (e) { error = String(e); } finally { searching = false; }
+    }, 300);
+  }
+
+  function play(sound: ExternalSound) {
+    if (!inCall) { toastStore.warning('Ses tahtasÄ± iÃ§in Ã¶nce sesli kanala katÄ±l.'); return; }
+    void playExternal(sound);
+  }
+
+  function isFavorite(id: string): boolean {
+    return favorites.some((f) => f.id === id);
+  }
+
+  function toggleFavorite(sound: ExternalSound) {
+    toggleSoundboardFavorite(sound.id);
+    if (isFavorite(sound.id)) {
+      saveFavorites(favorites.filter((f) => f.id !== sound.id));
+    } else {
+      const exists = favorites.some((f) => f.id === sound.id);
+      if (!exists) saveFavorites([{ id: sound.id, name: sound.name, url: sound.url }, ...favorites].slice(0, 100));
+    }
+  }
+
+  function openFilePicker() { fileInput?.click(); }
 
   async function onFilePicked(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
@@ -63,363 +123,217 @@
     adding = true;
     try {
       const result = await addCustomSound(file);
-      if (result.ok) {
-        toastStore.success(`"${result.sound.name}" ses tahtasına eklendi.`);
-      } else {
-        toastStore.error(result.error);
-      }
-    } finally {
-      adding = false;
-    }
+      if (result.ok) toastStore.success(`"${result.sound.name}" eklendi.`);
+      else toastStore.error(result.error);
+    } finally { adding = false; }
   }
+
+  function topList(): ExternalSound[] {
+    const merged = new Map<string, ExternalSound>();
+    for (const item of [...best, ...trending]) merged.set(item.id, item);
+    return [...merged.values()].sort((a, b) => (stats[b.id]?.count ?? 0) - (stats[a.id]?.count ?? 0));
+  }
+
+  const activeList = $derived(
+    query.trim()
+      ? results
+      : tab === 'top'
+        ? topList()
+        : tab === 'trending'
+          ? trending
+          : tab === 'favorites'
+            ? favorites
+            : []
+  );
 </script>
 
 {#if open}
   <div
-    class="sb-pop"
-    class:align-center={align === 'center'}
-    class:align-end={align === 'end'}
+    class="sb2"
+    class:center={align === 'center'}
+    class:end={align === 'end'}
     role="dialog"
-    aria-label="Ses Tahtası"
+    aria-label="Ses TahtasÄ±"
     tabindex="-1"
     data-popover-root
     onmousedown={(e) => e.stopPropagation()}
   >
-    <div class="sb-head">
-      <span class="sb-title">
-        <Icon name="music" size={14} />
-        <span>Ses Tahtası</span>
-      </span>
-      <div class="sb-head-actions">
-        <button
-          type="button"
-          class="sb-power"
-          class:on={board.enabled}
-          role="switch"
-          aria-checked={board.enabled}
-          title={board.enabled ? 'Ses tahtasını sustur' : 'Ses tahtasını aç'}
-          aria-label={board.enabled ? 'Ses tahtasını sustur' : 'Ses tahtasını aç'}
-          onclick={() => setSoundboardEnabled(!board.enabled)}
-        >
-          <Icon name={board.enabled ? 'volume' : 'volume-x'} size={14} />
+    <div class="sb2-head">
+      <span class="sb2-title"><Icon name="music" size={15} /> SES TAHTASI</span>
+      <div class="sb2-head-actions">
+        <button type="button" class="sb2-ghost" title="Ã‡alan sesi durdur" onclick={() => stopExternalPreview()}>
+          <Icon name="square" size={13} /> Durdur
         </button>
-        {#if onclose}
-          <button type="button" class="sb-close" title="Kapat" aria-label="Kapat" onclick={onclose}>
-            <Icon name="x" size={14} />
-          </button>
-        {/if}
+        <button type="button" class="sb2-icon" title="Kapat" aria-label="Kapat" onclick={onclose}>
+          <Icon name="x" size={14} />
+        </button>
       </div>
     </div>
 
-    <div class="sb-volume">
-      <Icon name={board.volume === 0 ? 'volume-x' : 'volume'} size={13} />
+    <div class="sb2-search">
+      <Icon name="search" size={14} />
       <input
-        type="range"
-        min="0"
-        max="100"
-        value={Math.round(board.volume * 100)}
-        class="sb-slider"
-        aria-label="Ses tahtası düzeyi"
-        oninput={(e) => setSoundboardVolume(Number((e.target as HTMLInputElement).value) / 100)}
+        type="search"
+        placeholder="Ses araâ€¦"
+        value={query}
+        oninput={(e) => onSearchInput((e.currentTarget as HTMLInputElement).value)}
       />
-      <span class="sb-volume-val">%{Math.round(board.volume * 100)}</span>
+      {#if searching}<span class="sb2-spin"></span>{/if}
     </div>
 
-    <div class="sb-grid" role="group" aria-label="Hazır sesler">
-      {#each BUILTIN_EFFECTS as effect (effect.id)}
-        <button
-          type="button"
-          class="sb-btn"
-          {disabled}
-          title={inCall ? effect.name : 'Sesli aramada değilsin'}
-          onclick={() => playBuiltin(effect.id)}
-        >
-          {effect.name}
-        </button>
-      {/each}
-    </div>
-
-    {#if board.custom.length > 0}
-      <div class="sb-custom-head">Özel Sesler</div>
-      <div class="sb-custom-list">
-        {#each board.custom as sound (sound.id)}
-          <div class="sb-custom-row">
-            <button
-              type="button"
-              class="sb-custom-play"
-              {disabled}
-              title={inCall ? sound.name : 'Sesli aramada değilsin'}
-              onclick={() => playCustom(sound.id)}
-            >
-              <Icon name="play" size={12} />
-              <span>{sound.name}</span>
-            </button>
-            <button
-              type="button"
-              class="sb-custom-del"
-              title="Kaldır"
-              aria-label={`${sound.name} sesini kaldır`}
-              onclick={() => removeCustomSound(sound.id)}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          </div>
-        {/each}
+    {#if !query.trim()}
+      <div class="sb2-tabs" role="tablist">
+        <button class="sb2-tab" class:active={tab === 'top'} onclick={() => selectTab('top')}>En Ã‡ok KullanÄ±lanlar</button>
+        <button class="sb2-tab" class:active={tab === 'favorites'} onclick={() => selectTab('favorites')}>Favorilerim</button>
+        <button class="sb2-tab" class:active={tab === 'trending'} onclick={() => selectTab('trending')}>Trendler</button>
+        <button class="sb2-tab" class:active={tab === 'custom'} onclick={() => selectTab('custom')}>Ã–zel Sesler</button>
       </div>
     {/if}
 
-    <button
-      type="button"
-      class="sb-add"
-      disabled={adding}
-      title={`En fazla ${MAX_CUSTOM_SECONDS} sn, ${Math.round(MAX_CUSTOM_BYTES / 1024)} KB (.mp3 / .wav)`}
-      onclick={() => fileInput?.click()}
-    >
-      <Icon name="plus" size={13} />
-      <span>{adding ? 'Ekleniyor…' : 'Özel Ses Ekle'}</span>
-    </button>
-    <input
-      bind:this={fileInput}
-      type="file"
-      class="sb-file"
-      accept=".mp3,.wav,audio/mpeg,audio/wav"
-      aria-label="Özel ses dosyası seç"
-      onchange={onFilePicked}
-    />
+    <div class="sb2-body">
+      {#if error}
+        <div class="sb2-empty">{error}</div>
+      {:else if loading || searching}
+        <div class="sb2-empty">YÃ¼kleniyorâ€¦</div>
+      {:else if tab === 'custom' && !query.trim()}
+        <button type="button" class="sb2-add" onclick={openFilePicker} disabled={adding}>
+          <Icon name="plus" size={14} /> {adding ? 'Ekleniyorâ€¦' : 'Ã–zel Ses Ekle (.mp3 / .wav)'}
+        </button>
+        <div class="sb2-grid">
+          {#each board.custom as sound (sound.id)}
+            <div class="sb2-card">
+              <button class="sb2-card-main" onclick={() => { if (!inCall) return; void triggerCustom(sound.id); }} title={sound.name}>
+                <span class="sb2-name">{sound.name}</span>
+                <span class="sb2-count">â–¶ {stats[sound.id]?.count ?? 0}</span>
+              </button>
+              <button class="sb2-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>â˜…</button>
+              <button class="sb2-del" title="KaldÄ±r" onclick={() => removeCustomSound(sound.id)}><Icon name="x" size={11} /></button>
+            </div>
+          {/each}
+        </div>
+        {#if board.custom.length === 0}<div class="sb2-empty">HenÃ¼z Ã¶zel ses eklenmedi.</div>{/if}
+      {:else if activeList.length === 0}
+        <div class="sb2-empty">
+          {tab === 'favorites' && !query.trim() ? 'HenÃ¼z favori ses yok.' : 'SonuÃ§ bulunamadÄ±.'}
+        </div>
+      {:else}
+        <div class="sb2-grid">
+          {#each activeList as sound (sound.id)}
+            <div class="sb2-card">
+              <button class="sb2-card-main" onclick={() => play(sound)} title={sound.name}>
+                <span class="sb2-name">{sound.name}</span>
+                <span class="sb2-count">â–¶ {stats[sound.id]?.count ?? 0}</span>
+              </button>
+              <button
+                class="sb2-star"
+                class:on={isFavorite(sound.id)}
+                title="Favori"
+                onclick={() => toggleFavorite(sound)}
+              >â˜…</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
 
-    {#if !inCall}
-      <p class="sb-hint">Ses göndermek için önce sesli kanala katıl.</p>
-    {:else if cooldownLeft > 0}
-      <p class="sb-hint">Bekleme: {Math.ceil(cooldownLeft / 1000)} sn</p>
-    {/if}
+    <div class="sb2-gains">
+      <label>
+        <span>Benim Sesim</span>
+        <input type="range" min="0" max="100" value={Math.round(board.outgoingGain * 100)}
+          oninput={(e) => setOutgoingGain(Number((e.currentTarget as HTMLInputElement).value) / 100)} />
+        <b>%{Math.round(board.outgoingGain * 100)}</b>
+      </label>
+      <label>
+        <span>DiÄŸerlerinin Sesi</span>
+        <input type="range" min="0" max="100" value={Math.round(board.incomingGain * 100)}
+          oninput={(e) => setIncomingGain(Number((e.currentTarget as HTMLInputElement).value) / 100)} />
+        <b>%{Math.round(board.incomingGain * 100)}</b>
+      </label>
+    </div>
+    <input bind:this={fileInput} type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden onchange={onFilePicked} />
+    <div class="sb2-powered">MyInstants â€¢ LD Chat</div>
   </div>
 {/if}
 
 <style>
-  .sb-pop {
+  .sb2 {
     position: absolute;
-    left: 0;
     bottom: calc(100% + 8px);
-    width: 300px;
-    max-width: calc(100vw - 24px);
-    max-height: min(70vh, 460px);
-    overflow-y: auto;
+    left: 0;
+    width: 440px;
+    max-height: 540px;
+    display: flex;
+    flex-direction: column;
     background: #14181f;
     border: 1px solid #252b36;
-    border-radius: 12px;
-    padding: 10px;
+    border-radius: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
     z-index: 9999;
-    box-sizing: border-box;
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .sb-pop.align-center {
-    left: 50%;
-    transform: translateX(-50%);
-  }
-  .sb-pop.align-end {
-    left: auto;
-    right: 0;
-  }
-
-  .sb-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 0 2px;
-  }
-  .sb-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: #9ca3af;
-  }
-  .sb-head-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .sb-power,
-  .sb-close {
-    width: 24px;
-    height: 24px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
-    color: #9ca3af;
-    cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-  }
-  .sb-power:hover,
-  .sb-close:hover {
-    background: #1e2430;
-    color: #f3f4f6;
-  }
-  .sb-power.on {
-    color: #10b981;
-  }
-
-  .sb-volume {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: #9ca3af;
-    padding: 0 2px;
-  }
-  .sb-slider {
-    flex: 1;
-    height: 4px;
-    accent-color: #10b981;
-    cursor: pointer;
-  }
-  .sb-volume-val {
-    font-family: var(--font-mono, monospace);
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    color: #d1d5db;
-    min-width: 30px;
-    text-align: right;
-  }
-
-  .sb-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px;
-  }
-  .sb-btn {
-    height: 34px;
-    min-width: 0;
-    padding: 0 4px;
-    border: 1px solid #252b36;
-    border-radius: 8px;
-    background: #1c212b;
-    color: #e5e7eb;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-  }
-  .sb-btn:hover:not(:disabled) {
-    background: #252b38;
-    border-color: #343d4e;
-    color: #ffffff;
-  }
-  .sb-btn:active:not(:disabled) {
-    border-color: rgba(16, 185, 129, 0.6);
-    color: #10b981;
-  }
-  .sb-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .sb-custom-head {
-    font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: #6b7280;
-    padding: 2px 2px 0;
-  }
-  .sb-custom-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    max-height: 132px;
-    overflow-y: auto;
-  }
-  .sb-custom-row {
-    display: flex;
-    align-items: stretch;
-    gap: 4px;
-  }
-  .sb-custom-play {
-    flex: 1;
-    min-width: 0;
-    height: 30px;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 0 8px;
-    border: 1px solid #252b36;
-    border-radius: 7px;
-    background: #1c212b;
     color: #d1d5db;
-    font-size: 12px;
-    text-align: left;
-    cursor: pointer;
   }
-  .sb-custom-play span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .sb2.center { left: 50%; transform: translateX(-50%); }
+  .sb2.end { left: auto; right: 0; }
+  .sb2-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 14px 8px; gap: 8px;
   }
-  .sb-custom-play:hover:not(:disabled) {
-    background: #252b38;
-    color: #ffffff;
+  .sb2-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; letter-spacing: .06em; color: #e5e7eb; }
+  .sb2-head-actions { display: flex; align-items: center; gap: 4px; }
+  .sb2-ghost, .sb2-icon {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 26px; padding: 0 8px; border-radius: 6px;
+    border: 1px solid #252b36; background: transparent; color: #9ca3af;
+    font-size: 11px; cursor: pointer;
   }
-  .sb-custom-play:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
+  .sb2-ghost:hover, .sb2-icon:hover { color: #fff; border-color: #10b981; }
+  .sb2-icon { width: 26px; padding: 0; justify-content: center; }
+  .sb2-search {
+    display: flex; align-items: center; gap: 8px; margin: 0 14px 8px;
+    padding: 0 10px; height: 34px; border-radius: 8px;
+    background: #0e1116; border: 1px solid #1e2430; color: #6b7280;
   }
-  .sb-custom-del {
-    width: 28px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid #252b36;
-    border-radius: 7px;
-    background: transparent;
-    color: #9ca3af;
-    cursor: pointer;
+  .sb2-search input { flex: 1; background: transparent; border: 0; outline: 0; color: #e5e7eb; font-size: 13px; }
+  .sb2-spin { width: 12px; height: 12px; border: 2px solid #2f3745; border-top-color: #10b981; border-radius: 50%; animation: spin .8s linear infinite; }
+  .sb2-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 0 10px; }
+  .sb2-tab {
+    height: 30px; border: 0; background: transparent; color: #9ca3af;
+    font-size: 10.5px; font-weight: 600; border-radius: 6px 6px 0 0; cursor: pointer;
   }
-  .sb-custom-del:hover {
-    background: rgba(220, 38, 38, 0.16);
-    color: #fca5a5;
+  .sb2-tab.active { color: #10b981; background: rgba(16,185,129,.08); border-bottom: 2px solid #10b981; }
+  .sb2-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px; }
+  .sb2-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .sb2-card {
+    position: relative; display: flex; align-items: stretch;
+    background: #0e1116; border: 1px solid #1e2430; border-radius: 8px; overflow: hidden;
   }
-
-  .sb-add {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    height: 30px;
-    border: 1px dashed #2f3745;
-    border-radius: 8px;
-    background: transparent;
-    color: #9ca3af;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
+  .sb2-card:hover { border-color: #10b981; }
+  .sb2-card-main {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between;
+    gap: 4px; padding: 8px 6px 6px; text-align: left; background: transparent; border: 0; color: inherit; cursor: pointer;
   }
-  .sb-add:hover:not(:disabled) {
-    border-color: rgba(16, 185, 129, 0.6);
-    color: #10b981;
+  .sb2-name { font-size: 11px; line-height: 1.25; max-height: 2.5em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
+  .sb2-count { font-size: 9.5px; color: #6b7280; }
+  .sb2-star {
+    position: absolute; top: 2px; right: 2px; width: 18px; height: 18px;
+    border: 0; background: transparent; color: #4b5563; font-size: 12px; cursor: pointer;
   }
-  .sb-add:disabled {
-    opacity: 0.5;
-    cursor: wait;
+  .sb2-star.on { color: #f59e0b; }
+  .sb2-del { position: absolute; bottom: 2px; right: 2px; width: 16px; height: 16px; border: 0; background: transparent; color: #6b7280; cursor: pointer; }
+  .sb2-del:hover { color: #ef4444; }
+  .sb2-add {
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    width: 100%; height: 34px; margin-bottom: 8px; border-radius: 8px;
+    border: 1px dashed #252b36; background: transparent; color: #9ca3af; font-size: 12px; cursor: pointer;
   }
-  .sb-file {
-    display: none;
-  }
-  .sb-hint {
-    margin: 0;
-    padding: 0 2px;
-    font-size: 11px;
-    color: #6b7280;
-  }
+  .sb2-add:hover { border-color: #10b981; color: #10b981; }
+  .sb2-empty { padding: 30px 10px; text-align: center; font-size: 12px; color: #6b7280; }
+  .sb2-gains { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px; border-top: 1px solid #1e2430; background: #0e1116; }
+  .sb2-gains label { display: grid; grid-template-columns: 100px 1fr 36px; align-items: center; gap: 8px; font-size: 11px; color: #9ca3af; }
+  .sb2-gains input[type='range'] { accent-color: #10b981; width: 100%; }
+  .sb2-gains b { text-align: right; color: #e5e7eb; font-size: 10.5px; }
+  .sb2-powered { text-align: center; font-size: 9px; letter-spacing: .08em; color: #4b5563; padding: 0 0 8px; background: #0e1116; }
+  @keyframes spin { to { transform: rotate(360deg); } }
 </style>
+
+
