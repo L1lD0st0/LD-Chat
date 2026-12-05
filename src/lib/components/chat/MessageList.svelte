@@ -13,6 +13,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { messageStore } from '$lib/stores/messages';
+  import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
   import MessageItem from './MessageItem.svelte';
   import type { Message } from '$lib/stores/messages';
@@ -38,13 +39,43 @@
   let loadingOlder = false;
   let lastScrolledChannelId: string | null = null;
   let lastTailMessageId: string | null = null;
+  let lastMessageCount = 0;
+  // Unread arrivals while the user is scrolled up. Drives the "Yeni mesajlar"
+  // label; 0 means the jump control is a neutral "En alta in".
+  let unreadWhileAway = $state(0);
+  const BOTTOM_TOLERANCE_PX = 24;
+
+  function measureBottom(): boolean {
+    const el = scrollEl;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_TOLERANCE_PX;
+  }
+
+  function settleAtBottom() {
+    isAtBottom = measureBottom();
+    if (isAtBottom) {
+      unreadWhileAway = 0;
+      spaceStore.markRead(channelId);
+    }
+  }
 
   onMount(() => {
     tick().then(() => {
       if (scrollEl) {
         scrollEl.scrollTop = scrollEl.scrollHeight;
       }
+      settleAtBottom();
     });
+    if (typeof ResizeObserver === 'undefined') return;
+    const el = scrollEl;
+    if (!el) return;
+    // Deleting/purging messages or toggling embeds changes scrollHeight without
+    // a scroll event; keep the jump control's visibility honest.
+    const ro = new ResizeObserver(() => {
+      settleAtBottom();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
   });
 
   // Auto-scroll when switching channels / initial load (instant) or when a new message arrives while at bottom
@@ -57,18 +88,29 @@
     if (ch !== lastScrolledChannelId) {
       lastScrolledChannelId = ch;
       lastTailMessageId = tailId;
+      lastMessageCount = count;
       isAtBottom = true;
+      unreadWhileAway = 0;
       loadingOlder = false;
       tick().then(() => {
         if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        settleAtBottom();
       });
       return;
     }
 
+    const shrank = count < lastMessageCount;
+    lastMessageCount = count;
+
     if (tailId && tailId !== lastTailMessageId) {
       const wasEmpty = lastTailMessageId === null;
       lastTailMessageId = tailId;
-      if (isAtBottom) {
+      if (shrank) {
+        // A delete/tombstone changed the tail: never treat it as a new message.
+        tick().then(settleAtBottom);
+      } else if (isAtBottom) {
+        unreadWhileAway = 0;
+        spaceStore.markRead(channelId);
         tick().then(() => {
           if (!scrollEl) return;
           if (wasEmpty) {
@@ -76,15 +118,28 @@
           } else {
             scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
           }
+          settleAtBottom();
         });
+      } else {
+        const selfId = auth.identity?.id ?? null;
+        const tail = messages[count - 1];
+        if (!(tail?.isOwn || tail?.senderId === 'self' || (selfId && tail?.senderId === selfId))) {
+          unreadWhileAway += 1;
+        }
       }
+    } else if (shrank) {
+      tick().then(settleAtBottom);
     }
   });
 
   function onScroll() {
     if (!scrollEl) return;
-    const { scrollTop, scrollHeight, clientHeight } = scrollEl;
-    isAtBottom = scrollHeight - scrollTop - clientHeight < 50;
+    const { scrollTop } = scrollEl;
+    isAtBottom = measureBottom();
+    if (isAtBottom) {
+      unreadWhileAway = 0;
+      spaceStore.markRead(channelId);
+    }
 
     // Load more when scrolled to top (guarded to prevent overlapping IPC bursts)
     if (scrollTop < 100 && hasMore && !loadingOlder) {
@@ -211,10 +266,20 @@
 {#if !isAtBottom && messages.length > 0}
   <button
     class="veil-scroll-bottom"
-    onclick={() => scrollEl?.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' })}
-    aria-label="En alta git"
+    class:has-new={unreadWhileAway > 0}
+    onclick={() => {
+      unreadWhileAway = 0;
+      spaceStore.markRead(channelId);
+      scrollEl?.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+      tick().then(settleAtBottom);
+    }}
+    aria-label={unreadWhileAway > 0 ? `${unreadWhileAway} yeni mesaj — en alta git` : 'En alta git'}
   >
-    ↓ Yeni mesajlar
+    {#if unreadWhileAway > 0}
+      ↓ Yeni mesajlar{unreadWhileAway > 1 ? ` (${unreadWhileAway})` : ''}
+    {:else}
+      En alta in
+    {/if}
   </button>
 {/if}
 

@@ -2418,6 +2418,122 @@ pub async fn delete_message(
     Ok(())
 }
 
+/// Admin purge for `/clear`: permission-gated, bot-independent bulk tombstone.
+/// `count = 0` means "everything"; positive values are batched remotely so
+/// `/clear 5000` actually completes instead of hitting a single-request cap.
+#[tauri::command]
+pub async fn purge_channel_messages(
+    channel_id: String,
+    count: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<u32, VeilError> {
+    let ch_uuid = Uuid::parse_str(&channel_id)
+        .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .clone()
+        .ok_or(VeilError::Unauthenticated)?;
+
+    let db = state.db.read().await;
+    let channel = db
+        .get_channel(&ch_uuid, None)?
+        .ok_or_else(|| VeilError::InvalidInput("Kanal bulunamadı.".into()))?;
+    let space_id = channel
+        .space_id
+        .ok_or_else(|| VeilError::PermissionDenied)?;
+    if !super::spaces::can_moderate(&db, &space_id, &identity.id, "manage_messages")? {
+        return Err(VeilError::PermissionDenied);
+    }
+    let limit = count.unwrap_or(100);
+    let local_deleted = db.tombstone_recent_messages(&ch_uuid, limit)? as u32;
+    drop(db);
+
+    let mut remote_deleted = 0u32;
+    if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(&state).await;
+        let batch: u32 = 1000;
+        let mut remaining = if limit == 0 { u32::MAX } else { limit };
+        loop {
+            let take = remaining.min(batch);
+            if take == 0 {
+                break;
+            }
+            let rows = {
+                let network = state.network.read().await;
+                network
+                    .api
+                    .select::<serde_json::Value>(
+                        "messages",
+                        &format!(
+                            "channel_id=eq.{}&deleted_at=is.null&select=id&order=server_received_at.desc&limit={}",
+                            ch_uuid, take
+                        ),
+                        None,
+                        Some(take),
+                    )
+                    .await
+            };
+            let ids: Vec<String> = match rows {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect(),
+                Err(e) => {
+                    warn!("Purge select failed for {}: {}", ch_uuid, e);
+                    break;
+                }
+            };
+            if ids.is_empty() {
+                break;
+            }
+            let filter = format!(
+                "channel_id=eq.{}&id=in.({})&deleted_at=is.null",
+                ch_uuid,
+                ids.join(",")
+            );
+            let res = {
+                let network = state.network.read().await;
+                network
+                    .api
+                    .update(
+                        "messages",
+                        &filter,
+                        &serde_json::json!({
+                            "deleted_at": chrono::Utc::now().to_rfc3339(),
+                            "content": null,
+                            "embed": null,
+                            "components": null,
+                        }),
+                    )
+                    .await
+            };
+            if let Err(e) = res {
+                warn!("Purge update failed for {}: {}", ch_uuid, e);
+                return Err(e);
+            }
+            remote_deleted += ids.len() as u32;
+            if limit != 0 {
+                remaining = remaining.saturating_sub(ids.len() as u32);
+            }
+        }
+    }
+
+    let _ = state.app.emit(
+        "veilanon:realtime-resync",
+        serde_json::json!({ "reason": "purge", "channelId": channel_id }),
+    );
+    let _ = state.app.emit(
+        "messages:purged",
+        serde_json::json!({ "channelId": channel_id, "deleted": local_deleted.max(remote_deleted) }),
+    );
+    info!(
+        "Channel purged: {} local={} remote={}",
+        channel_id, local_deleted, remote_deleted
+    );
+    Ok(local_deleted.max(remote_deleted))
+}
+
 /// Clear all messages in a channel (local soft delete + remote tombstone)
 #[tauri::command]
 pub async fn clear_channel_messages(

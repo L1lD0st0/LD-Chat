@@ -453,6 +453,7 @@ pub fn run() {
             messages::sync_messages,
             messages::edit_message,
             messages::delete_message,
+            messages::purge_channel_messages,
             messages::clear_channel_messages,
             messages::add_reaction,
             messages::remove_reaction,

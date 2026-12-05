@@ -313,6 +313,21 @@ impl Database {
     }
 
     /// Mark message as deleted (soft delete — cryptographic delete on server)
+    /// Tombstone up to `limit` newest live messages in a channel (`limit=0` → all).
+    pub fn tombstone_recent_messages(&self, channel_id: &Uuid, limit: u32) -> VeilResult<usize> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let sql_all = "UPDATE messages SET deleted_at = ?1, content = NULL, embed = NULL, components = NULL WHERE channel_id = ?2 AND deleted_at IS NULL";
+        let sql_limited = "UPDATE messages SET deleted_at = ?1, content = NULL, embed = NULL, components = NULL WHERE id IN (SELECT id FROM messages WHERE channel_id = ?2 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ?3)";
+        if limit == 0 {
+            self.execute(sql_all, rusqlite::params![now, channel_id.to_string()])
+        } else {
+            self.execute(
+                sql_limited,
+                rusqlite::params![now, channel_id.to_string(), limit as i64],
+            )
+        }
+    }
+
     pub fn soft_delete_message(&self, message_id: &Uuid) -> VeilResult<()> {
         use chrono::Utc;
         self.execute(

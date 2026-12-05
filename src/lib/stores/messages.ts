@@ -372,6 +372,20 @@ function createMessageStore() {
    *  (mount effect + onMount), and racing two IPC loads merged stale pages. */
   const loadInFlight = new Map<string, Promise<void>>();
 
+  // ── Admin /clear ────────────────────────────────────────────────────────
+  // Runs through the permission-gated Rust purge command: no bot dependency and
+  // no normal chat message is posted for the command itself.
+  function parseClearCommand(text: string): { count: number } | null {
+    const match = text.trim().match(/^\/clear(?:\s+(all|hepsi|tümü|tumu|\*|\d{1,7}))?$/i);
+    if (!match) return null;
+    const arg = (match[1] ?? '').toLowerCase();
+    if (!arg) return { count: 100 };
+    if (arg === 'all' || arg === 'hepsi' || arg === 'tümü' || arg === 'tumu' || arg === '*') {
+      return { count: 0 };
+    }
+    return { count: Math.max(1, Math.min(1_000_000, Number(arg))) };
+  }
+
   // ── Notification hygiene ────────────────────────────────────────────────
   // Only genuine realtime arrivals may notify. Sync/backfill/reconcile passes
   // are silent, each message id notifies at most once, and bursts are damped.
@@ -1030,6 +1044,11 @@ function createMessageStore() {
       attachments: Message['attachments'] = [],
       existing?: Message,
     ) {
+      const clearCommand = parseClearCommand(content);
+      if (clearCommand) {
+        await this.purgeChannel(channelId, clearCommand.count);
+        return;
+      }
       // Optimistic update
       let currentUser: { id: string; displayName: string; username: string; avatarHash: string | null } | null = null;
       try {
@@ -1342,6 +1361,34 @@ function createMessageStore() {
         ...s,
         typingUsers: { ...s.typingUsers, [channelId]: typingList },
       }));
+    },
+
+    /** Permission-gated bulk tombstone used by `/clear [n|all]`. */
+    async purgeChannel(channelId: string, count: number) {
+      const { permissionsStore } = await import('./permissions');
+      const perms = get(permissionsStore);
+      if (!(perms.isOwner || perms.isAdmin || perms.has('manage_messages'))) {
+        toastStore.error('`/clear` için sunucu sahibi, yönetici veya Mesajları Yönet izni gerekli.');
+        return;
+      }
+      try {
+        const deleted = await invoke<number>('purge_channel_messages', {
+          channelId,
+          count: count > 0 ? count : 0,
+        });
+        update(s => {
+          saveChannelCache(channelId, []);
+          return { ...s, byChannel: { ...s.byChannel, [channelId]: [] } };
+        });
+        spaceStore.markRead(channelId);
+        toastStore.success(
+          count > 0 ? `${deleted} mesaj temizlendi.` : `Kanal temizlendi (${deleted} mesaj).`
+        );
+        if (count > 0) void this.syncChannel(channelId);
+      } catch (err) {
+        const msg = String(err).replace(/^Error:\s*/, '');
+        toastStore.error(`Kanal temizlenemedi: ${msg}`);
+      }
     },
 
     async deleteMessage(channelId: string, messageId: string) {
