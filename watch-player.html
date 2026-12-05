@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>LD Chat — Watch</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden}
+  #player{width:100vw;height:100vh;background:#000}
+  #err{color:#94a3b8;font:13px system-ui;padding:20px;display:none}
+</style>
+</head>
+<body>
+<div id="player"></div>
+<div id="err">Video yüklenemedi.</div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const videoId = (params.get('v') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 11);
+  let player = null;
+  let ready = false;
+  let lastState = { playing: false, time: 0, rate: 1, volume: 1 };
+
+  function sendToParent(payload) {
+    try { parent.postMessage({ source: 'ld-watch', ...payload }, '*'); } catch (_) {}
+  }
+
+  function publishState() {
+    if (!player || !ready) return;
+    try {
+      lastState = {
+        playing: player.getPlayerState() === 1,
+        time: player.getCurrentTime() || 0,
+        rate: player.getPlaybackRate() || 1,
+        volume: (player.getVolume() || 0) / 100,
+      };
+      sendToParent({ type: 'state', ...lastState });
+    } catch (_) {}
+  }
+
+  window.onYouTubeIframeAPIReady = function () {
+    if (!videoId) {
+      document.getElementById('err').style.display = 'block';
+      sendToParent({ type: 'error', message: 'Geçersiz video kimliği' });
+      return;
+    }
+    player = new YT.Player('player', {
+      videoId,
+      width: '100%',
+      height: '100%',
+      playerVars: { autoplay: 1, rel: 0, playsinline: 1, modestbranding: 1, origin: location.origin },
+      events: {
+        onReady: function () {
+          ready = true;
+          sendToParent({ type: 'ready' });
+          setInterval(publishState, 500);
+        },
+        onStateChange: publishState,
+        onError: function (e) {
+          document.getElementById('err').style.display = 'block';
+          sendToParent({ type: 'error', message: 'YouTube hata kodu: ' + (e && e.data) });
+        },
+      },
+    });
+  };
+
+  window.addEventListener('message', function (event) {
+    const data = event.data;
+    if (!data || data.source !== 'ld-chat' || !player || !ready) return;
+    try {
+      if (data.type === 'play') player.playVideo();
+      else if (data.type === 'pause') player.pauseVideo();
+      else if (data.type === 'seek') player.seekTo(Number(data.time) || 0, true);
+      else if (data.type === 'rate') player.setPlaybackRate(Number(data.rate) || 1);
+      else if (data.type === 'volume') player.setVolume(Math.round((Number(data.volume) || 0) * 100));
+    } catch (_) {}
+  });
+
+  const tag = document.createElement('script');
+  tag.src = 'https://www.youtube.com/iframe_api';
+  document.head.appendChild(tag);
+</script>
+</body>
+</html>

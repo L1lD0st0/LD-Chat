@@ -86,7 +86,14 @@ function createSpaceStore() {
       update(s => ({ ...s, loading: true }));
       try {
         const spaces = await spaceApi.list();
-        update(s => ({ ...s, spaces, loading: false }));
+        update(s => ({
+          ...s,
+          loading: false,
+          spaces: spaces.map((sp) => {
+            const existing = s.spaces.find((old) => old.id === sp.id);
+            return { ...sp, bannerHash: sp.bannerHash ?? existing?.bannerHash ?? null };
+          }),
+        }));
       } catch {
         update(s => ({ ...s, loading: false }));
       }

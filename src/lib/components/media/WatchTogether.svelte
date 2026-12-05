@@ -41,6 +41,12 @@
   let videoEl = $state<HTMLVideoElement | null>(null);
   let audioEl: HTMLAudioElement | null = null;
   let dualAudioUrl: string | null = null;
+  let youtubeId = $state<string | null>(null);
+  let playerModeYoutube = $state(false);
+  let ytFrame = $state<HTMLIFrameElement | null>(null);
+  let ytPlaying = $state(false);
+  let ytTime = $state(0);
+  const YT_RE = /(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/;
   let volume = $state(Number(localStorage.getItem('ldchat_watch_volume') ?? '0.8'));
   let rate = $state(1);
   let synced = $state(false);
@@ -55,13 +61,41 @@
     return `watch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
   }
 
+  function youtubeIdFrom(value: string): string | null {
+    const m = value.match(YT_RE);
+    return m ? m[1] : (value.length === 11 && /^[A-Za-z0-9_-]{11}$/.test(value) ? value : null);
+  }
+
+  function postYt(message: Record<string, unknown>): void {
+    ytFrame?.contentWindow?.postMessage({ source: 'ld-chat', ...message }, 'https://ttmadethat.shop');
+  }
+
   async function openUrl(raw: string, announce = true): Promise<void> {
     const value = raw.trim();
     if (!value) return;
     loading = true;
     error = '';
     try {
+      const id = youtubeIdFrom(value);
+      if (id) {
+        youtubeId = id;
+        playerModeYoutube = true;
+        streamUrl = '';
+        dualAudioUrl = null;
+        sourceUrl = value;
+        title = 'YouTube';
+        isLive = false;
+        sessionId = sessionId || newSession();
+        ytPlaying = true;
+        await tick();
+        postYt({ type: 'play' });
+        postYt({ type: 'volume', volume });
+        if (announce) void publish('WATCH_START');
+        return;
+      }
       const resolved = await invoke<WatchMedia>('resolve_watch_media', { url: value });
+      youtubeId = null;
+      playerModeYoutube = false;
       sourceUrl = value;
       streamUrl = resolved.streamUrl;
       dualAudioUrl = resolved.audioUrl ?? null;
@@ -103,7 +137,7 @@
   }
 
   function currentPosition(): number {
-    return videoEl ? videoEl.currentTime : 0;
+    return playerModeYoutube ? ytTime : (videoEl ? videoEl.currentTime : 0);
   }
 
   function publish(type: WatchSync['type']): void {
@@ -115,7 +149,7 @@
       sessionId,
       url: sourceUrl,
       title,
-      isPlaying: videoEl ? !videoEl.paused : false,
+      isPlaying: playerModeYoutube ? ytPlaying : (videoEl ? !videoEl.paused : false),
       positionSec: currentPosition(),
       playbackRate: rate,
       updatedAtMs: sentAt,
@@ -126,6 +160,18 @@
   }
 
   function applySync(data: WatchSync): void {
+    if (playerModeYoutube) {
+      const pos = data.positionSec ?? data.currentTime ?? 0;
+      const at = data.updatedAtMs ?? data.sentAt ?? Date.now();
+      ytTime = pos + Math.min(5, Math.max(0, (Date.now() - at) / 1000));
+      postYt({ type: 'seek', time: ytTime });
+      const shouldPlay = data.isPlaying ?? data.playing ?? false;
+      ytPlaying = shouldPlay;
+      postYt({ type: shouldPlay ? 'play' : 'pause' });
+      if (data.playbackRate) { rate = data.playbackRate; postYt({ type: 'rate', rate }); }
+      synced = true;
+      return;
+    }
     const pos = data.positionSec ?? data.currentTime ?? 0;
     const at = data.updatedAtMs ?? data.sentAt ?? Date.now();
     const target = pos + Math.min(5, Math.max(0, (Date.now() - at) / 1000));
@@ -174,18 +220,28 @@
   }, 4000);
 
   onMount(() => {
+    const onWindowMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || data.source !== 'ld-watch') return;
+      if (typeof data.playing === 'boolean') ytPlaying = data.playing;
+      if (typeof data.time === 'number') ytTime = data.time;
+      if (data.type === 'ready') { postYt({ type: 'volume', volume }); }
+    };
+    window.addEventListener('message', onWindowMessage);
     mediaStore.onRoomData(onRoomData);
-    return () => { clearInterval(heartbeat); hls?.destroy(); };
+    return () => { clearInterval(heartbeat); hls?.destroy(); window.removeEventListener('message', onWindowMessage); };
   });
   onDestroy(() => { clearInterval(heartbeat); hls?.destroy(); });
 
   function togglePlay(): void {
+    if (playerModeYoutube) { ytPlaying = !ytPlaying; postYt({ type: ytPlaying ? 'play' : 'pause' }); publish(ytPlaying ? 'WATCH_PLAY' : 'WATCH_PAUSE'); return; }
     const el = videoEl;
     if (!el) return;
     if (el.paused) void el.play().catch(() => {}); else el.pause();
   }
 
   function seek(delta: number): void {
+    if (playerModeYoutube) { ytTime = Math.max(0, ytTime + delta); postYt({ type: 'seek', time: ytTime }); publish('WATCH_SEEK'); return; }
     const el = videoEl;
     if (!el) return;
     el.currentTime = Math.max(0, el.currentTime + delta);
@@ -194,6 +250,7 @@
 
   function setRate(next: number): void {
     rate = next;
+    if (playerModeYoutube) postYt({ type: 'rate', rate: next });
     if (videoEl) videoEl.playbackRate = next;
     if (audioEl) audioEl.playbackRate = next;
     publish('WATCH_RATE');
@@ -201,6 +258,7 @@
 
   function setVolume(next: number): void {
     volume = Math.min(1, Math.max(0, next));
+    if (playerModeYoutube) postYt({ type: 'volume', volume });
     if (videoEl) videoEl.volume = volume;
     if (audioEl) audioEl.volume = volume;
     try { localStorage.setItem('ldchat_watch_volume', String(volume)); } catch { /* */ }
@@ -220,6 +278,10 @@
     dualAudioUrl = null;
     streamUrl = '';
     sourceUrl = '';
+    youtubeId = null;
+    playerModeYoutube = false;
+    ytPlaying = false;
+    ytTime = 0;
     title = '';
     sessionId = '';
     synced = false;
@@ -271,7 +333,17 @@
   {#if error}<div class="wt-error">{error}</div>{/if}
 
   <div class="wt-stage">
-    {#if streamUrl}
+    {#if playerModeYoutube}
+      <iframe
+        bind:this={ytFrame}
+        class="wt-frame"
+        src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}`}
+        title="YouTube"
+        allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+        referrerpolicy="strict-origin-when-cross-origin"
+        allowfullscreen
+      ></iframe>
+    {:else if streamUrl}
       <video
         bind:this={videoEl}
         class="wt-video"
@@ -319,6 +391,7 @@
   .wt-error { font-size: 11px; color: #f59e0b; background: #1a1408; border: 1px solid #3a2c14; border-radius: 8px; padding: 8px; }
   .wt-stage { position: relative; background: #0e1116; border-radius: 8px; overflow: hidden; min-height: 220px; }
   .wt-video { width: 100%; max-height: 420px; display: block; background: #000; }
+  .wt-frame { width: 100%; height: 360px; display: block; border: 0; background: #000; }
   .wt-empty { display: flex; align-items: center; justify-content: center; min-height: 220px; color: #6b7280; font-size: 12px; }
   .wt-controls { display: flex; align-items: center; gap: 4px; padding: 6px; flex-wrap: wrap; }
   .wt-controls button { height: 24px; padding: 0 8px; border-radius: 6px; border: 1px solid #252b36; background: transparent; color: #9ca3af; font-size: 10.5px; cursor: pointer; }

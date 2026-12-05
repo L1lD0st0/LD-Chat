@@ -128,7 +128,7 @@
 
 {#if open}
   <div
-    class="sb2"
+    class="sb"
     class:center={align === 'center'}
     class:end={align === 'end'}
     role="dialog"
@@ -137,19 +137,19 @@
     data-popover-root
     onmousedown={(e) => e.stopPropagation()}
   >
-    <div class="sb2-head">
-      <span class="sb2-title"><Icon name="music" size={15} /> SES TAHTASI</span>
-      <div class="sb2-head-actions">
-        <button type="button" class="sb2-ghost" title="Çalan sesi durdur" onclick={() => stopExternalPreview()}>
+    <div class="sb-head">
+      <span class="sb-title"><Icon name="music" size={15} /> SES TAHTASI</span>
+      <div class="sb-head-actions">
+        <button type="button" class="sb-ghost" title="Çalan sesi durdur" onclick={() => stopExternalPreview()}>
           <Icon name="square" size={13} /> Durdur
         </button>
-        <button type="button" class="sb2-icon" title="Kapat" aria-label="Kapat" onclick={onclose}>
+        <button type="button" class="sb-icon" title="Kapat" aria-label="Kapat" onclick={onclose}>
           <Icon name="x" size={14} />
         </button>
       </div>
     </div>
 
-    <div class="sb2-search">
+    <div class="sb-search">
       <Icon name="search" size={14} />
       <input
         type="search"
@@ -157,61 +157,61 @@
         value={query}
         oninput={(e) => onSearchInput((e.currentTarget as HTMLInputElement).value)}
       />
-      {#if searching}<span class="sb2-spin"></span>{/if}
+      {#if searching}<span class="sb-spin"></span>{/if}
     </div>
 
     {#if !query.trim()}
-      <div class="sb2-segments" role="tablist">
-        <button class="sb2-seg" class:active={tab === 'top'} onclick={() => selectTab('top')}>Popüler</button>
-        <button class="sb2-seg" class:active={tab === 'favorites'} onclick={() => selectTab('favorites')}>Favoriler</button>
-        <button class="sb2-seg" class:active={tab === 'trending'} onclick={() => selectTab('trending')}>Trendler</button>
-        <button class="sb2-seg" class:active={tab === 'custom'} onclick={() => selectTab('custom')}>Özel</button>
+      <div class="sb-tabs" role="tablist">
+        <button class="sb-tab" class:active={tab === 'top'} onclick={() => selectTab('top')}>Popüler</button>
+        <button class="sb-tab" class:active={tab === 'favorites'} onclick={() => selectTab('favorites')}>Favoriler</button>
+        <button class="sb-tab" class:active={tab === 'trending'} onclick={() => selectTab('trending')}>Trendler</button>
+        <button class="sb-tab" class:active={tab === 'custom'} onclick={() => selectTab('custom')}>Özel</button>
       </div>
     {/if}
 
-    <div class="sb2-body">
+    <div class="sb-body">
       {#if error}
-        <div class="sb2-empty">{error}</div>
+        <div class="sb-empty">{error}</div>
       {:else if loading || searching}
-        <div class="sb2-empty">Yükleniyor…</div>
+        <div class="sb-empty">Yükleniyor…</div>
       {:else if tab === 'custom' && !query.trim()}
-        <button type="button" class="sb2-add" onclick={openFilePicker} disabled={adding}>
+        <button type="button" class="sb-add" onclick={openFilePicker} disabled={adding}>
           <Icon name="plus" size={14} /> {adding ? 'Ekleniyor…' : 'Özel Ses Ekle (.mp3 / .wav)'}
         </button>
-        <div class="sb2-grid">
+        <div class="sb-grid">
           {#each board.custom as sound (sound.id)}
-            <div class="sb2-card" class:active={activeId === sound.id}>
-              <button class="sb2-card-main" onclick={() => { if (!inCall) return; activeId = sound.id; void triggerCustom(sound.id); }} title={sound.name}>
-                <span class="sb2-icon" class:playing={activeId === sound.id}><Icon name={activeId === sound.id ? 'volume' : 'play'} size={13} /></span>
-                <span class="sb2-name">{sound.name}</span>
+            <div class="sb-card" class:active={activeId === sound.id}>
+              <button class="sb-card-main" onclick={() => { if (!inCall) return; activeId = sound.id; void triggerCustom(sound.id); }} title={sound.name}>
+                <span class="sb-card-icon" class:playing={activeId === sound.id}><Icon name={activeId === sound.id ? 'volume' : 'play'} size={13} /></span>
+                <span class="sb-name">{sound.name}</span>
               </button>
-              {#if (stats[sound.id]?.count ?? 0) > 0}<span class="sb2-count">{stats[sound.id]?.count}</span>{/if}
-              <button class="sb2-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>★</button>
-              <button class="sb2-del" title="Kaldır" onclick={() => removeCustomSound(sound.id)}>×</button>
+              {#if (stats[sound.id]?.count ?? 0) > 0}<span class="sb-count">{stats[sound.id]?.count}</span>{/if}
+              <button class="sb-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>★</button>
+              <button class="sb-del" title="Kaldır" onclick={() => removeCustomSound(sound.id)}>×</button>
             </div>
           {/each}
         </div>
-        {#if board.custom.length === 0}<div class="sb2-empty">Henüz özel ses eklenmedi.</div>{/if}
+        {#if board.custom.length === 0}<div class="sb-empty">Henüz özel ses eklenmedi.</div>{/if}
       {:else if activeList.length === 0}
-        <div class="sb2-empty">{tab === 'favorites' && !query.trim() ? 'Henüz favori ses yok.' : 'Sonuç bulunamadı.'}</div>
+        <div class="sb-empty">{tab === 'favorites' && !query.trim() ? 'Henüz favori ses yok.' : 'Sonuç bulunamadı.'}</div>
       {:else}
-        <div class="sb2-grid">
+        <div class="sb-grid">
           {#each activeList as sound (sound.id)}
-            <div class="sb2-card" class:active={activeId === sound.id}>
-              <button class="sb2-card-main" onclick={() => play(sound)} title={sound.name}>
-                <span class="sb2-icon" class:playing={activeId === sound.id}><Icon name={activeId === sound.id ? 'volume' : 'play'} size={13} /></span>
-                <span class="sb2-name">{sound.name}</span>
+            <div class="sb-card" class:active={activeId === sound.id}>
+              <button class="sb-card-main" onclick={() => play(sound)} title={sound.name}>
+                <span class="sb-card-icon" class:playing={activeId === sound.id}><Icon name={activeId === sound.id ? 'volume' : 'play'} size={13} /></span>
+                <span class="sb-name">{sound.name}</span>
               </button>
-              {#if (stats[sound.id]?.count ?? 0) > 0}<span class="sb2-count">{stats[sound.id]?.count}</span>{/if}
-              <button class="sb2-star" class:on={isFavorite(sound.id)} title="Favori" onclick={() => toggleFavorite(sound)}>★</button>
+              {#if (stats[sound.id]?.count ?? 0) > 0}<span class="sb-count">{stats[sound.id]?.count}</span>{/if}
+              <button class="sb-star" class:on={isFavorite(sound.id)} title="Favori" onclick={() => toggleFavorite(sound)}>★</button>
             </div>
           {/each}
         </div>
       {/if}
     </div>
 
-    <div class="sb2-footer">
-      <button type="button" class="sb2-volicon" onclick={() => setSoundboardVolume(board.volume > 0 ? 0 : 0.8)} aria-label="Sesi aç/kapat">
+    <div class="sb-footer">
+      <button type="button" class="sb-volicon" onclick={() => setSoundboardVolume(board.volume > 0 ? 0 : 0.8)} aria-label="Sesi aç/kapat">
         <Icon name={board.volume === 0 ? 'volume-x' : 'volume'} size={14} />
       </button>
       <input type="range" min="0" max="100" value={Math.round(board.volume * 100)}
@@ -220,89 +220,106 @@
       <b>%{Math.round(board.volume * 100)}</b>
     </div>
     <input bind:this={fileInput} type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" hidden onchange={onFilePicked} />
-    <div class="sb2-powered">MyInstants • LD Chat</div>
+    <div class="sb-powered">MyInstants • LD Chat</div>
   </div>
 {/if}
 
 <style>
-  .sb2 {
-    position: absolute;
-    bottom: calc(100% + 8px);
-    left: 0;
-    width: min(460px, calc(100vw - 24px));
-    max-height: min(560px, calc(100vh - 140px));
-    display: flex;
-    flex-direction: column;
-    background: #14181f;
-    border: 1px solid #252b36;
-    border-radius: 14px;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-    z-index: 9999;
-    overflow: hidden;
-    color: #d1d5db;
+  .sb {
+    position: absolute; bottom: calc(100% + 8px); left: 0;
+    width: min(460px, calc(100vw - 24px)); max-height: min(560px, calc(100vh - 140px));
+    display: flex; flex-direction: column;
+    background: #111317; border: 1px solid rgba(255,255,255,.08);
+    border-radius: 14px; box-shadow: 0 24px 60px rgba(0,0,0,.55);
+    z-index: 9999; overflow: hidden; color: #e2e8f0;
   }
-  .sb2.center { left: 0; transform: none; }
-  .sb2.end { left: 0; right: auto; }
-  .sb2-head {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 14px 8px; gap: 8px;
+  .sb.center { left: 0; transform: none; }
+  .sb.end { left: 0; right: auto; }
+  .sb-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px 8px; gap: 8px; }
+  .sb-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; letter-spacing: .06em; color: #f8fafc; }
+  .sb-head-actions { display: flex; align-items: center; gap: 4px; }
+  .sb-ghost, .sb-icon {
+    display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 8px;
+    border-radius: 7px; border: 1px solid rgba(255,255,255,.08); background: transparent;
+    color: #94a3b8; font-size: 11px; cursor: pointer;
   }
-  .sb2-title { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; letter-spacing: .06em; color: #e5e7eb; }
-  .sb2-head-actions { display: flex; align-items: center; gap: 4px; }
-  .sb2-ghost, .sb2-icon {
-    display: inline-flex; align-items: center; gap: 4px;
-    height: 26px; padding: 0 8px; border-radius: 6px;
-    border: 1px solid #252b36; background: transparent; color: #9ca3af;
-    font-size: 11px; cursor: pointer;
+  .sb-ghost:hover, .sb-icon:hover { color: #f8fafc; border-color: rgba(16,185,129,.5); }
+  .sb-icon { width: 26px; padding: 0; justify-content: center; }
+  .sb-search {
+    display: flex; align-items: center; gap: 8px; margin: 0 14px 8px; padding: 0 10px;
+    height: 34px; border-radius: 9px; background: #0d1015;
+    border: 1px solid rgba(255,255,255,.06); color: #64748b;
   }
-  .sb2-ghost:hover, .sb2-icon:hover { color: #fff; border-color: #10b981; }
-  .sb2-icon { width: 26px; padding: 0; justify-content: center; }
-  .sb2-search {
-    display: flex; align-items: center; gap: 8px; margin: 0 14px 8px;
-    padding: 0 10px; height: 34px; border-radius: 8px;
-    background: #0e1116; border: 1px solid #1e2430; color: #6b7280;
+  .sb-search input { flex: 1; background: transparent; border: 0; outline: 0; color: #f1f5f9; font-size: 12.5px; }
+  .sb-spin { width: 12px; height: 12px; border: 2px solid #2f3745; border-top-color: #10b981; border-radius: 50%; animation: sbspin .8s linear infinite; }
+  .sb-tabs {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+    padding: 4px; margin: 10px 14px; background: #0d1015;
+    border: 1px solid rgba(255,255,255,.06); border-radius: 10px;
   }
-  .sb2-search input { flex: 1; background: transparent; border: 0; outline: 0; color: #e5e7eb; font-size: 13px; }
-  .sb2-spin { width: 12px; height: 12px; border: 2px solid #2f3745; border-top-color: #10b981; border-radius: 50%; animation: spin .8s linear infinite; }
-
-  .sb2-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px; }
-  .sb2-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  .sb2-card {
-    position: relative; display: flex; align-items: stretch; height: 68px;
-    background: #161920; border: 1px solid rgba(255,255,255,.07); border-radius: 9px; overflow: hidden;
+  .sb-tab {
+    padding: 7px 6px; border: none; border-radius: 7px; background: transparent;
+    color: #94a3b8; font-size: 12px; font-weight: 500; cursor: pointer;
+    text-align: center; transition: all .15s; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
   }
-  .sb2-card:hover { background: #1e222b; border-color: rgba(255,255,255,.12); }
-  .sb2-card.active { border-color: rgba(16,185,129,.6); background: rgba(16,185,129,.1); }
-  .sb2-card-main {
-    flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: space-between;
-    gap: 4px; padding: 8px 6px 6px; text-align: left; background: transparent; border: 0; color: inherit; cursor: pointer;
+  .sb-tab.active { background: rgba(255,255,255,.09); color: #f8fafc; font-weight: 600; }
+  .sb-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .sb-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+    padding: 4px 14px 12px; overflow-y: auto;
   }
-  .sb2-name { font-size: 11px; line-height: 1.25; max-height: 2.5em; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
-  .sb2-count { font-size: 11px; color: #71717a; }
-  .sb2-star {
-    position: absolute; top: 2px; right: 2px; width: 18px; height: 18px;
-    border: 0; background: transparent; color: #4b5563; font-size: 12px; cursor: pointer;
+  .sb-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    height: 46px; padding: 0 10px; background: #161920;
+    border: 1px solid rgba(255,255,255,.07); border-radius: 10px;
+    cursor: pointer; text-align: left; transition: all .15s;
   }
-  .sb2-star.on { color: #f59e0b; }
-  .sb2-del { flex: 0 0 14px; width: 14px; height: 16px; border: 0; background: transparent; color: #52525b; cursor: pointer; font-size: 12px; padding: 0; }
-  .sb2-del:hover { color: #ef4444; }
-  .sb2-del:hover { color: #ef4444; }
-  .sb2-add {
+  .sb-card:hover { background: #1d212b; border-color: rgba(255,255,255,.14); }
+  .sb-card.active { background: rgba(16,185,129,.12); border-color: rgba(16,185,129,.55); }
+  .sb-card-main {
+    display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;
+    background: transparent; border: 0; color: inherit; cursor: pointer; padding: 0;
+  }
+  .sb-card-icon {
+    width: 18px; height: 18px; flex-shrink: 0; display: inline-flex;
+    align-items: center; justify-content: center; color: #94a3b8;
+  }
+  .sb-card.active .sb-card-icon { color: #34d399; animation: sbpulse 1.4s ease-in-out infinite; }
+  .sb-name {
+    font-size: 12.5px; color: #e2e8f0; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  .sb-count { font-size: 11px; color: #64748b; font-family: ui-monospace, monospace; flex-shrink: 0; }
+  .sb-star {
+    padding: 2px; background: none; border: none; color: #475569;
+    font-size: 12px; line-height: 1; cursor: pointer; flex-shrink: 0;
+  }
+  .sb-star:hover { color: #cbd5e1; }
+  .sb-star.on { color: #fbbf24; }
+  .sb-del { padding: 0 2px; background: none; border: none; color: #475569; font-size: 13px; cursor: pointer; flex-shrink: 0; }
+  .sb-del:hover { color: #ef4444; }
+  .sb-add {
     display: flex; align-items: center; justify-content: center; gap: 6px;
-    width: 100%; height: 34px; margin-bottom: 8px; border-radius: 8px;
-    border: 1px dashed #252b36; background: transparent; color: #9ca3af; font-size: 12px; cursor: pointer;
+    margin: 0 14px 8px; height: 34px; border-radius: 9px;
+    border: 1px dashed rgba(255,255,255,.12); background: transparent;
+    color: #94a3b8; font-size: 12px; cursor: pointer;
   }
-  .sb2-add:hover { border-color: #10b981; color: #10b981; }
-  .sb2-empty { padding: 30px 10px; text-align: center; font-size: 12px; color: #6b7280; }
-  .sb2-footer {
-    display: flex; align-items: center; gap: 8px;
-    padding: 9px 14px; border-top: 1px solid #1e2430; background: #0e1116;
-    color: #9ca3af;
+  .sb-add:hover { border-color: rgba(16,185,129,.55); color: #34d399; }
+  .sb-empty { padding: 26px 14px; text-align: center; font-size: 11.5px; color: #64748b; }
+  .sb-footer {
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 14px; border-top: 1px solid rgba(255,255,255,.07); background: #111317;
   }
-  .sb2-footer input[type='range'] { flex: 1; accent-color: #10b981; }
-  .sb2-footer b { font-size: 10.5px; color: #e5e7eb; min-width: 32px; text-align: right; }
-
-  @keyframes spin { to { transform: rotate(360deg); } }
+  .sb-volicon {
+    width: 24px; height: 24px; padding: 0; border: 0; background: transparent;
+    color: #94a3b8; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .sb-volicon:hover { color: #34d399; }
+  .sb-footer input[type='range'] { flex: 1; accent-color: #10b981; height: 3px; }
+  .sb-footer b { flex: 0 0 34px; font-family: ui-monospace, monospace; font-size: 11px; color: #cbd5e1; text-align: right; }
+  @keyframes sbspin { to { transform: rotate(360deg); } }
+  @keyframes sbpulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .7; transform: scale(1.15); } }
 </style>
 
 
