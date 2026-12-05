@@ -9,6 +9,7 @@ import { toastStore } from './notifications';
 import { spaceStore } from './spaces';
 import { uiStore } from './ui';
 import { authStore } from './auth';
+import { isMentionForMe } from '$lib/utils/mentions';
 import { mlsApi } from '$lib/api/tauri';
 import {
   BotApiError,
@@ -848,9 +849,16 @@ function createMessageStore() {
         for (const msg of incomingForNotify) {
           if (!canNotifyMessage(msg, channelId)) continue;
           const text = msg.content ?? '';
-          const isMention = currentUsername
-            ? text.toLowerCase().includes(`@${currentUsername}`) || text.includes('@everyone') || text.includes('@here')
-            : text.includes('@everyone') || text.includes('@here');
+          let canMentionEveryone = false;
+          try {
+            const perms = get((await import('./permissions')).permissionsStore);
+            canMentionEveryone = perms.isOwner || perms.isAdmin || perms.has('mention_everyone');
+          } catch { /* ignore */ }
+          const isMention = isMentionForMe(text, {
+            username: currentUsername,
+            online: true,
+            canMentionEveryone,
+          });
 
           if (!isCurrentActiveChannel) {
             spaceStore.incrementUnread(channelId, isMention);

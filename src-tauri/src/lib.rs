@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, auth, bots, soundboard, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
+use commands::{activity, auth, bots, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -517,6 +517,7 @@ pub fn run() {
             soundboard::soundboard_register_play,
             soundboard::soundboard_toggle_favorite,
             soundboard::soundboard_favorites,
+            watch::resolve_watch_media,
             spaces::channels_update_overrides,
             spaces::channels_get_overrides,
             spaces::invites_create,

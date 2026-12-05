@@ -20,4 +20,5 @@ pub mod spaces;
 pub mod updater;
 pub mod media_scrape;
 pub mod translate;
+pub mod watch;
 pub mod media_cards;

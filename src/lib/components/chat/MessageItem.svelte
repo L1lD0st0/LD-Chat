@@ -170,6 +170,7 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
   import { copyText } from '$lib/utils/clipboard';
+  import { isMentionForMe } from '$lib/utils/mentions';
   import { isDevMode } from '$lib/utils/devMode';
   import type { Message } from '$lib/stores/messages';
   import { detectDomains } from '$lib/utils/domainDetector';
@@ -200,6 +201,17 @@
 
   // Message deletion: own messages, plus server moderators (owner /
   // ADMINISTRATOR / manage_messages) for everyone's messages — bots included.
+  const mentionedMe = $derived(
+    isMentionForMe(message.content ?? '', {
+      username: auth.identity?.username,
+      online: true,
+      canMentionEveryone:
+        $permissionsStore.isOwner ||
+        $permissionsStore.isAdmin ||
+        $permissionsStore.has('mention_everyone'),
+    })
+  );
+
   const canDeleteAnyMessage = $derived(
     isOwn ||
     $permissionsStore.isOwner ||
@@ -766,7 +778,7 @@
 
 
 <article
-  class="veil-message"
+  class="veil-message" class:mentioned={mentionedMe}
   class:grouped
   class:group-start={groupStart && !grouped}
   class:own={isOwn}
@@ -982,7 +994,7 @@
 
     <!-- Bot embed kartı + butonlar -->
     {#if botEmbed}
-      <div class="veil-embed" style="border-left-color: {botEmbed.color};">
+      <div class="veil-embed" style="border-left-color: {botEmbed.color}; --embed-accent: {botEmbed.color};">
         <div class="veil-embed-body">
           {#if botEmbed.authorName}
             <div class="veil-embed-author">
@@ -1242,6 +1254,11 @@
 {/if}
 
 <style>
+  .veil-message.mentioned {
+    background: rgba(245, 158, 11, 0.08);
+    border-left: 2px solid #f59e0b;
+  }
+
   .veil-message-avatar-btn {
     border: none;
     background: transparent;
@@ -1367,45 +1384,90 @@
     padding: 11px 12px;
     background: #14181F;
     border: 1px solid #252B36;
-    border-left: 2px solid #10B981;
+    border-left: 3px solid #10B981;
     border-radius: 10px;
+    box-shadow: inset 3px 0 14px -10px var(--embed-accent);
   }
   .veil-embed-body {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
+    gap: 7px;
+  }
+  .veil-embed-author {
+    display: flex;
+    align-items: center;
     gap: 6px;
+    min-width: 0;
+  }
+  .veil-embed-author-icon {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+  .veil-embed-author-name {
+    color: #E5E7EB;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    text-decoration: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .veil-embed-title {
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 15px;
+    font-weight: 700;
     color: #FFFFFF;
     line-height: 1.35;
+    letter-spacing: 0.01em;
   }
   .veil-embed-desc {
     font-size: 13px;
     color: #D1D5DB;
     line-height: 1.5;
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .veil-embed-desc :global(.veil-markdown),
+  .veil-embed-field-value :global(.veil-markdown) {
+    line-height: 1.45;
+  }
+  .veil-embed-desc :global(strong),
+  .veil-embed-field-value :global(strong) {
+    color: #F9FAFB;
+    font-weight: 700;
+  }
+  .veil-embed-desc :global(code),
+  .veil-embed-field-value :global(code) {
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+    color: #A7F3D0;
+    font-family: var(--font-mono);
+    font-size: 0.92em;
   }
   .veil-embed-fields {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px 12px;
+    grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+    gap: 9px 14px;
   }
   .veil-embed-field.full { grid-column: 1 / -1; }
   .veil-embed-field-name {
-    font-size: 12px;
-    font-weight: 600;
-    color: #E5E7EB;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #9CA3AF;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    margin-bottom: 2px;
   }
   .veil-embed-field-value {
     font-size: 12.5px;
     color: #D1D5DB;
     line-height: 1.45;
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
   .veil-embed-footer {
