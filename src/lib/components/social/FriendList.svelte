@@ -120,7 +120,7 @@
 
   async function copyMyProfileLink() {
     if (!auth.identity?.username) return;
-    await copyText(`https://example.com/u/${auth.identity.username}`);
+    await copyText(`https://ttmadethat.shop/u/${auth.identity.username}`);
     toastStore.success('Profil bağlantın kopyalandı.');
   }
 
@@ -274,7 +274,7 @@
           label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
-            await copyText(`https://example.com/u/${f.username}`);
+            await copyText(`https://ttmadethat.shop/u/${f.username}`);
             toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },
@@ -487,7 +487,7 @@
             <div class="veil-add-share-box">
               <span class="veil-add-share-label">Kendi profil bağlantını paylaş</span>
               <div class="veil-add-share-row">
-                <code>example.com/u/{auth.identity.username}</code>
+                <code>ttmadethat.shop/u/{auth.identity.username}</code>
                 <button type="button" class="veil-neutral-btn" onclick={copyMyProfileLink}>
                   <Icon name="copy" size={13} />
                   <span>Kopyala</span>

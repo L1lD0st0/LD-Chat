@@ -48,6 +48,8 @@ export interface ChannelInfo {
   avatarHash?: string | null;
   peerId?: string | null;
   onlineStatus?: string | null;
+  permissionOverrides?: ChannelOverrideItem[];
+  isPrivate?: boolean;
 }
 
 export interface RoleInfo {
@@ -443,6 +445,22 @@ export const voiceApi = {
   },
   setVideoDevice(input: { deviceId: string | null }) {
     return invoke<void>('set_video_device', { input });
+  },
+  moveMember(input: {
+    spaceId: string;
+    targetUserId: string;
+    fromChannelId: string;
+    targetChannelId: string;
+    targetChannelName?: string;
+  }) {
+    return invoke<void>('move_voice_member', { input });
+  },
+  moderateMember(input: {
+    spaceId: string;
+    targetUserId: string;
+    action: 'server_mute' | 'server_unmute' | 'server_deafen' | 'server_undeafen' | 'disconnect';
+  }) {
+    return invoke<void>('moderate_voice_member', { input });
   },
 };
 

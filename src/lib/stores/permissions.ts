@@ -14,15 +14,75 @@ import {
   canActorManageRole as utilCanActorManageRole,
   type EffectivePermissions,
 } from '$lib/utils/permissions';
-import { roleApi, memberApi, channelApi, type RoleInfo, type MemberInfo, type ChannelOverrideItem } from '$lib/api/tauri';
+import { roleApi, memberApi, channelApi, type RoleInfo, type MemberInfo, type ChannelOverrideItem, type ChannelInfo } from '$lib/api/tauri';
 
-interface PermissionsCacheState {
+export interface PermissionsCacheState {
   spaceId: string | null;
   channelId: string | null;
   roles: RoleInfo[];
   members: MemberInfo[];
   channelOverrides: Record<string, ChannelOverrideItem[]>; // keyed by channelId
   loading: boolean;
+}
+
+export function resolveChannelPermissionsFromState(
+  cacheState: PermissionsCacheState,
+  spaces: Array<{ id: string; isOwner?: boolean; ownerId?: string }>,
+  channelsBySpace: Record<string, Array<Pick<ChannelInfo, 'id' | 'spaceId' | 'permissionOverrides'>>>,
+  myId: string | null | undefined,
+  spaceId: string | null | undefined,
+  channel?: Pick<ChannelInfo, 'id' | 'spaceId' | 'permissionOverrides'> | null,
+): EffectivePermissions {
+  if (!spaceId || !myId) {
+    return {
+      has: () => true,
+      isOwner: true,
+      isAdmin: true,
+      isTimedOut: false,
+      timeoutRemainingSeconds: 0,
+      allEnabledIds: [],
+    };
+  }
+
+  const space = spaces.find((s) => s.id === spaceId);
+  const isOwner = (space?.isOwner ?? false) || (space?.ownerId === myId);
+  if (isOwner) {
+    return computeEffectivePermissions({
+      isOwner: true,
+      spaceId,
+      userId: myId,
+      userRoles: [],
+      allRoles: cacheState.roles,
+    });
+  }
+
+  const spaceMatches = cacheState.spaceId === spaceId;
+  const roles = spaceMatches ? cacheState.roles : [];
+  const members = spaceMatches ? cacheState.members : [];
+  const myMember = members.find((m) => m.userId === myId);
+  const defaultRole = roles.find((r) => r.isDefault || r.name === '@everyone');
+  const assignedRoles = roles.filter(
+    (r) => r.id !== defaultRole?.id && Boolean(myMember?.roleIds?.includes(r.id))
+  );
+
+  const channelId = channel?.id ?? null;
+  const listChannel = channelId
+    ? (channelsBySpace[spaceId] ?? []).find((c) => c.id === channelId)
+    : undefined;
+  const channelOverrides =
+    channel?.permissionOverrides ??
+    listChannel?.permissionOverrides ??
+    (channelId ? cacheState.channelOverrides[channelId] ?? [] : []);
+
+  return computeEffectivePermissions({
+    isOwner: false,
+    spaceId,
+    userId: myId,
+    userRoles: assignedRoles,
+    allRoles: roles,
+    channelOverrides,
+    timeoutUntil: (myMember as { timeoutUntil?: number | null } | undefined)?.timeoutUntil ?? null,
+  });
 }
 
 function createPermissionsStore() {
@@ -35,12 +95,25 @@ function createPermissionsStore() {
     loading: false,
   });
 
-  // Track active space / channel to refresh
+  let lastSpaceId: string | null = null;
+  let lastChannelId: string | null = null;
+  let fetchGeneration = 0;
+
+  // Track active space / channel without re-fetching on unrelated UI updates
   uiStore.subscribe(async (ui) => {
     const spaceId = ui.activeSpaceId;
     const channelId = ui.activeChannelId;
 
+    if (spaceId === lastSpaceId && channelId === lastChannelId) {
+      return;
+    }
+
+    const spaceChanged = spaceId !== lastSpaceId;
+    lastSpaceId = spaceId;
+    lastChannelId = channelId;
+
     if (!spaceId) {
+      fetchGeneration++;
       cache.set({
         spaceId: null,
         channelId: null,
@@ -52,18 +125,32 @@ function createPermissionsStore() {
       return;
     }
 
+    const gen = ++fetchGeneration;
+    const currentCache = get(cache);
+    const hasCachedOverrides = Boolean(channelId && currentCache.channelOverrides[channelId]);
+    if (!spaceChanged && hasCachedOverrides) {
+      cache.update((c) => ({ ...c, spaceId, channelId }));
+      return;
+    }
+
     cache.update((c) => ({ ...c, spaceId, channelId, loading: true }));
 
     try {
-      const [roles, members] = await Promise.all([
-        roleApi.list(spaceId).catch(() => []),
-        memberApi.list(spaceId).catch(() => []),
-      ]);
+      const [roles, members] = spaceChanged
+        ? await Promise.all([
+            roleApi.list(spaceId).catch(() => []),
+            memberApi.list(spaceId).catch(() => []),
+          ])
+        : [currentCache.roles, currentCache.members];
 
-      let overrides: ChannelOverrideItem[] = [];
-      if (channelId) {
+      if (gen !== fetchGeneration) return;
+
+      let overrides: ChannelOverrideItem[] | null = null;
+      if (channelId && !hasCachedOverrides) {
         overrides = await channelApi.getOverrides(channelId).catch(() => []);
       }
+
+      if (gen !== fetchGeneration) return;
 
       cache.update((c) => ({
         ...c,
@@ -71,11 +158,16 @@ function createPermissionsStore() {
         channelId,
         roles,
         members,
-        channelOverrides: channelId ? { ...c.channelOverrides, [channelId]: overrides } : c.channelOverrides,
+        channelOverrides:
+          channelId && overrides !== null
+            ? { ...c.channelOverrides, [channelId]: overrides }
+            : c.channelOverrides,
         loading: false,
       }));
     } catch {
-      cache.update((c) => ({ ...c, loading: false }));
+      if (gen === fetchGeneration) {
+        cache.update((c) => ({ ...c, loading: false }));
+      }
     }
   });
 
@@ -84,43 +176,45 @@ function createPermissionsStore() {
     ([$cache, $spaces, $auth, $ui]): EffectivePermissions => {
       const spaceId = $ui.activeSpaceId;
       const channelId = $ui.activeChannelId;
-      const myId = $auth.identity?.id;
-
-      if (!spaceId || !myId) {
-        // DM or no active space -> unrestricted
-        return {
-          has: () => true,
-          isOwner: true,
-          isAdmin: true,
-          isTimedOut: false,
-          timeoutRemainingSeconds: 0,
-          allEnabledIds: [],
-        };
-      }
-
-      const space = $spaces.spaces.find((s) => s.id === spaceId);
-      const isOwner = (space?.isOwner ?? false) || (space?.ownerId === myId);
-      const myMember = $cache.members.find((m) => m.userId === myId);
-      const defaultRole = $cache.roles.find((r) => r.isDefault || r.name === '@everyone');
-      const userRoles = $cache.roles.filter(
-        (r) => (defaultRole && r.id === defaultRole.id) || (myMember?.roleIds?.includes(r.id))
+      const channelObj =
+        spaceId && channelId
+          ? ($spaces.channelsBySpace[spaceId] ?? []).find((c) => c.id === channelId) ?? {
+              id: channelId,
+              spaceId,
+            }
+          : null;
+      return resolveChannelPermissionsFromState(
+        $cache,
+        $spaces.spaces,
+        $spaces.channelsBySpace,
+        $auth.identity?.id,
+        spaceId,
+        channelObj,
       );
-      const channelOverrides = channelId ? $cache.channelOverrides[channelId] ?? [] : [];
-
-      return computeEffectivePermissions({
-        isOwner,
-        userId: myId,
-        userRoles,
-        allRoles: $cache.roles,
-        channelOverrides,
-        timeoutUntil: (myMember as any)?.timeoutUntil ?? null,
-      });
     }
   );
 
   return {
     subscribe: effective.subscribe,
     cache: { subscribe: cache.subscribe },
+
+    forChannel(
+      channel: Pick<ChannelInfo, 'id' | 'spaceId' | 'permissionOverrides'> | null | undefined,
+    ): EffectivePermissions {
+      const $cache = get(cache);
+      const $spaces = get(spaceStore);
+      const $auth = get(authStore);
+      const $ui = get(uiStore);
+      const sid = channel?.spaceId ?? $ui.activeSpaceId;
+      return resolveChannelPermissionsFromState(
+        $cache,
+        $spaces.spaces,
+        $spaces.channelsBySpace,
+        $auth.identity?.id,
+        sid,
+        channel,
+      );
+    },
 
     async refresh(spaceId?: string, channelId?: string) {
       const ui = get(uiStore);

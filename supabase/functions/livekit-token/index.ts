@@ -203,10 +203,123 @@ interface AuthUser {
   id: string;
 }
 
+interface ChannelOverrideRow {
+  target_id?: string;
+  targetId?: string;
+  target_type?: string;
+  targetType?: string;
+  allow?: unknown;
+  deny?: unknown;
+}
+
 interface ChannelRow {
   id: string;
   space_id: string | null;
   channel_type: string;
+  permission_overrides?: ChannelOverrideRow[] | null;
+}
+
+interface RoleRow {
+  id: string;
+  name?: string | null;
+  is_default?: boolean | null;
+  permissions?: unknown;
+}
+
+function toSnakePerm(key: string): string {
+  return key.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`);
+}
+
+function parsePermSet(raw: unknown): Set<string> {
+  const out = new Set<string>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string") out.add(toSnakePerm(item));
+    }
+    return out;
+  }
+  if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (v === true) out.add(toSnakePerm(k));
+    }
+  }
+  return out;
+}
+
+function canConnectVoiceChannel(
+  isOwner: boolean,
+  spaceId: string,
+  userId: string,
+  userRoleIds: string[],
+  allRoles: RoleRow[],
+  overrides: ChannelOverrideRow[],
+): boolean {
+  const everyoneRole = allRoles.find((r) => r.is_default || r.name === "@everyone");
+  const everyonePerms = parsePermSet(everyoneRole?.permissions);
+  const roleIdSet = new Set(userRoleIds);
+
+  // 1. Sunucu Sahibi & ADMINISTRATOR Bypass
+  if (isOwner || everyonePerms.has("administrator")) return true;
+  for (const r of allRoles) {
+    if (roleIdSet.has(r.id) && parsePermSet(r.permissions).has("administrator")) {
+      return true;
+    }
+  }
+
+  // 2. Temel Sunucu İzinleri (@everyone | kullanıcının tüm rolleri)
+  const perms = new Set<string>(everyonePerms);
+  for (const r of allRoles) {
+    if (roleIdSet.has(r.id)) {
+      for (const p of parsePermSet(r.permissions)) perms.add(p);
+    }
+  }
+  if (perms.size === 0) {
+    for (const p of ["view_channel", "read_messages", "send_messages", "connect_voice", "speak"]) {
+      perms.add(p);
+    }
+  }
+  if (!perms.has("view_channel") && (perms.has("read_messages") || perms.has("connect_voice"))) {
+    perms.add("view_channel");
+  }
+
+  // 3. @everyone Kanal Geçersiz Kılma (Deny sonra Allow)
+  const evOv = overrides.find((ov) => {
+    const tType = ov.target_type ?? ov.targetType;
+    const tId = ov.target_id ?? ov.targetId;
+    return tType === "role" && ((everyoneRole && tId === everyoneRole.id) || tId === spaceId);
+  });
+  if (evOv) {
+    for (const d of parsePermSet(evOv.deny)) perms.delete(d);
+    for (const a of parsePermSet(evOv.allow)) perms.add(a);
+  }
+
+  // 4. Rol Bazlı Kanal Geçersiz Kılma (@everyone hariç; tüm rollerin Deny OR'u, sonra Allow OR'u)
+  const rolesDeny = new Set<string>();
+  const rolesAllow = new Set<string>();
+  for (const ov of overrides) {
+    const tType = ov.target_type ?? ov.targetType;
+    const tId = ov.target_id ?? ov.targetId;
+    if (tType !== "role" || !tId) continue;
+    if ((everyoneRole && tId === everyoneRole.id) || tId === spaceId) continue;
+    if (!roleIdSet.has(tId)) continue;
+    for (const d of parsePermSet(ov.deny)) rolesDeny.add(d);
+    for (const a of parsePermSet(ov.allow)) rolesAllow.add(a);
+  }
+  for (const d of rolesDeny) perms.delete(d);
+  for (const a of rolesAllow) perms.add(a);
+
+  // 5. Üye Bazlı Kanal Geçersiz Kılma
+  const memOv = overrides.find((ov) => {
+    const tType = ov.target_type ?? ov.targetType;
+    const tId = ov.target_id ?? ov.targetId;
+    return tType === "member" && tId === userId;
+  });
+  if (memOv) {
+    for (const d of parsePermSet(memOv.deny)) perms.delete(d);
+    for (const a of parsePermSet(memOv.allow)) perms.add(a);
+  }
+
+  return perms.has("view_channel") && perms.has("connect_voice");
 }
 
 interface UserProfileRow {
@@ -264,7 +377,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   if (body.channelId) {
     const chRes = await supabaseGet<ChannelRow[]>(
-      `/rest/v1/channels?id=eq.${body.channelId}&select=id,space_id,channel_type&limit=1`,
+      `/rest/v1/channels?id=eq.${body.channelId}&select=id,space_id,channel_type,permission_overrides&limit=1`,
       authHeader,
     );
     if (!chRes.ok || !chRes.data || chRes.data.length === 0) {
@@ -287,6 +400,26 @@ Deno.serve(async (req: Request): Promise<Response> => {
       const isOwner = Boolean(ownerRes.ok && ownerRes.data && ownerRes.data.length > 0);
       if (!isMember && !isOwner) {
         return json({ error: "not_a_member" }, 403, req);
+      }
+
+      if (!isOwner && channel.channel_type === "voice") {
+        const [rolesRes, roleMemRes] = await Promise.all([
+          supabaseGet<RoleRow[]>(
+            `/rest/v1/roles?space_id=eq.${channel.space_id}&select=id,name,is_default,permissions`,
+            authHeader,
+          ),
+          supabaseGet<Array<{ role_id: string }>>(
+            `/rest/v1/role_members?user_id=eq.${userId}&select=role_id`,
+            authHeader,
+          ),
+        ]);
+        if (rolesRes.ok && rolesRes.data) {
+          const userRoleIds = (roleMemRes.ok && roleMemRes.data ? roleMemRes.data : []).map((r) => r.role_id);
+          const overrides = Array.isArray(channel.permission_overrides) ? channel.permission_overrides : [];
+          if (!canConnectVoiceChannel(false, channel.space_id, userId, userRoleIds, rolesRes.data, overrides)) {
+            return json({ error: "permission_denied" }, 403, req);
+          }
+        }
       }
     } else {
       // DM / group DM channel — caller must be in channel_members

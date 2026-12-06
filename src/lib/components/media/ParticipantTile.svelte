@@ -1,7 +1,13 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
-  import type { Participant, Room, Track as TrackType, TrackPublication } from 'livekit-client';
+  import { ParticipantEvent, RoomEvent, Track, VideoQuality } from 'livekit-client';
+  import type {
+    Participant,
+    RemoteTrackPublication,
+    Room,
+    Track as TrackType,
+    TrackPublication,
+  } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
@@ -199,6 +205,8 @@
       return;
     }
 
+    ensureHighQualityIfFocused(pub);
+
     // A tile mounted before the publisher's camera appeared never gets a
     // TrackSubscribed event for it: request the subscription ourselves, once per
     // SID, and retry once in case the publication was mid-negotiation.
@@ -280,6 +288,22 @@
       });
     }
   }
+
+  function ensureHighQualityIfFocused(pub: TrackPublication | undefined) {
+    if (!pub || isLocal || !focused) return;
+    const remotePub = pub as RemoteTrackPublication;
+    if (typeof remotePub.setVideoQuality === 'function') {
+      try {
+        remotePub.setVideoQuality(VideoQuality.HIGH);
+      } catch { /* best effort */ }
+    }
+  }
+
+  $effect(() => {
+    void remoteVideoActive;
+    if (!focused || isLocal) return;
+    ensureHighQualityIfFocused(cameraPublication(participant, room));
+  });
 
   // Event-driven reactive sync — zero setInterval polling!
   $effect(() => {

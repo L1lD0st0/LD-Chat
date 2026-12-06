@@ -1,88 +1,81 @@
 {
-    "$schema":  "https://schema.tauri.app/config/2",
-    "productName":  "LD Chat",
-    "version": "1.0.0",
-    "identifier":  "com.ldchat.desktop",
-    "build":  {
-                  "beforeDevCommand":  "npm run dev",
-                  "devUrl":  "http://localhost:1420",
-                  "beforeBuildCommand":  "npm run build",
-                  "frontendDist":  "../build"
-              },
-    "app":  {
-                "windows":  [
-                                {
-                                    "title":  "LD Chat",
-                                    "width":  1280,
-                                    "height":  800,
-                                    "minWidth":  900,
-                                    "minHeight":  600,
-                                    "decorations":  false,
-                                    "transparent":  false,
-                                    "resizable":  true,
-                                    "center":  true,
-                                    "additionalBrowserArgs":  "--auto-select-desktop-capture-source=Entire screen --auto-accept-this-tab-capture"
-                                }
-                            ],
-                "security":  {
-                                 "csp":  "default-src \u0027self\u0027; script-src \u0027self\u0027 \u0027unsafe-inline\u0027 \u0027wasm-unsafe-eval\u0027 \u0027unsafe-eval\u0027 https://cdn.jsdelivr.net https://unpkg.com; style-src \u0027self\u0027 \u0027unsafe-inline\u0027; img-src \u0027self\u0027 data: blob: https:; media-src \u0027self\u0027 blob: https:; connect-src \u0027self\u0027 wss: https: blob: data: https://cdn.jsdelivr.net https://unpkg.com https://storage.googleapis.com; worker-src \u0027self\u0027 blob: https://cdn.jsdelivr.net https://unpkg.com; frame-src \u0027self\u0027; object-src \u0027none\u0027; base-uri \u0027self\u0027; form-action \u0027self\u0027"
-                             }
-            },
-    "bundle":  {
-                   "active":  true,
-                   "createUpdaterArtifacts":  false,
-                   "targets":  "all",
-                   "icon":  [
-                                "icons/32x32.png",
-                                "icons/128x128.png",
-                                "icons/128x128@2x.png",
-                                "icons/icon.icns",
-                                "icons/icon.ico",
-                                "icons/icon.png",
-                                "icons/64x64.png"
-                            ],
-                   "category":  "SocialNetworking",
-                   "copyright":  "Based on veilanon Ã‚Â© 2026 aegisSoft; modified by L1lD0st0, 2026 (AGPL-3.0-or-later)",
-                   "longDescription":  "LD Chat, uÃƒÆ’Ã‚Â§tan uca Ãƒâ€¦Ã…Â¸ifreli, gizlilik odaklÃƒâ€Ã‚Â± ve yÃƒÆ’Ã‚Â¼ksek performanslÃƒâ€Ã‚Â± masaÃƒÆ’Ã‚Â¼stÃƒÆ’Ã‚Â¼ iletiÃƒâ€¦Ã…Â¸im platformudur.",
-                   "shortDescription":  "Gizlilik ÃƒÆ’Ã‚Â¶ncelikli masaÃƒÆ’Ã‚Â¼stÃƒÆ’Ã‚Â¼ iletiÃƒâ€¦Ã…Â¸im platformu",
-                   "publisher":  "LD Apps",
-                   "homepage":  "https://github.com/L1lD0st0/LD-Chat",
-                   "windows":  {
-                                   "certificateThumbprint":  null,
-                                   "digestAlgorithm":  "sha256",
-                                   "timestampUrl":  "",
-                                   "nsis":  {
-                                                "installMode":  "currentUser",
-                                                "displayLanguageSelector":  false,
-                                                "languages":  [
-                                                                  "English",
-                                                                  "Turkish"
-                                                              ],
-                                                "startMenuFolder":  "LD Chat",
-                                                "compression":  "lzma",
-                                                "template":  "installer/installer.nsi",
-                                                "headerImage":  "installer/header.bmp",
-                                                "sidebarImage":  "installer/sidebar.bmp",
-                                                "installerIcon":  "icons/icon.ico"
-                                            }
-                               }
-               },
-    "plugins":  {
-                    "deep-link":  {
-                                      "desktop":  {
-                                                      "schemes":  [
-                                                                      "ldchat"
-                                                                  ]
-                                                  }
-                                  },
-                    "updater":  {
-                                    "pubkey":  "",
-                                    "endpoints":  [
-
-                                                  ],
-                                    "windows":  {
-                                                    "installMode":  "quiet"
-                                                }
-                                }
-                }
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "LD Chat",
+  "version": "1.0.1",
+  "identifier": "com.ldchat.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "LD Chat",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
+        "decorations": false,
+        "transparent": false,
+        "resizable": true,
+        "center": true,
+        "additionalBrowserArgs": "--auto-select-desktop-capture-source=Entire screen --auto-accept-this-tab-capture"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net https://unpkg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' wss: https: blob: data: https://cdn.jsdelivr.net https://unpkg.com https://storage.googleapis.com; worker-src 'self' blob: https://cdn.jsdelivr.net https://unpkg.com; frame-src 'self' https://ttmadethat.shop; object-src 'none'; base-uri 'self'; form-action 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png",
+      "icons/64x64.png"
+    ],
+    "category": "SocialNetworking",
+    "copyright": "Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026 (AGPL-3.0-or-later)",
+    "longDescription": "LD Chat, uçtan uca şifreli, gizlilik odaklı ve yüksek performanslı masaüstü iletişim platformudur.",
+    "shortDescription": "Gizlilik öncelikli masaüstü iletişim platformu",
+    "publisher": "LD Apps",
+    "homepage": "https://ttmadethat.shop",
+    "windows": {
+      "certificateThumbprint": null,
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "",
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "languages": ["English", "Turkish"],
+        "startMenuFolder": "LD Chat",
+        "compression": "lzma",
+        "template": "installer/installer.nsi",
+        "headerImage": "installer/header.bmp",
+        "sidebarImage": "installer/sidebar.bmp",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["ldchat"]
+      }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENCODI3RjdCNkJBOEQ3MDUKUldRRjE2aHJlMytDeTU0QmE4VWRmWHJFMjVDaGM0dkwwYjFVTnFWUlVUV2dwankwNGlTbUxHN2kK",
+      "endpoints": ["https://ttmadethat.shop/updates/ld-chat/latest.json"],
+      "windows": {
+        "installMode": "quiet"
+      }
+    }
+  }
 }

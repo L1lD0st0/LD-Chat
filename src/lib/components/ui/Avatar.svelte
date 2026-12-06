@@ -39,8 +39,8 @@
     animate?: boolean;
   } = $props();
 
-  const PUBLIC_AVATAR_BASE = 'https://your-supabase-instance.example.com/storage/v1/object/public/avatars';
-  const PUBLIC_FILES_AVATAR_BASE = 'https://your-supabase-instance.example.com/storage/v1/object/public/files/avatars';
+  const PUBLIC_AVATAR_BASE = 'https://api.80-253-246-50.sslip.io/storage/v1/object/public/avatars';
+  const PUBLIC_FILES_AVATAR_BASE = 'https://api.80-253-246-50.sslip.io/storage/v1/object/public/files/avatars';
   let resolvedSrc = $state<string | null>(null);
   let resolveFailed = $state(false);
   let publicFallbackStage = $state<0 | 1 | 2>(0);

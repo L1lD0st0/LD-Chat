@@ -201,7 +201,7 @@
             id="join-input"
             class="veil-input"
             bind:value={joinQuery}
-            placeholder="örn: https://example.com/join/kod veya topluluk adı"
+            placeholder="örn: https://ttmadethat.shop/join/kod veya topluluk adı"
             autocomplete="off"
             oninput={() => searchSpaces()}
             onkeydown={(e) => { if (e.key === 'Enter') joinSpace(joinQuery); }}

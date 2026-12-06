@@ -466,6 +466,8 @@ pub fn run() {
             media::set_video_device,
             media::broadcast_voice_state,
             media::broadcast_call_signal,
+            media::move_voice_member,
+            media::moderate_voice_member,
             media::read_image_as_base64,
             // Files
             files::upload_file,

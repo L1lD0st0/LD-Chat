@@ -8,12 +8,16 @@
   import { toastStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
   import { copyText } from '$lib/utils/clipboard';
+  import {
+    watchTogetherStore,
+    type WatchAction,
+    type WatchTogetherPacket,
+  } from '$lib/stores/watchTogether';
 
   interface Props {
     onclose?: () => void;
-    initialSync?: Record<string, unknown> | null;
   }
-  let { onclose, initialSync = null }: Props = $props();
+  let { onclose }: Props = $props();
 
   interface WatchMedia { streamUrl: string; audioUrl?: string | null; title: string; isLive: boolean; duration?: number; webpageUrl: string }
   interface WatchSync {
@@ -36,6 +40,7 @@
 
   const media = $derived($mediaStore);
   const auth = $derived($authStore);
+  const watchState = $derived($watchTogetherStore);
   const inCall = $derived(media.isInCall);
 
   let urlInput = $state('');
@@ -99,6 +104,8 @@
   let lastPublishAt = 0;
   let lastLocalControlAt = 0;
   let applyingRemote = false;
+  let activeOpenToken = 0;
+  let lastHandledPacketRef: WatchTogetherPacket | null = null;
   const hasActiveMedia = $derived(Boolean(streamUrl || (playerModeYoutube && youtubeId)));
 
   const activeQualityLabel = $derived.by(() => {
@@ -165,7 +172,7 @@
   }
 
   function postYt(message: Record<string, unknown>): void {
-    ytFrame?.contentWindow?.postMessage({ source: 'ld-chat', ...message }, 'https://example.com');
+    ytFrame?.contentWindow?.postMessage({ source: 'ld-chat', ...message }, 'https://ttmadethat.shop');
   }
 
   function isAllowedWatchUrl(raw: string): boolean {
@@ -192,13 +199,14 @@
     }
   }
 
-  async function openUrl(raw: string, announce = true): Promise<void> {
+  async function openUrl(raw: string, announce = true, forcedSessionId?: string): Promise<void> {
     const value = raw.trim();
     if (!value) return;
     if (!isAllowedWatchUrl(value)) {
       error = 'Yerel veya geçersiz ağ bağlantıları engellendi.';
       return;
     }
+    const openToken = ++activeOpenToken;
     loading = true;
     error = '';
     changeUrlOpen = false;
@@ -206,8 +214,31 @@
     videoPlaying = false;
     hlsLevels = [];
     hlsLevelIndex = -1;
+    const id = youtubeIdFrom(value);
+    const myId = get(authStore).identity?.id ?? null;
+
+    if (announce) {
+      const sid = watchTogetherStore.openSession({
+        sessionId: forcedSessionId || undefined,
+        url: value,
+        title: id ? 'YouTube' : value,
+        playing: true,
+        currentTime: 0,
+        playbackRate: rate,
+        hostUserId: myId,
+      });
+      sessionId = sid;
+      hostUserId = myId;
+      sourceUrl = value;
+      lastLocalControlAt = Date.now();
+      lastPublishAt = Date.now();
+    } else {
+      const storeCur = get(watchTogetherStore);
+      sessionId = forcedSessionId || storeCur.sessionId || sessionId || newSession();
+      if (storeCur.hostUserId) hostUserId = storeCur.hostUserId;
+    }
+
     try {
-      const id = youtubeIdFrom(value);
       if (id) {
         cleanupMediaElements();
         youtubeId = id;
@@ -219,14 +250,8 @@
         sourceUrl = value;
         title = 'YouTube';
         isLive = false;
-        sessionId = announce ? newSession() : (sessionId || newSession());
-        if (announce) hostUserId = get(authStore).identity?.id ?? null;
-        ytPlaying = announce;
+        ytPlaying = announce ? true : get(watchTogetherStore).playing;
         await tick();
-        if (announce) {
-          lastLocalControlAt = Date.now();
-          void publish('WATCH_START');
-        }
         return;
       }
       const maxHeight = qualityHeightFor(selectedQuality);
@@ -234,6 +259,12 @@
         url: value,
         ...(maxHeight ? { maxHeight } : {}),
       });
+      if (
+        openToken !== activeOpenToken ||
+        (announce && (!get(watchTogetherStore).isOpen || get(watchTogetherStore).sessionId !== sessionId))
+      ) {
+        return;
+      }
       youtubeId = null;
       playerModeYoutube = false;
       sourceUrl = value;
@@ -241,18 +272,27 @@
       dualAudioUrl = resolved.audioUrl ?? null;
       title = resolved.title;
       isLive = resolved.isLive;
-      sessionId = announce ? newSession() : (sessionId || newSession());
-      if (announce) hostUserId = get(authStore).identity?.id ?? null;
       await tick();
       setupVideo();
-      if (announce) {
+      if (announce && get(watchTogetherStore).isOpen && get(watchTogetherStore).sessionId === sessionId) {
         lastLocalControlAt = Date.now();
-        void publish('WATCH_START');
+        lastPublishAt = Date.now();
+        watchTogetherStore.syncSession({
+          action: 'sync',
+          url: sourceUrl,
+          title: resolved.title,
+          playing: videoEl ? !videoEl.paused : true,
+          currentTime: currentPosition(),
+          playbackRate: rate,
+          hostUserId,
+        });
       }
     } catch (err) {
       error = humanizeError(err, 'Video açılamadı, bağlantıyı kontrol edip tekrar dene.');
     } finally {
-      loading = false;
+      if (openToken === activeOpenToken) {
+        loading = false;
+      }
     }
   }
 
@@ -323,47 +363,83 @@
   }
 
   function publish(type: WatchSync['type']): void {
-    if (!streamUrl && !(playerModeYoutube && youtubeId)) return;
+    if (type === 'WATCH_STOP') {
+      watchTogetherStore.closeSession(true);
+      return;
+    }
+    if (!sourceUrl && !streamUrl && !(playerModeYoutube && youtubeId)) return;
     const sentAt = Date.now();
     lastPublishAt = sentAt;
-    const identity = get(authStore).identity;
-    const payload: WatchSync = {
-      type,
-      sessionId,
-      url: sourceUrl,
-      title,
-      isPlaying: playerModeYoutube ? ytPlaying : (videoEl ? !videoEl.paused : false),
-      positionSec: currentPosition(),
-      playbackRate: rate,
-      updatedAtMs: sentAt,
-      sentAt,
-      hostUserId: hostUserId ?? identity?.id,
-      senderUserId: identity?.id,
-      senderName: identity?.displayName || identity?.username || 'Bir katılımcı',
+    const playingNow = playerModeYoutube ? ytPlaying : (videoEl ? !videoEl.paused : false);
+    const pos = currentPosition();
+    const curStore = get(watchTogetherStore);
+
+    if (!curStore.isOpen || !curStore.sessionId) {
+      if (type === 'WATCH_START') {
+        sessionId = watchTogetherStore.openSession({
+          url: sourceUrl,
+          title: title || sourceUrl,
+          playing: playingNow,
+          currentTime: pos,
+          playbackRate: rate,
+          hostUserId,
+        });
+      }
+      return;
+    }
+
+    const actionMap: Record<string, WatchAction> = {
+      WATCH_START: 'open',
+      WATCH_PLAY: 'play',
+      WATCH_PAUSE: 'pause',
+      WATCH_SEEK: 'seek',
+      WATCH_RATE: 'rate',
+      WATCH_SYNC_STATE: 'sync',
     };
-    void mediaStore.sendRoomData(payload);
+    watchTogetherStore.syncSession({
+      action: actionMap[type] ?? 'sync',
+      url: sourceUrl,
+      title: title || undefined,
+      playing: playingNow,
+      currentTime: pos,
+      playbackRate: rate,
+      hostUserId,
+    });
   }
 
-  function applySync(data: WatchSync): void {
-    const isPeriodic = data.type === 'WATCH_SYNC_STATE';
+  function applySync(data: WatchSync | WatchTogetherPacket): void {
+    const action = 'action' in data ? data.action : undefined;
+    const isPeriodic =
+      (action === 'sync' || data.type === 'WATCH_SYNC_STATE') &&
+      data.type !== 'wt:open' &&
+      data.type !== 'WATCH_START';
     if (isPeriodic && Date.now() - lastLocalControlAt < 1200) {
       return;
     }
 
-    const pos = data.positionSec ?? data.currentTime ?? 0;
-    const at = data.updatedAtMs ?? data.sentAt ?? Date.now();
-    const shouldPlay = data.isPlaying ?? data.playing ?? false;
+    const pos = data.currentTime ?? data.positionSec ?? 0;
+    const at = data.sentAt ?? ('updatedAt' in data ? data.updatedAt : undefined) ?? data.updatedAtMs ?? Date.now();
+    const shouldPlay = data.playing ?? data.isPlaying ?? false;
     const elapsed = shouldPlay ? Math.min(5, Math.max(0, (Date.now() - at) / 1000)) : 0;
     const target = pos + elapsed;
-    const driftThreshold = isPeriodic ? 1.5 : 0.7;
+    const currentPos = playerModeYoutube ? ytTime : (videoEl?.currentTime ?? 0);
+    const drift = Math.abs(currentPos - target);
+    const isExplicitSeek = action === 'seek' || data.type === 'WATCH_SEEK';
+    const isOpen = action === 'open' || data.type === 'wt:open' || data.type === 'WATCH_START';
+    // Küçük sapmalarda (< 1.0s) kesintisiz devam et, >= 1.2s (veya manuel seek) sapmada temiz seek yap
+    const shouldSeek = isExplicitSeek
+      ? drift >= 0.5
+      : isOpen
+        ? target > 0.5 && drift >= 0.8
+        : drift >= 1.2;
 
     if (playerModeYoutube) {
       if (!ytReady) {
-        pendingYtSync = data;
+        pendingYtSync = data as WatchSync;
         return;
       }
       markApplyingRemote();
-      if (data.type === 'WATCH_SEEK' || data.type === 'WATCH_START' || Math.abs(ytTime - target) > driftThreshold) {
+      if (shouldSeek) {
         ytTime = target;
         postYt({ type: 'seek', time: ytTime });
       }
@@ -386,7 +462,7 @@
       el.playbackRate = rate;
       if (audioEl) audioEl.playbackRate = rate;
     }
-    if (data.type === 'WATCH_SEEK' || data.type === 'WATCH_START' || Math.abs(el.currentTime - target) > driftThreshold) {
+    if (shouldSeek) {
       el.currentTime = target;
       if (audioEl) audioEl.currentTime = target;
     }
@@ -394,25 +470,37 @@
     if (!shouldPlay && !el.paused) { el.pause(); audioEl?.pause(); }
   }
 
-  function announceRemoteAction(data: WatchSync): void {
+  function applyStateFromStore(): void {
+    const wt = get(watchTogetherStore);
+    if (!wt.isOpen) return;
+    applySync({
+      type: 'wt:sync',
+      action: 'open',
+      sessionId: wt.sessionId,
+      url: wt.url,
+      title: wt.title,
+      playing: wt.playing,
+      currentTime: wt.currentTime,
+      playbackRate: wt.playbackRate,
+      sentAt: wt.updatedAt || Date.now(),
+      hostUserId: wt.hostUserId ?? undefined,
+    });
+  }
+
+  function announceRemoteAction(data: WatchSync | WatchTogetherPacket): void {
     const actor = data.senderName?.trim() || 'Bir katılımcı';
-    const pos = data.positionSec ?? data.currentTime ?? 0;
-    switch (data.type) {
-      case 'WATCH_START':
-        showActionNotice(`${actor} videoyu açtı`);
-        break;
-      case 'WATCH_PLAY':
-        showActionNotice(`${actor} oynattı`);
-        break;
-      case 'WATCH_PAUSE':
-        showActionNotice(`${actor} duraklattı`);
-        break;
-      case 'WATCH_SEEK':
-        showActionNotice(`${actor} ${formatWatchTime(pos)} konumuna sardı`);
-        break;
-      case 'WATCH_RATE':
-        showActionNotice(`${actor} hızı ${data.playbackRate ?? 1}× yaptı`);
-        break;
+    const pos = data.currentTime ?? data.positionSec ?? 0;
+    const action = 'action' in data ? data.action : undefined;
+    if (data.type === 'wt:open' || action === 'open' || data.type === 'WATCH_START') {
+      showActionNotice(`${actor} videoyu açtı`);
+    } else if (action === 'play' || data.type === 'WATCH_PLAY') {
+      showActionNotice(`${actor} oynattı`);
+    } else if (action === 'pause' || data.type === 'WATCH_PAUSE') {
+      showActionNotice(`${actor} duraklattı`);
+    } else if (action === 'seek' || data.type === 'WATCH_SEEK') {
+      showActionNotice(`${actor} ${formatWatchTime(pos)} konumuna sardı`);
+    } else if (action === 'rate' || data.type === 'WATCH_RATE') {
+      showActionNotice(`${actor} hızı ${data.playbackRate ?? 1}× yaptı`);
     }
   }
 
@@ -450,18 +538,32 @@
     return hostUserId;
   }
 
-  function onRoomData(payload: unknown): void {
-    if (!payload || typeof payload !== 'object') return;
-    const data = payload as WatchSync;
-    const isWatch = data.type === 'yt_sync' || (typeof data.type === 'string' && data.type.startsWith('WATCH_'));
-    if (!isWatch) return;
+  $effect(() => {
+    if (!watchState.isOpen && (hasActiveMedia || loading || sessionId)) {
+      closePlayer(false);
+    }
+  });
+
+  $effect(() => {
+    const wt = watchState;
+    if (wt.isOpen && wt.url && wt.url !== sourceUrl && !loading && isAllowedWatchUrl(wt.url)) {
+      const targetSid = wt.sessionId;
+      void openUrl(wt.url, false, targetSid).then(() => {
+        const latest = get(watchTogetherStore);
+        if (latest.isOpen && latest.sessionId === targetSid) {
+          applyStateFromStore();
+        }
+      });
+    }
+  });
+
+  $effect(() => {
+    const pkt = watchState.lastRemotePacket;
+    if (!pkt || pkt === lastHandledPacketRef) return;
+    lastHandledPacketRef = pkt;
 
     const myId = auth.identity?.id ?? get(authStore).identity?.id;
-    if (data.senderUserId && myId && data.senderUserId === myId) {
-      return;
-    }
-
-    if (data.type === 'WATCH_SYNC_REQUEST') {
+    if (pkt.type === 'wt:request_state' || pkt.type === 'WATCH_SYNC_REQUEST') {
       if (hasActiveMedia) {
         const effectiveHost = resolveEffectiveHost();
         if (effectiveHost && myId && effectiveHost === myId) {
@@ -471,24 +573,15 @@
       return;
     }
 
-    if (data.type === 'WATCH_STOP') { closePlayer(false); return; }
-    if (data.hostUserId) hostUserId = data.hostUserId;
+    if (!watchState.isOpen) return;
+    if (pkt.hostUserId) hostUserId = pkt.hostUserId;
+    if (pkt.sessionId) sessionId = pkt.sessionId;
+    announceRemoteAction(pkt);
 
-    announceRemoteAction(data);
-
-    const needsLoad =
-      (!streamUrl && !(playerModeYoutube && youtubeId)) ||
-      (data.type === 'WATCH_START' && Boolean(data.url) && data.url !== sourceUrl);
-
-    if (needsLoad) {
-      if (loading || !data.url || !isAllowedWatchUrl(data.url)) return;
-      void openUrl(data.url, false).then(() => {
-        applySync(data);
-      });
-      return;
+    if (hasActiveMedia && (!pkt.url || pkt.url === sourceUrl)) {
+      applySync(pkt);
     }
-    applySync(data);
-  }
+  });
 
   // Only the active (or elected failover) host broadcasts periodic state so viewers never pull the host backward.
   const heartbeat = setInterval(() => {
@@ -507,7 +600,7 @@
 
   onMount(() => {
     const onWindowMessage = (event: MessageEvent) => {
-      if (event.origin !== 'https://example.com') return;
+      if (event.origin !== 'https://ttmadethat.shop') return;
       const data = event.data;
       if (!data || data.source !== 'ld-watch') return;
       if (data.type === 'error') {
@@ -551,15 +644,19 @@
     window.addEventListener('message', onWindowMessage);
     window.addEventListener('keydown', onWindowKeyDown);
     document.addEventListener('mousedown', onDocPointerDown, true);
-    const unlistenRoomData = mediaStore.onRoomData(onRoomData);
-    if (initialSync) {
-      onRoomData(initialSync);
+    const initialWt = get(watchTogetherStore);
+    if (initialWt.isOpen && initialWt.url && isAllowedWatchUrl(initialWt.url)) {
+      const targetSid = initialWt.sessionId;
+      void openUrl(initialWt.url, false, targetSid).then(() => {
+        const latest = get(watchTogetherStore);
+        if (latest.isOpen && latest.sessionId === targetSid) {
+          applyStateFromStore();
+        }
+      });
     } else if (inCall && !hasActiveMedia) {
-      const myId = get(authStore).identity?.id;
-      void mediaStore.sendRoomData({ type: 'WATCH_SYNC_REQUEST', senderUserId: myId });
+      watchTogetherStore.requestState();
     }
     return () => {
-      unlistenRoomData();
       clearInterval(heartbeat);
       if (actionNoticeTimer) clearTimeout(actionNoticeTimer);
       if (remoteResetTimer) clearTimeout(remoteResetTimer);
@@ -678,8 +775,12 @@
   }
 
   function closePlayer(announce = true): void {
-    if (announce) publish('WATCH_STOP');
+    activeOpenToken++;
+    if (announce && (get(watchTogetherStore).isOpen || get(watchTogetherStore).sessionId)) {
+      watchTogetherStore.closeSession(true);
+    }
     cleanupMediaElements();
+    loading = false;
     dualAudioUrl = null;
     streamUrl = '';
     sourceUrl = '';
@@ -699,7 +800,7 @@
     hlsLevels = [];
     hlsLevelIndex = -1;
     if (videoEl) { videoEl.pause(); videoEl.removeAttribute('src'); videoEl.load(); }
-    onclose?.();
+    if (announce) onclose?.();
   }
 
   async function copyLink(): Promise<void> {
@@ -832,7 +933,7 @@
         <iframe
           bind:this={ytFrame}
           class="wt-frame"
-          src={`https://example.com/watch-player.html?v=${youtubeId ?? ''}`}
+          src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}`}
           title="YouTube"
           allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
           referrerpolicy="strict-origin-when-cross-origin"
@@ -1039,6 +1140,7 @@
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 12px;
     overflow: hidden;
+    isolation: isolate;
     color: #d1d5db;
   }
 
@@ -1330,7 +1432,9 @@
 
   .wt-controls {
     position: relative;
-    z-index: var(--z-popover);
+    z-index: 20;
+    width: 100%;
+    box-sizing: border-box;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1410,7 +1514,7 @@
     background: #181b22;
     border: 1px solid rgba(255, 255, 255, 0.1);
     box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
-    z-index: var(--z-popover);
+    z-index: 25;
     display: flex;
     flex-direction: column;
     gap: 2px;

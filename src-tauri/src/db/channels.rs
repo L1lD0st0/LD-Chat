@@ -13,7 +13,7 @@ type ProfileRow = (Uuid, String, String, Option<String>);
 
 /// Column list shared by every `ChannelRow` query (order matters: `row_to_channel_row`).
 const CHANNEL_ROW_COLS: &str =
-    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id, c.topic_ciphertext, c.slow_mode_seconds";
+    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id, c.topic_ciphertext, c.slow_mode_seconds, c.permission_overrides";
 
 /// A locally stored 1:1 DM: outside any space, strictly `dm` (never `group_dm`).
 const DM_CHANNEL_FILTER: &str = "c.space_id IS NULL AND c.channel_type IN ('dm', 'direct_message')";
@@ -55,6 +55,7 @@ pub struct ChannelRow {
     pub last_message_id: Option<Uuid>,
     pub topic_ciphertext: Option<String>,
     pub slow_mode_seconds: u32,
+    pub permission_overrides: Vec<crate::models::channel::PermissionOverride>,
 }
 
 pub struct RoleRow {
@@ -1609,6 +1610,7 @@ impl Database {
                 last_message_id: None,
                 topic_ciphertext: None,
                 slow_mode_seconds: 0,
+                permission_overrides: Vec::new(),
             })
         })
     }
@@ -1637,6 +1639,7 @@ impl Database {
             last_message_id: None,
             topic_ciphertext: None,
             slow_mode_seconds: 0,
+            permission_overrides: Vec::new(),
         };
         self.transaction(|tx| {
             tx.execute(
@@ -1932,6 +1935,12 @@ fn row_to_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRow> {
             .and_then(|s| Uuid::parse_str(s).ok()),
         topic_ciphertext: row.get::<_, Option<String>>(10).ok().flatten(),
         slow_mode_seconds: row.get::<_, Option<i64>>(11).ok().flatten().unwrap_or(0).max(0) as u32,
+        permission_overrides: row
+            .get::<_, Option<String>>(12)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
     })
 }
 

@@ -339,6 +339,67 @@
         uiStore.openModal('settings', { tab });
       }));
 
+      let lastMoveEventKey = '';
+      let lastModerateEventKey = '';
+      trackUnlisten(listen<Record<string, unknown>>('veilanon:broadcast', async (e) => {
+        const p = e.payload;
+        if (!p) return;
+        const myId = $authStore.identity?.id;
+        if (!myId) return;
+
+        if (p.type === 'voice:moderate_member') {
+          const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
+          const action = typeof p.action === 'string' ? p.action : '';
+          if (targetUserId !== myId || !action) return;
+          const modKey = `${action}:${String(p.sentAt ?? '')}`;
+          if (modKey === lastModerateEventKey) return;
+          lastModerateEventKey = modKey;
+          const actorName = typeof p.actorName === 'string' && p.actorName.trim()
+            ? p.actorName.trim()
+            : 'Bir yönetici';
+          try {
+            const ms = await getMediaStore();
+            await ms.applyServerVoiceModeration(
+              action as 'server_mute' | 'server_unmute' | 'server_deafen' | 'server_undeafen' | 'disconnect',
+              actorName,
+            );
+          } catch { /* ignored */ }
+          return;
+        }
+
+        if (p.type !== 'voice:move_member') return;
+        const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
+        const targetChannelId = typeof p.targetChannelId === 'string' ? p.targetChannelId : '';
+        if (targetUserId !== myId || !targetChannelId) return;
+
+        const dedupeKey = `${targetChannelId}:${String(p.sentAt ?? '')}`;
+        if (dedupeKey === lastMoveEventKey) return;
+        lastMoveEventKey = dedupeKey;
+
+        try {
+          const ms = await getMediaStore();
+          let snap: { isInCall?: boolean; channelId?: string | null; isCameraOn?: boolean } = {};
+          ms.subscribe((v) => { snap = v; })();
+          if (!snap.isInCall || snap.channelId === targetChannelId) return;
+
+          const moverName = typeof p.movedByName === 'string' && p.movedByName.trim()
+            ? p.movedByName.trim()
+            : 'Bir yönetici';
+          const targetName = typeof p.targetChannelName === 'string' && p.targetChannelName.trim()
+            ? p.targetChannelName.trim()
+            : 'Ses Kanalı';
+
+          const spaceId = typeof p.spaceId === 'string' && p.spaceId.trim()
+            ? p.spaceId
+            : $uiStore.activeSpaceId;
+
+          void import('$lib/utils/soundEngine').then(({ playSound }) => playSound('userMoved')).catch(() => {});
+          toastStore.info(`${moverName} seni ${targetName} kanalına taşıdı`);
+          uiStore.navigate(spaceId, targetChannelId);
+          await ms.switchVoiceChannel(targetChannelId, !!snap.isCameraOn);
+        } catch { /* ignored */ }
+      }));
+
       cleanupWebviewGuard = installWebviewGuard();
     }
 

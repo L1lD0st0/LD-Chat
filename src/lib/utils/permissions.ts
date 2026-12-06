@@ -15,7 +15,38 @@
  *    - Cannot manage, assign, or delete roles with >= highest role rank.
  */
 
-import type { RoleInfo, MemberInfo, ChannelOverrideItem } from '$lib/api/tauri';
+import type { RoleInfo, MemberInfo, ChannelOverrideItem, ChannelInfo } from '$lib/api/tauri';
+
+/**
+ * Bir sunucu kanalının `@everyone` rolü için gizli/özel olup olmadığını tespit eder.
+ * DM / Grup DM kanalları veya açık kanallar için `false` döner.
+ */
+export function isChannelPrivate(
+  channel: (Pick<ChannelInfo, 'channelType' | 'spaceId' | 'permissionOverrides'> & { isPrivate?: boolean }) | null | undefined,
+  roles: RoleInfo[] = [],
+): boolean {
+  if (!channel || !channel.spaceId) return false;
+  if (channel.isPrivate === true) return true;
+  const overrides = channel.permissionOverrides;
+  if (!overrides || overrides.length === 0) return false;
+
+  const everyoneRole = roles.find((r) => r.isDefault || r.name === '@everyone');
+  const everyoneOv = overrides.find(
+    (ov) =>
+      ov.targetType === 'role' &&
+      ((everyoneRole && ov.targetId === everyoneRole.id) || ov.targetId === channel.spaceId),
+  );
+  if (!everyoneOv || !everyoneOv.deny || everyoneOv.deny.length === 0) return false;
+
+  if (channel.channelType === 'voice') {
+    return (
+      everyoneOv.deny.includes('connect_voice') ||
+      everyoneOv.deny.includes('read_messages') ||
+      everyoneOv.deny.includes('view_channel')
+    );
+  }
+  return everyoneOv.deny.includes('read_messages') || everyoneOv.deny.includes('view_channel');
+}
 import type { IconName } from '$lib/types/icon';
 
 export type PermissionCategory = 'general' | 'moderation' | 'text' | 'voice';
@@ -31,6 +62,13 @@ export interface PermissionDef {
 
 export const ALL_PERMISSIONS: PermissionDef[] = [
   // ── Genel & Yönetim ────────────────────────────────────────────────────────
+  {
+    id: 'view_channel',
+    label: 'Kanalı Görüntüle',
+    desc: 'Kanalı kanal listesinde görebilir ve içeriğine erişebilir.',
+    category: 'general',
+    icon: 'eye',
+  },
   {
     id: 'administrator',
     label: 'Yönetici (Administrator)',
@@ -345,6 +383,7 @@ export function canActorManageRole(
 
 export interface EffectivePermissionParams {
   isOwner?: boolean;
+  spaceId?: string | null;
   userId?: string;
   userRoles: RoleInfo[];
   allRoles: RoleInfo[];
@@ -362,13 +401,15 @@ export interface EffectivePermissions {
 }
 
 /**
- * Computes exact effective permissions for a user in a given space and optional channel.
+ * Computes exact effective permissions for a user in a given space and optional channel
+ * using the 5-step Discord permission resolution order.
  */
 export function computeEffectivePermissions(
   params: EffectivePermissionParams
 ): EffectivePermissions {
   const {
     isOwner = false,
+    spaceId = null,
     userId,
     userRoles = [],
     allRoles = [],
@@ -392,8 +433,13 @@ export function computeEffectivePermissions(
     };
   }
 
-  // 2. Check if user has Administrator role
-  const isAdmin = userRoles.some((r) => r.permissions.includes('administrator'));
+  const defaultRole = allRoles.find((r) => r.isDefault || r.name === '@everyone');
+  const defaultRoleId = defaultRole?.id ?? null;
+
+  // Check if user (via any assigned role or @everyone) has Administrator role -> bypasses all overwrites
+  const isAdmin =
+    Boolean(defaultRole?.permissions.includes('administrator')) ||
+    userRoles.some((r) => r.permissions.includes('administrator'));
   if (isAdmin) {
     return {
       has: () => true,
@@ -405,9 +451,8 @@ export function computeEffectivePermissions(
     };
   }
 
-  // 3. Base permissions (union of user's server roles + default role)
+  // 2. Base server permissions (@everyone OR union of user's assigned server roles)
   const perms = new Set<string>();
-  const defaultRole = allRoles.find((r) => r.isDefault || r.name === '@everyone');
   if (defaultRole) {
     for (const p of defaultRole.permissions) {
       perms.add(p);
@@ -422,6 +467,7 @@ export function computeEffectivePermissions(
 
   // Fallback baseline for any member in the space if no restrictive role explicitly exists
   if (perms.size === 0) {
+    perms.add('view_channel');
     perms.add('read_messages');
     perms.add('send_messages');
     perms.add('connect_voice');
@@ -434,14 +480,20 @@ export function computeEffectivePermissions(
     perms.add('use_slash_commands');
   }
 
-  // 4. If channel overrides exist, apply hierarchy
+  // Legacy compatibility: if role predates `view_channel`, derive from `read_messages` / `connect_voice`
+  if (!perms.has('view_channel') && (perms.has('read_messages') || perms.has('connect_voice'))) {
+    perms.add('view_channel');
+  }
+
+  // 3-5. Channel overwrites in strict Discord precedence
   if (channelOverrides.length > 0) {
-    // 4a. @everyone override (targetType === 'role', targetId matches default role or is named @everyone)
+    const isEveryoneTarget = (targetId: string) =>
+      (defaultRoleId !== null && targetId === defaultRoleId) ||
+      (spaceId !== null && targetId === spaceId);
+
+    // 3. @everyone channel overwrite (Deny then Allow)
     const everyoneOverride = channelOverrides.find(
-      (ov) =>
-        ov.targetType === 'role' &&
-        (allRoles.find((r) => r.id === ov.targetId)?.isDefault ||
-          allRoles.find((r) => r.id === ov.targetId)?.name === '@everyone')
+      (ov) => ov.targetType === 'role' && isEveryoneTarget(ov.targetId)
     );
     if (everyoneOverride) {
       for (const deny of everyoneOverride.deny) {
@@ -452,26 +504,24 @@ export function computeEffectivePermissions(
       }
     }
 
-    // 4b. Role overrides for member's assigned roles
-    const userRoleIds = new Set(userRoles.map((r) => r.id));
-    const relevantRoleOverrides = channelOverrides.filter(
-      (ov) => ov.targetType === 'role' && userRoleIds.has(ov.targetId)
+    // 4. Role channel overwrites (@everyone excluded! Union of all role Denies, then union of all role Allows)
+    const userRoleIds = new Set(
+      userRoles
+        .map((r) => r.id)
+        .filter((rid) => !isEveryoneTarget(rid))
     );
-
-    // Apply all denies of matching roles
-    for (const ov of relevantRoleOverrides) {
-      for (const deny of ov.deny) {
-        perms.delete(deny);
-      }
+    const rolesDeny = new Set<string>();
+    const rolesAllow = new Set<string>();
+    for (const ov of channelOverrides) {
+      if (ov.targetType !== 'role' || isEveryoneTarget(ov.targetId)) continue;
+      if (!userRoleIds.has(ov.targetId)) continue;
+      for (const deny of ov.deny) rolesDeny.add(deny);
+      for (const allow of ov.allow) rolesAllow.add(allow);
     }
-    // Apply all allows of matching roles
-    for (const ov of relevantRoleOverrides) {
-      for (const allow of ov.allow) {
-        perms.add(allow);
-      }
-    }
+    for (const deny of rolesDeny) perms.delete(deny);
+    for (const allow of rolesAllow) perms.add(allow);
 
-    // 4c. Member-specific override
+    // 5. Member-specific channel overwrite (highest precedence)
     if (userId) {
       const memberOverride = channelOverrides.find(
         (ov) => ov.targetType === 'member' && ov.targetId === userId

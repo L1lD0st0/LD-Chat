@@ -617,8 +617,8 @@ function isAllowedSoundboardUrl(rawUrl: string): boolean {
     return (
       host === 'myinstants.com' ||
       host.endsWith('.myinstants.com') ||
-      host === 'example.com' ||
-      host === 'your-supabase-instance.example.com'
+      host === 'ttmadethat.shop' ||
+      host === 'api.80-253-246-50.sslip.io'
     );
   } catch {
     return false;

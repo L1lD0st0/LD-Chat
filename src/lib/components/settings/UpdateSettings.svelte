@@ -63,7 +63,7 @@
         Mevcut Sürüm: <strong>v{updater.currentVersion}</strong>
       </div>
       <div class="veil-updater-plat-tag">
-        OTA Kanalı: example.com · İmzalı güncelleme{lastCheckedLabel ? ` · Son denetim ${lastCheckedLabel}` : ''}
+        OTA Kanalı: ttmadethat.shop · İmzalı güncelleme{lastCheckedLabel ? ` · Son denetim ${lastCheckedLabel}` : ''}
       </div>
     </div>
 

@@ -1,7 +1,7 @@
 /**
  * veilanon deep-link ve web bağlantısı işleme motoru.
  *
- * Desteklenen URL biçimleri (hem `veilanon://` protokolü hem `https://example.com` vb. alan adları):
+ * Desteklenen URL biçimleri (hem `veilanon://` protokolü hem `https://ttmadethat.shop` vb. alan adları):
  *   veilanon://invite/CODE veya /join/KOD veya /c/KOD → topluluk daveti / katılma
  *   veilanon://u/USERNAME veya /user/KULLANICI veya /profile/KULLANICI → kullanıcı profili
  *   veilanon://friend/USERNAME veya /friend-request/KULLANICI veya /add-friend/KULLANICI → arkadaşlık
@@ -28,8 +28,8 @@ export type DeepLinkAction =
   | { kind: 'unknown'; raw: string };
 
 const APP_DOMAINS = [
-  'example.com',
-  'www.example.com',
+  'ttmadethat.shop',
+  'www.ttmadethat.shop',
   'localhost',
   '127.0.0.1',
 ];

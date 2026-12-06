@@ -4,6 +4,7 @@
   import { toastStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
   import { roleApi, type RoleInfo } from '$lib/api/tauri';
+  import { ALL_PERMISSIONS } from '$lib/utils/permissions';
   import Icon from '../ui/Icon.svelte';
 
   const ui = $derived($uiStore);
@@ -11,52 +12,6 @@
 
   const role = $derived(data?.role ?? null);
   const spaceId = $derived(data?.spaceId ?? '');
-
-  interface PermissionDef {
-    id: string;
-    label: string;
-    desc: string;
-    category: 'general' | 'moderation' | 'text' | 'voice';
-    danger?: boolean;
-  }
-
-  const ALL_PERMISSIONS: PermissionDef[] = [
-    // Genel & Yönetim
-    { id: 'administrator', label: 'Yönetici (Administrator)', desc: 'Topluluktaki tüm izinleri koşulsuz sağlar ve kanal kısıtlamalarını atlar. (Tehlikeli)', category: 'general', danger: true },
-    { id: 'manage_space', label: 'Topluluğu Yönet', desc: 'Topluluk adını, simgesini, bannerını ve genel ayarlarını düzenleyebilir.', category: 'general' },
-    { id: 'view_audit_log', label: 'Denetim Kaydını Görüntüle', desc: 'Toplulukta gerçekleştirilen tüm moderasyon ve yönetim kayıtlarını inceleyebilir.', category: 'general' },
-    { id: 'manage_roles', label: 'Rolleri Yönet', desc: 'Kendi rolünden daha düşük seviyedeki rolleri oluşturabilir, düzenleyebilir ve üyelere atayabilir.', category: 'general' },
-    { id: 'manage_channels', label: 'Kanalları Yönet', desc: 'Yeni kanallar oluşturabilir, kanal adlarını ve izin kısıtlamalarını düzenleyebilir.', category: 'general' },
-    { id: 'manage_invites', label: 'Davetleri Yönet', desc: 'Topluluk için davet bağlantıları oluşturabilir ve aktif davetleri iptal edebilir.', category: 'general' },
-    { id: 'manage_webhooks', label: 'Webhook & Entegrasyonları Yönet', desc: 'Harici webhook ve bot entegrasyonlarını yönetebilir.', category: 'general' },
-
-    // Moderasyon & Üyeler
-    { id: 'kick_members', label: 'Üyeleri At (Kick)', desc: 'Kendinden alt seviyedeki üyeleri topluluktan çıkarabilir.', category: 'moderation' },
-    { id: 'ban_members', label: 'Üyeleri Yasakla (Ban)', desc: 'Kendinden alt seviyedeki üyeleri topluluktan kalıcı olarak yasaklar.', category: 'moderation', danger: true },
-    { id: 'timeout_members', label: 'Üyeleri Sustur (Timeout)', desc: 'Belirli bir süre boyunca üyelerin mesaj göndermesini ve konuşmasını engeller.', category: 'moderation' },
-
-    // Metin & Mesajlaşma
-    { id: 'send_messages', label: 'Mesaj Gönder', desc: 'Metin kanallarına mesaj yazabilir.', category: 'text' },
-    { id: 'read_messages', label: 'Mesaj Geçmişini Oku', desc: 'Kanalın geçmiş mesajlarını okuyabilir.', category: 'text' },
-    { id: 'manage_messages', label: 'Mesajları Yönet', desc: 'Diğer kullanıcıların mesajlarını silebilir ve sabitleyebilir.', category: 'text' },
-    { id: 'embed_links', label: 'Bağlantı Önizlemesi Ekle', desc: 'Mesajlarda paylaşılan bağlantıların zengin kart önizlemelerini gösterir.', category: 'text' },
-    { id: 'attach_files', label: 'Dosya & Medya Ekle', desc: 'Resim, video, belge ve dosya yükleyebilir.', category: 'text' },
-    { id: 'add_reactions', label: 'Tepki Ekle', desc: 'Mesajlara yeni emoji tepkileri ekleyebilir.', category: 'text' },
-    { id: 'use_slash_commands', label: 'Eğik Çizgi (/) Komutlarını Kullan', desc: 'Uygulama ve bot slash komutlarını çalıştırabilir.', category: 'text' },
-    { id: 'mention_everyone', label: '@everyone & @here Etiketle', desc: 'Kanal veya sunucudaki tüm üyelere anlık bildirim gönderebilir.', category: 'text' },
-    { id: 'pin_messages', label: 'Mesajları Sabitle', desc: 'Önemli mesajları kanalın sabitlenenler paneline ekleyebilir.', category: 'text' },
-
-    // Ses & Görüntü
-    { id: 'connect_voice', label: 'Sese Bağlan', desc: 'Ses ve video kanallarına katılabilir.', category: 'voice' },
-    { id: 'speak', label: 'Konuş', desc: 'Ses kanallarında mikrofonunu kullanarak konuşabilir.', category: 'voice' },
-    { id: 'stream_video', label: 'Kamera Aç (Video)', desc: 'Ses kanallarında kamerasını yayına verebilir.', category: 'voice' },
-    { id: 'share_screen', label: 'Ekran Paylaş', desc: 'Masaüstünü veya uygulama penceresini canlı yayına aktarabilir.', category: 'voice' },
-    { id: 'mute_members', label: 'Üyeleri Sustur (Server Mute)', desc: 'Ses kanalındaki diğer üyelerin mikrofonunu kapatabilir.', category: 'voice' },
-    { id: 'deafen_members', label: 'Üyeleri Sağırlaştır (Server Deafen)', desc: 'Ses kanalındaki diğer üyelerin ses duymasını engelleyebilir.', category: 'voice' },
-    { id: 'move_members', label: 'Üyeleri Taşı', desc: 'Üyeleri bir ses kanalından diğerine aktarabilir veya bağlantısını kesebilir.', category: 'voice' },
-    { id: 'use_voice_activity', label: 'Ses Etkinliği Kullan', desc: 'Bas-konuş zorunluluğu olmadan otomatik ses algılamasıyla konuşabilir.', category: 'voice' },
-    { id: 'priority_speaker', label: 'Öncelikli Konuşmacı', desc: 'Konuştuğunda diğer üyelerin ses seviyesi otomatik olarak kısılır.', category: 'voice' },
-  ];
 
   const CATEGORIES = [
     { id: 'all', label: 'Tümü' },
@@ -102,7 +57,7 @@
   onMount(() => {
     name = role?.name ?? '';
     color = role?.color ?? '#7c3aed';
-    selected = [...(role?.permissions ?? ['send_messages', 'read_messages', 'connect_voice', 'speak'])];
+    selected = [...(role?.permissions ?? ['view_channel', 'send_messages', 'read_messages', 'connect_voice', 'speak'])];
   });
 
   function togglePermission(id: string) {

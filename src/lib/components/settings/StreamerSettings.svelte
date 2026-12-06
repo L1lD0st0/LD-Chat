@@ -172,7 +172,7 @@
       <div class="veil-sim-row">
         <span class="veil-sim-key">E-Posta</span>
         <span class="veil-sim-val" class:blurred={$streamerMode.enabled && $streamerMode.hideAccountDetails && $streamerMode.maskStyle === 'blur'}>
-          {maskEmail('yayinci@example.com')}
+          {maskEmail('yayinci@ttmadethat.shop')}
         </span>
       </div>
       <div class="veil-sim-row">

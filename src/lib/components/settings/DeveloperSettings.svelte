@@ -32,7 +32,7 @@
   } from '$lib/bots/api';
 
   /** Same base URL the Tauri bridge uses for every bot-api call. */
-  const API_URL = 'https://your-supabase-instance.example.com/functions/v1/bot-api';
+  const API_URL = 'https://api.80-253-246-50.sslip.io/functions/v1/bot-api';
   const TOKEN_PLACEHOLDER = '<BOT_TOKEN>';
   const MASKED_TOKEN = '••••••••••••';
 

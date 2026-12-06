@@ -193,7 +193,7 @@
             <input
               class="veil-invite-input"
               bind:value={inviteCode}
-              placeholder="example.com/join/… veya davet kodu"
+              placeholder="ttmadethat.shop/join/… veya davet kodu"
               aria-label="Davet linki veya kodu"
               maxlength={120}
               autocomplete="off"

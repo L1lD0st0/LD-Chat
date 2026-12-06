@@ -12,7 +12,7 @@ interface FriendsState {
 
 /**
  * Normalizes a user-entered handle, `@username`, or profile/friend share URL
- * (`https://example.com/u/alice`, `veilanon://friend/alice`, etc.) into a clean handle.
+ * (`https://ttmadethat.shop/u/alice`, `veilanon://friend/alice`, etc.) into a clean handle.
  */
 export function normalizeFriendInput(input: string): string {
   let clean = input.trim();

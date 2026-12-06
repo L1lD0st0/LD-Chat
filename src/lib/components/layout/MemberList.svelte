@@ -335,7 +335,7 @@
           label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
-            await copyText(`https://example.com/u/${m.username}`);
+            await copyText(`https://ttmadethat.shop/u/${m.username}`);
             toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },
@@ -364,7 +364,7 @@
           label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
-            await copyText(`https://example.com/u/${m.username}`);
+            await copyText(`https://ttmadethat.shop/u/${m.username}`);
             toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },

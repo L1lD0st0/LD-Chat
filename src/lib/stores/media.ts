@@ -14,6 +14,7 @@ import {
   ParticipantEvent,
   Track,
   AudioPresets,
+  VideoPresets,
   ExternalE2EEKeyProvider,
   type E2EEOptions,
   type LocalAudioTrack,
@@ -79,6 +80,9 @@ export interface VoiceState {
   connectionState: 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
   isMuted: boolean;
   isDeafened: boolean;
+  isServerMuted: boolean;
+  isServerDeafened: boolean;
+  canSpeak: boolean;
   isSpeaking: boolean;
   isCameraOn: boolean;
   isScreenSharing: boolean;
@@ -257,6 +261,9 @@ function createMediaStore() {
     connectionState: 'disconnected',
     isMuted: false,
     isDeafened: false,
+    isServerMuted: false,
+    isServerDeafened: false,
+    canSpeak: true,
     isSpeaking: false,
     isCameraOn: false,
     isScreenSharing: false,
@@ -996,10 +1003,10 @@ function createMediaStore() {
     const isScreenEnabled = lp.isScreenShareEnabled;
     update(s => ({
       ...s,
-      isMuted: !isMicEnabled,
+      isMuted: !isMicEnabled || !s.canSpeak || s.isServerMuted || s.isDeafened,
       isCameraOn: isCamEnabled,
       isScreenSharing: isScreenEnabled,
-      isSpeaking: isMicEnabled ? s.isSpeaking : false,
+      isSpeaking: isMicEnabled && s.canSpeak && !s.isServerMuted ? s.isSpeaking : false,
     }));
     if (isMicEnabled) {
       startLocalVad();
@@ -1008,7 +1015,15 @@ function createMediaStore() {
     }
   }
 
-  const CAMERA_RESOLUTION = { width: 1280, height: 720, frameRate: 30 };
+  const CAMERA_RESOLUTION = VideoPresets.h720.resolution;
+  const CAMERA_PUBLISH_OPTIONS: TrackPublishOptions = {
+    simulcast: false,
+    videoEncoding: {
+      maxBitrate: 1_200_000,
+      maxFramerate: 30,
+    },
+    degradationPreference: 'maintain-resolution',
+  };
 
   function cameraCaptureOptions(deviceId: string | null): VideoCaptureOptions {
     const opts: VideoCaptureOptions = { resolution: { ...CAMERA_RESOLUTION } };
@@ -1054,7 +1069,7 @@ function createMediaStore() {
 
     const publish = async (id: string | null): Promise<LocalTrackPublication> => {
       const pub =
-        (await lp.setCameraEnabled(true, cameraCaptureOptions(id))) ??
+        (await lp.setCameraEnabled(true, cameraCaptureOptions(id), CAMERA_PUBLISH_OPTIONS)) ??
         lp.getTrackPublication(Track.Source.Camera);
       const msTrack = pub?.track?.mediaStreamTrack;
       if (!pub?.track || msTrack?.readyState !== 'live') {
@@ -1286,6 +1301,9 @@ function createMediaStore() {
       connectionState: 'disconnected',
       isMuted: preserveLocalState ? previous.isMuted : false,
       isDeafened: preserveLocalState ? previous.isDeafened : false,
+      isServerMuted: false,
+      isServerDeafened: false,
+      canSpeak: preserveLocalState ? previous.canSpeak : true,
       isSpeaking: false,
       isCameraOn: false,
       isScreenSharing: false,
@@ -1342,6 +1360,10 @@ function createMediaStore() {
           syncLocalState();
         }
         return;
+      }
+
+      if (!isSwitch && (room !== null || (current.isInCall && current.channelId && current.channelId !== channelId))) {
+        return this.switchVoiceChannel(channelId, withCamera, forceDirect);
       }
 
       if (isJoining) {
@@ -1477,7 +1499,15 @@ function createMediaStore() {
           publishDefaults: {
             dtx: true,
             red: true,
-            simulcast: true,
+            simulcast: false,
+            videoEncoding: {
+              maxBitrate: 1_200_000,
+              maxFramerate: 30,
+            },
+            degradationPreference: 'maintain-resolution' as RTCDegradationPreference,
+          },
+          videoCaptureDefaults: {
+            resolution: CAMERA_RESOLUTION,
           },
           audioCaptureDefaults: initialAudioOpts,
         };
@@ -1930,7 +1960,14 @@ function createMediaStore() {
         const pttActive = !!(s as { pushToTalk?: boolean }).pushToTalk;
         // Preserve mute/deafen: only open the mic when the user was neither
         // muted nor deafened; PTT keeps ownership of the mic in PTT mode.
-        const shouldEnableMic = !pttActive && !previousMuted && !previousDeafened;
+        const stNow = get({ subscribe });
+        const shouldEnableMic =
+          !pttActive &&
+          !previousMuted &&
+          !previousDeafened &&
+          stNow.canSpeak &&
+          !stNow.isServerMuted &&
+          !stNow.isServerDeafened;
         if (shouldEnableMic && r.localParticipant) {
           const micEnabled = await enableMicrophoneWithFallback(r, audioOpts);
           if (await abortIfStale()) return;
@@ -2118,9 +2155,20 @@ function createMediaStore() {
     },
 
     async toggleMute() {
-      // Mute toggles the user's *intent*; while deafened or in PTT mode the mic
-      // hardware is owned by that mode, so only the intent/state changes here.
+      const current = get({ subscribe });
       const nextMuted = !mutedByUser;
+
+      if (!nextMuted && !current.canSpeak) {
+        mutedByUser = true;
+        toastStore.warning('Bu kanalda konuşma iznin yok');
+        return;
+      }
+      if (!nextMuted && current.isServerMuted) {
+        mutedByUser = true;
+        toastStore.warning('Sunucu yöneticisi tarafından susturuldun.');
+        return;
+      }
+
       mutedByUser = nextMuted;
 
       const roomRef = room;
@@ -2171,7 +2219,7 @@ function createMediaStore() {
     /** Bas-konuş: tuşa basıldı — mikrofon açılır. */
     async pttPress() {
       const current = get({ subscribe });
-      if (!room || current.isDeafened) return;
+      if (!room || current.isDeafened || !current.canSpeak || current.isServerMuted || current.isServerDeafened) return;
       const roomRef = room;
       await enableMicrophoneWithFallback(roomRef, audioOpts);
       if (room !== roomRef) return;
@@ -2190,6 +2238,10 @@ function createMediaStore() {
     /** Kulaklık (deafen): kendi mikrofonunu kapatır ve tüm uzak sesleri susturur. */
     async toggleDeafen() {
       const current = get({ subscribe });
+      if (current.isServerDeafened) {
+        toastStore.warning('Sunucu yöneticisi tarafından sağırlaştırıldın.');
+        return;
+      }
       const newDeafened = !current.isDeafened;
       // Deafen implies mic-off in the UI, but must not destroy the user's mute
       // intent: undeafen restores the mic unless the user muted themselves.
@@ -2221,6 +2273,111 @@ function createMediaStore() {
         applyAudioVolumesForRoom(roomRef);
       }
       syncLocalState();
+    },
+
+    async setSpeakAllowed(allowed: boolean) {
+      const current = get({ subscribe });
+      if (current.canSpeak === allowed) return;
+      update((s) => ({
+        ...s,
+        canSpeak: allowed,
+        isMuted: !allowed ? true : s.isMuted,
+        isSpeaking: !allowed ? false : s.isSpeaking,
+      }));
+      const roomRef = room;
+      if (!roomRef) return;
+      if (!allowed) {
+        await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+        syncLocalState();
+      } else if (!mutedByUser && !current.isDeafened && !current.isServerMuted && !current.isServerDeafened) {
+        let pttActive = false;
+        try {
+          pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+        } catch { /* defaults */ }
+        if (room !== roomRef || pttActive) return;
+        audioOpts = await loadAudioOpts();
+        if (room !== roomRef) return;
+        if (await enableMicrophoneWithFallback(roomRef, audioOpts)) {
+          await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+        }
+        syncLocalState();
+      }
+    },
+
+    async applyServerVoiceModeration(
+      action: 'server_mute' | 'server_unmute' | 'server_deafen' | 'server_undeafen' | 'disconnect',
+      actorName = 'Bir yönetici',
+    ) {
+      const current = get({ subscribe });
+      if (!current.isInCall) return;
+      const roomRef = room;
+
+      if (action === 'disconnect') {
+        toastStore.warning(`${actorName} ses bağlantını kesti.`);
+        await this.leaveVoice();
+        return;
+      }
+
+      if (action === 'server_mute') {
+        update((s) => ({ ...s, isServerMuted: true, isMuted: true, isSpeaking: false }));
+        if (roomRef) {
+          await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+          syncLocalState();
+        }
+        toastStore.warning(`${actorName} seni sunucuda susturdu.`);
+        return;
+      }
+
+      if (action === 'server_unmute') {
+        update((s) => ({ ...s, isServerMuted: false }));
+        toastStore.info(`${actorName} sunucu susturmanı kaldırdı.`);
+        const latest = get({ subscribe });
+        if (roomRef && latest.canSpeak && !mutedByUser && !latest.isDeafened && !latest.isServerDeafened) {
+          let pttActive = false;
+          try {
+            pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+          } catch { /* defaults */ }
+          if (room === roomRef && !pttActive) {
+            audioOpts = await loadAudioOpts();
+            if (room === roomRef && (await enableMicrophoneWithFallback(roomRef, audioOpts))) {
+              await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+            }
+          }
+        }
+        if (roomRef) syncLocalState();
+        return;
+      }
+
+      if (action === 'server_deafen') {
+        update((s) => ({ ...s, isServerDeafened: true, isDeafened: true, isMuted: true, isSpeaking: false }));
+        if (roomRef) {
+          await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+          applyAudioVolumesForRoom(roomRef);
+          syncLocalState();
+        }
+        toastStore.warning(`${actorName} seni sunucuda sağırlaştırdı.`);
+        return;
+      }
+
+      if (action === 'server_undeafen') {
+        update((s) => ({ ...s, isServerDeafened: false, isDeafened: false }));
+        if (roomRef) applyAudioVolumesForRoom(roomRef);
+        toastStore.info(`${actorName} sunucu sağırlaştırmanı kaldırdı.`);
+        const latest = get({ subscribe });
+        if (roomRef && latest.canSpeak && !mutedByUser && !latest.isServerMuted) {
+          let pttActive = false;
+          try {
+            pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+          } catch { /* defaults */ }
+          if (room === roomRef && !pttActive) {
+            audioOpts = await loadAudioOpts();
+            if (room === roomRef && (await enableMicrophoneWithFallback(roomRef, audioOpts))) {
+              await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+            }
+          }
+        }
+        if (roomRef) syncLocalState();
+      }
     },
 
     /**

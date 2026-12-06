@@ -7,6 +7,7 @@
   import { messageStore } from '$lib/stores/messages';
   import { friendsStore } from '$lib/stores/friends';
   import { mlsApi } from '$lib/api/tauri';
+  import { permissionsStore } from '$lib/stores/permissions';
   import { handleDeepLink } from '$lib/utils/deeplink';
   import { streamerMode } from '$lib/stores/streamerMode';
   import Sidebar from './Sidebar.svelte';
@@ -27,6 +28,7 @@
   import RoleEditor from '../spaces/RoleEditor.svelte';
   import UserProfile from '../social/UserProfile.svelte';
   import VideoCall from '../media/VideoCall.svelte';
+  import FloatingVideoPiP from '../media/FloatingVideoPiP.svelte';
   import BottomUserBar from './BottomUserBar.svelte';
   import Modal from '../ui/Modal.svelte';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
@@ -270,6 +272,11 @@
     const sid = $uiStore.activeSpaceId;
     if (sid) return spaceStore.loadChannels(sid);
   }, 180);
+  const permissionsReloader = createCoalescedReloader(() => {
+    const sid = $uiStore.activeSpaceId;
+    const cid = $uiStore.activeChannelId;
+    if (sid) return permissionsStore.refresh(sid, cid ?? undefined);
+  }, 180);
   const selfProfileReloader = createCoalescedReloader(() => authStore.refreshRemoteProfile(), 200);
   const mlsAllSyncer = createCoalescedReloader(async () => {
     await mlsApi.publishKeyPackages().catch(() => {});
@@ -374,6 +381,7 @@
     addRealtimeListener<{ id?: string; channel_id?: string }>('channels:changed', (e) => {
       if ($uiStore.activeSpaceId) {
         channelsReloader.schedule();
+        permissionsReloader.schedule();
       }
       dmsReloader.schedule();
       const cid = e.payload?.id ?? e.payload?.channel_id;
@@ -418,12 +426,14 @@
     addRealtimeListener('roles:changed', () => {
       if ($uiStore.activeSpaceId) {
         channelsReloader.schedule();
+        permissionsReloader.schedule();
       }
     });
 
     addRealtimeListener('members:changed', () => {
       if ($uiStore.activeSpaceId) {
         channelsReloader.schedule();
+        permissionsReloader.schedule();
       }
       dmsReloader.schedule();
       // When a new member joins a space, online MLS members automatically welcome them.
@@ -484,6 +494,7 @@
     spacesReloader.cancel();
     dmsReloader.cancel();
     channelsReloader.cancel();
+    permissionsReloader.cancel();
     selfProfileReloader.cancel();
     mlsAllSyncer.cancel();
     for (const u of unlistens) {
@@ -614,6 +625,8 @@
     <DmProfileSidebar dmChannel={activeDmChannel} />
   {/if}
 </div>
+
+<FloatingVideoPiP />
 
 <!-- Modals -->
 {#if ui.openModal === 'settings'}

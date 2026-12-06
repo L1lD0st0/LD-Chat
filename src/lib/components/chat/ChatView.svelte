@@ -6,6 +6,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { authStore } from '$lib/stores/auth';
   import { toastStore, unreadNotificationCount } from '$lib/stores/notifications';
+  import { isChannelPrivate } from '$lib/utils/permissions';
   import { humanizeError } from '$lib/utils/humanizeError';
   import NotificationCenter from '../ui/NotificationCenter.svelte';
   import MessageList from './MessageList.svelte';
@@ -29,6 +30,7 @@
   const ui = $derived($uiStore);
   const media = $derived($mediaStore);
   const friends = $derived($friendsStore);
+  const permCache = permissionsStore.cache;
 
   const currentChannel = $derived(
     isDm
@@ -38,6 +40,7 @@
 
   const isGroupDm = $derived(currentChannel?.channelType === 'group_dm');
   const isVoiceChannel = $derived(currentChannel?.channelType === 'voice');
+  const isCurrentChannelPrivate = $derived(!isDm && isChannelPrivate(currentChannel, $permCache.roles));
   const isInThisDmCall = $derived(isDm && media.isInCall && media.channelId === channelId);
   let voiceChatOpen = $state(false);
   $effect(() => {
@@ -404,17 +407,28 @@
         </span>
       {:else}
         <span class="veil-chat-title">
-          {#if currentChannel?.channelType === 'voice'}
-            <Icon name="volume" size={18} class="veil-chat-type-icon" />
-          {:else if currentChannel?.channelType === 'announcement'}
-            <Icon name="megaphone" size={18} class="veil-chat-type-icon" />
-          {:else if currentChannel?.channelType === 'forum'}
-            <Icon name="chat" size={18} class="veil-chat-type-icon" />
-          {:else if isGroupDm}
-            <Icon name="users" size={18} class="veil-chat-type-icon" />
-          {:else}
-            <span class="veil-chat-type-icon veil-chat-hash">#</span>
-          {/if}
+          <span
+            class="veil-chat-type-icon-wrap"
+            class:is-private={isCurrentChannelPrivate}
+            title={isCurrentChannelPrivate ? 'Özel kanal (@everyone için gizli)' : undefined}
+          >
+            {#if currentChannel?.channelType === 'voice'}
+              <Icon name="volume" size={18} class="veil-chat-type-icon" />
+            {:else if currentChannel?.channelType === 'announcement'}
+              <Icon name="megaphone" size={18} class="veil-chat-type-icon" />
+            {:else if currentChannel?.channelType === 'forum'}
+              <Icon name="chat" size={18} class="veil-chat-type-icon" />
+            {:else if isGroupDm}
+              <Icon name="users" size={18} class="veil-chat-type-icon" />
+            {:else}
+              <span class="veil-chat-type-icon veil-chat-hash">#</span>
+            {/if}
+            {#if isCurrentChannelPrivate}
+              <span class="veil-channel-lock-badge" aria-label="Özel kanal">
+                <Icon name="lock" size={9} />
+              </span>
+            {/if}
+          </span>
           <span>{currentChannel?.name && currentChannel.name.length === 36 && currentChannel.name.includes('-') ? (currentChannel.channelType === 'voice' ? 'Ses Kanalı' : 'Kanal') : (currentChannel?.name ?? 'Kanal')}</span>
         </span>
         {#if currentChannel?.isE2ee || isGroupDm || isVoiceChannel}
@@ -1417,6 +1431,27 @@
     height: 6px;
     border-radius: 50%;
     background: var(--veil-brand, #10b981);
+  }
+  .veil-chat-type-icon-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .veil-channel-lock-badge {
+    position: absolute;
+    top: -3px;
+    right: -5px;
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    background: var(--veil-bg-base, #111318);
+    color: #cbd5e1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
   }
   .veil-chat-type-icon {
     color: var(--veil-text-muted);

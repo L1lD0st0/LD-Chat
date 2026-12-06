@@ -2,7 +2,7 @@
  * Spaces (communities) store
  */
 import { writable } from 'svelte/store';
-import { spaceApi, channelApi, dmApi, inviteApi, mlsApi, type ChannelType, type SpaceInfo } from '$lib/api/tauri';
+import { spaceApi, channelApi, dmApi, inviteApi, mlsApi, type ChannelType, type ChannelOverrideItem, type SpaceInfo } from '$lib/api/tauri';
 export type { ChannelType };
 
 export interface Space {
@@ -34,6 +34,8 @@ export interface Channel {
   avatarHash?: string | null;
   peerId?: string | null;
   onlineStatus?: string | null;
+  permissionOverrides?: ChannelOverrideItem[];
+  isPrivate?: boolean;
 }
 
 export type HomeView = 'friends' | 'discover';

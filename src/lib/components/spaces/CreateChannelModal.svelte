@@ -1,14 +1,30 @@
 <script lang="ts">
   import { spaceStore } from '$lib/stores/spaces';
-  import type { ChannelType } from '$lib/api/tauri';
+  import { channelApi, type ChannelType } from '$lib/api/tauri';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
   import Icon from '../ui/Icon.svelte';
 
   const ui = $derived($uiStore);
+  const spaces = $derived($spaceStore);
   const modalData = $derived(ui.modalData as { spaceId?: string; defaultType?: ChannelType } | null);
   const spaceId = $derived(modalData?.spaceId ?? ui.activeSpaceId ?? '');
+
+  const spaceCategories = $derived(
+    (spaces.channelsBySpace[spaceId] ?? [])
+      .filter((c) => c.channelType === 'category')
+      .sort((a, b) => a.position - b.position)
+  );
+  let selectedCategoryId = $state<string>('');
+  let categoryInitialized = false;
+
+  $effect(() => {
+    if (!categoryInitialized && spaceCategories.length > 0) {
+      selectedCategoryId = spaceCategories[spaceCategories.length - 1].id;
+      categoryInitialized = true;
+    }
+  });
 
   let channelType = $state<ChannelType>('text');
   let channelName = $state('');
@@ -78,7 +94,18 @@
 
     isSubmitting = true;
     try {
-      await spaceStore.createChannel(spaceId, formatted, channelType, undefined, true);
+      const parentCat = selectedCategoryId
+        ? spaceCategories.find((c) => c.id === selectedCategoryId) ?? null
+        : null;
+      const inheritedOverrides = parentCat?.permissionOverrides ?? [];
+      const created = await spaceStore.createChannel(spaceId, formatted, channelType, undefined, true);
+      if (created && inheritedOverrides.length > 0 && channelType !== 'category') {
+        await channelApi.updateOverrides({
+          channelId: created.id,
+          overrides: inheritedOverrides,
+        });
+        await spaceStore.loadChannels(spaceId);
+      }
       toastStore.success(`'#${formatted}' kanalı oluşturuldu.`);
       uiStore.closeModal();
     } catch (err) {
@@ -145,6 +172,18 @@
       <div class="veil-form-error">{validationError}</div>
     {/if}
   </div>
+
+  {#if spaceCategories.length > 0}
+    <div class="veil-form-group">
+      <label for="create-ch-category" class="veil-form-label">Kategori İzinlerini Devral</label>
+      <select id="create-ch-category" class="input veil-channel-input" bind:value={selectedCategoryId}>
+        <option value="">Varsayılan (Devralma yok)</option>
+        {#each spaceCategories as cat}
+          <option value={cat.id}>{cat.name}</option>
+        {/each}
+      </select>
+    </div>
+  {/if}
 
   <div class="veil-create-channel-actions">
     <button type="button" class="btn btn-ghost" onclick={() => uiStore.closeModal()}>İptal</button>

@@ -1702,8 +1702,7 @@ pub async fn send_message(
     let is_dm = channel_is_dm(&db, &channel_id)?;
     let is_e2ee = !is_dm && channel_is_e2ee(&db, &channel_id)?;
 
-    // Alan moderasyonu: kanal bir topluluğa aitse susturma (timeout) kontrolü.
-    // Süre dolmamış üye mesaj gönderemez; yasaklı üyeler zaten üye değildir.
+    // Alan moderasyonu: susturma (timeout) ve Discord kanal izin kontrolü.
     if !is_dm {
         let space_id = db
             .get_channel(&channel_id, None)
@@ -1713,6 +1712,23 @@ pub async fn send_message(
         if let Some(space_id) = space_id {
             if let Some(until) = db.get_member_timeout(&space_id, &identity.id)? {
                 if until > chrono::Utc::now().timestamp() {
+                    return Err(VeilError::PermissionDenied);
+                }
+            }
+            let roles = db.list_roles(&space_id).unwrap_or_default();
+            let members = db.list_space_members(&space_id).unwrap_or_default();
+            if !roles.is_empty() && members.iter().any(|m| m.user_id == identity.id) {
+                let perms = super::spaces::effective_channel_permissions(
+                    &db,
+                    &space_id,
+                    Some(&channel_id),
+                    &identity.id,
+                    None,
+                )?;
+                if !perms.has("view_channel") || !perms.has("send_messages") {
+                    return Err(VeilError::PermissionDenied);
+                }
+                if !input.attachments.is_empty() && !perms.has("attach_files") {
                     return Err(VeilError::PermissionDenied);
                 }
             }

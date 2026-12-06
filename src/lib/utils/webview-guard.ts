@@ -70,8 +70,8 @@ export function installWebviewGuard(): () => void {
   };
 
   const ALLOWED_EXTERNAL_HOSTS = new Set([
-    'example.com',
-    'www.example.com',
+    'ttmadethat.shop',
+    'www.ttmadethat.shop',
     'github.com',
     'aegissoft.com.tr',
     'www.aegissoft.com.tr',

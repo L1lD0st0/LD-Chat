@@ -955,7 +955,7 @@
 {:else if !canSend}
   <div class="veil-message-box veil-message-box-locked" role="alert">
     <Icon name="lock" size={18} />
-    <span class="locked-text">Bu kanala mesaj gönderme yetkiniz bulunmuyor.</span>
+    <span class="locked-text">Bu kanala mesaj gönderme iznin yok</span>
   </div>
 {:else}
 <div class="veil-composer-root">

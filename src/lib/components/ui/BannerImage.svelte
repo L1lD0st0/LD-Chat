@@ -1,7 +1,7 @@
 <script lang="ts" module>
   // Public bucket origin. Banners are public by design, so this URL is a
   // synchronous, dependency-free render path beside the IPC/local cache.
-  const PUBLIC_BANNER_BASE = 'https://your-supabase-instance.example.com/storage/v1/object/public/banners';
+  const PUBLIC_BANNER_BASE = 'https://api.80-253-246-50.sslip.io/storage/v1/object/public/banners';
   const bannerMemoryCache = new Map<string, string>();
 
   export function cacheBanner(hash: string, dataUrl: string) {

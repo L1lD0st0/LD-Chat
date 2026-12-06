@@ -16,6 +16,7 @@
   import ScreenShare from './ScreenShare.svelte';
   import WatchTogether from './WatchTogether.svelte';
   import { initSoundboard } from '$lib/stores/soundboard';
+  import { watchTogetherStore } from '$lib/stores/watchTogether';
   import {
     loadScreenShareQuality,
     saveScreenShareQuality,
@@ -45,8 +46,14 @@
   let audioPopOpen = $state(false);
   let masterVolume = $state(Math.round(mediaStore.getMasterVolume() * 100));
   let deviceMenu = $state<'mic' | 'camera' | 'screen' | 'soundboard' | null>(null);
-  let pendingWatchSync = $state<Record<string, unknown> | null>(null);
-  const watchOpen = $derived(media.isInCall && ui.watchTogetherOpen);
+  const watchState = $derived($watchTogetherStore);
+  const watchOpen = $derived(media.isInCall && (ui.watchTogetherOpen || watchState.isOpen));
+
+  function closeWatchTogether(): void {
+    const hasActiveSession = watchState.isOpen || Boolean(watchState.sessionId);
+    watchTogetherStore.closeSession(hasActiveSession);
+    uiStore.setWatchTogetherOpen(false);
+  }
   let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
     input: null,
     output: null,
@@ -72,21 +79,6 @@
   let trackRevCounter = 0;
   let trackRev = $state(0);
   let wiredRoom: Room | null = null;
-  let lastSyncRequestedRoom: Room | null = null;
-
-  $effect(() => {
-    const r = room;
-    const connState = media.connectionState;
-    if (!r) {
-      lastSyncRequestedRoom = null;
-      return;
-    }
-    if (connState === 'connected' && r !== lastSyncRequestedRoom) {
-      lastSyncRequestedRoom = r;
-      const myId = $authStore.identity?.id;
-      void mediaStore.sendRoomData({ type: 'WATCH_SYNC_REQUEST', senderUserId: myId });
-    }
-  });
 
   function syncParticipantsAndTracks() {
     const r = mediaStore.getRoom();
@@ -360,7 +352,7 @@
       if (e.key === 'Escape') {
         if (audioPopOpen) { audioPopOpen = false; return; }
         if (deviceMenu) { deviceMenu = null; return; }
-        if (watchOpen) { uiStore.setWatchTogetherOpen(false); return; }
+        if (watchOpen) { closeWatchTogether(); return; }
         if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); return; }
         if (isCssFullscreen) {
           e.preventDefault();
@@ -379,18 +371,6 @@
     };
 
     const onSettingsUpdated = () => { void loadDeviceIds(); };
-    const unlistenWatchAutoOpen = mediaStore.onRoomData((payload) => {
-      if (!payload || typeof payload !== 'object') return;
-      const msg = payload as { type?: string; url?: string; senderUserId?: string };
-      if ((msg.type === 'WATCH_START' || msg.type === 'WATCH_SYNC_STATE') && msg.url) {
-        const myId = $authStore.identity?.id;
-        if (msg.senderUserId && myId && msg.senderUserId === myId) return;
-        if (!ui.watchTogetherOpen) {
-          pendingWatchSync = payload as Record<string, unknown>;
-          uiStore.setWatchTogetherOpen(true);
-        }
-      }
-    });
     document.addEventListener('fullscreenchange', onFullscreenChange);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
@@ -398,7 +378,6 @@
 
     return () => {
       clearFsIdleTimer();
-      unlistenWatchAutoOpen();
       document.removeEventListener('fullscreenchange', onFullscreenChange);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
@@ -608,11 +587,7 @@
           class:is-minimized={effectiveStageMode === 'screen'}
         >
           <WatchTogether
-            initialSync={pendingWatchSync}
-            onclose={() => {
-              pendingWatchSync = null;
-              uiStore.setWatchTogetherOpen(false);
-            }}
+            onclose={closeWatchTogether}
           />
           {#if effectiveStageMode === 'screen'}
             <button
@@ -815,7 +790,13 @@
           class="ld-dock-btn"
           class:feature-on={watchOpen}
           disabled={!media.isInCall}
-          onclick={() => uiStore.toggleWatchTogether()}
+          onclick={() => {
+            if (watchOpen) {
+              closeWatchTogether();
+            } else {
+              uiStore.setWatchTogetherOpen(true);
+            }
+          }}
           title="Birlikte İzle"
           aria-label="Birlikte izle"
           aria-pressed={watchOpen}

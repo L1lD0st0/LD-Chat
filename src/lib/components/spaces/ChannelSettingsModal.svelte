@@ -39,6 +39,7 @@
 
   // Channel details
   let channel = $state<ChannelInfo | null>(null);
+  let allSpaceChannels = $state<ChannelInfo[]>([]);
   let name = $state('');
   let topic = $state('');
   let channelType = $state<ChannelType>('text');
@@ -90,6 +91,7 @@
       ]);
 
       const found = channelsList.find((c) => c.id === channelId);
+      allSpaceChannels = channelsList;
       if (found) {
         channel = found;
         name = found.name;
@@ -136,6 +138,47 @@
     currentTargetType === 'member' ? members.find((m) => m.userId === currentTargetId) ?? null : null
   );
 
+  const parentCategory = $derived.by(() => {
+    if (!channel || channel.channelType === 'category') return null;
+    const cats = allSpaceChannels
+      .filter((c) => c.channelType === 'category' && c.position < channel!.position)
+      .sort((a, b) => b.position - a.position);
+    return cats[0] ?? null;
+  });
+
+  function canonicalOverridesKey(list: ChannelOverrideItem[] | undefined): string {
+    if (!list || list.length === 0) return '[]';
+    const cleaned = list
+      .filter((o) => o.allow.length > 0 || o.deny.length > 0)
+      .map((o) => ({
+        targetType: o.targetType,
+        targetId: o.targetId,
+        allow: [...o.allow].sort(),
+        deny: [...o.deny].sort(),
+      }))
+      .sort((a, b) => `${a.targetType}:${a.targetId}`.localeCompare(`${b.targetType}:${b.targetId}`));
+    return JSON.stringify(cleaned);
+  }
+
+  const isSyncedWithCategory = $derived(
+    Boolean(
+      parentCategory &&
+      canonicalOverridesKey(overrides) === canonicalOverridesKey(parentCategory.permissionOverrides),
+    )
+  );
+
+  async function syncWithCategory() {
+    if (!parentCategory || savingOverrides) return;
+    overrides = (parentCategory.permissionOverrides ?? []).map((o) => ({
+      targetId: o.targetId,
+      targetType: o.targetType,
+      allow: [...o.allow],
+      deny: [...o.deny],
+    }));
+    await saveOverrides();
+    toastStore.success(`İzinler "${parentCategory.name}" kategorisiyle senkronize edildi.`);
+  }
+
   function getTriState(permId: string): 'allow' | 'deny' | 'inherit' {
     if (currentOverride.allow.includes(permId)) return 'allow';
     if (currentOverride.deny.includes(permId)) return 'deny';
@@ -170,11 +213,11 @@
     }
   }
 
-  function removeCurrentOverride() {
+  async function removeCurrentOverride() {
     overrides = overrides.filter(
       (o) => !(o.targetType === currentTargetType && o.targetId === currentTargetId)
     );
-    toastStore.info('Geçersiz kılma sıfırlandı. Değişiklikleri kaydedin.');
+    await saveOverrides();
   }
 
   function addOverrideTarget(type: 'role' | 'member', id: string) {
@@ -232,7 +275,10 @@
         channelId,
         overrides: overrides.filter((o) => o.allow.length > 0 || o.deny.length > 0),
       });
-      await permissionsStore.refresh(spaceId, channelId);
+      await Promise.all([
+        spaceId ? spaceStore.loadChannels(spaceId) : Promise.resolve(),
+        permissionsStore.refresh(spaceId, channelId),
+      ]);
       toastStore.success('Kanal izinleri başarıyla kaydedildi.');
     } catch (err) {
       toastStore.error(humanizeError(err, 'Kanal izinleri kaydedilemedi.'));
@@ -550,6 +596,29 @@
           </button>
         </div>
 
+        {#if parentCategory}
+          <div class="category-sync-bar" class:synced={isSyncedWithCategory}>
+            <div class="sync-status-text">
+              <Icon name={isSyncedWithCategory ? 'check' : 'info'} size={13} />
+              <span>
+                {isSyncedWithCategory
+                  ? `"${parentCategory.name}" kategorisiyle senkronize`
+                  : `"${parentCategory.name}" kategorisiyle senkronize değil`}
+              </span>
+            </div>
+            {#if !isSyncedWithCategory}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                onclick={syncWithCategory}
+                disabled={savingOverrides}
+              >
+                Kategoriyle Senkronize Et
+              </button>
+            {/if}
+          </div>
+        {/if}
+
         <!-- Permissions Categories Matrix -->
         <div class="matrix-scroll-area">
           {#each PERMISSION_CATEGORIES as cat}
@@ -774,6 +843,30 @@
     border: 1px solid var(--veil-border-subtle);
     border-radius: var(--radius-lg);
     padding: var(--space-3);
+  }
+  .category-sync-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    margin: 0 0 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    background: rgba(245, 158, 11, 0.1);
+    font-size: 12px;
+    color: #fbbf24;
+  }
+  .category-sync-bar.synced {
+    border-color: rgba(34, 197, 94, 0.3);
+    background: rgba(34, 197, 94, 0.08);
+    color: #4ade80;
+  }
+  .sync-status-text {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
   }
 
   .toggle-info {

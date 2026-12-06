@@ -153,10 +153,20 @@
             ? favorites
             : []
   );
+  function portalToBody(node: HTMLElement) {
+    if (typeof document === 'undefined') return {};
+    document.body.appendChild(node);
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
 </script>
 
 {#if open}
   <div
+    use:portalToBody
     class="sb"
     style={popStyle}
     class:center={align === 'center'}
@@ -248,7 +258,7 @@
 <style>
   .sb {
     position: fixed;
-    z-index: var(--z-popover);
+    z-index: var(--z-dropdown);
     width: min(490px, calc(100vw - 24px));
     max-height: min(560px, calc(100vh - 100px));
     display: flex;

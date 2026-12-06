@@ -364,8 +364,8 @@
             type="button"
             class="veil-dock-icon-btn"
             class:muted={media.isMuted}
-            title={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
-            aria-label={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            title={!media.canSpeak ? 'Bu kanalda konuşma iznin yok' : media.isServerMuted ? 'Sunucu yöneticisi tarafından susturuldun' : media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            aria-label={!media.canSpeak ? 'Konuşma izni kapalı' : media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
             aria-pressed={!media.isMuted}
             onclick={() => mediaStore.toggleMute()}
           >

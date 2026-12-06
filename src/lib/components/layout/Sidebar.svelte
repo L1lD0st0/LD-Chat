@@ -120,7 +120,7 @@
 
   async function copyQuickInvite(sp: SpaceInfo) {
     if (sp.customLink) {
-      await copyText(`https://example.com/join/${sp.customLink}`);
+      await copyText(`https://ttmadethat.shop/join/${sp.customLink}`);
       toastStore.success('Davet bağlantısı kopyalandı.');
       return;
     }
@@ -128,12 +128,12 @@
       const existing = await spaceApi.listInvites(sp.id).catch(() => []);
       const active = existing.find(i => !i.expiresAt || i.expiresAt * 1000 > Date.now());
       if (active) {
-        await copyText(`https://example.com/invite/${active.code}`);
+        await copyText(`https://ttmadethat.shop/invite/${active.code}`);
         toastStore.success('Davet bağlantısı kopyalandı.');
         return;
       }
       const created = await spaceApi.createInvite({ spaceId: sp.id });
-      await copyText(`https://example.com/invite/${created.code}`);
+      await copyText(`https://ttmadethat.shop/invite/${created.code}`);
       toastStore.success('Davet bağlantısı oluşturuldu ve kopyalandı.');
     } catch {
       uiStore.openModal('invite', { spaceId: sp.id });
@@ -271,7 +271,7 @@
         label: 'Sunucu Bağlantısını Kopyala',
         icon: 'link',
         onClick: async () => {
-          await copyText(`https://example.com/server/${sp.id}`);
+          await copyText(`https://ttmadethat.shop/server/${sp.id}`);
           toastStore.success('Sunucu bağlantısı kopyalandı.');
         },
       },

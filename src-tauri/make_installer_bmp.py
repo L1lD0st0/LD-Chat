@@ -105,7 +105,7 @@ def make_sidebar():
     # Bottom branding: LD Apps
     by = SH - int(52 * SCALE)
     draw_center_text(draw, by, SW, "LD Apps", f_brand, (52, 211, 153), int(3 * SCALE))
-    draw_center_text(draw, by + int(20 * SCALE), SW, "example.com", f_sub, (148, 163, 184), 0)
+    draw_center_text(draw, by + int(20 * SCALE), SW, "ttmadethat.shop", f_sub, (148, 163, 184), 0)
 
     # Downsample with Lanczos for ultra-crisp finish
     final_sidebar = sidebar.resize((164, 314), Image.LANCZOS)

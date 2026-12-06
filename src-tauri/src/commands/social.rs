@@ -1361,6 +1361,7 @@ async fn dm_open_inner(
                 avatar_hash,
                 peer_id: Some(peer_id.to_string()),
                 online_status,
+                permission_overrides: Vec::new(),
             });
         }
     }
@@ -1453,6 +1454,7 @@ async fn dm_open_inner(
         avatar_hash,
         peer_id: Some(peer_id.to_string()),
         online_status,
+        permission_overrides: Vec::new(),
     })
 }
 
@@ -1850,6 +1852,7 @@ pub async fn group_dm_create(
         avatar_hash: None,
         peer_id: None,
         online_status: None,
+        permission_overrides: Vec::new(),
     })
 }
 

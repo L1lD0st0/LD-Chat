@@ -12,7 +12,7 @@
     version: '0.1.0',
     description: 'LD Chat, gizlilik ve hız odaklı uçtan uca şifreli masaüstü iletişim platformudur. Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026 (AGPL-3.0-or-later).',
     developer: 'LD Apps',
-    developerUrl: 'https://example.com',
+    developerUrl: 'https://ttmadethat.shop',
     developerGithub: '',
     projectGithub: 'https://github.com/L1lD0st0/LD-Chat',
     supportUrl: '',
@@ -83,9 +83,9 @@
     [
       {
         icon: 'monitor' as IconName,
-        label: 'example.com',
+        label: 'ttmadethat.shop',
         tag: 'LD Apps',
-        url: info.developerUrl || 'https://example.com',
+        url: info.developerUrl || 'https://ttmadethat.shop',
       },
       {
         icon: 'users' as IconName,

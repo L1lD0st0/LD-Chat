@@ -141,7 +141,7 @@
       class:error={username.length > 0 && username.trim().length < 2}
       type="text"
       bind:value={username}
-      placeholder="örn: kullanici"
+      placeholder="örn: lildosto"
       maxlength={32}
       autocomplete="off"
       spellcheck={false}

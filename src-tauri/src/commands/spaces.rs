@@ -57,6 +57,8 @@ pub struct ChannelInfo {
     pub avatar_hash: Option<String>,
     pub peer_id: Option<String>,
     pub online_status: Option<String>,
+    #[serde(default)]
+    pub permission_overrides: Vec<ChannelOverrideItem>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -268,6 +270,19 @@ pub(crate) fn to_channel_info_with_key(row: &ChannelRow, db_key: Option<&[u8; 32
             .and_then(|bytes| String::from_utf8(bytes).ok()),
         _ => None,
     };
+    let permission_overrides = row
+        .permission_overrides
+        .iter()
+        .map(|ov| ChannelOverrideItem {
+            target_id: ov.target_id.to_string(),
+            target_type: match ov.target_type {
+                crate::models::channel::OverrideTarget::Role => "role".to_string(),
+                crate::models::channel::OverrideTarget::Member => "member".to_string(),
+            },
+            allow: ov.allow.enabled_ids(),
+            deny: ov.deny.enabled_ids(),
+        })
+        .collect();
     ChannelInfo {
         id: row.id.to_string(),
         space_id: row.space_id.map(|s| s.to_string()),
@@ -284,6 +299,7 @@ pub(crate) fn to_channel_info_with_key(row: &ChannelRow, db_key: Option<&[u8; 32
         avatar_hash: None,
         peer_id: None,
         online_status: None,
+        permission_overrides,
     }
 }
 
@@ -370,6 +386,63 @@ fn to_ban_info(row: &BanRow) -> BanInfo {
     }
 }
 
+/// Discord-exact 5-step channel/space permission resolution using local SQLite state.
+pub(crate) fn effective_channel_permissions(
+    db: &crate::db::Database,
+    space_id: &Uuid,
+    channel_id: Option<&Uuid>,
+    user_id: &Uuid,
+    db_key: Option<&[u8; 32]>,
+) -> VeilResult<Permissions> {
+    let space = db
+        .get_space(space_id)?
+        .ok_or(VeilError::InvalidInput("Space not found".into()))?;
+    let is_owner = space.owner_id == *user_id || space.is_owner;
+    if is_owner {
+        return Ok(Permissions::all());
+    }
+
+    let members = db.list_space_members(space_id)?;
+    let Some(member) = members.into_iter().find(|m| m.user_id == *user_id) else {
+        return Ok(Permissions::default());
+    };
+
+    let now_sec = chrono::Utc::now().timestamp();
+    let is_timed_out = member.timeout_until.is_some_and(|until| until > now_sec);
+
+    let role_rows = db.list_roles(space_id)?;
+    let all_roles: Vec<crate::models::space::Role> = role_rows
+        .into_iter()
+        .map(|r| crate::models::space::Role {
+            id: r.id,
+            space_id: r.space_id,
+            name: r.name,
+            color: r.color,
+            permissions: r.permissions,
+            position: r.position,
+            is_default: r.is_default,
+        })
+        .collect();
+
+    let overrides = if let Some(cid) = channel_id {
+        db.get_channel(cid, db_key)?
+            .map(|c| c.permission_overrides)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok(crate::models::space::resolve_channel_permissions(
+        false,
+        space_id,
+        user_id,
+        &member.role_ids,
+        &all_roles,
+        &overrides,
+        is_timed_out,
+    ))
+}
+
 /// Moderasyon yetkisi: sahip veya ilgili izne sahip bir rol üyesi (Administrator dahil).
 pub(crate) fn can_moderate(
     db: &crate::db::Database,
@@ -377,21 +450,8 @@ pub(crate) fn can_moderate(
     user_id: &Uuid,
     permission: &str,
 ) -> VeilResult<bool> {
-    let space = db.get_space(space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-    if space.owner_id == *user_id {
-        return Ok(true);
-    }
-    let member = db.list_space_members(space_id)?
-        .into_iter()
-        .find(|m| m.user_id == *user_id);
-    let Some(member) = member else { return Ok(false) };
-    let roles = db.list_roles(space_id)?;
-    for role in roles {
-        if member.role_ids.contains(&role.id) && (role.permissions.administrator || role.permissions.enabled_ids().iter().any(|p| p == permission)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let perms = effective_channel_permissions(db, space_id, None, user_id, None)?;
+    Ok(perms.has(permission))
 }
 
 /// Kullanıcının sunucudaki en yüksek rol seviyesini döndürür.
@@ -421,7 +481,7 @@ fn get_user_highest_role_position(
 
 /// Hiyerarşik moderasyon kontrolü:
 /// Çağıran üye hedef üyeyi atabilir / susturabilir / yasaklayabilir / rolünü değiştirebilir mi?
-fn can_moderate_target(
+pub(crate) fn can_moderate_target(
     db: &crate::db::Database,
     space_id: &Uuid,
     caller_id: &Uuid,
@@ -441,9 +501,37 @@ fn can_moderate_target(
     if !can_moderate(db, space_id, caller_id, required_permission)? {
         return Ok(false);
     }
-    let caller_rank = get_user_highest_role_position(db, space_id, caller_id)?;
-    let target_rank = get_user_highest_role_position(db, space_id, target_id)?;
-    Ok(caller_rank > target_rank)
+    let members = db.list_space_members(space_id)?;
+    let caller_roles = members
+        .iter()
+        .find(|m| m.user_id == *caller_id)
+        .map(|m| m.role_ids.clone())
+        .unwrap_or_default();
+    let target_roles = members
+        .iter()
+        .find(|m| m.user_id == *target_id)
+        .map(|m| m.role_ids.clone())
+        .unwrap_or_default();
+    let all_roles: Vec<crate::models::space::Role> = db
+        .list_roles(space_id)?
+        .into_iter()
+        .map(|r| crate::models::space::Role {
+            id: r.id,
+            space_id: r.space_id,
+            name: r.name,
+            color: r.color,
+            permissions: r.permissions,
+            position: r.position,
+            is_default: r.is_default,
+        })
+        .collect();
+    Ok(crate::models::space::can_actor_outrank(
+        space.owner_id == *caller_id || space.is_owner,
+        space.owner_id == *target_id,
+        &caller_roles,
+        &target_roles,
+        &all_roles,
+    ))
 }
 
 /// Rol yönetimi hiyerarşi kontrolü:
@@ -1650,6 +1738,7 @@ pub async fn channels_create(
         avatar_hash: None,
         peer_id: None,
         online_status: None,
+        permission_overrides: Vec::new(),
     };
     let _ = row; // Full model available for future topic support
     drop(db);
@@ -1974,7 +2063,18 @@ pub async fn roles_create(
                 }
                 pos
             }
-            None => db.next_role_position(&space_id)?,
+            None => {
+                let next_pos = db.next_role_position(&space_id)?;
+                if space.owner_id == identity.id || space.is_owner {
+                    next_pos
+                } else {
+                    let caller_rank = get_user_highest_role_position(&db, &space_id, &identity.id)?;
+                    if caller_rank <= 1 {
+                        return Err(VeilError::PermissionDenied);
+                    }
+                    next_pos.min(caller_rank - 1)
+                }
+            }
         };
 
         db.insert_role(&id, &space_id, input.name.trim(), input.color.as_deref(), &permissions, position)?;

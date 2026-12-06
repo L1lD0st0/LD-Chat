@@ -31,7 +31,7 @@ function sanitizeUrl(url: string): string | null {
   const trimmed = url.trim();
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   if (/^www\./i.test(trimmed)) return `https://${trimmed}`;
-  // Bare domain pattern: e.g. "example.com", "example.co.uk", "site.com.tr"
+  // Bare domain pattern: e.g. "ttmadethat.shop", "example.co.uk", "site.com.tr"
   // Matches any valid hostname with at least one dot and a TLD (2-63 chars for new gTLDs)
   if (/^[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)*\.[a-z]{2,63}(?:\/[^\s<>"'()\\\]]*)?$/i.test(trimmed)) return `https://${trimmed}`;
   return null;

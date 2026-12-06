@@ -393,7 +393,7 @@
   }
 
   async function copyProfileLink() {
-    await copyText(`https://example.com/u/${username}`);
+    await copyText(`https://ttmadethat.shop/u/${username}`);
     toastStore.success('Profil linki kopyalandı.');
   }
 

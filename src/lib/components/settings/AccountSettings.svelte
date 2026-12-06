@@ -572,10 +572,10 @@
         <button
           class="btn btn-secondary btn-sm"
           type="button"
-          onclick={() => copyText(`https://example.com/u/${identity.username}`, 'Profil bağlantısı')}
+          onclick={() => copyText(`https://ttmadethat.shop/u/${identity.username}`, 'Profil bağlantısı')}
         >
           <Icon name="copy" size={14} />
-          example.com/u/{identity.username}
+          ttmadethat.shop/u/{identity.username}
         </button>
       </div>
     {/if}

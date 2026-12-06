@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-10b981?style=flat-square&logo=github" alt="Release v1.0.0" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/release-v1.0.1-10b981?style=flat-square&logo=github" alt="Release v1.0.1" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,14 @@
 
 ---
 
-### 🚀 LD Chat v1.0.0 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.1 Öne Çıkan Yenilikler
+
+- **5 Adımlı Discord İzin Motoru & Rol Hiyerarşisi:** Sunucu sahibi/Admin bypass, `@everyone`, rol ve üye overwrite öncelik sırası tüm Rust, Svelte ve `livekit-token` Edge Function katmanlarında birleştirildi; rol pozisyon hiyerarşisi ve kategori izin devri/senkronizasyonu eklendi.
+- **Gizli Kanallar & Ses Moderasyonu:** Özel metin/ses kanallarında kilit rozeti, `connect_voice` / `speak` kapıları, ses kanalları arası sürükle-bırak üye taşıma ve sağ-tık menüsü (`Sunucuda Sustur`, `Sağırlaştır`, `Taşı`, `Bağlantıyı Kes`).
+- **Yüzen Video Penceresi (`In-App PiP`) & Kamera Netliği:** Ses kanalından metin/DM görünümüne geçildiğinde sürüklenebilir, 4 köşeye yapışan mini video penceresi; kamera yayınlarında `720p / 1.2 Mbps` çözünürlük ve simulcast kapalı net aktarım.
+- **Anlık Birlikte İzle & Katman/Performans İyileştirmeleri:** `sessionId` + `revision` + gecikme kompanzasyonu ile anlık açılış/kapanış ve senkronizasyon, `Soundboard` popover `z-index` düzeltmesi ve N+1 izin sorgu yükünün giderilmesi.
+
+### 📦 LD Chat v1.0.0 Temel Yenilikler
 
 - **Global Tuş Atamaları (Oyun İçi & Arka Plan):** Ayarlar altındaki **Tuş Atamaları** sekmesinden *Mikrofonu Sustur/Aç*, *Sağırlaştır/Aç* ve basılı tutarak çalışan *Bas-Konuş (Push-to-Talk)* kısayolları atayın (`Ctrl+Shift+M`, `F9`, `Alt+D` vb.).
 - **Windows ile Otomatik Başlat & Hafifletilmiş Paket:** **Windows Ayarları** altında gerçek `HKCU\...\Run` kayıt defteri entegrasyonu ve sistem tepsisine küçültme tercihi; ~21 MB gereksiz statik yük ve 9.700+ satır ölü kod temizliğiyle çok daha küçük ve hızlı kurulum paketi.
@@ -186,7 +193,14 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.0 Highlights
+### 🚀 LD Chat v1.0.1 Highlights
+
+- **5-Step Discord Permission Engine & Role Hierarchy:** Unified Discord-exact permission precedence (`Owner/Admin bypass -> Base roles -> @everyone -> Role overwrites -> Member overwrite`) across Rust, Svelte, and the `livekit-token` Edge Function, plus strict role rank hierarchy and one-click category permission sync.
+- **Private Channel Locks & Voice Moderation:** Lock badges for private text/voice channels, `connect_voice` & `speak` enforcement, admin drag-and-drop member move across voice channels, and right-click voice controls (`Server Mute`, `Server Deafen`, `Move`, `Disconnect`).
+- **Floating In-App Video PiP & Crisp Camera:** Draggable 4-corner snapping Picture-in-Picture mini player when browsing text/DMs during a call, plus crisp `720p / 1.2 Mbps` camera streaming without simulcast degradation.
+- **Instant Watch Together & Layer/Perf Fixes:** `sessionId`- and `revision`-tracked Watch Together with latency compensation and reliable close broadcast, Soundboard popover z-index fix above video controls, and eliminated N+1 permission queries.
+
+### 📦 LD Chat v1.0.0 Highlights
 
 - **Global Keybinds (In-Game & Background):** Assign system-wide shortcuts for *Toggle Mute*, *Toggle Deafen*, and hold-to-talk *Push-to-Talk* (`Ctrl+Shift+M`, `F9`, `Alt+D`, etc.) from the **Keybinds** tab in Settings.
 - **Windows Autostart & Leaner Footprint:** Native Windows `HKCU\...\Run` startup toggle + tray minimization in **Windows Settings**, alongside ~21 MB of unused static assets and 9,700+ lines of dead code removed.
