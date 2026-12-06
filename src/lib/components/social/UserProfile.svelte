@@ -31,6 +31,8 @@
     displayName?: string;
     avatarHash?: string | null;
     onlineStatus?: string;
+    /** Optional initial tab when opened from a specific summary row. */
+    initialTab?: ProfileTab;
     /** Bot platform account: no friendship/presence data exists for it. */
     isBot?: boolean;
     /** Bot description when the opener has it (the cached profile bio is used
@@ -51,6 +53,13 @@
 
   type ProfileTab = 'overview' | 'mutual_friends' | 'mutual_spaces';
   let activeTab = $state<ProfileTab>('overview');
+
+  $effect(() => {
+    const requestedTab = profile?.initialTab;
+    if (requestedTab === 'overview' || requestedTab === 'mutual_friends' || requestedTab === 'mutual_spaces') {
+      activeTab = requestedTab;
+    }
+  });
 
   interface MutualFriend {
     userId: string;
@@ -287,6 +296,7 @@
     if (!ok) return;
     try {
       await invoke('friends_remove', { userId: profile.userId });
+      await friendsStore.load(true).catch(() => {});
       toastStore.success('Arkadaş listenden çıkarıldı.');
       uiStore.closeModal();
     } catch (err) {
@@ -326,6 +336,7 @@
     if (!profile) return;
     try {
       await friendsStore.reject(profile.userId);
+      full = full ? { ...full, friendStatus: 'none' } : full;
       toastStore.info('İstek reddedildi.');
     } catch {
       toastStore.error('İşlem başarısız.');
@@ -496,7 +507,7 @@
       <div class="ldp-banner-fade"></div>
       <div class="ldp-banner-actions">
         {#if isSelf}
-          <button type="button" class="ldp-glass" onclick={changeBannerDirect} disabled={profileEditBusy} title="Profili düzenle">
+          <button type="button" class="ldp-glass" onclick={() => { uiStore.setSettingsTab('account'); uiStore.openModal('settings'); }} title="Profili düzenle">
             <Icon name="settings" size={13} /><span>Profili Düzenle</span>
           </button>
         {/if}
@@ -526,7 +537,7 @@
         {#if isBot}<span class="ldp-bot">BOT</span>{/if}
         <span class="ldp-e2ee" title="Uçtan uca şifreli mesajlaşma"><Icon name="lock" size={10} /></span>
       </div>
-      <div class="ldp-username">@{profile.username || profile.displayName || 'kullanıcı'}</div>
+      <div class="ldp-username">@{username || profile.displayName || 'kullanıcı'}</div>
       {#if description}<p class="ldp-bio">{description}</p>{/if}
 
       {#if !isSelf && !isBot}
@@ -536,6 +547,7 @@
             <button class="ldp-btn" onclick={() => void startCall(false)}><Icon name="phone" size={14} /><span>Ara</span></button>
           {:else if status === 'pending_incoming'}
             <button class="ldp-btn primary" onclick={accept}><Icon name="check" size={14} /><span>Kabul Et</span></button>
+            <button class="ldp-btn" onclick={reject}><Icon name="x" size={14} /><span>Reddet</span></button>
             <button class="ldp-btn" onclick={startDm}><Icon name="chat" size={14} /><span>Mesaj</span></button>
           {:else if status === 'pending_outgoing'}
             <button class="ldp-btn" onclick={cancelOutgoing}><Icon name="clock" size={14} /><span>İstek Gönderildi</span></button>
@@ -555,7 +567,13 @@
                 { label: 'Profil Bağlantısını Kopyala', icon: 'link', onClick: copyProfileLink },
               ];
               if (status === 'friends') items.unshift({ label: 'Arkadaşı Çıkar', icon: 'users', onClick: removeFriend });
-              if (!isBot) items.push({ label: 'Engelle', icon: 'shield', danger: true, onClick: block });
+              if (!isBot) {
+                if (status === 'blocked') {
+                  items.push({ label: 'Engeli Kaldır', icon: 'unlock', onClick: unblock });
+                } else {
+                  items.push({ label: 'Engelle', icon: 'shield', danger: true, onClick: block });
+                }
+              }
               menuItems = items;
               menuX = (e.currentTarget as HTMLElement).getBoundingClientRect().left;
               menuY = (e.currentTarget as HTMLElement).getBoundingClientRect().bottom + 4;
@@ -727,6 +745,7 @@
   .ldp-avatar :global(.veil-avatar-fallback) { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; }
   .ldp-avatar-edit {
     position: absolute; right: 2px; bottom: 2px;
+    z-index: calc(var(--z-header) + 2);
     width: 28px; height: 28px; border-radius: 999px;
     display: inline-flex; align-items: center; justify-content: center;
     border: 2px solid #111317; background: #1f2937; color: #d1d5db; cursor: pointer;

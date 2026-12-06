@@ -29,6 +29,8 @@ export interface Channel {
   unreadCount: number;
   mentioned: boolean;
   lastMessageId: string | null;
+  topic?: string | null;
+  slowModeSeconds?: number;
   avatarHash?: string | null;
   peerId?: string | null;
   onlineStatus?: string | null;
@@ -46,6 +48,7 @@ interface SpaceState {
 }
 
 const HIDDEN_DMS_STORAGE_KEY = 'veil_hidden_dm_ids';
+const pendingUnreadByChannel = new Map<string, { unreadCount: number; mentioned: boolean }>();
 
 function loadHiddenDmIds(): string[] {
   if (typeof window === 'undefined') return [];
@@ -89,10 +92,11 @@ function createSpaceStore() {
         update(s => ({
           ...s,
           loading: false,
-          spaces: spaces.map((sp) => {
-            const existing = s.spaces.find((old) => old.id === sp.id);
-            return { ...sp, bannerHash: sp.bannerHash ?? existing?.bannerHash ?? null };
-          }),
+          spaces: spaces.map((sp) => ({
+            ...sp,
+            bannerHash: sp.bannerHash ?? null,
+            iconHash: sp.iconHash ?? null,
+          })),
         }));
       } catch {
         update(s => ({ ...s, loading: false }));
@@ -272,9 +276,13 @@ function createSpaceStore() {
       update(s => ({
         ...s,
         spaces: s.spaces.map(sp => (sp.id === space.id
-          // Partial backend payloads (e.g. an icon/name patch) must never drop
-          // the banner of an already-known space.
-          ? { ...sp, ...space, bannerHash: opts?.clearBanner ? null : (space.bannerHash ?? sp.bannerHash ?? null) }
+          ? {
+              ...sp,
+              ...space,
+              bannerHash: opts?.clearBanner
+                ? null
+                : (space.bannerHash === undefined ? sp.bannerHash : space.bannerHash),
+            }
           : sp)),
       }));
     },
@@ -293,7 +301,18 @@ function createSpaceStore() {
     setChannels(spaceId: string, channels: Channel[]) {
       update(s => ({
         ...s,
-        channelsBySpace: { ...s.channelsBySpace, [spaceId]: channels },
+        channelsBySpace: {
+          ...s.channelsBySpace,
+          [spaceId]: channels.map(ch => {
+            const pending = pendingUnreadByChannel.get(ch.id);
+            if (!pending) return ch;
+            return {
+              ...ch,
+              unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+              mentioned: Boolean(ch.mentioned || pending.mentioned),
+            };
+          }),
+        },
       }));
     },
 
@@ -309,21 +328,32 @@ function createSpaceStore() {
         }
         const seenIds = new Set<string>();
         const seenPeers = new Set<string>();
-        const dmChannels = channels.filter(ch => {
-          if (seenIds.has(ch.id)) return false;
-          seenIds.add(ch.id);
-          if (!ch.peerId) return true;
-          const keeper = keeperByPeer.get(ch.peerId);
-          if (keeper && keeper !== ch.id) return false;
-          if (!keeper && seenPeers.has(ch.peerId)) return false;
-          seenPeers.add(ch.peerId);
-          return true;
-        });
+        const dmChannels = channels
+          .filter(ch => {
+            if (seenIds.has(ch.id)) return false;
+            seenIds.add(ch.id);
+            if (!ch.peerId) return true;
+            const keeper = keeperByPeer.get(ch.peerId);
+            if (keeper && keeper !== ch.id) return false;
+            if (!keeper && seenPeers.has(ch.peerId)) return false;
+            seenPeers.add(ch.peerId);
+            return true;
+          })
+          .map(ch => {
+            const pending = pendingUnreadByChannel.get(ch.id);
+            if (!pending) return ch;
+            return {
+              ...ch,
+              unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+              mentioned: Boolean(ch.mentioned || pending.mentioned),
+            };
+          });
         return { ...s, dmChannels };
       });
     },
 
     markRead(channelId: string) {
+      pendingUnreadByChannel.delete(channelId);
       update(s => {
         const updated = { ...s };
         for (const spaceId in updated.channelsBySpace) {
@@ -339,6 +369,11 @@ function createSpaceStore() {
     },
 
     incrementUnread(channelId: string, isMention = false) {
+      const prev = pendingUnreadByChannel.get(channelId);
+      pendingUnreadByChannel.set(channelId, {
+        unreadCount: (prev?.unreadCount ?? 0) + 1,
+        mentioned: Boolean(prev?.mentioned || isMention),
+      });
       update(s => {
         const updated = { ...s };
         for (const spaceId in updated.channelsBySpace) {
@@ -346,7 +381,7 @@ function createSpaceStore() {
             ch.id === channelId
               ? {
                   ...ch,
-                  unreadCount: (ch.unreadCount || 0) + 1,
+                  unreadCount: Math.max((ch.unreadCount || 0) + 1, pendingUnreadByChannel.get(channelId)?.unreadCount ?? 1),
                   mentioned: ch.mentioned || isMention,
                 }
               : ch
@@ -357,7 +392,7 @@ function createSpaceStore() {
           ch.id === channelId
             ? {
                 ...ch,
-                unreadCount: (ch.unreadCount || 0) + 1,
+                unreadCount: Math.max((ch.unreadCount || 0) + 1, pendingUnreadByChannel.get(channelId)?.unreadCount ?? 1),
                 mentioned: ch.mentioned || isMention,
               }
             : ch
@@ -371,6 +406,7 @@ function createSpaceStore() {
     },
 
     reset() {
+      pendingUnreadByChannel.clear();
       set({
         spaces: [],
         channelsBySpace: {},

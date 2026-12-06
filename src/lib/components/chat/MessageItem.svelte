@@ -7,6 +7,20 @@
     minute: '2-digit',
   });
 
+  function formatHeaderTimestamp(date: Date): string {
+    const time = timeFormatter.format(date);
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const msgDayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+    const diffDays = Math.round((todayStart - msgDayStart) / 86_400_000);
+    if (diffDays === 0) return `Bugün ${time}`;
+    if (diffDays === 1) return `Dün ${time}`;
+    const dd = String(date.getDate()).padStart(2, '0');
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const yyyy = date.getFullYear();
+    return `${dd}.${mm}.${yyyy} ${time}`;
+  }
+
   const linkPreviewCache = new Map<string, LinkPreviewResult | null>();
   const MAX_LINK_PREVIEW_CACHE = 120;
 
@@ -159,6 +173,7 @@
   import { permissionsStore } from '$lib/stores/permissions';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
+  import { privacySettingsStore } from '$lib/stores/privacySettings';
   import ExternalLinkModal from '../ui/ExternalLinkModal.svelte';
   import { save } from '@tauri-apps/plugin-dialog';
   import { tick, onMount } from 'svelte';
@@ -169,6 +184,7 @@
   import InviteCard from './InviteCard.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
+  import { handleEscape } from '$lib/utils/accessibility';
   import { copyText } from '$lib/utils/clipboard';
   import { isMentionForMe } from '$lib/utils/mentions';
   import { memberApi } from '$lib/api/tauri';
@@ -200,16 +216,17 @@
 
   const auth = $derived($authStore);
 
-  // Message deletion: own messages, plus server moderators (owner /
-  // ADMINISTRATOR / manage_messages) for everyone's messages — bots included.
+  // Mention highlighting: evaluate the SENDER's permission in this space,
+  // and check local user's real online presence for @here.
   const mentionedMe = $derived(
     isMentionForMe(message.content ?? '', {
       username: auth.identity?.username,
-      online: true,
-      canMentionEveryone:
-        $permissionsStore.isOwner ||
-        $permissionsStore.isAdmin ||
-        $permissionsStore.has('mention_everyone'),
+      online: $uiStore.presence === 'online',
+      canMentionEveryone: permissionsStore.canUserInSpace(
+        $uiStore.activeSpaceId,
+        message.senderId === 'self' ? auth.identity?.id : message.senderId,
+        'mention_everyone',
+      ),
     })
   );
 
@@ -231,7 +248,7 @@
     }
 
     const rawName = message.senderName?.trim();
-    const isCryptoKey = rawName && (rawName.startsWith('ec') || rawName.length > 32 || /^[a-f0-9]{32,}$/i.test(rawName));
+    const isCryptoKey = rawName && (/^[a-f0-9]{32,}$/i.test(rawName) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rawName));
 
     if (rawName && rawName !== 'self' && !isCryptoKey) {
       return {
@@ -258,6 +275,7 @@
   let reactPos = $state({ top: 0, left: 0 });
 
   function toggleReactionPicker(event: MouseEvent): void {
+    event.stopPropagation();
     const r = (event.currentTarget as HTMLElement).getBoundingClientRect();
     const width = 252;
     const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
@@ -265,6 +283,26 @@
     reactPos = { top: Math.max(8, top), left };
     reactOpen = !reactOpen;
   }
+
+  $effect(() => {
+    if (!reactOpen) return;
+    const close = () => { reactOpen = false; };
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.veil-react-pop')) return;
+      reactOpen = false;
+    };
+    const cleanupEsc = handleEscape(close);
+    window.addEventListener('mousedown', onDown, true);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      cleanupEsc();
+      window.removeEventListener('mousedown', onDown, true);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  });
 
   // ── Çeviri durumu (bu mesaja özel) ─────────────────────────────────────
   let translated = $state<string | null>(null);
@@ -277,6 +315,7 @@
 
   const createdDate = $derived(new Date(message.createdAt * 1000));
   const formattedTime = $derived(timeFormatter.format(createdDate));
+  const headerTimestamp = $derived(formatHeaderTimestamp(createdDate));
   const isoTime = $derived(createdDate.toISOString());
 
   function formatBytes(bytes: number): string {
@@ -410,31 +449,41 @@
     }
   }
 
+  const pendingReactions = new Set<string>();
+
   async function addReaction(emoji: string) {
     reactOpen = false;
     if (!isEmoji(emoji) && !COMMON_EMOJI.includes(emoji)) {
       const custom = await uiStore.promptInput('Tepki emojisi:', {
         title: 'Tepki Ekle',
         confirmLabel: 'Ekle',
-        defaultValue: 'ğŸ‘',
+        defaultValue: '👍',
       });
       if (!custom) return;
       emoji = custom.trim();
     }
+    if (!emoji || pendingReactions.has(emoji)) return;
+    pendingReactions.add(emoji);
     try {
       await messageApi.addReaction(message.id, emoji);
       messageStore.patchReaction(message.channelId, message.id, emoji, true);
     } catch {
       toastStore.error('Tepki eklenemedi.');
+    } finally {
+      pendingReactions.delete(emoji);
     }
   }
 
   async function removeReaction(emoji: string) {
+    if (!emoji || pendingReactions.has(emoji)) return;
+    pendingReactions.add(emoji);
     try {
       await messageApi.removeReaction(message.id, emoji);
       messageStore.patchReaction(message.channelId, message.id, emoji, false);
     } catch {
       toastStore.error('Tepki kaldırılamadı.');
+    } finally {
+      pendingReactions.delete(emoji);
     }
   }
 
@@ -467,7 +516,19 @@
     }
 
     if (canReact) {
-      items.push({ label: 'Tepki ekle', icon: 'sparkle', onClick: () => (reactOpen = !reactOpen) });
+      const cx = e.clientX;
+      const cy = e.clientY;
+      items.push({
+        label: 'Tepki ekle',
+        icon: 'smile',
+        onClick: () => {
+          reactPos = {
+            left: Math.max(8, Math.min(cx, window.innerWidth - 260)),
+            top: Math.max(8, Math.min(cy, window.innerHeight - 60)),
+          };
+          reactOpen = true;
+        },
+      });
     }
 
     if (canPin) {
@@ -490,23 +551,51 @@
   }
 
   async function openMentionProfile(name: string): Promise<void> {
-    if (name === 'everyone' || name === 'here') return;
+    const lower = name.toLowerCase();
+    if (lower === 'everyone' || lower === 'here') return;
     const spaceId = $uiStore.activeSpaceId;
-    if (!spaceId) return;
     try {
-      const members = await memberApi.list(spaceId);
-      const member = members.find((m) => m.username.toLowerCase() === name.toLowerCase());
-      if (!member) {
-        toastStore.info(`@${name} bu sunucuda bulunamadı.`);
+      if (spaceId) {
+        const members = await memberApi.list(spaceId);
+        const member = members.find((m) => m.username.toLowerCase() === lower);
+        if (!member) {
+          toastStore.info(`@${name} bu sunucuda bulunamadı.`);
+          return;
+        }
+        uiStore.openModal('user-profile', {
+          userId: member.userId,
+          username: member.username,
+          displayName: member.displayName,
+          avatarHash: member.avatarHash,
+          onlineStatus: member.onlineStatus,
+          isBot: member.isBot,
+        });
         return;
       }
-      uiStore.openModal('user-profile', {
-        userId: member.userId,
-        username: member.username,
-        displayName: member.displayName,
-        avatarHash: member.avatarHash,
-        onlineStatus: member.onlineStatus,
-      });
+      const self = auth.identity;
+      if (self && self.username?.toLowerCase() === lower) {
+        uiStore.openModal('user-profile', {
+          userId: self.id,
+          username: self.username,
+          displayName: self.displayName,
+          avatarHash: self.avatarHash ?? null,
+          onlineStatus: $uiStore.presence,
+        });
+        return;
+      }
+      const dmMembers = await dmApi.members(message.channelId).catch(() => []);
+      const found = dmMembers.find((m) => m.username?.toLowerCase() === lower);
+      if (found) {
+        uiStore.openModal('user-profile', {
+          userId: found.userId,
+          username: found.username,
+          displayName: found.displayName,
+          avatarHash: found.avatarHash ?? null,
+          onlineStatus: found.onlineStatus ?? 'offline',
+        });
+      } else {
+        toastStore.info(`@${name} bu sohbette bulunamadı.`);
+      }
     } catch {
       toastStore.error('Profil açılamadı.');
     }
@@ -521,6 +610,7 @@
       displayName: resolvedAuthor.name,
       avatarHash: resolvedAuthor.avatarHash,
       onlineStatus: 'offline',
+      isBot: isBotAuthor,
     });
   }
 
@@ -550,7 +640,7 @@
         },
       });
     }
-    if (!isOwn) {
+    if (!isOwn && !isBotAuthor) {
       items.push(
         { label: '', separator: true },
         { label: 'DM ile devam et', icon: 'chat', onClick: () => void openDm() },
@@ -774,7 +864,8 @@
   }
 
   $effect(() => {
-    const url: string | undefined = gifMessage || mediaCardUrl ? undefined : detectedUrls[0];
+    const allowPreviews = $privacySettingsStore.linkPreviews;
+    const url: string | undefined = gifMessage || mediaCardUrl || !allowPreviews ? undefined : detectedUrls[0];
     linkPreview = null;
     linkPreviewError = false;
     if (!url || message.disappearsAt) {
@@ -855,7 +946,7 @@
           <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
         {/if}
         <time class="veil-message-time" datetime={isoTime}>
-          {formattedTime}
+          {headerTimestamp}
         </time>
         {#if message.editedAt}
           <span class="veil-message-edited">(düzenlendi)</span>
@@ -916,7 +1007,7 @@
     <!-- Reply bar -->
     {#if message.replyToId}
       <div class="veil-reply-bar">
-        <span>â†©</span>
+        <span>↩</span>
         <span class="veil-reply-author">Yanıt</span>
         <span>bir mesaja</span>
       </div>
@@ -939,7 +1030,7 @@
             }}
           ></textarea>
           <div class="veil-message-edit-actions">
-            <span class="veil-message-edit-hint">Esc ile vazgeç Â· Enter ile kaydet</span>
+            <span class="veil-message-edit-hint">Esc ile vazgeç · Enter ile kaydet</span>
             <div class="veil-message-edit-btns">
               <button type="button" class="btn btn-ghost btn-sm" onclick={cancelEdit}>Vazgeç</button>
               <button
@@ -1223,14 +1314,16 @@
 
     <!-- Reactions -->
     {#if message.reactions.length > 0}
+      {@const myId = auth.identity?.id ?? ''}
       <div class="veil-reactions" role="group" aria-label="Tepkiler">
         {#each message.reactions as reaction}
+          {@const isOwnReaction = reaction.userIds.includes(myId) || reaction.userIds.includes('self')}
           <button
             class="veil-reaction"
-            class:own={reaction.userIds.includes('self')}
+            class:own={isOwnReaction}
             aria-label="{reaction.emoji} {reaction.count}"
             title="{reaction.count} kişi tepki verdi"
-            onclick={() => reaction.userIds.includes('self') ? removeReaction(reaction.emoji) : addReaction(reaction.emoji)}
+            onclick={() => isOwnReaction ? removeReaction(reaction.emoji) : addReaction(reaction.emoji)}
           >
             {reaction.emoji}
             <span class="veil-reaction-count">{reaction.count}</span>
@@ -1312,11 +1405,14 @@
   .veil-message-author.role-colored:hover { color: var(--veil-brand); filter: brightness(1.1); }
   .veil-message-time-grouped {
     position: absolute;
-    top: var(--space-1);
-    right: var(--space-4);
+    top: 3px;
+    left: var(--space-4);
+    width: 36px;
+    text-align: center;
     opacity: 0;
     transition: opacity var(--t-fast);
-    font-size: var(--text-xs);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
     color: var(--veil-text-disabled);
     pointer-events: none;
   }
@@ -1433,22 +1529,21 @@
   /* ── Bot embed kartı ─────────────────────────────────────────── */
   .veil-embed {
     display: flex;
-    gap: 12px;
-    margin-top: var(--space-2);
+    gap: 10px;
+    margin-top: 6px;
     max-width: 520px;
-    padding: 11px 12px;
+    padding: 8px 12px;
     background: #14181F;
     border: 1px solid #252B36;
-    border-left: 3px solid #10B981;
-    border-radius: 10px;
-    box-shadow: inset 3px 0 14px -10px var(--embed-accent);
+    border-left: 4px solid #10B981;
+    border-radius: 6px;
   }
   .veil-embed-body {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 5px;
   }
   .veil-embed-author {
     display: flex;
@@ -1508,7 +1603,7 @@
   .veil-embed-fields {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
-    gap: 9px 14px;
+    gap: 6px 12px;
   }
   .veil-embed-field.full { grid-column: 1 / -1; }
   .veil-embed-field-name {

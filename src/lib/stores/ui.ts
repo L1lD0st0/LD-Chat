@@ -59,7 +59,9 @@ interface UiState {
   activeChannelId: string | null;
   activeDmId: string | null;
   showMemberList: boolean;
+  showDmProfile: boolean;
   showChannelList: boolean;
+  quickSwitcherOpen: boolean;
   openModal: Modal;
   modalData: unknown;
   compactMode: boolean;
@@ -93,6 +95,16 @@ function userBgKey(key: string, uid?: string | null): string {
   return id ? `${key}_${id}` : key;
 }
 
+function loadShowDmProfile(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const stored = localStorage.getItem('ldchat_show_dm_profile');
+    if (stored === 'true') return true;
+    if (stored === 'false') return false;
+  } catch { /* ignored */ }
+  return window.innerWidth >= 1100;
+}
+
 function createUiStore() {
   const { subscribe, set, update } = writable<UiState>({
     theme: 'dark',
@@ -113,7 +125,9 @@ function createUiStore() {
     activeChannelId: null,
     activeDmId: null,
     showMemberList: true,
+    showDmProfile: loadShowDmProfile(),
     showChannelList: true,
+    quickSwitcherOpen: false,
     openModal: null,
     modalData: null,
     compactMode: false,
@@ -676,6 +690,31 @@ function createUiStore() {
 
     toggleMemberList() {
       update(s => ({ ...s, showMemberList: !s.showMemberList }));
+    },
+
+    toggleDmProfile() {
+      update(s => {
+        const next = !s.showDmProfile;
+        try { localStorage.setItem('ldchat_show_dm_profile', next ? 'true' : 'false'); } catch { /* ignored */ }
+        return { ...s, showDmProfile: next };
+      });
+    },
+
+    setDmProfile(open: boolean) {
+      try { localStorage.setItem('ldchat_show_dm_profile', open ? 'true' : 'false'); } catch { /* ignored */ }
+      update(s => ({ ...s, showDmProfile: open }));
+    },
+
+    openQuickSwitcher() {
+      update(s => ({ ...s, quickSwitcherOpen: true }));
+    },
+
+    closeQuickSwitcher() {
+      update(s => ({ ...s, quickSwitcherOpen: false }));
+    },
+
+    toggleQuickSwitcher() {
+      update(s => ({ ...s, quickSwitcherOpen: !s.quickSwitcherOpen }));
     },
 
     toggleChannelList() {

@@ -1114,20 +1114,23 @@ async fn decrypt_batch(
                 resolve_sender_info(&db_guard, channel_id, &msg.sender_id, identity.as_ref())
             })
             .clone();
+        let sender_is_bot = sender.is_bot;
         let mut response = response_from_message(msg, content_str.clone().unwrap_or_default(), sender);
         if is_plaintext {
-            // Never expose `locked`/`waiting_key` for a bot/plaintext row; the
-            // text is the `content` column and the status is terminal. An
-            // embed-only bot row carries its card/buttons in the payload
-            // columns, so `MessageItem` can render the card with no text.
-            let (embed, components) = db_guard
-                .get_message_bot_payload(&msg.id)
-                .unwrap_or((None, None));
+            // Only verified bot accounts may display the BOT badge or rich bot
+            // embeds/interactive components; unverified plaintext rows never get
+            // promoted to `author_is_bot = true`.
+            let verified_bot = sender_is_bot || db_guard.profile_is_bot(&msg.sender_id);
             response.status = "sent".to_string();
-            response.author_is_bot = true;
+            response.author_is_bot = verified_bot;
             response.content = content_str;
-            response.embed = parse_stored_json(embed);
-            response.components = parse_stored_json(components);
+            if verified_bot {
+                let (embed, components) = db_guard
+                    .get_message_bot_payload(&msg.id)
+                    .unwrap_or((None, None));
+                response.embed = parse_stored_json(embed);
+                response.components = parse_stored_json(components);
+            }
         } else if locked {
             response.status = match msg.status {
                 MessageStatus::Failed => "failed",
@@ -1764,15 +1767,31 @@ pub async fn send_message(
     };
     let reply_to_id = input.reply_to_id.as_ref().and_then(|id| Uuid::parse_str(id).ok());
 
+    let mut reuse_existing_dm_cipher: Option<(String, String, Option<String>)> = None;
+    if is_dm {
+        if let Some(ref prev) = existing_row {
+            if !prev.ciphertext.is_empty()
+                && !prev.iv.is_empty()
+                && prev.crypto_meta.as_deref().map_or(false, is_dm_header_meta)
+            {
+                reuse_existing_dm_cipher = Some((
+                    prev.ciphertext.clone(),
+                    prev.iv.clone(),
+                    prev.crypto_meta.clone(),
+                ));
+            }
+        }
+    }
+
     let mut message = Message {
         id: message_id,
         channel_id,
         sender_id: identity.id,
         sender_device_id: identity.device_id,
         content: Some(input.content.clone()), // Only in memory, not stored
-        ciphertext: String::new(),
-        iv: String::new(),
-        crypto_meta: None,
+        ciphertext: reuse_existing_dm_cipher.as_ref().map(|c| c.0.clone()).unwrap_or_default(),
+        iv: reuse_existing_dm_cipher.as_ref().map(|c| c.1.clone()).unwrap_or_default(),
+        crypto_meta: reuse_existing_dm_cipher.as_ref().and_then(|c| c.2.clone()),
         message_type: msg_type,
         status: MessageStatus::Sending,
         reply_to_id,
@@ -1787,7 +1806,12 @@ pub async fn send_message(
     };
     {
         let db = state.db.read().await;
-        db.insert_message(&message)?;
+        if let Some((ref ct, ref iv, ref meta)) = reuse_existing_dm_cipher {
+            let _ = db.update_message_crypto(&message_id, ct, iv, meta.as_deref());
+            let _ = db.update_message_status(&message_id, &MessageStatus::Sending);
+        } else {
+            db.insert_message(&message)?;
+        }
     }
     info!(
         "SEND_MESSAGE_TIMING channel={} message={} stage=local_insert elapsed_ms={} status=ok",
@@ -1810,27 +1834,35 @@ pub async fn send_message(
         session_started.elapsed().as_millis()
     );
 
-    // Encryption (DM ratchet / MLS sync+encrypt / channel key). The MLS sync is
-    // internally capped at 8 s; any error keeps the row and marks it failed.
+    // Encryption (DM ratchet / MLS sync+encrypt / channel key). On retry of an
+    // already-encrypted DM row, reuse its ciphertext without re-advancing send_count.
     let encrypt_started = Instant::now();
-    let encrypted = match encrypt_outbound(&state, &channel_id, &message_id, &input, is_dm, is_e2ee).await {
-        Ok(encrypted) => encrypted,
-        Err(e) => {
-            error!(
-                "SEND_MESSAGE_FAILED channel={} message={} stage=encrypt elapsed_ms={} error={}",
-                channel_id,
-                message_id,
-                encrypt_started.elapsed().as_millis(),
-                e
-            );
-            mark_local_send_failed(&state, &channel_id, &message_id, &e).await;
-            info!(
-                "SEND_MESSAGE_TIMING channel={} message={} stage=total elapsed_ms={} status=failed",
-                channel_id,
-                message_id,
-                started.elapsed().as_millis()
-            );
-            return Err(e);
+    let encrypted = if let Some((ct, iv, meta)) = reuse_existing_dm_cipher {
+        OutboundEncryption::Ready {
+            ciphertext: ct,
+            iv,
+            crypto_meta: meta,
+        }
+    } else {
+        match encrypt_outbound(&state, &channel_id, &message_id, &input, is_dm, is_e2ee).await {
+            Ok(encrypted) => encrypted,
+            Err(e) => {
+                error!(
+                    "SEND_MESSAGE_FAILED channel={} message={} stage=encrypt elapsed_ms={} error={}",
+                    channel_id,
+                    message_id,
+                    encrypt_started.elapsed().as_millis(),
+                    e
+                );
+                mark_local_send_failed(&state, &channel_id, &message_id, &e).await;
+                info!(
+                    "SEND_MESSAGE_TIMING channel={} message={} stage=total elapsed_ms={} status=failed",
+                    channel_id,
+                    message_id,
+                    started.elapsed().as_millis()
+                );
+                return Err(e);
+            }
         }
     };
 
@@ -2381,21 +2413,23 @@ pub async fn delete_message(
         .await
         .clone()
         .ok_or(VeilError::Unauthenticated)?;
-    let db = state.db.read().await;
+    {
+        let db = state.db.read().await;
 
-    // Permission gate: own messages always, otherwise a server space requires
-    // owner / administrator / manage_messages. DM messages stay author-only.
-    let msg = db
-        .get_message(&msg_uuid)?
-        .ok_or_else(|| VeilError::InvalidInput("Mesaj bulunamadı.".into()))?;
-    if msg.sender_id != identity.id {
-        let channel = db.get_channel(&msg.channel_id, None).ok().flatten();
-        let space_id = channel.and_then(|c| c.space_id);
-        let Some(space_id) = space_id else {
-            return Err(VeilError::PermissionDenied);
-        };
-        if !super::spaces::can_moderate(&db, &space_id, &identity.id, "manage_messages")? {
-            return Err(VeilError::PermissionDenied);
+        // Permission gate: own messages always, otherwise a server space requires
+        // owner / administrator / manage_messages. DM messages stay author-only.
+        let msg = db
+            .get_message(&msg_uuid)?
+            .ok_or_else(|| VeilError::InvalidInput("Mesaj bulunamadı.".into()))?;
+        if msg.sender_id != identity.id {
+            let channel = db.get_channel(&msg.channel_id, None).ok().flatten();
+            let space_id = channel.and_then(|c| c.space_id);
+            let Some(space_id) = space_id else {
+                return Err(VeilError::PermissionDenied);
+            };
+            if !super::spaces::can_moderate(&db, &space_id, &identity.id, "manage_messages")? {
+                return Err(VeilError::PermissionDenied);
+            }
         }
     }
 
@@ -2408,13 +2442,20 @@ pub async fn delete_message(
             .update(
                 "messages",
                 &format!("id=eq.{}", message_id),
-                &serde_json::json!({ "deleted_at": Utc::now().to_rfc3339() }),
+                &serde_json::json!({
+                    "deleted_at": Utc::now().to_rfc3339(),
+                    "content": null,
+                    "embed": null,
+                    "components": null,
+                }),
             )
             .await?;
     }
 
-    db.soft_delete_message(&msg_uuid)?;
-    drop(db);
+    {
+        let db = state.db.read().await;
+        db.soft_delete_message(&msg_uuid)?;
+    }
 
     info!("Message deleted");
     Ok(())
@@ -2430,7 +2471,7 @@ async fn purge_channel_impl(
 
     if config::configured("VEILANON_SUPABASE_URL") {
         super::auth::ensure_supabase_session(state).await;
-        let batch: u32 = 1000;
+        let batch: u32 = 500;
         let mut remaining = if limit == 0 { u32::MAX } else { limit };
         loop {
             let take = remaining.min(batch);
@@ -2444,8 +2485,8 @@ async fn purge_channel_impl(
                     .select::<serde_json::Value>(
                         "messages",
                         &format!(
-                            "channel_id=eq.{}&deleted_at=is.null&select=id&order=server_received_at.desc&limit={}",
-                            ch_uuid, take
+                            "channel_id=eq.{}&deleted_at=is.null&select=id&order=server_received_at.desc",
+                            ch_uuid
                         ),
                         None,
                         Some(take),
@@ -2459,12 +2500,13 @@ async fn purge_channel_impl(
             if batch_ids.is_empty() {
                 break;
             }
-            let filter = format!(
-                "channel_id=eq.{}&id=in.({})&deleted_at=is.null",
-                ch_uuid,
-                batch_ids.join(",")
-            );
-            {
+            let deleted_iso = chrono::Utc::now().to_rfc3339();
+            for chunk in batch_ids.chunks(50) {
+                let filter = format!(
+                    "channel_id=eq.{}&id=in.({})&deleted_at=is.null",
+                    ch_uuid,
+                    chunk.join(",")
+                );
                 let network = state.network.read().await;
                 network
                     .api
@@ -2472,7 +2514,7 @@ async fn purge_channel_impl(
                         "messages",
                         &filter,
                         &serde_json::json!({
-                            "deleted_at": chrono::Utc::now().to_rfc3339(),
+                            "deleted_at": deleted_iso,
                             "content": null,
                             "embed": null,
                             "components": null,
@@ -2487,17 +2529,24 @@ async fn purge_channel_impl(
         }
     }
 
-    // Remote succeeded (or is not configured): apply the same deletion locally.
+    // Remote succeeded (or is not configured): tombstone ALL cleared remote IDs
+    // PLUS any local-only unsent rows within the clear scope.
+    let mut to_tombstone: Vec<Uuid> = ids
+        .iter()
+        .filter_map(|s| Uuid::parse_str(s).ok())
+        .collect();
     let db = state.db.read().await;
     let local_ids = db.live_message_ids(ch_uuid, limit)?;
-    let local_uuids: Vec<Uuid> = local_ids
-        .iter()
-        .filter(|id| !ids.contains(&id.to_string()))
-        .copied()
-        .collect();
-    let _ = db.tombstone_messages_by_ids(ch_uuid, &local_uuids)?;
+    let mut local_only: Vec<Uuid> = Vec::new();
+    for lid in local_ids {
+        if !to_tombstone.contains(&lid) {
+            to_tombstone.push(lid);
+            local_only.push(lid);
+        }
+    }
+    let _ = db.tombstone_messages_by_ids(ch_uuid, &to_tombstone)?;
     drop(db);
-    for id in local_uuids {
+    for id in local_only {
         ids.push(id.to_string());
     }
     Ok(ids)
@@ -2580,28 +2629,49 @@ pub async fn clear_channel_messages(
     Ok(())
 }
 
-/// Reaction toggle RPC (SECURITY DEFINER, only touches messages.reactions).
-/// Returns `None` when Supabase is not configured (local-only mode).
-async fn toggle_reaction_remote(
+/// Idempotent reaction setter RPC (`set_message_reaction`).
+/// Falls back to `toggle_message_reaction` only if the server lacks the newer function.
+async fn set_reaction_remote(
     state: &AppState,
     msg_uuid: &Uuid,
     emoji: &str,
+    add: bool,
 ) -> VeilResult<Option<Vec<Reaction>>> {
     if !config::configured("VEILANON_SUPABASE_URL") {
         return Ok(None);
     }
     super::auth::ensure_supabase_session(state).await;
-    let network = state.network.read().await;
-    let value: serde_json::Value = network
-        .api
-        .rpc(
-            "toggle_message_reaction",
-            &serde_json::json!({
-                "p_message_id": msg_uuid.to_string(),
-                "p_emoji": emoji,
-            }),
-        )
-        .await?;
+    let res: VeilResult<serde_json::Value> = {
+        let network = state.network.read().await;
+        network
+            .api
+            .rpc(
+                "set_message_reaction",
+                &serde_json::json!({
+                    "p_message_id": msg_uuid.to_string(),
+                    "p_emoji": emoji,
+                    "p_add": add,
+                }),
+            )
+            .await
+    };
+    let value = match res {
+        Ok(v) => v,
+        Err(e) if e.to_string().contains("set_message_reaction") => {
+            let network = state.network.read().await;
+            network
+                .api
+                .rpc(
+                    "toggle_message_reaction",
+                    &serde_json::json!({
+                        "p_message_id": msg_uuid.to_string(),
+                        "p_emoji": emoji,
+                    }),
+                )
+                .await?
+        }
+        Err(e) => return Err(e),
+    };
     let reactions: Vec<Reaction> =
         serde_json::from_value(value).map_err(|_| VeilError::SerializationError)?;
     Ok(Some(reactions))
@@ -2623,7 +2693,7 @@ pub async fn add_reaction(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let actor_id = identity.id;
 
-    match toggle_reaction_remote(&state, &msg_uuid, &emoji).await? {
+    match set_reaction_remote(&state, &msg_uuid, &emoji, true).await? {
         Some(remote) => {
             let db = state.db.read().await;
             if db.get_message(&msg_uuid)?.is_some() {
@@ -2657,7 +2727,7 @@ pub async fn remove_reaction(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let actor_id = identity.id;
 
-    match toggle_reaction_remote(&state, &msg_uuid, &emoji).await? {
+    match set_reaction_remote(&state, &msg_uuid, &emoji, false).await? {
         Some(remote) => {
             let db = state.db.read().await;
             if db.get_message(&msg_uuid)?.is_some() {
@@ -2773,8 +2843,23 @@ pub async fn mark_as_read(
 ) -> Result<(), VeilError> {
     let channel_uuid = Uuid::parse_str(&channel_id)
         .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
-    let db = state.db.read().await;
-    db.mark_channel_read(&channel_uuid)?;
+    {
+        let db = state.db.read().await;
+        db.mark_channel_read(&channel_uuid)?;
+    }
+
+    // Only emit an ephemeral read-receipt signal when the user opted in.
+    if state.settings.read().await.show_read_receipts {
+        if let Some(identity) = state.get_or_restore_identity().await {
+            let realtime = state.network.read().await.realtime.clone();
+            realtime.broadcast(serde_json::json!({
+                "type": "read_receipt",
+                "channel_id": channel_uuid.to_string(),
+                "user_id": identity.id.to_string(),
+                "read_at": chrono::Utc::now().timestamp(),
+            }));
+        }
+    }
     Ok(())
 }
 
@@ -2884,7 +2969,7 @@ const SYNC_RECONCILE_WINDOW: u32 = 200;
 /// Columns every full-row sync query selects.
 const SYNC_SELECT: &str = "id,channel_id,sender_id,sender_device_id,ciphertext,iv,crypto_meta,\
 message_type,attachments,reactions,schema_version,client_created_at,server_received_at,\
-disappears_at,reply_to_id,pinned,edited_at,deleted_at,content,embed,components";
+disappears_at,reply_to_id,pinned,edited_at,deleted_at,author_is_bot,content,embed,components";
 
 /// Canonical timestamp shape for PostgREST `timestamptz` comparisons.
 fn rfc3339_utc(dt: chrono::DateTime<Utc>) -> String {
@@ -2961,13 +3046,16 @@ fn remote_row_to_message(
         .map(str::to_string);
     // Bot rows are plaintext: bot-api writes the text here and uses the
     // `bot-plaintext` sentinel for the NOT NULL ciphertext/iv columns.
+    // Explicitly ignore forged plaintext/bot fields if author_is_bot == false.
+    let explicit_non_bot = row.get("author_is_bot").and_then(|v| v.as_bool()) == Some(false);
     let content = row_string(row, "content");
-    let plaintext = is_plaintext_wire_row(
-        &ciphertext,
-        &iv,
-        crypto_meta.as_deref(),
-        content.as_deref(),
-    ) || row_author_is_bot(row);
+    let plaintext = !explicit_non_bot
+        && (is_plaintext_wire_row(
+            &ciphertext,
+            &iv,
+            crypto_meta.as_deref(),
+            content.as_deref(),
+        ) || row_author_is_bot(row));
     let sender_device = row
         .get("sender_device_id")
         .and_then(|v| v.as_str())
@@ -3094,7 +3182,12 @@ async fn load_device_owners(state: &AppState) -> HashMap<String, Uuid> {
 async fn ensure_sender_profile(state: &AppState, sender_id: &Uuid) {
     let has_profile = {
         let db = state.db.read().await;
-        db.get_profile_by_id(sender_id).ok().flatten().is_some()
+        db.get_profile_by_id(sender_id)
+            .ok()
+            .flatten()
+            .map_or(false, |(uname, dname, _, _, _)| {
+                !uname.trim().is_empty() && !dname.trim().is_empty()
+            })
     };
     if has_profile {
         return;
@@ -3263,7 +3356,7 @@ pub(crate) async fn apply_realtime_message_change(
             return None;
         }
     };
-    if plaintext {
+    if plaintext && row_author_is_bot(row) {
         let embed = row_json_text(row, "embed");
         let components = row_json_text(row, "components");
         let db = state.db.read().await;
@@ -3389,7 +3482,7 @@ async fn merge_remote_row(
             return server_ts;
         }
     };
-    if plaintext {
+    if plaintext && row_author_is_bot(row) {
         let embed = row_json_text(row, "embed");
         let components = row_json_text(row, "components");
         let db = state.db.read().await;

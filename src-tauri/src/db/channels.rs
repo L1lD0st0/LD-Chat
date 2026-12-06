@@ -13,7 +13,7 @@ type ProfileRow = (Uuid, String, String, Option<String>);
 
 /// Column list shared by every `ChannelRow` query (order matters: `row_to_channel_row`).
 const CHANNEL_ROW_COLS: &str =
-    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id";
+    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id, c.topic_ciphertext, c.slow_mode_seconds";
 
 /// A locally stored 1:1 DM: outside any space, strictly `dm` (never `group_dm`).
 const DM_CHANNEL_FILTER: &str = "c.space_id IS NULL AND c.channel_type IN ('dm', 'direct_message')";
@@ -53,6 +53,8 @@ pub struct ChannelRow {
     pub unread_count: u32,
     pub mentioned: bool,
     pub last_message_id: Option<Uuid>,
+    pub topic_ciphertext: Option<String>,
+    pub slow_mode_seconds: u32,
 }
 
 pub struct RoleRow {
@@ -87,6 +89,7 @@ pub struct MemberRow {
     /// Bot platform account (`users.is_bot`): the member list renders a BOT
     /// badge and always reports these as online.
     pub is_bot: bool,
+    pub timeout_until: Option<i64>,
 }
 
 pub struct BanRow {
@@ -161,6 +164,9 @@ pub struct RemoteChannel {
     pub position: Option<i32>,
     pub is_nsfw: Option<bool>,
     pub is_e2ee: Option<bool>,
+    pub topic: Option<String>,
+    pub slow_mode_seconds: Option<i32>,
+    pub permission_overrides: Option<String>,
 }
 
 /// Canonical role-permission format: the `Permissions` struct serialized as a
@@ -294,6 +300,79 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_channel_details(
+        &self,
+        id: &Uuid,
+        name: &str,
+        position: i32,
+        is_nsfw: bool,
+        slow_mode_seconds: u32,
+        topic: Option<&str>,
+        db_key: Option<&[u8; 32]>,
+    ) -> VeilResult<()> {
+        let topic_ciphertext = match (topic, db_key) {
+            (Some(t), Some(key)) if !t.trim().is_empty() => {
+                let (ct, nonce) = cipher::encrypt(key, t.trim().as_bytes())?;
+                Some(format!("{nonce}.{ct}"))
+            }
+            (Some(_), Some(_)) => None,
+            _ => None,
+        };
+        let update_topic = topic.is_some() && db_key.is_some();
+        if update_topic {
+            self.execute(
+                r#"UPDATE channels
+                   SET name = ?1, position = ?2, is_nsfw = ?3, is_e2ee = 1,
+                       slow_mode_seconds = ?4, topic_ciphertext = ?5, updated_at = unixepoch()
+                   WHERE id = ?6"#,
+                params![
+                    name,
+                    position,
+                    is_nsfw as i32,
+                    slow_mode_seconds as i64,
+                    topic_ciphertext,
+                    id.to_string(),
+                ],
+            )?;
+        } else {
+            self.execute(
+                r#"UPDATE channels
+                   SET name = ?1, position = ?2, is_nsfw = ?3, is_e2ee = 1,
+                       slow_mode_seconds = ?4, updated_at = unixepoch()
+                   WHERE id = ?5"#,
+                params![
+                    name,
+                    position,
+                    is_nsfw as i32,
+                    slow_mode_seconds as i64,
+                    id.to_string(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_channel_topic_plain(
+        &self,
+        id: &Uuid,
+        topic: Option<&str>,
+        db_key: Option<&[u8; 32]>,
+    ) -> VeilResult<()> {
+        let Some(key) = db_key else { return Ok(()); };
+        let topic_ciphertext = match topic.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(t) => {
+                let (ct, nonce) = cipher::encrypt(key, t.as_bytes())?;
+                Some(format!("{nonce}.{ct}"))
+            }
+            None => None,
+        };
+        self.execute(
+            "UPDATE channels SET topic_ciphertext = ?1, updated_at = unixepoch() WHERE id = ?2",
+            params![topic_ciphertext, id.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Upsert one remote-owned channel without touching any local-only column
     /// (unread state, mentions, permission overrides, topic, slow mode).
     /// `channel_type`/`position`/flags are only written when the remote row
@@ -407,7 +486,7 @@ impl Database {
     pub fn get_channels_for_space(&self, space_id: &Uuid) -> VeilResult<Vec<ChannelRow>> {
         self.query_map(
             r#"SELECT id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
-                      unread_count, mentioned, last_message_id
+                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds
                FROM channels WHERE space_id = ?1 ORDER BY position ASC"#,
             params![space_id.to_string()],
             row_to_channel_row,
@@ -417,7 +496,7 @@ impl Database {
     pub fn list_dm_channels(&self) -> VeilResult<Vec<ChannelRow>> {
         self.query_map(
             r#"SELECT id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
-                      unread_count, mentioned, last_message_id
+                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds
                FROM channels WHERE space_id IS NULL ORDER BY position ASC"#,
             [],
             row_to_channel_row,
@@ -826,7 +905,8 @@ impl Database {
                       m.role_ids,
                       CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 'online'
                            ELSE COALESCE(p.online_status, 'offline') END AS online_status,
-                      COALESCE(p.is_bot, 0) AS is_bot
+                      COALESCE(p.is_bot, 0) AS is_bot,
+                      m.timeout_until
                FROM space_members m
                LEFT JOIN user_profiles p ON p.id = m.user_id
                LEFT JOIN local_identity i ON i.id = m.user_id
@@ -845,7 +925,8 @@ impl Database {
                           COALESCE(p.avatar_hash, i.avatar_hash) AS avatar_hash,
                           m.role_ids,
                           COALESCE(p.online_status, 'offline') AS online_status,
-                          0 AS is_bot
+                          0 AS is_bot,
+                          m.timeout_until
                    FROM space_members m
                    LEFT JOIN user_profiles p ON p.id = m.user_id
                    LEFT JOIN local_identity i ON i.id = m.user_id
@@ -1526,6 +1607,8 @@ impl Database {
                 unread_count: 0,
                 mentioned: false,
                 last_message_id: None,
+                topic_ciphertext: None,
+                slow_mode_seconds: 0,
             })
         })
     }
@@ -1552,6 +1635,8 @@ impl Database {
             unread_count: 0,
             mentioned: false,
             last_message_id: None,
+            topic_ciphertext: None,
+            slow_mode_seconds: 0,
         };
         self.transaction(|tx| {
             tx.execute(
@@ -1798,9 +1883,10 @@ fn write_remote_channel(
 ) -> VeilResult<usize> {
     let changed = tx.execute(
         r#"INSERT INTO channels
-             (id, space_id, name, channel_type, position, is_nsfw, is_e2ee)
+             (id, space_id, name, channel_type, position, is_nsfw, is_e2ee, slow_mode_seconds, permission_overrides)
            VALUES (?1, ?2, COALESCE(?3, 'kanal'), COALESCE(?4, 'text'),
-                   COALESCE(?5, 0), COALESCE(?6, 0), COALESCE(?7, 0))
+                   COALESCE(?5, 0), COALESCE(?6, 0), COALESCE(?7, 0),
+                   COALESCE(?8, 0), COALESCE(?9, '[]'))
            ON CONFLICT (id) DO UPDATE SET
              space_id = excluded.space_id,
              name = COALESCE(?3, channels.name),
@@ -1808,6 +1894,8 @@ fn write_remote_channel(
              position = COALESCE(?5, channels.position),
              is_nsfw = COALESCE(?6, channels.is_nsfw),
              is_e2ee = COALESCE(?7, channels.is_e2ee),
+             slow_mode_seconds = COALESCE(?8, channels.slow_mode_seconds),
+             permission_overrides = COALESCE(?9, channels.permission_overrides),
              updated_at = unixepoch()"#,
         params![
             channel.id.to_string(),
@@ -1817,6 +1905,8 @@ fn write_remote_channel(
             channel.position,
             channel.is_nsfw.map(|b| b as i32),
             channel.is_e2ee.map(|b| b as i32),
+            channel.slow_mode_seconds.map(|s| s.max(0) as i64),
+            channel.permission_overrides.as_deref(),
         ],
     )?;
     Ok(changed)
@@ -1840,6 +1930,8 @@ fn row_to_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRow> {
             .get::<_, Option<String>>(9)?
             .as_deref()
             .and_then(|s| Uuid::parse_str(s).ok()),
+        topic_ciphertext: row.get::<_, Option<String>>(10).ok().flatten(),
+        slow_mode_seconds: row.get::<_, Option<i64>>(11).ok().flatten().unwrap_or(0).max(0) as u32,
     })
 }
 
@@ -1905,6 +1997,7 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
     let avatar_hash: Option<String> = row.get(3)?;
     let online_status: Option<String> = row.get(5)?;
     let is_bot = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
+    let timeout_until: Option<i64> = row.get::<_, Option<i64>>(7).ok().flatten();
 
     Ok(MemberRow {
         user_id: Uuid::parse_str(&user_id_str).unwrap_or_else(|_| Uuid::nil()),
@@ -1914,6 +2007,7 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
         role_ids: parse_uuids(&role_ids_str),
         online_status: online_status.unwrap_or_else(|| "offline".to_string()),
         is_bot,
+        timeout_until,
     })
 }
 
@@ -2247,6 +2341,9 @@ mod tests {
             position: Some(position),
             is_nsfw: Some(false),
             is_e2ee: Some(true),
+            topic: None,
+            slow_mode_seconds: None,
+            permission_overrides: None,
         };
         db.upsert_remote_channel(&space_id, &remote(kept, "genel", "text", 5))
             .unwrap();

@@ -40,10 +40,48 @@
   let lastScrolledChannelId: string | null = null;
   let lastTailMessageId: string | null = null;
   let lastMessageCount = 0;
+  let firstUnreadMessageId = $state<string | null>(null);
   // Unread arrivals while the user is scrolled up. Drives the "Yeni mesajlar"
   // label; 0 means the jump control is a neutral "En alta in".
   let unreadWhileAway = $state(0);
   const BOTTOM_TOLERANCE_PX = 24;
+
+  function findUnreadAnchor(msgs: Message[], unreadCount: number): string | null {
+    if (!unreadCount || msgs.length === 0) return null;
+    const selfId = auth.identity?.id ?? null;
+    let remaining = unreadCount;
+    let anchor: string | null = null;
+    for (let i = msgs.length - 1; i >= 0 && remaining > 0; i--) {
+      const m = msgs[i];
+      const own = Boolean(m.isOwn || m.senderId === 'self' || (selfId && m.senderId === selfId));
+      if (!own) {
+        anchor = m.id;
+        remaining -= 1;
+      }
+    }
+    return anchor;
+  }
+
+  function loadMoreOlder() {
+    if (!scrollEl || loadingOlder) return;
+    const oldest = messages[0]?.id;
+    if (!oldest) return;
+    loadingOlder = true;
+    const prevScrollHeight = scrollEl.scrollHeight;
+    const prevScrollTop = scrollEl.scrollTop;
+    Promise.resolve(messageStore.loadMessages(channelId, oldest))
+      .then(() => tick())
+      .then(() => {
+        if (!scrollEl) return;
+        const delta = scrollEl.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          scrollEl.scrollTop = prevScrollTop + delta;
+        }
+      })
+      .finally(() => {
+        loadingOlder = false;
+      });
+  }
 
   function measureBottom(): boolean {
     const el = scrollEl;
@@ -92,6 +130,9 @@
       isAtBottom = true;
       unreadWhileAway = 0;
       loadingOlder = false;
+      const allChannels = [...$spaceStore.dmChannels, ...Object.values($spaceStore.channelsBySpace).flat()];
+      const activeChInfo = allChannels.find(c => c.id === ch);
+      firstUnreadMessageId = findUnreadAnchor(messages, activeChInfo?.unreadCount ?? 0);
       tick().then(() => {
         if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
         settleAtBottom();
@@ -103,21 +144,17 @@
     lastMessageCount = count;
 
     if (tailId && tailId !== lastTailMessageId) {
-      const wasEmpty = lastTailMessageId === null;
       lastTailMessageId = tailId;
       if (shrank) {
         // A delete/tombstone changed the tail: never treat it as a new message.
         tick().then(settleAtBottom);
       } else if (isAtBottom) {
         unreadWhileAway = 0;
+        firstUnreadMessageId = null;
         spaceStore.markRead(channelId);
         tick().then(() => {
           if (!scrollEl) return;
-          if (wasEmpty) {
-            scrollEl.scrollTop = scrollEl.scrollHeight;
-          } else {
-            scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
-          }
+          scrollEl.scrollTop = scrollEl.scrollHeight;
           settleAtBottom();
         });
       } else {
@@ -125,6 +162,9 @@
         const tail = messages[count - 1];
         if (!(tail?.isOwn || tail?.senderId === 'self' || (selfId && tail?.senderId === selfId))) {
           unreadWhileAway += 1;
+          if (!firstUnreadMessageId && tail) {
+            firstUnreadMessageId = tail.id;
+          }
         }
       }
     } else if (shrank) {
@@ -143,13 +183,7 @@
 
     // Load more when scrolled to top (guarded to prevent overlapping IPC bursts)
     if (scrollTop < 100 && hasMore && !loadingOlder) {
-      const oldest = messages[0]?.id;
-      if (oldest) {
-        loadingOlder = true;
-        Promise.resolve(messageStore.loadMessages(channelId, oldest)).finally(() => {
-          loadingOlder = false;
-        });
-      }
+      loadMoreOlder();
     }
   }
 
@@ -225,7 +259,7 @@
     <div class="veil-load-more">
       <button
         class="btn btn-secondary btn-sm"
-        onclick={() => messageStore.loadMessages(channelId, messages[0]?.id)}
+        onclick={loadMoreOlder}
       >
         Daha fazla yükle
       </button>
@@ -253,6 +287,12 @@
       </div>
     {/if}
 
+    {#if firstUnreadMessageId === item.msg.id}
+      <div class="veil-unread-divider" role="separator" aria-label="Okunmamış yeni mesajlar">
+        <span>YENİ</span>
+      </div>
+    {/if}
+
     <MessageItem
       message={item.msg}
       grouped={item.grouped}
@@ -269,14 +309,15 @@
     class:has-new={unreadWhileAway > 0}
     onclick={() => {
       unreadWhileAway = 0;
+      firstUnreadMessageId = null;
       spaceStore.markRead(channelId);
       scrollEl?.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
-      tick().then(settleAtBottom);
+      tick().then(() => setTimeout(settleAtBottom, 220));
     }}
     aria-label={unreadWhileAway > 0 ? `${unreadWhileAway} yeni mesaj — en alta git` : 'En alta git'}
   >
     {#if unreadWhileAway > 0}
-      ↓ Yeni mesajlar{unreadWhileAway > 1 ? ` (${unreadWhileAway})` : ''}
+      ↓ Yeni mesajlar var — Aşağı in ({unreadWhileAway})
     {:else}
       En alta in
     {/if}
@@ -284,6 +325,32 @@
 {/if}
 
 <style>
+  .veil-unread-divider {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px var(--space-4);
+    margin: 4px 0;
+  }
+  .veil-unread-divider::before,
+  .veil-unread-divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: #ef4444;
+    opacity: 0.75;
+  }
+  .veil-unread-divider span {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    border-radius: 999px;
+    padding: 1px 8px;
+    line-height: 1.4;
+  }
   .veil-load-more {
     display: flex;
     justify-content: center;

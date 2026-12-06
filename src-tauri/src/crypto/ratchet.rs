@@ -236,9 +236,9 @@ impl RatchetState {
         ciphertext: &[u8],
         nonce: &[u8],
     ) -> VeilResult<(Vec<u8>, [u8; 32])> {
-        // Check skipped keys first
+        // Check skipped keys first (consume on use for forward secrecy)
         let skip_key = skipped_key(&header.dh_public, header.message_count);
-        if let Some(key) = self.skipped_keys.get(&skip_key) {
+        if let Some(key) = self.skipped_keys.remove(&skip_key) {
             let key_arr: [u8; 32] = key.as_slice().try_into().map_err(|_| VeilError::DecryptionError)?;
             let plaintext = decrypt_aes_gcm(&key_arr, ciphertext, nonce)?;
             return Ok((plaintext, key_arr));

@@ -109,22 +109,36 @@ pub async fn soundboard_toggle_favorite(
 ) -> Result<bool, crate::error::VeilError> {
     let db = state.db.read().await;
     ensure_table(&db)?;
-    let exists: i64 = db.query_row(
-        "SELECT COUNT(*) FROM soundboard_favorites WHERE id = ?1",
-        rusqlite::params![id],
-        |row| row.get(0),
-    )?;
-    let favorite = if exists > 0 {
-        db.execute("DELETE FROM soundboard_favorites WHERE id = ?1", rusqlite::params![id])?;
-        false
+    let is_custom = url.as_deref().map_or(true, |u| u.trim().is_empty());
+    let favorite = if is_custom {
+        let cur: i64 = db
+            .query_row(
+                "SELECT favorite FROM soundboard_stats WHERE id = ?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        cur == 0
     } else {
-        if let (Some(name), Some(url)) = (name, url) {
-            db.execute(
-                "INSERT OR REPLACE INTO soundboard_favorites (id, name, url) VALUES (?1, ?2, ?3)",
-                rusqlite::params![id, name, url],
-            )?;
+        let exists: i64 = db.query_row(
+            "SELECT COUNT(*) FROM soundboard_favorites WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        )?;
+        if exists > 0 {
+            db.execute("DELETE FROM soundboard_favorites WHERE id = ?1", rusqlite::params![id])?;
+            false
+        } else {
+            if let (Some(name), Some(url)) = (name, url) {
+                if !url.trim().is_empty() {
+                    db.execute(
+                        "INSERT OR REPLACE INTO soundboard_favorites (id, name, url) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![id, name, url],
+                    )?;
+                }
+            }
+            true
         }
-        true
     };
     db.execute(
         "INSERT INTO soundboard_stats (id, play_count, favorite) VALUES (?1, 0, ?2)

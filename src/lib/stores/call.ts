@@ -204,7 +204,11 @@ function handleBroadcast(p: Record<string, unknown> | null | undefined) {
       sendSignal('call_decline', channelId, fromUserId, video);
       return;
     }
-    if (get(incomingCall)) return;
+    if (get(incomingCall)) {
+      // Already ringing for another call: decline the second caller so they aren't stranded.
+      sendSignal('call_decline', channelId, fromUserId, video);
+      return;
+    }
     incomingCall.set({
       channelId,
       fromUserId,

@@ -101,6 +101,7 @@ export type RoomDataHandler = (payload: unknown, meta: RoomDataMeta) => void;
 
 export interface ParticipantInfo {
   id: string;
+  userId?: string;
   name: string;
   avatarHash: string | null;
   isMuted: boolean;
@@ -108,6 +109,7 @@ export interface ParticipantInfo {
   isSpeaking: boolean;
   isVideoOn: boolean;
   isScreenSharing: boolean;
+  isBot?: boolean;
 }
 
 /** Minimal structural view of livekit's engine (typing only what we read). */
@@ -308,9 +310,72 @@ function createMediaStore() {
   /** Peer of the 1:1 call this client initiated (for decline/end filtering). */
   let callPeerId: string | null = null;
 
+  const MASTER_VOL_KEY = 'veil_master_vol';
   const participantVolumeMap: Record<string, number> = {};
   const screenShareVolumeMap: Record<string, number> = {};
-  let masterVolume = 1;
+  let masterVolume = (() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = localStorage.getItem(MASTER_VOL_KEY);
+        if (stored !== null) {
+          const val = parseFloat(stored);
+          if (!Number.isNaN(val)) return Math.min(1, Math.max(0, val));
+        }
+      } catch { /* ignored */ }
+    }
+    return 1;
+  })();
+
+  interface RemoteAudioGraph {
+    source: MediaStreamAudioSourceNode;
+    gain: GainNode;
+    trackSid: string;
+    participantId: string;
+    sourceType: Track.Source;
+    trackId: string;
+  }
+  let remoteAudioCtx: AudioContext | null = null;
+  const remoteAudioGraphs = new Map<string, RemoteAudioGraph>();
+
+  function resolveParticipantVolKey(idOrSid: string, targetRoom: Room | null = room): string {
+    if (!idOrSid) return '';
+    if (targetRoom) {
+      let p = targetRoom.remoteParticipants.get(idOrSid);
+      if (!p) {
+        p = Array.from(targetRoom.remoteParticipants.values()).find(
+          (x) =>
+            x.identity === idOrSid ||
+            x.sid === idOrSid ||
+            x.identity.replace(/^bot-/, '') === idOrSid.replace(/^bot-/, '')
+        );
+      }
+      if (p?.identity) {
+        return p.identity.replace(/^bot-/, '');
+      }
+    }
+    return idOrSid.replace(/^bot-/, '');
+  }
+
+  function disconnectRemoteAudioGraph(trackSid: string) {
+    const graph = remoteAudioGraphs.get(trackSid);
+    if (!graph) return;
+    remoteAudioGraphs.delete(trackSid);
+    try { graph.source.disconnect(); } catch { /* already disconnected */ }
+    try { graph.gain.disconnect(); } catch { /* already disconnected */ }
+  }
+
+  function clearAllRemoteAudioGraphs() {
+    for (const key of Array.from(remoteAudioGraphs.keys())) {
+      disconnectRemoteAudioGraph(key);
+    }
+    if (remoteAudioCtx) {
+      const ctx = remoteAudioCtx;
+      remoteAudioCtx = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
+    }
+  }
 
   /** Live data-channel subscribers (soundboard, watch-together, …). */
   const roomDataHandlers = new Set<RoomDataHandler>();
@@ -351,17 +416,24 @@ function createMediaStore() {
 
   function getParticipantVolumeInternal(participantId: string): number {
     if (!participantId) return 1;
+    const key = resolveParticipantVolKey(participantId);
+    if (participantVolumeMap[key] !== undefined) {
+      return participantVolumeMap[key];
+    }
     if (participantVolumeMap[participantId] !== undefined) {
       return participantVolumeMap[participantId];
     }
     if (typeof window !== 'undefined') {
       try {
-        const stored = localStorage.getItem(`veil_voice_vol_${participantId}`);
-        if (stored) {
+        const stored =
+          localStorage.getItem(`veil_voice_vol_${key}`) ??
+          (key !== participantId ? localStorage.getItem(`veil_voice_vol_${participantId}`) : null);
+        if (stored !== null) {
           const val = parseFloat(stored);
-          if (!isNaN(val)) {
-            participantVolumeMap[participantId] = val;
-            return val;
+          if (!Number.isNaN(val)) {
+            const clamped = Math.min(2, Math.max(0, val));
+            participantVolumeMap[key] = clamped;
+            return clamped;
           }
         }
       } catch { /* ignored */ }
@@ -371,17 +443,24 @@ function createMediaStore() {
 
   function getScreenShareVolumeInternal(participantId: string): number {
     if (!participantId) return 1;
+    const key = resolveParticipantVolKey(participantId);
+    if (screenShareVolumeMap[key] !== undefined) {
+      return screenShareVolumeMap[key];
+    }
     if (screenShareVolumeMap[participantId] !== undefined) {
       return screenShareVolumeMap[participantId];
     }
     if (typeof window !== 'undefined') {
       try {
-        const stored = localStorage.getItem(`veil_screen_vol_${participantId}`);
-        if (stored) {
+        const stored =
+          localStorage.getItem(`veil_screen_vol_${key}`) ??
+          (key !== participantId ? localStorage.getItem(`veil_screen_vol_${participantId}`) : null);
+        if (stored !== null) {
           const val = parseFloat(stored);
-          if (!isNaN(val)) {
-            screenShareVolumeMap[participantId] = val;
-            return val;
+          if (!Number.isNaN(val)) {
+            const clamped = Math.min(1, Math.max(0, val));
+            screenShareVolumeMap[key] = clamped;
+            return clamped;
           }
         }
       } catch { /* ignored */ }
@@ -391,29 +470,44 @@ function createMediaStore() {
 
   function computeEffectiveAudioVolume(source: Track.Source, participantId: string): number {
     if (get({ subscribe }).isDeafened) return 0;
+    const key = resolveParticipantVolKey(participantId);
     const baseVol = source === Track.Source.ScreenShareAudio
-      ? getScreenShareVolumeInternal(participantId)
-      : getParticipantVolumeInternal(participantId);
-    return Math.min(1, Math.max(0, Math.min(1, baseVol) * masterVolume));
+      ? getScreenShareVolumeInternal(key)
+      : getParticipantVolumeInternal(key);
+    return Math.min(2, Math.max(0, baseVol * masterVolume));
   }
 
   function applyAudioVolumesForRoom(targetRoom: Room | null) {
     if (!targetRoom) return;
     const isDeafened = get({ subscribe }).isDeafened;
+    for (const graph of remoteAudioGraphs.values()) {
+      const volKey = resolveParticipantVolKey(graph.participantId, targetRoom);
+      graph.participantId = volKey;
+      const effectiveVol = computeEffectiveAudioVolume(graph.sourceType, volKey);
+      graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
+    }
     for (const p of targetRoom.remoteParticipants.values()) {
-      const micVol = computeEffectiveAudioVolume(Track.Source.Microphone, p.sid);
-      const screenVol = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, p.sid);
+      const volKey = resolveParticipantVolKey(p.identity || p.sid, targetRoom);
+      const micEffective = computeEffectiveAudioVolume(Track.Source.Microphone, volKey);
+      const screenEffective = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, volKey);
       try {
-        p.setVolume(micVol, Track.Source.Microphone);
-        p.setVolume(screenVol, Track.Source.ScreenShareAudio);
+        p.setVolume(Math.min(1, micEffective), Track.Source.Microphone);
+        p.setVolume(Math.min(1, screenEffective), Track.Source.ScreenShareAudio);
       } catch { /* ignored */ }
     }
     if (typeof document !== 'undefined') {
       document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
+        const trackSid = el.id.replace(/^lk-audio-/, '');
+        if (remoteAudioGraphs.has(trackSid)) {
+          // Keep Chromium WebRTC decoding active while Web Audio GainNode drives output.
+          el.muted = true;
+          el.volume = 0;
+          return;
+        }
         const source = (el.dataset.source as Track.Source) || Track.Source.Microphone;
-        const pid = el.dataset.participantSid || '';
+        const pid = el.dataset.participantId || el.dataset.participantSid || '';
         el.muted = isDeafened;
-        el.volume = computeEffectiveAudioVolume(source, pid);
+        el.volume = Math.min(1, computeEffectiveAudioVolume(source, pid));
       });
     }
   }
@@ -1107,6 +1201,7 @@ function createMediaStore() {
     stopSpeakingWatchdog();
     speakingSeenAt.clear();
     destroyActiveNsProcessor();
+    clearAllRemoteAudioGraphs();
     if (!preserveLocalState) mutedByUser = false;
 
     if (typeof document !== 'undefined') {
@@ -1295,16 +1390,17 @@ function createMediaStore() {
         if (await abortIfStale()) return;
         audioOpts = initialAudioOpts;
 
-        // Defense-in-depth: if backend returned no key for a server E2EE channel, fetch directly from MLS
-        // and refuse silent fallback to unencrypted non-MLS voice.
+        // Defense-in-depth: if backend returned no key, fetch directly from MLS / DM call-key derivation
+        // and refuse silent fallback to unencrypted voice (fail-closed).
         let effectiveE2eeKey = tokenResp.e2eeKey ?? null;
-        if (!isDirectDm && !effectiveE2eeKey) {
+        if (!effectiveE2eeKey) {
           effectiveE2eeKey = await mlsApi.callKey(channelId).catch(() => null);
           if (await abortIfStale()) return;
         }
-        if (!isDirectDm && !effectiveE2eeKey) {
+        if (!effectiveE2eeKey) {
+          await invoke('leave_voice_channel').catch(() => {});
           throw new Error(
-            'Şifreli ses anahtarı (MLS E2EE) hazırlanamadı — şifresiz bağlantı reddedildi. Lütfen birkaç saniye sonra tekrar deneyin.'
+            'Şifreli ses anahtarı (E2EE) hazırlanamadı — şifresiz bağlantı güvenlik gereği reddedildi. Lütfen birkaç saniye sonra tekrar deneyin.'
           );
         }
         const effectiveE2eeScope = effectiveE2eeKey
@@ -1363,9 +1459,7 @@ function createMediaStore() {
             // the same epoch key identically.
             await provider.setKey(base64ToBytes(effectiveE2eeKey), initialKeyIndex);
           } catch (e2eeSetupErr) {
-            // E2EE unsupported/broken: never block the call. Fall back to a plain
-            // (transport-encrypted) room and keep the badge honest.
-            console.warn('[media] MLS media E2EE setup failed; continuing without it:', e2eeSetupErr);
+            console.warn('[media] MLS/DM media E2EE setup failed:', e2eeSetupErr);
             e2eeSetupFailed = true;
             const failedRoom = targetRoom;
             targetRoom = null;
@@ -1376,7 +1470,8 @@ function createMediaStore() {
               terminateE2eeWorker(worker);
             }
             targetWorker = null;
-            targetRoom = new Room(roomOpts as any);
+            await invoke('leave_voice_channel').catch(() => {});
+            throw new Error('Uçtan uca şifreleme (E2EE) kurulamadığı için arama güvenlik gereği sonlandırıldı.');
           }
           if (await abortIfStale()) return;
           if (!e2eeSetupFailed && keyProvider) {
@@ -1405,7 +1500,57 @@ function createMediaStore() {
           if (track.kind !== Track.Kind.Audio) return;
           if (typeof document === 'undefined') return;
 
-          const elId = `lk-audio-${track.sid}`;
+          const volKey = resolveParticipantVolKey(participantId, r);
+          const trackKey = track.sid || `${volKey}-${track.source}-${track.mediaStreamTrack?.id || 'audio'}`;
+          const elId = `lk-audio-${trackKey}`;
+          const isDeafened = get({ subscribe }).isDeafened;
+
+          const ensureWebAudioGain = (audioEl: HTMLAudioElement, outputDeviceId?: string | null): boolean => {
+            const mediaTrack = track.mediaStreamTrack;
+            if (typeof AudioContext === 'undefined' || !mediaTrack) return false;
+            try {
+              if (!remoteAudioCtx || remoteAudioCtx.state === 'closed') {
+                remoteAudioCtx = new AudioContext();
+              }
+              if (remoteAudioCtx.state === 'suspended') {
+                void remoteAudioCtx.resume().catch(() => {});
+              }
+              if (outputDeviceId && typeof (remoteAudioCtx as any).setSinkId === 'function') {
+                void (remoteAudioCtx as any).setSinkId(outputDeviceId).catch(() => {});
+              }
+              const existing = remoteAudioGraphs.get(trackKey);
+              const effectiveVol = computeEffectiveAudioVolume(track.source, volKey);
+              if (existing && existing.trackId === mediaTrack.id) {
+                existing.participantId = volKey;
+                existing.sourceType = track.source;
+                existing.gain.gain.value = isDeafened ? 0 : effectiveVol;
+              } else {
+                if (existing) disconnectRemoteAudioGraph(trackKey);
+                const stream = new MediaStream([mediaTrack]);
+                const source = remoteAudioCtx.createMediaStreamSource(stream);
+                const gain = remoteAudioCtx.createGain();
+                gain.gain.value = isDeafened ? 0 : effectiveVol;
+                source.connect(gain);
+                gain.connect(remoteAudioCtx.destination);
+                remoteAudioGraphs.set(trackKey, {
+                  source,
+                  gain,
+                  trackSid: trackKey,
+                  participantId: volKey,
+                  sourceType: track.source,
+                  trackId: mediaTrack.id,
+                });
+              }
+              audioEl.muted = true;
+              audioEl.volume = 0;
+              return true;
+            } catch (err) {
+              console.warn('[media] Web Audio GainNode setup failed, falling back to <audio> volume:', err);
+              disconnectRemoteAudioGraph(trackKey);
+              return false;
+            }
+          };
+
           // Skip re-attaching if this exact track is already cleanly attached and connected in DOM
           const alreadyAttached = track.attachedElements.find(
             (el): el is HTMLAudioElement => el instanceof HTMLAudioElement && el.id === elId && el.isConnected
@@ -1413,16 +1558,20 @@ function createMediaStore() {
           if (alreadyAttached) {
             alreadyAttached.dataset.source = track.source;
             if (participantId) alreadyAttached.dataset.participantSid = participantId;
-            const isDeafened = get({ subscribe }).isDeafened;
-            alreadyAttached.muted = isDeafened;
-            alreadyAttached.volume = computeEffectiveAudioVolume(
-              track.source,
-              alreadyAttached.dataset.participantSid || participantId
-            );
+            if (volKey) alreadyAttached.dataset.participantId = volKey;
+            if (!ensureWebAudioGain(alreadyAttached)) {
+              const eff = computeEffectiveAudioVolume(
+                track.source,
+                alreadyAttached.dataset.participantId || alreadyAttached.dataset.participantSid || participantId
+              );
+              alreadyAttached.muted = isDeafened;
+              alreadyAttached.volume = Math.min(1, eff);
+            }
             return;
           }
 
           // Properly detach any previously attached elements so Chromium never plays duplicate streams
+          disconnectRemoteAudioGraph(trackKey);
           track.detach().forEach((el) => {
             try {
               el.pause();
@@ -1443,17 +1592,22 @@ function createMediaStore() {
           audioEl.id = elId;
           audioEl.dataset.source = track.source;
           audioEl.dataset.participantSid = participantId;
+          audioEl.dataset.participantId = volKey;
           audioEl.autoplay = true;
-          const isDeafened = get({ subscribe }).isDeafened;
-          audioEl.muted = isDeafened;
-          audioEl.volume = computeEffectiveAudioVolume(track.source, participantId);
+          const usingGain = ensureWebAudioGain(audioEl);
+          if (!usingGain) {
+            audioEl.muted = isDeafened;
+            audioEl.volume = Math.min(1, computeEffectiveAudioVolume(track.source, volKey));
+          }
 
           settingsApi.get().then((st) => {
             if (st.outputDeviceId && typeof (audioEl as any).setSinkId === 'function') {
               (audioEl as any).setSinkId(st.outputDeviceId).catch(() => {});
             }
-            audioEl.muted = get({ subscribe }).isDeafened;
-            audioEl.volume = computeEffectiveAudioVolume(track.source, participantId);
+            if (!ensureWebAudioGain(audioEl, st.outputDeviceId ?? null)) {
+              audioEl.muted = get({ subscribe }).isDeafened;
+              audioEl.volume = Math.min(1, computeEffectiveAudioVolume(track.source, volKey));
+            }
           }).catch(() => {});
           document.body.appendChild(audioEl);
           void audioEl.play().catch(() => {});
@@ -1462,6 +1616,16 @@ function createMediaStore() {
 
         const detachAudioTrack = (track: RemoteTrack) => {
           if (track.kind !== Track.Kind.Audio) return;
+          const trackKey = track.sid || track.mediaStreamTrack?.id || '';
+          if (trackKey) {
+            disconnectRemoteAudioGraph(trackKey);
+          } else {
+            for (const [k, g] of Array.from(remoteAudioGraphs.entries())) {
+              if (g.trackId && g.trackId === track.mediaStreamTrack?.id) {
+                disconnectRemoteAudioGraph(k);
+              }
+            }
+          }
           track.detach().forEach((el) => {
             try {
               el.pause();
@@ -1469,7 +1633,7 @@ function createMediaStore() {
             } catch { /* best effort */ }
             el.remove();
           });
-          if (typeof document !== 'undefined') {
+          if (typeof document !== 'undefined' && track.sid) {
             const old = document.getElementById(`lk-audio-${track.sid}`) as HTMLAudioElement | null;
             if (old) {
               try {
@@ -1618,16 +1782,27 @@ function createMediaStore() {
             reconnectTimer = null;
           }
           if (room === r) {
-            update(s => ({
-              ...s,
-              connectionState: 'connected',
-              // Reconnect must not keep a stale encryption claim.
-              isE2ee: Boolean(r.localParticipant?.isE2EEEnabled),
-            }));
-            refresh();
-            syncLocalState();
-            startLatencyProbe();
-            void syncMicrophoneNoiseProcessor(r, currentMicSettings);
+            void (async () => {
+              const e2eeOk = await ensureRoomE2ee(r);
+              if (room !== r) return;
+              if (!e2eeOk) {
+                toastStore.error('Yeniden bağlanma sonrası E2EE doğrulanamadığı için arama sonlandırıldı.');
+                room = null;
+                await invoke('leave_voice_channel').catch(() => {});
+                await r.disconnect().catch(() => {});
+                resetState();
+                return;
+              }
+              update(s => ({
+                ...s,
+                connectionState: 'connected',
+                isE2ee: Boolean(r.localParticipant?.isE2EEEnabled),
+              }));
+              refresh();
+              syncLocalState();
+              startLatencyProbe();
+              void syncMicrophoneNoiseProcessor(r, currentMicSettings);
+            })();
           }
         });
 
@@ -1660,15 +1835,14 @@ function createMediaStore() {
         if (!keyProvider || !e2eeActive) {
           // FAIL CLOSED: no media may ever be published without SFrame E2EE.
           e2eeSetupFailed = true;
-          toastStore.error(
-            'Uçtan uca şifreleme (E2EE) kurulamadığı için arama güvenlik gereği sonlandırıldı.',
-          );
+          const failMsg = 'Uçtan uca şifreleme (E2EE) kurulamadığı için arama güvenlik gereği sonlandırıldı.';
+          await invoke('leave_voice_channel').catch(() => {});
           await r.disconnect().catch(() => {});
           if (room === r) {
             room = null;
             resetState();
           }
-          return;
+          throw new Error(failMsg);
         }
 
         update(s => ({
@@ -1798,14 +1972,19 @@ function createMediaStore() {
       if (!peerId) throw new Error('Arama yapılacak kullanıcı bulunamadı.');
       const video = Boolean(opts.video);
       const current = get({ subscribe });
-      if (current.isInCall && current.channelId === channelId) {
-        if (video && !current.isCameraOn) await this.toggleCamera();
-      } else if (current.isInCall) {
-        await this.switchVoiceChannel(channelId, video, true);
-      } else {
-        await this.joinVoice(channelId, video, false, true);
-      }
       callPeerId = peerId;
+      try {
+        if (current.isInCall && current.channelId === channelId) {
+          if (video && !current.isCameraOn) await this.toggleCamera();
+        } else if (current.isInCall) {
+          await this.switchVoiceChannel(channelId, video, true);
+        } else {
+          await this.joinVoice(channelId, video, false, true);
+        }
+      } catch (err) {
+        if (callPeerId === peerId) callPeerId = null;
+        throw err;
+      }
       try {
         await invoke('broadcast_call_signal', {
           input: { kind: 'call_invite', channelId, peerId, video },
@@ -1981,32 +2160,52 @@ function createMediaStore() {
      */
     setParticipantVolume(participantSid: string, volume: number) {
       const clamped = Math.min(2, Math.max(0, volume));
-      participantVolumeMap[participantSid] = clamped;
+      const volKey = resolveParticipantVolKey(participantSid);
+      participantVolumeMap[volKey] = clamped;
+      if (volKey !== participantSid) participantVolumeMap[participantSid] = clamped;
       if (typeof window !== 'undefined') {
         try {
-          localStorage.setItem(`veil_voice_vol_${participantSid}`, String(clamped));
+          localStorage.setItem(`veil_voice_vol_${volKey}`, String(clamped));
         } catch { /* ignored */ }
       }
       if (!room) return;
       let p = room.remoteParticipants.get(participantSid);
       if (!p) {
         p = Array.from(room.remoteParticipants.values()).find(
-          (x) => x.identity === participantSid || x.sid === participantSid
+          (x) =>
+            x.identity === participantSid ||
+            x.sid === participantSid ||
+            x.identity.replace(/^bot-/, '') === volKey
         );
       }
       if (p) {
         if (p.sid !== participantSid) {
           participantVolumeMap[p.sid] = clamped;
         }
-        const effectiveVol = computeEffectiveAudioVolume(Track.Source.Microphone, p.sid);
+        const isDeafened = get({ subscribe }).isDeafened;
+        const effectiveVol = computeEffectiveAudioVolume(Track.Source.Microphone, volKey);
         try {
-          p.setVolume(effectiveVol, Track.Source.Microphone);
+          p.setVolume(Math.min(1, effectiveVol), Track.Source.Microphone);
         } catch { /* ignored */ }
         for (const pub of p.audioTrackPublications.values()) {
-          if (pub.track && pub.source !== Track.Source.ScreenShareAudio && typeof document !== 'undefined') {
-            const el = document.getElementById(`lk-audio-${pub.track.sid}`) as HTMLAudioElement | null;
-            if (el) {
-              el.volume = effectiveVol;
+          if (pub.track && pub.source !== Track.Source.ScreenShareAudio) {
+            const trackKey = pub.track.sid || pub.track.mediaStreamTrack?.id || '';
+            const graph = trackKey ? remoteAudioGraphs.get(trackKey) : undefined;
+            if (graph) {
+              graph.participantId = volKey;
+              graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
+            }
+            if (typeof document !== 'undefined' && trackKey) {
+              const el = document.getElementById(`lk-audio-${trackKey}`) as HTMLAudioElement | null;
+              if (el) {
+                if (graph) {
+                  el.muted = true;
+                  el.volume = 0;
+                } else {
+                  el.muted = isDeafened;
+                  el.volume = Math.min(1, effectiveVol);
+                }
+              }
             }
           }
         }
@@ -2018,32 +2217,52 @@ function createMediaStore() {
      */
     setScreenShareVolume(participantSid: string, volume: number) {
       const clamped = Math.min(1, Math.max(0, volume));
-      screenShareVolumeMap[participantSid] = clamped;
+      const volKey = resolveParticipantVolKey(participantSid);
+      screenShareVolumeMap[volKey] = clamped;
+      if (volKey !== participantSid) screenShareVolumeMap[participantSid] = clamped;
       if (typeof window !== 'undefined') {
         try {
-          localStorage.setItem(`veil_screen_vol_${participantSid}`, String(clamped));
+          localStorage.setItem(`veil_screen_vol_${volKey}`, String(clamped));
         } catch { /* ignored */ }
       }
       if (!room) return;
       let p = room.remoteParticipants.get(participantSid);
       if (!p) {
         p = Array.from(room.remoteParticipants.values()).find(
-          (x) => x.identity === participantSid || x.sid === participantSid
+          (x) =>
+            x.identity === participantSid ||
+            x.sid === participantSid ||
+            x.identity.replace(/^bot-/, '') === volKey
         );
       }
       if (p) {
         if (p.sid !== participantSid) {
           screenShareVolumeMap[p.sid] = clamped;
         }
-        const effectiveVol = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, p.sid);
+        const isDeafened = get({ subscribe }).isDeafened;
+        const effectiveVol = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, volKey);
         try {
-          p.setVolume(effectiveVol, Track.Source.ScreenShareAudio);
+          p.setVolume(Math.min(1, effectiveVol), Track.Source.ScreenShareAudio);
         } catch { /* ignored */ }
         for (const pub of p.audioTrackPublications.values()) {
-          if (pub.track && pub.source === Track.Source.ScreenShareAudio && typeof document !== 'undefined') {
-            const el = document.getElementById(`lk-audio-${pub.track.sid}`) as HTMLAudioElement | null;
-            if (el) {
-              el.volume = effectiveVol;
+          if (pub.track && pub.source === Track.Source.ScreenShareAudio) {
+            const trackKey = pub.track.sid || pub.track.mediaStreamTrack?.id || '';
+            const graph = trackKey ? remoteAudioGraphs.get(trackKey) : undefined;
+            if (graph) {
+              graph.participantId = volKey;
+              graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
+            }
+            if (typeof document !== 'undefined' && trackKey) {
+              const el = document.getElementById(`lk-audio-${trackKey}`) as HTMLAudioElement | null;
+              if (el) {
+                if (graph) {
+                  el.muted = true;
+                  el.volume = 0;
+                } else {
+                  el.muted = isDeafened;
+                  el.volume = Math.min(1, effectiveVol);
+                }
+              }
             }
           }
         }
@@ -2058,21 +2277,23 @@ function createMediaStore() {
     /** Tüm katılımcıların genel ses seviyesini ayarla (0..1) — hem mikrofon hem ekran paylaşımı sesi. */
     setMasterVolume(volume: number) {
       masterVolume = Math.min(1, Math.max(0, volume));
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(MASTER_VOL_KEY, String(masterVolume));
+        } catch { /* ignored */ }
+      }
       if (!room) return;
       applyAudioVolumesForRoom(room);
     },
 
+    /** Mevcut genel çıktı ses seviyesi (0..1). */
+    getMasterVolume(): number {
+      return masterVolume;
+    },
+
     /** Bir katılımcının mevcut ses seviyesi (0..2; bilinmiyorsa 1). */
     getParticipantVolume(participantSid: string): number {
-      const stored = getParticipantVolumeInternal(participantSid);
-      if (!room) return stored;
-      let p = room.remoteParticipants.get(participantSid);
-      if (!p) {
-        p = Array.from(room.remoteParticipants.values()).find(
-          (x) => x.identity === participantSid || x.sid === participantSid
-        );
-      }
-      return p?.getVolume() ?? stored;
+      return getParticipantVolumeInternal(participantSid);
     },
 
     async toggleCamera() {
@@ -2327,7 +2548,13 @@ function createMediaStore() {
       // silently turn the camera light on.
       if (kind === 'videoinput' && !get({ subscribe }).isCameraOn) return;
       const applyOutputSink = async () => {
-        if (kind !== 'audiooutput' || typeof document === 'undefined') return;
+        if (kind !== 'audiooutput') return;
+        if (remoteAudioCtx && typeof (remoteAudioCtx as any).setSinkId === 'function') {
+          try {
+            await (remoteAudioCtx as any).setSinkId(deviceId);
+          } catch { /* AudioContext may not support setSinkId */ }
+        }
+        if (typeof document === 'undefined') return;
         const elements = document.querySelectorAll<HTMLAudioElement>('audio');
         for (const el of Array.from(elements)) {
           try {
@@ -2356,8 +2583,15 @@ function createMediaStore() {
         try {
           const lp = room.localParticipant;
           if (kind === 'audioinput') {
-            // A removed/unplugged device falls back to the system default instead
-            // of throwing out of the switch handler.
+            audioOpts = await loadAudioOpts();
+            const cur = get({ subscribe });
+            let pttActive = false;
+            try {
+              pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+            } catch { /* default off */ }
+            if (cur.isMuted || cur.isDeafened || pttActive) {
+              return;
+            }
             const switched = await enableMicrophoneWithFallback(room, {
               ...audioOpts,
               deviceId: { exact: deviceId },
@@ -2421,41 +2655,49 @@ function createMediaStore() {
       const refreshSeq = ++e2eeRefreshSeq;
       const superseded = () =>
         refreshSeq !== e2eeRefreshSeq || room !== r || activeKeyProvider !== provider;
-      try {
-        // Read the MLS epoch *before* exporting so the new key can be labelled
-        // with the same index every participant uses for that epoch. If the
-        // export itself advances the epoch, the next `mls:commit` refresh will
-        // re-install the same material at the newer index.
-        const status = await mlsApi.channelStatus(channelId).catch(() => null);
-        if (superseded()) return;
-        const epoch =
-          status && Number.isFinite(status.epoch) ? Math.max(0, Math.trunc(status.epoch)) : null;
-
-        const nextKey = await mlsApi.callKey(channelId);
-        // A newer call/room/refresh may have replaced this session while we awaited MLS.
-        if (!nextKey || superseded()) return;
-        if (nextKey === e2eeKeyFingerprint && (epoch === null || epoch <= e2eeKeyIndex)) {
-          // Same epoch material: nothing to rotate, but make sure E2EE is still
-          // actually enabled and the badge matches reality.
-          await ensureRoomE2ee(r);
-          return;
+      const delays = [0, 600, 1500];
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < delays.length; attempt++) {
+        if (delays[attempt] > 0) {
+          await new Promise((res) => setTimeout(res, delays[attempt]));
+          if (superseded()) return;
         }
-        const nextKeyIndex = Math.max(e2eeKeyIndex + 1, epoch ?? 0);
-        await provider.setKey(base64ToBytes(nextKey), nextKeyIndex);
-        if (superseded()) return;
-        e2eeKeyIndex = nextKeyIndex;
-        e2eeKeyFingerprint = nextKey;
-        // If E2EE had failed to arm at join time, retry now that the epoch key is
-        // installed; a failed retry still never blocks the call.
-        await ensureRoomE2ee(r);
-      } catch (err) {
-        console.error('MLS voice E2EE key rotation failed — disconnecting', err);
-        toastStore.error('Uçtan uca şifreleme (E2EE) anahtarı yenilenemediği için arama sonlandırıldı.');
-        const active = room;
-        room = null;
-        if (active) await active.disconnect().catch(() => {});
-        resetState();
+        try {
+          const status = await mlsApi.channelStatus(channelId).catch(() => null);
+          if (superseded()) return;
+          const epoch =
+            status && Number.isFinite(status.epoch) ? Math.max(0, Math.trunc(status.epoch)) : null;
+
+          const nextKey = await mlsApi.callKey(channelId);
+          if (!nextKey) {
+            throw new Error('Boş E2EE arama anahtarı döndü.');
+          }
+          if (superseded()) return;
+          if (nextKey === e2eeKeyFingerprint && (epoch === null || epoch <= e2eeKeyIndex)) {
+            const ok = await ensureRoomE2ee(r);
+            if (!ok) throw new Error('E2EE room arm check failed');
+            return;
+          }
+          const nextKeyIndex = Math.max(e2eeKeyIndex + 1, epoch ?? 0);
+          await provider.setKey(base64ToBytes(nextKey), nextKeyIndex);
+          if (superseded()) return;
+          e2eeKeyIndex = nextKeyIndex;
+          e2eeKeyFingerprint = nextKey;
+          const ok = await ensureRoomE2ee(r);
+          if (!ok) throw new Error('E2EE room arm check failed');
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (superseded()) return;
+        }
       }
+      console.error('MLS voice E2EE key rotation failed after retries — disconnecting', lastErr);
+      toastStore.error('Uçtan uca şifreleme (E2EE) anahtarı yenilenemediği için arama sonlandırıldı.');
+      await invoke('leave_voice_channel').catch(() => {});
+      const active = room;
+      room = null;
+      if (active) await active.disconnect().catch(() => {});
+      resetState();
     },
   };
 
@@ -2463,20 +2705,24 @@ function createMediaStore() {
     if (!room) return;
     const parts: ParticipantInfo[] = Array.from(room.remoteParticipants.values()).map(p => {
       let avatarHash: string | null = null;
+      let isBot = p.identity?.startsWith('bot-') ?? false;
       try {
         if (p.metadata) {
           const meta = JSON.parse(p.metadata);
           avatarHash = meta.avatarHash || meta.avatar_hash || null;
+          if (meta.isBot === true || meta.is_bot === true) isBot = true;
         }
       } catch { /* ignore */ }
       return {
         id: p.sid,
+        userId: p.identity ? p.identity.replace(/^bot-/, '') : p.sid,
         name: p.name ?? p.identity,
         avatarHash,
         isMuted: !p.isMicrophoneEnabled,
         isSpeaking: p.isSpeaking,
         isVideoOn: p.isCameraEnabled,
         isScreenSharing: p.isScreenShareEnabled,
+        isBot,
       };
     });
     update(s => ({ ...s, participants: parts }));

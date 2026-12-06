@@ -13,6 +13,7 @@
   import StreamerBanner from './StreamerBanner.svelte';
   import ChannelList from './ChannelList.svelte';
   import MemberList from './MemberList.svelte';
+  import DmProfileSidebar from '../social/DmProfileSidebar.svelte';
   import ChatView from '../chat/ChatView.svelte';
   import SettingsModal from '../settings/SettingsModal.svelte';
 
@@ -30,6 +31,7 @@
   import Modal from '../ui/Modal.svelte';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
   import InputDialog from '../ui/InputDialog.svelte';
+  import QuickSwitcher from '../ui/QuickSwitcher.svelte';
 
   const ui = $derived($uiStore);
   const media = $derived($mediaStore);
@@ -52,11 +54,13 @@
 
   const activeDmChannel = $derived(spaces.dmChannels.find(d => d.id === ui.activeDmId) ?? null);
   const isGroupDm = $derived(activeDmChannel?.channelType === 'group_dm');
-  // MemberList yalnızca Sunucularda veya Grup DM'lerde açılır; 1:1 DM'de asla açılmaz.
+  // MemberList yalnızca Sunucularda veya Grup DM'lerde açılır; 1:1 DM'de ise DmProfileSidebar gösterilir.
   const canShowMembers = $derived(Boolean(ui.activeChannelId) || (Boolean(ui.activeDmId) && isGroupDm));
   const shouldRenderMembers = $derived(ui.showMemberList && canShowMembers);
+  const isOneToOneDm = $derived(Boolean(ui.activeDmId) && !ui.activeChannelId && !isGroupDm && Boolean(activeDmChannel));
+  const shouldRenderDmProfile = $derived(isOneToOneDm && ui.showDmProfile);
 
-  const modalData = $derived(ui.modalData as { displayName?: string; username?: string; spaceId?: string; channelId?: string } | null);
+  const modalData = $derived(ui.modalData as { userId?: string; displayName?: string; username?: string; spaceId?: string; channelId?: string } | null);
   const profileTitle = $derived(modalData?.displayName ?? modalData?.username ?? 'Profil');
   const spaceModalTitle = $derived(
     modalData?.spaceId ? spaces.spaces.find(s => s.id === modalData.spaceId)?.name : null
@@ -386,6 +390,15 @@
     addRealtimeListener('friends:changed', () => {
       dmsReloader.schedule();
     });
+
+    const onGlobalKeydown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        uiStore.toggleQuickSwitcher();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeydown);
+    unlistens.push(() => window.removeEventListener('keydown', onGlobalKeydown));
   });
 
   onDestroy(() => {
@@ -440,6 +453,7 @@
 <div
   class="veil-app"
   class:with-members={shouldRenderMembers}
+  class:with-dm-profile={shouldRenderDmProfile}
   class:veil-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
   data-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
 >
@@ -486,9 +500,11 @@
     {/if}
   </main>
 
-  <!-- Member list (rendered only for spaces and group DMs) -->
+  <!-- Member list (rendered for spaces and group DMs) or DM profile panel (1:1 DMs) -->
   {#if shouldRenderMembers}
     <MemberList />
+  {:else if shouldRenderDmProfile && activeDmChannel}
+    <DmProfileSidebar dmChannel={activeDmChannel} />
   {/if}
 </div>
 
@@ -513,7 +529,9 @@
   </Modal>
 {:else if ui.openModal === 'user-profile'}
   <Modal open hideHeader onClose={closeModal}>
-    <UserProfile />
+    {#key modalData?.userId ?? 'self'}
+      <UserProfile />
+    {/key}
   </Modal>
 {:else if ui.openModal === 'channel-edit'}
   <Modal open title="Kanal Ayarları & İzinler" size="xl" onClose={closeModal}>
@@ -534,6 +552,9 @@
     <RoleEditor />
   </Modal>
 {/if}
+
+<!-- Global Quick Switcher (Ctrl+K / Cmd+K) -->
+<QuickSwitcher open={ui.quickSwitcherOpen} onClose={() => uiStore.closeQuickSwitcher()} />
 
 <!-- Custom confirmation dialog — replaces browser/webview confirm() -->
 <ConfirmDialog />

@@ -182,7 +182,7 @@
   }
 
   async function exportData() {
-    const path = await save({ title: 'veilanon yedek dosyası', defaultPath: 'veilanon-backup.veil', filters: [{ name: 'veilanon arşivi', extensions: ['veil', 'zip'] }] });
+    const path = await save({ title: 'LD Chat yedek dosyası', defaultPath: 'ldchat-backup.ldchat', filters: [{ name: 'LD Chat arşivi', extensions: ['ldchat', 'veil', 'zip'] }] });
     if (!path) return;
     busy = true;
     try {
@@ -196,7 +196,7 @@
   }
 
   async function importData() {
-    const path = await open({ title: 'veilanon arşivi seç', multiple: false, filters: [{ name: 'veilanon arşivi', extensions: ['veil', 'zip'] }] });
+    const path = await open({ title: 'LD Chat arşivi seç', multiple: false, filters: [{ name: 'LD Chat arşivi', extensions: ['ldchat', 'veil', 'zip'] }] });
     if (!path || typeof path !== 'string') return;
     const pass = await uiStore.promptInput('Arşivi açmak için parolanı gir:', {
       title: 'Verileri İçe Aktar',

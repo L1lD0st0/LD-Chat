@@ -548,6 +548,7 @@ pub fn run() {
             social::dm_open,
             social::dm_list,
             social::group_dm_create,
+            social::channel_members_list,
             social::presence_update,
             social::typing_set,
             activity::get_local_activity,

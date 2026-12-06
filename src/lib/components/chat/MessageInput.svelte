@@ -18,11 +18,19 @@
   import type { Message } from '$lib/stores/messages';
   import { detectDomains, containsUnsuppressedLink } from '$lib/utils/domainDetector';
   import { listCommands, type BotCommand } from '$lib/bots/api';
+  import { privacySettingsStore } from '$lib/stores/privacySettings';
 
-  let { channelId, placeholder = 'Mesaj yaz...' } = $props<{
+  let { channelId, placeholder = 'Mesaj yaz...', slowModeSeconds = 0 } = $props<{
     channelId: string;
     placeholder?: string;
+    slowModeSeconds?: number;
   }>();
+
+  function formatSlowModeLabel(sec: number): string {
+    if (sec >= 3600) return `${Math.round(sec / 3600)} sa`;
+    if (sec >= 60) return `${Math.round(sec / 60)} dk`;
+    return `${sec} sn`;
+  }
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -59,13 +67,23 @@
   const slashOpen = $derived(slashQuery !== null && !slashDismissed && Boolean(ui.activeSpaceId));
   // ── @mention autocomplete ──────────────────────────────────────────────
   let mentionMembers = $state<MemberInfo[]>([]);
+  let mentionMembersSpaceId = $state<string | null>(null);
   let mentionIndex = $state(0);
   let mentionDismissed = $state(false);
   let mentionLoading = $state(false);
+  let cursorPos = $state(0);
 
-  const mentionToken = $derived.by<{ query: string } | null>(() => {
-    const match = /(^|\s)@([^\s@]{0,40})$/.exec(content);
-    return match ? { query: match[2] } : null;
+  function updateCursorPos() {
+    cursorPos = textareaEl?.selectionStart ?? content.length;
+  }
+
+  const mentionToken = $derived.by<{ query: string; start: number; end: number } | null>(() => {
+    const end = Math.min(cursorPos, content.length);
+    const before = content.slice(0, end);
+    const match = /(^|\s)@([^\s@]{0,40})$/.exec(before);
+    if (!match) return null;
+    const start = match.index + match[1].length;
+    return { query: match[2], start, end };
   });
 
   const mentionOpen = $derived(
@@ -104,13 +122,31 @@
   const mentionActiveIndex = $derived(Math.min(mentionIndex, Math.max(mentionMatches.length - 1, 0)));
 
   $effect(() => {
+    const spaceId = ui.activeSpaceId ?? null;
+    if (spaceId !== mentionMembersSpaceId) {
+      mentionMembersSpaceId = spaceId;
+      mentionMembers = [];
+      mentionLoading = false;
+    }
+  });
+
+  $effect(() => {
     if (!mentionOpen || mentionMembers.length > 0 || mentionLoading) return;
     const spaceId = ui.activeSpaceId;
     if (!spaceId) return;
+    const targetSpace = spaceId;
     mentionLoading = true;
-    memberApi.list(spaceId)
-      .then((rows) => { mentionMembers = rows; })
-      .catch(() => { mentionMembers = []; })
+    memberApi.list(targetSpace)
+      .then((rows) => {
+        if (ui.activeSpaceId === targetSpace) {
+          mentionMembers = rows;
+        }
+      })
+      .catch(() => {
+        if (ui.activeSpaceId === targetSpace) {
+          mentionMembers = [];
+        }
+      })
       .finally(() => { mentionLoading = false; });
   });
 
@@ -173,8 +209,9 @@
 
   $effect(() => {
     const url = detectedUrl;
+    const allowPreview = $privacySettingsStore.linkPreviews;
     if (linkPreviewDebounce) clearTimeout(linkPreviewDebounce);
-    if (!url || url === dismissedUrl) {
+    if (!allowPreview || !url || url === dismissedUrl) {
       linkPreview = null;
       linkPreviewLoading = false;
       return;
@@ -269,9 +306,15 @@
 
       // 2. Load draft for the channel we are entering
       activeTrackedChannel = nextChannel;
+      uploadMenuOpen = false;
+      pickerOpen = false;
+      gifPickerOpen = false;
+      mentionDismissed = false;
+      slashDismissed = false;
       if (nextChannel) {
         const draft = draftStore.getDraft(nextChannel);
         content = draft?.content ?? '';
+        cursorPos = content.length;
         pendingFiles = draft?.files ? [...draft.files] : [];
         if (draft?.replyTo) {
           uiStore.setReplyTo(draft.replyTo);
@@ -284,6 +327,32 @@
         resizeTextarea();
       });
     }
+  });
+
+  onMount(() => {
+    function handleOutsideMouseDown(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (uploadMenuOpen && !target.closest('.veil-upload-wrap')) {
+        uploadMenuOpen = false;
+      }
+      if (pickerOpen && !target.closest('.veil-eg-wrap')) {
+        pickerOpen = false;
+      }
+      if (gifPickerOpen && !target.closest('.veil-send-wrap')) {
+        gifPickerOpen = false;
+      }
+      if (mentionOpen && !target.closest('.veil-mention-menu') && !target.closest('.veil-message-textarea')) {
+        mentionDismissed = true;
+      }
+      if (slashOpen && !target.closest('.veil-slash-menu') && !target.closest('.veil-message-textarea')) {
+        slashDismissed = true;
+      }
+    }
+    window.addEventListener('mousedown', handleOutsideMouseDown);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideMouseDown);
+    };
   });
 
   onDestroy(() => {
@@ -309,6 +378,10 @@
 
   function sendTyping() {
     if (!channelId) return;
+    if (!$privacySettingsStore.showTypingIndicator) {
+      if (typingSent) stopTypingNow(channelId);
+      return;
+    }
     if (typingTimer) clearTimeout(typingTimer);
     if (!typingSent) {
       typingSent = true;
@@ -400,13 +473,13 @@
     const lastOwn = [...list].reverse().find(m => m.senderId === myId || m.isOwn || m.senderId === 'self');
     const hasAtt = !!(lastOwn && Array.isArray((lastOwn as any).attachments) && (lastOwn as any).attachments.length > 0);
     if (!lastOwn || (!lastOwn.content && !hasAtt)) return;
-    const next = await uiStore.promptInput('Mesajı düzenle:', {
-      title: 'Son Mesajı Düzenle',
-      confirmLabel: 'Kaydet',
-      defaultValue: lastOwn.content ?? '',
-    });
-    if (next === null || next.trim() === (lastOwn.content ?? '')) return;
     try {
+      const next = await uiStore.promptInput('Mesajı düzenle:', {
+        title: 'Son Mesajı Düzenle',
+        confirmLabel: 'Kaydet',
+        defaultValue: lastOwn.content ?? '',
+      });
+      if (next === null || next.trim() === (lastOwn.content ?? '')) return;
       const edited = await messageApi.edit(lastOwn.id, next.trim());
       messageStore.patchMessage(channelId, lastOwn.id, {
         content: edited.content,
@@ -415,14 +488,27 @@
       toastStore.success('Mesaj düzenlendi.');
     } catch {
       toastStore.error('Mesaj düzenlenemedi.');
+    } finally {
+      void tick().then(() => textareaEl?.focus());
     }
   }
 
   function completeMention(name: string): void {
-    content = content.replace(/(^|\s)@([^\s@]{0,40})$/, (_m, lead) => `${lead}@${name} `);
+    const tok = mentionToken;
+    const inserted = `@${name} `;
+    let nextPos: number;
+    if (tok) {
+      content = `${content.slice(0, tok.start)}${inserted}${content.slice(tok.end)}`;
+      nextPos = tok.start + inserted.length;
+    } else {
+      content = content.replace(/(^|\s)@([^\s@]{0,40})$/, (_m, lead) => `${lead}${inserted}`);
+      nextPos = content.length;
+    }
+    cursorPos = nextPos;
     mentionDismissed = true;
     void tick().then(() => {
       textareaEl?.focus();
+      textareaEl?.setSelectionRange(nextPos, nextPos);
       resizeTextarea();
       syncDraft();
     });
@@ -478,14 +564,19 @@
       e.preventDefault();
       send();
     } else if (e.key === 'Escape') {
-      if (ui.replyTo) {
+      if (gifPickerOpen) {
+        e.preventDefault();
+        gifPickerOpen = false;
+      } else if (uploadMenuOpen) {
+        e.preventDefault();
+        uploadMenuOpen = false;
+      } else if (pickerOpen) {
+        e.preventDefault();
+        pickerOpen = false;
+      } else if (ui.replyTo) {
         e.preventDefault();
         uiStore.setReplyTo(null);
         syncDraft();
-      }
-      if (pickerOpen) {
-        e.preventDefault();
-        pickerOpen = false;
       }
     } else if (e.key === 'ArrowUp' && content === '' && pendingFiles.length === 0) {
       e.preventDefault();
@@ -500,6 +591,7 @@
   }
 
   function onInput() {
+    updateCursorPos();
     mentionDismissed = false;
     mentionIndex = 0;
     resizeTextarea();
@@ -805,12 +897,15 @@
     sendTyping();
   }
 
-  function pickGif(gif: GiphyGif) {
+  async function pickGif(gif: GiphyGif) {
     gifPickerOpen = false;
-    // GIF de düz metin gibi mevcut gönderme yolundan geçer:
-    // E2EE şifreleme, iyimser yerel yankı ve hata geri yükleme aynı kalır.
-    content = gif.fullUrl;
-    void send();
+    try {
+      await messageStore.sendMessage(channelId, gif.fullUrl);
+    } catch {
+      toastStore.error('GIF gönderilemedi.');
+    } finally {
+      void tick().then(() => textareaEl?.focus());
+    }
   }
 
   function removePending(index: number) {
@@ -863,26 +958,88 @@
     <span class="locked-text">Bu kanala mesaj gönderme yetkiniz bulunmuyor.</span>
   </div>
 {:else}
-<div class="veil-message-box" role="form" aria-label="Mesaj gir">
-  {#if ui.replyTo && ui.replyTo.channelId === channelId}
-    <div class="veil-reply-target">
-      <span class="veil-reply-arrow">↩</span>
-      <span class="veil-reply-meta">
-        <span class="veil-reply-author">{ui.replyTo.author}</span>
-        <span class="veil-reply-snippet">{ui.replyTo.content || 'Mesaj'}</span>
-      </span>
-      <button
-        type="button"
-        class="btn-icon veil-reply-cancel"
-        aria-label="Yanıtı iptal et"
-        title="Yanıtı iptal et"
-        onclick={() => uiStore.setReplyTo(null)}
-      >
-        <Icon name="x" size={13} />
-      </button>
+<div class="veil-composer-root">
+  {#if (ui.replyTo && ui.replyTo.channelId === channelId) || pendingFiles.length > 0 || (detectedUrl && dismissedUrl !== detectedUrl && (linkPreview || linkPreviewLoading))}
+    <div class="veil-composer-stack">
+      {#if ui.replyTo && ui.replyTo.channelId === channelId}
+        <div class="veil-reply-target">
+          <span class="veil-reply-arrow">↩</span>
+          <span class="veil-reply-meta">
+            <span class="veil-reply-author">{ui.replyTo.author}</span>
+            <span class="veil-reply-snippet">{ui.replyTo.content || 'Mesaj'}</span>
+          </span>
+          <button
+            type="button"
+            class="btn-icon veil-reply-cancel"
+            aria-label="Yanıtı iptal et"
+            title="Yanıtı iptal et"
+            onclick={() => uiStore.setReplyTo(null)}
+          >
+            <Icon name="x" size={13} />
+          </button>
+        </div>
+      {/if}
+
+      {#if pendingFiles.length > 0}
+        <div class="veil-pending-files" aria-label="Bekleyen dosyalar">
+          {#each pendingFiles as file, i (file.fileId)}
+            <span class="veil-pending-file" title={file.name}>
+              <Icon name="upload" size={12} />
+              <span class="veil-pending-name">{file.name}</span>
+              <span class="veil-pending-size">{formatBytes(file.sizeBytes)}</span>
+              <button
+                type="button"
+                class="btn-icon veil-pending-remove"
+                aria-label="Dosyayı kaldır"
+                onclick={() => removePending(i)}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </span>
+          {/each}
+        </div>
+      {/if}
+
+      {#if detectedUrl && dismissedUrl !== detectedUrl && (linkPreview || linkPreviewLoading)}
+        <div class="veil-composer-link-preview" role="region" aria-label="Bağlantı önizleme çubuğu">
+          <div class="veil-clp-info">
+            {#if linkPreview?.image}
+              <img src={linkPreview.image} alt="" class="veil-clp-thumb" />
+            {:else}
+              <div class="veil-clp-icon">
+                <Icon name="link" size={14} />
+              </div>
+            {/if}
+            <div class="veil-clp-text">
+              <span class="veil-clp-title">{linkPreview?.title || detectedUrl}</span>
+              <span class="veil-clp-domain">{linkPreview?.siteName || 'Web Bağlantısı'}</span>
+            </div>
+          </div>
+          <div class="veil-clp-controls">
+            <label class="veil-clp-toggle" title="Önizlemeyi aç / kapat">
+              <input
+                type="checkbox"
+                checked={linkPreviewEnabled}
+                onchange={(e) => (linkPreviewEnabled = (e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span class="veil-clp-toggle-label">{linkPreviewEnabled ? 'Önizleme Açık' : 'Önizleme Kapalı'}</span>
+            </label>
+            <button
+              type="button"
+              class="btn-icon veil-clp-close"
+              onclick={dismissLinkPreview}
+              title="Önizlemeyi kaldır"
+              aria-label="Önizlemeyi kaldır"
+            >
+              <Icon name="x" size={13} />
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
   {/if}
 
+<div class="veil-message-box" role="form" aria-label="Mesaj gir">
   {#if slashOpen}
     <div class="veil-slash-menu" role="listbox" aria-label="Eğik çizgi komutları">
       {#if slashLoading && slashMatches.length === 0}
@@ -924,66 +1081,9 @@
     </div>
   {/if}
 
-  {#if pendingFiles.length > 0}
-    <div class="veil-pending-files" aria-label="Bekleyen dosyalar">
-      {#each pendingFiles as file, i (file.fileId)}
-        <span class="veil-pending-file" title={file.name}>
-          <Icon name="upload" size={12} />
-          <span class="veil-pending-name">{file.name}</span>
-          <span class="veil-pending-size">{formatBytes(file.sizeBytes)}</span>
-          <button
-            type="button"
-            class="btn-icon veil-pending-remove"
-            aria-label="Dosyayı kaldır"
-            onclick={() => removePending(i)}
-          >
-            <Icon name="x" size={12} />
-          </button>
-        </span>
-      {/each}
-    </div>
-  {/if}
-
-  {#if detectedUrl && dismissedUrl !== detectedUrl && (linkPreview || linkPreviewLoading)}
-    <div class="veil-composer-link-preview" role="region" aria-label="Bağlantı önizleme çubuğu">
-      <div class="veil-clp-info">
-        {#if linkPreview?.image}
-          <img src={linkPreview.image} alt="" class="veil-clp-thumb" />
-        {:else}
-          <div class="veil-clp-icon">
-            <Icon name="link" size={14} />
-          </div>
-        {/if}
-        <div class="veil-clp-text">
-          <span class="veil-clp-title">{linkPreview?.title || detectedUrl}</span>
-          <span class="veil-clp-domain">{linkPreview?.siteName || 'Web Bağlantısı'}</span>
-        </div>
-      </div>
-      <div class="veil-clp-controls">
-        <label class="veil-clp-toggle" title="Önizlemeyi aç / kapat">
-          <input
-            type="checkbox"
-            checked={linkPreviewEnabled}
-            onchange={(e) => (linkPreviewEnabled = (e.currentTarget as HTMLInputElement).checked)}
-          />
-          <span class="veil-clp-toggle-label">{linkPreviewEnabled ? 'Önizleme Açık' : 'Önizleme Kapalı'}</span>
-        </label>
-        <button
-          type="button"
-          class="btn-icon veil-clp-close"
-          onclick={dismissLinkPreview}
-          title="Önizlemeyi kaldır"
-          aria-label="Önizlemeyi kaldır"
-        >
-          <Icon name="x" size={13} />
-        </button>
-      </div>
-    </div>
-  {/if}
-
   <div class="veil-upload-wrap">
     <button
-      class="btn-icon"
+      class="veil-attach-circle-btn"
       title={canAttach ? 'Dosya ekle' : 'Dosya ekleme izniniz yok'}
       aria-label="Dosya ekle"
       aria-expanded={uploadMenuOpen}
@@ -993,7 +1093,7 @@
       {#if uploading}
         <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
       {:else}
-        <Icon name="plus" size={18} />
+        <Icon name="plus" size={15} />
       {/if}
     </button>
     {#if uploadMenuOpen}
@@ -1074,6 +1174,8 @@
       maxlength={4000}
       onkeydown={onKeydown}
       oninput={onInput}
+      onclick={updateCursorPos}
+      onkeyup={updateCursorPos}
       onpaste={onPaste}
       ondrop={onDrop}
       onfocus={() => (inputFocused = true)}
@@ -1127,35 +1229,6 @@
     {/if}
 
     {#if !isRecordingVoice}
-      <div class="veil-eg-wrap">
-        <button
-          class="btn-icon"
-          title="Emoji ve GIF"
-          aria-label="Emoji ve GIF ekle"
-          aria-expanded={pickerOpen}
-          onclick={() => (pickerOpen = !pickerOpen)}
-        >
-          <Icon name="smile" size={17} />
-        </button>
-        {#if pickerOpen}
-          <EmojiGifPicker
-            onPickEmoji={insertEmoji}
-            onPickGif={insertGif}
-            onClose={() => (pickerOpen = false)}
-          />
-        {/if}
-      </div>
-
-      <button
-        class="btn-icon"
-        title="Sesli mesaj kaydet"
-        aria-label="Sesli mesaj kaydet"
-        onclick={startVoiceRecording}
-        disabled={uploading || !canAttach}
-      >
-        <Icon name="mic" size={17} />
-      </button>
-
       <div class="veil-send-wrap">
         <button
           type="button"
@@ -1169,34 +1242,91 @@
         {#if gifPickerOpen}
           <GifPicker onSelect={pickGif} onClose={() => (gifPickerOpen = false)} />
         {/if}
-        <button
-          class="btn-send"
-          onclick={send}
-          disabled={(!content.trim() && pendingFiles.length === 0) || sending || uploading}
-          aria-label="Mesaj gönder"
-          title="Gönder (Enter)"
-        >
-          {#if sending}
-            <div class="veil-spinner" style="width:16px;height:16px;border-width:2px;"></div>
-          {:else}
-            <Icon name="arrow-right" size={18} />
+
+        <div class="veil-eg-wrap">
+          <button
+            class="btn-icon"
+            title="Emoji ve GIF"
+            aria-label="Emoji ve GIF ekle"
+            aria-expanded={pickerOpen}
+            onclick={() => (pickerOpen = !pickerOpen)}
+          >
+            <Icon name="smile" size={17} />
+          </button>
+          {#if pickerOpen}
+            <EmojiGifPicker
+              onPickEmoji={insertEmoji}
+              onPickGif={insertGif}
+              onClose={() => (pickerOpen = false)}
+            />
           {/if}
+        </div>
+
+        <button
+          class="btn-icon"
+          title="Sesli mesaj kaydet"
+          aria-label="Sesli mesaj kaydet"
+          onclick={startVoiceRecording}
+          disabled={uploading || !canAttach}
+        >
+          <Icon name="mic" size={17} />
         </button>
+
+        {#if content.trim().length > 0 || pendingFiles.length > 0 || sending}
+          <button
+            class="btn-send"
+            onclick={send}
+            disabled={sending || uploading}
+            aria-label="Mesaj gönder"
+            title="Gönder (Enter)"
+          >
+            {#if sending}
+              <div class="veil-spinner" style="width:14px;height:14px;border-width:2px;"></div>
+            {:else}
+              <Icon name="arrow-right" size={16} />
+            {/if}
+          </button>
+        {/if}
       </div>
     {/if}
   </div>
 </div>
+{#if slowModeSeconds > 0}
+  <div class="veil-composer-slowmode" role="status">
+    <Icon name="clock" size={11} />
+    <span>Yavaş mod açık ({formatSlowModeLabel(slowModeSeconds)})</span>
+  </div>
+{/if}
+</div>
 {/if}
 
 <style>
+  .veil-composer-slowmode {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    padding: 0 4px;
+    font-size: 11px;
+    font-weight: 500;
+    color: #9ca3af;
+  }
+  .veil-composer-root {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    position: relative;
+  }
+  .veil-composer-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
   .veil-pending-files {
-    position: absolute;
-    left: var(--space-3);
-    right: var(--space-3);
-    bottom: calc(100% + 6px);
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-1);
+    padding: 0 2px;
   }
   .veil-pending-file {
     display: inline-flex;
@@ -1310,10 +1440,6 @@
   }
 
   .veil-reply-target {
-    position: absolute;
-    left: var(--space-3);
-    right: var(--space-3);
-    bottom: calc(100% + 6px);
     display: flex;
     align-items: center;
     gap: var(--space-2);
@@ -1342,6 +1468,27 @@
   .veil-reply-cancel { padding: 2px; }
 
   .veil-upload-wrap { position: relative; flex-shrink: 0; }
+  .veil-attach-circle-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    border: none;
+    background: #1f2530;
+    color: #9ca3af;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background var(--t-fast), color var(--t-fast);
+  }
+  .veil-attach-circle-btn:hover:not(:disabled) {
+    background: #2b3342;
+    color: #ffffff;
+  }
+  .veil-attach-circle-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
   .veil-upload-menu {
     position: absolute;
     bottom: calc(100% + 8px);
@@ -1676,10 +1823,6 @@
 
   /* ── Rich Link Preview Composer Bar ── */
   .veil-composer-link-preview {
-    position: absolute;
-    left: var(--space-3);
-    right: var(--space-3);
-    bottom: calc(100% + 6px);
     display: flex;
     align-items: center;
     justify-content: space-between;

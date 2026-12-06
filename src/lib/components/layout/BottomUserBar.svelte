@@ -3,6 +3,7 @@
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { mediaStore } from '$lib/stores/media';
+  import { callStore } from '$lib/stores/call';
   import { spaceStore } from '$lib/stores/spaces';
   import { settingsApi } from '$lib/api/tauri';
   import UserStatusMenu from '../ui/UserStatusMenu.svelte';
@@ -91,9 +92,6 @@
       video: kind === 'videoinput' ? deviceId : deviceIds.video,
     };
     try {
-      await mediaStore.switchActiveDevice(kind, deviceId);
-    } catch { /* live switch is best effort */ }
-    try {
       const s = await settingsApi.get();
       const patch =
         kind === 'audioinput'
@@ -104,6 +102,9 @@
       await settingsApi.update({ ...s, ...patch });
       window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
     } catch { /* persistence is best effort */ }
+    try {
+      await mediaStore.switchActiveDevice(kind, deviceId);
+    } catch { /* live switch is best effort */ }
   }
 
   function toggleMenu(menu: Exclude<MenuKind, null>) {
@@ -175,7 +176,10 @@
             class="veil-dock-icon-btn danger"
             title="Bağlantıyı Kes"
             aria-label="Ses kanalından ayrıl"
-            onclick={() => mediaStore.leaveVoice()}
+            onclick={() => {
+              if (mediaStore.getCallPeerId()) void callStore.end();
+              else void mediaStore.leaveVoice();
+            }}
           >
             <Icon name="phone-off" size={18} />
           </button>
@@ -293,7 +297,7 @@
         username={auth.identity?.username ?? ''}
         avatarHash={auth.identity?.avatarHash ?? null}
         presence={ui.presence}
-        statusText={media.isInCall ? 'Sesli aramada' : 'Çevrimiçi'}
+        statusText={media.isInCall ? 'Sesli aramada' : undefined}
         placement="up"
         showLabel
         actions={[
@@ -418,7 +422,6 @@
     background: var(--veil-bg-void, #090b0e);
     border-top: 1px solid #1b1f27;
     border-right: 1px solid #1b1f27;
-    z-index: var(--z-dock);
     width: 100%;
     box-sizing: border-box;
     padding: 8px;
@@ -604,6 +607,8 @@
   }
   .split-arrow.compact {
     width: 18px;
+    min-width: 18px;
+    flex: 0 0 18px;
   }
   .sound-anchor {
     display: flex;

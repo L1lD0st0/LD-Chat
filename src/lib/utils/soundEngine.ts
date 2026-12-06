@@ -583,16 +583,12 @@ const SOUND_FILES: Partial<Record<SoundEvent, string>> = {
   message: 'message',
   unmute: 'unmute',
   call_ring: 'call_ring',
-  mute: 'mute',
-  deafen: 'deafen',
-  undeafen: 'undeafen',
-  streamStart: 'stream_start',
-  streamStop: 'stream_stop',
 };
 
 const bufferCache = new Map<string, AudioBuffer | null>();
 const bufferLoading = new Map<string, Promise<AudioBuffer | null>>();
 let ringSource: AudioBufferSourceNode | null = null;
+let ringGen = 0;
 
 function loadBuffer(c: AudioContext, name: string): Promise<AudioBuffer | null> {
   if (bufferCache.has(name)) return Promise.resolve(bufferCache.get(name) ?? null);
@@ -631,24 +627,23 @@ function warmAssets(c: AudioContext): void {
 }
 
 /** Play the bundled MP3 cue if it exists; returns false to use synthesis. */
-async function playBundled(event: SoundEvent, c: AudioContext, volume: number): Promise<boolean> {
+async function playBundled(event: SoundEvent, c: AudioContext, volume: number, expectedRingGen?: number): Promise<boolean> {
   const name = SOUND_FILES[event];
   if (!name) return false;
   const buffer = await loadBuffer(c, name);
   if (!buffer) return false;
+  if (event === 'call_ring' && expectedRingGen !== undefined && expectedRingGen !== ringGen) {
+    return true; // stopped while awaiting decode/resume
+  }
 
-  if (event === 'call_ring') stopSound('call_ring');
+  if (event === 'call_ring') stopSound('call_ring', false);
   const source = c.createBufferSource();
   source.buffer = buffer;
   source.loop = event === 'call_ring';
   const cueGain = c.createGain();
   cueGain.gain.value = volume;
   source.connect(cueGain);
-  const bus = ensureMaster(c);
-  // MP3 cues are already mastered; keep the shared bus transparent for them.
-  // The synthesized path sets the bus gain per note.
-  bus.gain.setValueAtTime(1, c.currentTime);
-  cueGain.connect(bus);
+  cueGain.connect(c.destination);
   source.start();
   if (event === 'call_ring') {
     ringSource = source;
@@ -667,8 +662,9 @@ async function playBundled(event: SoundEvent, c: AudioContext, volume: number): 
 }
 
 /** Stop a looping cue (currently the incoming-call ring). */
-export function stopSound(event: SoundEvent = 'call_ring'): void {
+export function stopSound(event: SoundEvent = 'call_ring', invalidateGen = true): void {
   if (event !== 'call_ring') return;
+  if (invalidateGen) ringGen++;
   if (!ringSource) return;
   try {
     ringSource.stop();
@@ -719,6 +715,7 @@ function playFallback(
 }
 
 async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOptions): Promise<void> {
+  const myRingGen = event === 'call_ring' ? ++ringGen : undefined;
   // A 0% volume is a legitimate setting: produce no sound, but never throw and
   // never create an AudioContext only to schedule silence.
   const volume = clampVolume(masterVolume * (opts?.volume ?? 1));
@@ -736,14 +733,16 @@ async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOpti
 
   const running = await ensureRunning(c);
   const sinkId = await ensureSink(c, opts?.sinkId !== undefined ? opts.sinkId : soundSink);
+  if (myRingGen !== undefined && myRingGen !== ringGen) return;
 
   console.info('[sfx]', event, { state: c.state, volume, sinkId });
 
   if (running && c.state === 'running') {
     warmAssets(c);
-    if (await playBundled(event, c, volume)) return;
+    if (await playBundled(event, c, volume, myRingGen)) return;
   }
 
+  if (myRingGen !== undefined && myRingGen !== ringGen) return;
   if (!running || c.state !== 'running') {
     console.warn('[sfx] AudioContext çalışmıyor — WAV yedeğine geçiliyor', event, { state: c.state });
     playFallback(event, design, opts, sinkId);

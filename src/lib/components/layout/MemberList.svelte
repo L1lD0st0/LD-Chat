@@ -33,6 +33,8 @@
   let menuItems = $state<ContextMenuItem[]>([]);
 
   const spaceId = $derived(ui.activeSpaceId);
+  const activeDmChannel = $derived($spaceStore.dmChannels.find(d => d.id === ui.activeDmId) ?? null);
+  const groupDmId = $derived(!spaceId && activeDmChannel?.channelType === 'group_dm' ? activeDmChannel.id : null);
   const isOwner = $derived(spaceId ? ($spaceStore.spaces.find(s => s.id === spaceId)?.isOwner ?? false) : false);
 
   import { onMount } from 'svelte';
@@ -79,8 +81,8 @@
     });
   }
 
-  async function refreshMembers(targetSpaceId: string | null = spaceId): Promise<void> {
-    if (!targetSpaceId) {
+  async function refreshMembers(targetSpaceId: string | null = spaceId, targetGroupDmId: string | null = groupDmId): Promise<void> {
+    if (!targetSpaceId && !targetGroupDmId) {
       members = [];
       roles = [];
       loading = false;
@@ -88,8 +90,9 @@
     }
 
     const seq = ++loadSeq;
-    const cachedMembers = memberCache.get(targetSpaceId);
-    const cachedRoles = roleCache.get(targetSpaceId);
+    const cacheKey = targetSpaceId ? targetSpaceId : `dm:${targetGroupDmId}`;
+    const cachedMembers = memberCache.get(cacheKey);
+    const cachedRoles = targetSpaceId ? roleCache.get(targetSpaceId) : [];
     if (cachedMembers) members = cachedMembers;
     if (cachedRoles) roles = cachedRoles;
 
@@ -98,12 +101,14 @@
 
     try {
       const [nextMembers, nextRoles] = await withTimeout(
-        Promise.all([memberApi.list(targetSpaceId), roleApi.list(targetSpaceId)]),
+        targetSpaceId
+          ? Promise.all([memberApi.list(targetSpaceId), roleApi.list(targetSpaceId)])
+          : Promise.all([dmApi.members(targetGroupDmId!), Promise.resolve([] as RoleInfo[])]),
         8000
       );
       if (seq !== loadSeq) return;
-      memberCache.set(targetSpaceId, nextMembers);
-      roleCache.set(targetSpaceId, nextRoles);
+      memberCache.set(cacheKey, nextMembers);
+      if (targetSpaceId) roleCache.set(targetSpaceId, nextRoles);
       if (!sameMemberList(members, nextMembers)) members = nextMembers;
       if (!sameRoleList(roles, nextRoles)) roles = nextRoles;
     } catch {
@@ -115,13 +120,14 @@
 
   $effect(() => {
     const id = spaceId;
-    if (!id) {
+    const dmId = groupDmId;
+    if (!id && !dmId) {
       members = [];
       roles = [];
       loading = false;
       return;
     }
-    void refreshMembers(id);
+    void refreshMembers(id, dmId);
   });
 
   onMount(() => {
@@ -139,9 +145,9 @@
     );
 
     unlisteners.push(
-      listen('members:changed', (e: { payload?: { spaceId?: string } }) => {
-        if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
-          void refreshMembers(spaceId);
+      listen('members:changed', (e: { payload?: { spaceId?: string; channelId?: string } }) => {
+        if ((spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) || (groupDmId && e.payload?.channelId === groupDmId)) {
+          void refreshMembers(spaceId, groupDmId);
         }
       })
     );
@@ -371,9 +377,9 @@
         },
       );
       const effective = $permissionsStore;
-      const canManageRank = canManageTarget(m);
+      const canManageRank = Boolean(spaceId) && canManageTarget(m);
 
-      if (!m.isBot && (effective.isOwner || (canManageRank && (effective.has('manage_roles') || effective.has('timeout_members') || effective.has('kick_members') || effective.has('ban_members'))))) {
+      if (spaceId && !m.isBot && (effective.isOwner || (canManageRank && (effective.has('manage_roles') || effective.has('timeout_members') || effective.has('kick_members') || effective.has('ban_members'))))) {
         items.push({ label: '', separator: true });
 
         if (effective.isOwner || (canManageRank && effective.has('manage_roles'))) {
@@ -525,7 +531,7 @@
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function reloadMembersImmediate() {
-    await refreshMembers();
+    await refreshMembers(spaceId, groupDmId);
   }
 
   function reloadMembers() {
@@ -535,7 +541,6 @@
 </script>
 
 <aside class="veil-member-list" aria-label="Üyeler">
-  <div class="veil-member-header">Üyeler — {members.length}</div>
   <div class="veil-member-scroll">
     {#if loading && members.length === 0}
       <div class="veil-member-loading"><div class="veil-spinner veil-spinner-sm"></div></div>
@@ -547,6 +552,8 @@
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
           {@const activity = $peerActivity.get(m.userId)}
+          {@const customStatus = (m as MemberInfo & { customStatus?: string | null }).customStatus?.trim() || ''}
+          {@const subText = activity ? activityLabel(activity) : customStatus}
           <button
             class="veil-member-row"
             class:offline={!isMemberActive(m)}
@@ -555,32 +562,17 @@
           >
             <Avatar name={myDisplayName(m)} size="md" hash={myAvatar(m)} presence={myPresence(m)} />
             <div class="veil-member-info">
-              <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
-                {myDisplayName(m)}
+              <span class="veil-member-name-row">
+                <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
+                  {myDisplayName(m)}
+                </span>
                 {#if m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot}
                   <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
                 {/if}
               </span>
-              {#if m.roleIds.length > 0}
-                <div class="veil-member-roles">
-                  {#each m.roleIds.slice(0, 3) as rid (rid)}
-                    {@const role = roleById.get(rid)}
-                    {#if role && role.name !== '@everyone'}
-                      <span
-                        class="veil-member-role-badge"
-                        style={role.color ? `--role-color:${role.color}; border-color:${role.color};` : ''}
-                        title={role.name}
-                      >
-                        <span class="veil-role-dot" style={role.color ? `background:${role.color};` : ''}></span>
-                        {role.name}
-                      </span>
-                    {/if}
-                  {/each}
-                </div>
-              {/if}
-              {#if activity}
-                <span class="veil-member-activity" title={activityLabel(activity)}>
-                  {activityLabel(activity)}
+              {#if subText}
+                <span class="veil-member-activity" title={subText}>
+                  {subText}
                 </span>
               {/if}
             </div>
@@ -609,71 +601,65 @@
     flex-direction: column;
     overflow: hidden;
   }
-  .veil-member-header {
-    height: var(--header-height);
-    display: flex;
-    align-items: center;
-    padding: 0 var(--space-4);
-    font-size: 12.5px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
-    border-bottom: 1px solid var(--veil-border-subtle);
-    flex-shrink: 0;
-  }
   .veil-member-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: var(--space-3);
+    padding: 8px;
     display: flex;
     flex-direction: column;
+    gap: 1px;
   }
   .veil-member-category {
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: 11px;
+    font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
+    letter-spacing: 0.04em;
     color: var(--veil-text-muted);
-    padding: var(--space-3) var(--space-2) var(--space-2);
+    padding: 14px 8px 4px;
+  }
+  .veil-member-category:first-child {
+    padding-top: 6px;
   }
   .veil-member-row {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 5px var(--space-2);
+    height: 42px;
+    min-height: 42px;
+    padding: 0 8px;
     border: none;
     background: transparent;
-    border-radius: var(--radius-md);
+    border-radius: 6px;
     cursor: pointer;
     color: var(--veil-text-secondary);
     text-align: left;
     transition: background var(--t-fast), color var(--t-fast);
   }
-  .veil-member-row :global(.veil-avatar) {
-    width: 36px;
-    height: 36px;
-    font-size: 14px;
-    flex-shrink: 0;
-  }
   .veil-member-row:hover { background: var(--veil-channel-hover); color: var(--veil-text-primary); }
-  .veil-member-name {
-    font-size: 15.5px;
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
   .veil-member-info {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
+  }
+  .veil-member-name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .veil-member-name {
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .veil-member-activity {
     font-size: 11px;
-    line-height: 1.3;
+    line-height: 1.2;
     color: #9CA3AF;
     white-space: nowrap;
     overflow: hidden;
@@ -684,36 +670,15 @@
   .veil-bot-badge {
     background: rgba(16, 185, 129, 0.15);
     color: #10B981;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 700;
-    padding: 1px 6px;
+    padding: 1px 5px;
     border-radius: 4px;
     text-transform: uppercase;
     letter-spacing: 0.04em;
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
-    margin-left: 6px;
-    vertical-align: middle;
-  }
-  .veil-member-roles { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-  .veil-member-role-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 1px 6px;
-    font-size: 10px;
-    font-weight: 600;
-    border-radius: var(--radius-full);
-    background: var(--veil-bg-surface);
-    color: var(--veil-text-secondary);
-    border: 1px solid var(--veil-border-subtle);
-  }
-  .veil-role-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--veil-brand);
   }
   .veil-member-empty {
     font-size: var(--text-sm);

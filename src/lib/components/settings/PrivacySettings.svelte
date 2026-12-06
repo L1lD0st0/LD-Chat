@@ -5,23 +5,13 @@
   import Icon from '../ui/Icon.svelte';
   import {
     settingsApi,
-    privacyToolsApi,
     type AppSettings,
     type PresenceVisibility,
     type NotificationPreview,
-    type NetworkAsnResult,
-    type TorStatusResult,
-    type ClockSkewResult,
-    type NetworkProxyMode,
-    type NetworkPrivacySettings,
-    type ProxyTestResult,
-    type TorServiceDetectionResult,
-    type SystemVpnDetectionResult,
-    type WireguardValidationResult,
   } from '$lib/api/tauri';
-  import { privacyShield, isShieldActive, isScreenShareActive, revealedMap } from '$lib/stores/privacyShield';
+  import { privacyShield, isShieldActive, isScreenShareActive, revealedSecretsStore } from '$lib/stores/privacyShield';
+  import { privacySettingsStore } from '$lib/stores/privacySettings';
   import { toastStore } from '$lib/stores/notifications';
-  import { uiStore } from '$lib/stores/ui';
   import { authStore } from '$lib/stores/auth';
 
   let settings = $state<AppSettings | null>(null);
@@ -30,337 +20,27 @@
   /** `AppSettings` in `tauri.ts` gains `showActivity` when the lead wires it. */
   type ActivityAwareSettings = AppSettings & { showActivity?: boolean };
 
-
-  // ── Network Privacy, Tor & VPN ─────────────────────────────────
-  let proxyTestRunning = $state(false);
-  let proxyTestResult = $state<ProxyTestResult | null>(null);
-  let autoScanRunning = $state(false);
-  let systemVpnResult = $state<SystemVpnDetectionResult | null>(null);
-  let wireguardInput = $state('');
-  let wireguardValidation = $state<WireguardValidationResult | null>(null);
-  let wireguardValidating = $state(false);
-
-  // ── Kompakt ağ arayüzü ────────────────────────────────────────
-  let advancedOpen = $state(false);
-  let detailsOpen = $state(false);
-  let connectionBusy = $state(false);
-  let ssUri = $state('');
-  let ssBusy = $state(false);
-  let ssLocalPort = $state(1080);
-  let ssParsed = $state<{ server: string; port: number; method: string; password: string } | null>(null);
-  let ssError = $state<string | null>(null);
-
-  const NET_LEVELS: Array<{ level: number; name: string; modeLabel: string; mode: NetworkProxyMode }> = [
-    { level: 0, name: 'Hiç', modeLabel: 'Doğrudan', mode: 'direct' },
-    { level: 1, name: 'Az', modeLabel: 'WARP', mode: 'cloudflare_warp' },
-    { level: 2, name: 'Orta', modeLabel: 'Shadowsocks', mode: 'shadowsocks' },
-    { level: 3, name: 'Yüksek', modeLabel: 'WireGuard', mode: 'wireguard' },
-    { level: 4, name: 'Güçlü', modeLabel: 'Tor', mode: 'tor' },
-  ];
-
   // Demo simulator secret for user testing
-  const DEMO_SECRET = 'veilanon-demo-preview-sample-secret';
-
-  // ── Network ASN ────────────────────────────────────────────────
-  let asnResult = $state<NetworkAsnResult | null>(null);
-  let asnLoading = $state(false);
-  let asnError = $state(false);
-
-  // ── Tor Anonymity ──────────────────────────────────────
-  let torResult = $state<TorStatusResult | null>(null);
-  let torLoading = $state(false);
-
-  // ── Clock Skew ─────────────────────────────────────────────────
-  let skewResult = $state<ClockSkewResult | null>(null);
-  let skewLoading = $state(false);
+  const DEMO_SECRET = 'ldchat-demo-preview-sample-secret';
+  const demoRevealed = $derived.by(() => {
+    void $revealedSecretsStore;
+    return privacyShield.isSecretRevealed('demo-test-secret');
+  });
+  const demoSecretDisplay = $derived.by(() => {
+    void $revealedSecretsStore;
+    return privacyShield.formatSecret(DEMO_SECRET, 'demo-test-secret');
+  });
 
   onMount(async () => {
     try {
       settings = await settingsApi.get();
-      const ss = settings?.networkPrivacy?.shadowsocks;
-      if (ss) {
-        ssUri = ss.uri ?? '';
-        ssLocalPort = ss.localPort || 1080;
-        ssParsed = { server: ss.server, port: ss.port, method: ss.method, password: ss.password };
-      }
-      if (settings?.networkPrivacy?.wireguardProfile) {
-        wireguardInput = settings.networkPrivacy.wireguardProfile;
-        validateWireguard(wireguardInput);
-      }
+      privacySettingsStore.sync(settings);
     } catch {
       toastStore.error('Gizlilik ayarları yüklenemedi.');
     } finally {
       loading = false;
     }
-
-    // Arka planda tam ağ teşhisini başlat
-    void runAllDiagnostics();
   });
-
-  async function runAllDiagnostics() {
-    void runAsnLookup();
-    void runTorCheck();
-    void runSkewCheck();
-  }
-
-  async function runFullAutoScan() {
-    autoScanRunning = true;
-    try {
-      const [sysVpn, torStat, asn] = await Promise.all([
-        privacyToolsApi.detectSystemVpnServices(),
-        privacyToolsApi.checkTorStatus().catch(() => null),
-        privacyToolsApi.getNetworkAsnInfo().catch(() => null),
-      ]);
-
-      systemVpnResult = sysVpn;
-      torResult = torStat;
-      if (asn) asnResult = asn;
-
-      if (sysVpn.torStandalone) {
-        toastStore.success('Yerel Tor Daemon (9050) tespit edildi!');
-      } else if (sysVpn.torBrowser) {
-        toastStore.success('Tor Browser SOCKS tüneli (9150) tespit edildi!');
-      } else if (sysVpn.cloudflareWarpRunning) {
-        toastStore.success('Cloudflare WARP bağlantısı tespit edildi!');
-      } else {
-        toastStore.info('Ağ taraması tamamlandı: Doğrudan bağlantı aktif.');
-      }
-    } catch (err) {
-      toastStore.error('Ağ taraması sırasında hata oluştu.');
-    } finally {
-      autoScanRunning = false;
-    }
-  }
-
-  async function runTorCheck() {
-    torLoading = true;
-    try {
-      torResult = await privacyToolsApi.checkTorStatus();
-    } catch {
-      torResult = null;
-    } finally {
-      torLoading = false;
-    }
-  }
-
-  async function runSkewCheck() {
-    skewLoading = true;
-    try {
-      skewResult = await privacyToolsApi.detectClockSkew();
-    } catch {
-      skewResult = null;
-    } finally {
-      skewLoading = false;
-    }
-  }
-
-  async function runAsnLookup() {
-    asnLoading = true;
-    asnError = false;
-    try {
-      asnResult = await privacyToolsApi.getNetworkAsnInfo();
-    } catch {
-      asnError = true;
-    } finally {
-      asnLoading = false;
-    }
-  }
-
-  async function testProxy() {
-    proxyTestRunning = true;
-    proxyTestResult = null;
-    try {
-      const res = await privacyToolsApi.testProxyConnection();
-      proxyTestResult = res;
-      if (res.connected) {
-        if (res.isTor) {
-          toastStore.success(`Tor bağlantısı doğrulandı! Çıkış IP: ${res.exitIp ?? '—'}`);
-        } else {
-          toastStore.success(`Tünel bağlantısı başarılı! Çıkış IP: ${res.exitIp ?? '—'}`);
-        }
-      } else {
-        toastStore.error(res.errorMessage || 'Proxy sunucusuna bağlanılamadı.');
-      }
-    } catch {
-      toastStore.error('Bağlantı test çağrısı başarısız oldu.');
-    } finally {
-      proxyTestRunning = false;
-    }
-  }
-
-  function validateWireguard(text: string) {
-    if (!text.trim()) {
-      wireguardValidation = null;
-      return;
-    }
-    wireguardValidating = true;
-    try {
-      privacyToolsApi.validateWireguardProfile(text).then((res) => {
-        wireguardValidation = res;
-        wireguardValidating = false;
-      });
-    } catch {
-      wireguardValidation = null;
-      wireguardValidating = false;
-    }
-  }
-
-  function getNetworkPrivacy(): NetworkPrivacySettings {
-    return (
-      settings?.networkPrivacy || {
-        mode: 'direct',
-        proxyHost: '127.0.0.1',
-        proxyPort: 9050,
-        strictMode: false,
-        routeAppOnly: true,
-        customProxyUrl: null,
-        wireguardProfile: null,
-        autoStartTor: false,
-        verifyExitNode: true,
-        torBridgeType: null,
-        activePreset: null,
-        wireguardEndpoint: null,
-        wireguardPublicKey: null,
-        wireguardAllowedIps: null,
-      }
-    );
-  }
-
-  function updateNetworkPrivacy(patch: Partial<NetworkPrivacySettings>) {
-    const current = getNetworkPrivacy();
-    const next = { ...current, ...patch };
-    void save({ networkPrivacy: next });
-  }
-
-  function levelFromMode(mode: NetworkProxyMode): number {
-    if (mode === 'tor') return 4;
-    if (mode === 'wireguard') return 3;
-    if (mode === 'shadowsocks') return 2;
-    if (mode === 'cloudflare_warp') return 1;
-    return 0;
-  }
-
-  function netLevelLabel(level: number): string {
-    switch (level) {
-      case 4: return 'Tor Aktif';
-      case 3: return 'WireGuard Aktif';
-      case 2: return 'Shadowsocks Aktif';
-      case 1: return 'WARP Aktif';
-      default: return 'Doğrudan';
-    }
-  }
-
-  function netModeLabel(mode: NetworkProxyMode): string {
-    if (mode === 'custom_socks' || mode === 'custom_http') return 'Özel Proxy';
-    return netLevelLabel(levelFromMode(mode));
-  }
-
-  const NET_PREFLIGHT: Record<string, { port: number; host: string; label: string }> = {
-    cloudflare_warp: { port: 40000, host: '127.0.0.1', label: 'WARP (port 40000)' },
-    shadowsocks: { port: 1080, host: '127.0.0.1', label: 'Shadowsocks (port 1080)' },
-    tor: { port: 9050, host: '127.0.0.1', label: 'Tor (port 9050)' },
-  };
-
-  let netChecking = $state(false);
-  let netWarning = $state<string | null>(null);
-
-  async function applyNetLevel(level: number) {
-    const mode = NET_LEVELS.find((l) => l.level === level)?.mode ?? 'direct';
-    if (netChecking) return;
-    netWarning = null;
-
-    // Pre-flight: never route traffic into a tunnel that is not running.
-    if (mode !== 'direct' && mode !== 'wireguard') {
-      const probe = NET_PREFLIGHT[mode];
-      if (probe) {
-        netChecking = true;
-        let reachable = false;
-        try {
-          reachable = await privacyToolsApi.probeLocalPort(probe.host, probe.port);
-        } catch {
-          reachable = false;
-        } finally {
-          netChecking = false;
-        }
-        if (!reachable) {
-          netWarning = `${probe.label} bilgisayarında çalışmıyor. Önce ${probe.label.split(' (')[0]}'ı başlat, sonra tekrar dene.`;
-          return;
-        }
-      }
-    }
-
-    const patch: Partial<NetworkPrivacySettings> = { mode };
-    if (mode === 'tor') patch.proxyPort = settings?.networkPrivacy?.proxyPort === 9150 ? 9150 : 9050;
-    if (mode === 'cloudflare_warp') patch.proxyPort = 40000;
-    if (mode === 'shadowsocks') patch.proxyPort = ssLocalPort || 1080;
-    updateNetworkPrivacy(patch);
-    try {
-      await settingsApi.reconnectNetwork();
-    } catch { /* reconnect is best effort */ }
-  }
-
-  async function applyShadowsocks() {
-    ssError = null;
-    const uri = ssUri.trim();
-    if (!uri) return;
-    ssBusy = true;
-    try {
-      const res = await privacyToolsApi.parseShadowsocksUri(uri);
-      if (!res.isValid) {
-        ssError = res.errorMessage ?? 'Bağlantı okunamadı.';
-        return;
-      }
-      ssParsed = { server: res.server, port: res.port, method: res.method, password: res.password };
-      const localPort = ssLocalPort || 1080;
-      ssLocalPort = localPort;
-      updateNetworkPrivacy({
-        mode: 'shadowsocks',
-        proxyPort: localPort,
-        shadowsocks: {
-          server: res.server,
-          port: res.port,
-          method: res.method,
-          password: res.password,
-          uri,
-          localPort,
-        },
-      });
-      toastStore.success('Shadowsocks profili kaydedildi.');
-    } catch (err) {
-      ssError = String(err).replace(/^Error:\s*/, '');
-    } finally {
-      ssBusy = false;
-    }
-  }
-
-  async function runConnectionCheck() {
-    connectionBusy = true;
-    try {
-      await Promise.all([runAsnLookup(), runTorCheck(), runSkewCheck(), testProxy()]);
-      hasTested = true;
-    } finally {
-      connectionBusy = false;
-    }
-  }
-
-  let hasTested = $state(false);
-
-  const censorshipDetected = $derived(
-    hasTested && (asnError || (proxyTestResult !== null && !proxyTestResult.connected))
-  );
-
-  const connectionPill = $derived.by(() => {
-    if (!hasTested && !proxyTestResult && !asnResult) return 'Test edilmedi';
-    if (proxyTestResult && !proxyTestResult.connected) return 'Bağlı değil';
-    if (levelFromMode(settings?.networkPrivacy?.mode ?? 'direct') > 0) return 'Bağlı (Tünel)';
-    return `Bağlı (${asnResult?.country ?? 'Ağ'})`;
-  });
-
-  const speedLabel = $derived(
-    proxyTestResult && proxyTestResult.latencyMs > 0
-      ? `${proxyTestResult.latencyMs} ms`
-      : (connectionBusy || asnLoading ? '…' : '—')
-  );
 
   async function save(patch: Partial<AppSettings>) {
     if (!settings) return;
@@ -369,6 +49,8 @@
     settings = next;
     try {
       settings = await settingsApi.update(next);
+      privacySettingsStore.sync(settings);
+      window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
       toastStore.success('Ayarlar kaydedildi.');
     } catch {
       settings = previous;
@@ -384,7 +66,7 @@
 </script>
 
 <section aria-labelledby="gizlilik-title">
-  <h2 class="veil-settings-title" id="gizlilik-title">Gizlilik, Ağ & Güvenlik</h2>
+  <h2 class="veil-settings-title" id="gizlilik-title">Gizlilik & Güvenlik</h2>
 
   {#if loading}
     <div class="veil-spinner" style="margin:3rem auto;"></div>
@@ -526,17 +208,17 @@
               <div
                 class="preview-secret-value veil-mono"
                 data-auto-protect="secret"
-                data-revealed={$revealedMap['demo-test-secret'] > Date.now()}
+                data-revealed={demoRevealed}
               >
-                {privacyShield.formatSecret(DEMO_SECRET, 'demo-test-secret')}
+                {demoSecretDisplay}
               </div>
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
                 onclick={() => privacyShield.toggleSecret('demo-test-secret')}
               >
-                <Icon name={$revealedMap['demo-test-secret'] > Date.now() ? 'eye-off' : 'eye'} size={14} />
-                <span>{$revealedMap['demo-test-secret'] > Date.now() ? 'Gizle' : `${$privacyShield.autoHideTimeoutSeconds > 0 ? `${$privacyShield.autoHideTimeoutSeconds}sn ` : ''}Göster`}</span>
+                <Icon name={demoRevealed ? 'eye-off' : 'eye'} size={14} />
+                <span>{demoRevealed ? 'Gizle' : `${$privacyShield.autoHideTimeoutSeconds > 0 ? `${$privacyShield.autoHideTimeoutSeconds}sn ` : ''}Göster`}</span>
               </button>
             </div>
           </div>

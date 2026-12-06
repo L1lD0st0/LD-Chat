@@ -74,7 +74,21 @@
     joining = true;
     error = null;
     try {
-      const space = await invoke<{ id: string; name: string }>('spaces_join_public', { spaceIdOrLink: trimmed });
+      let space: { id: string; name: string } | null = null;
+      try {
+        space = await invoke<{ id: string; name: string }>('invites_redeem', { code: trimmed });
+      } catch (inviteErr) {
+        const msg = formatError(inviteErr).toLowerCase();
+        if (
+          msg.includes('yasak') ||
+          msg.includes('ban') ||
+          msg.includes('süresi dolmuş') ||
+          msg.includes('kullanım limitine')
+        ) {
+          throw inviteErr;
+        }
+        space = await invoke<{ id: string; name: string }>('spaces_join_public', { spaceIdOrLink: trimmed });
+      }
       await spaceStore.loadSpaces();
       toastStore.success(`${space.name} topluluğuna katıldın!`);
       uiStore.navigate(space.id, null);

@@ -195,6 +195,51 @@ function createPermissionsStore() {
 
       return utilCanActorManageRole(myId, targetRole, c.roles, c.members, isActorOwner);
     },
+
+    /** Evaluate a specific user's permission in a space (e.g. whether sender can @everyone/@here). */
+    canUserInSpace(spaceId: string | null | undefined, userId: string | null | undefined, perm: string): boolean {
+      if (!spaceId) return true; // DMs & Group DMs allow @everyone/@here
+      if (!userId) return false;
+      const spaces = get(spaceStore);
+      const sp = spaces.spaces.find((s) => s.id === spaceId);
+      if (sp && sp.ownerId === userId) return true;
+      const c = get(cache);
+      if (c.spaceId === spaceId) {
+        const member = c.members.find((m) => m.userId === userId);
+        const defaultRole = c.roles.find((r) => r.isDefault || r.name === '@everyone');
+        const userRoles = c.roles.filter(
+          (r) => (defaultRole && r.id === defaultRole.id) || (member?.roleIds?.includes(r.id))
+        );
+        return userRoles.some((r) => r.permissions.includes('administrator') || r.permissions.includes(perm));
+      }
+      return false;
+    },
+
+    async canUserInSpaceAsync(spaceId: string | null | undefined, userId: string | null | undefined, perm: string): Promise<boolean> {
+      if (!spaceId) return true;
+      if (!userId) return false;
+      const spaces = get(spaceStore);
+      const sp = spaces.spaces.find((s) => s.id === spaceId);
+      if (sp && sp.ownerId === userId) return true;
+      const c = get(cache);
+      if (c.spaceId === spaceId) {
+        return this.canUserInSpace(spaceId, userId, perm);
+      }
+      try {
+        const [roles, members] = await Promise.all([
+          roleApi.list(spaceId).catch(() => [] as RoleInfo[]),
+          memberApi.list(spaceId).catch(() => [] as MemberInfo[]),
+        ]);
+        const member = members.find((m) => m.userId === userId);
+        const defaultRole = roles.find((r) => r.isDefault || r.name === '@everyone');
+        const userRoles = roles.filter(
+          (r) => (defaultRole && r.id === defaultRole.id) || (member?.roleIds?.includes(r.id))
+        );
+        return userRoles.some((r) => r.permissions.includes('administrator') || r.permissions.includes(perm));
+      } catch {
+        return false;
+      }
+    },
   };
 }
 

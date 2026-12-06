@@ -341,17 +341,20 @@
   function isInteractiveTarget(target: EventTarget | null): boolean {
     const el = target as HTMLElement | null;
     if (!el) return false;
-    return !!el.closest('button, input, a, .veil-vol-pop, .veil-vol-pop-backdrop');
+    return !!el.closest('button, input, a, .veil-tile-label, .veil-vol-pop, .veil-vol-pop-backdrop');
   }
 
   function openParticipantProfile(event: MouseEvent): void {
     event.stopPropagation();
+    const rawId = participant.identity ?? '';
+    const isBotUser = rawId.startsWith('bot-');
     uiStore.openModal('user-profile', {
-      userId: participant.identity.replace(/^bot-/, ''),
-      username: participant.name ?? participant.identity,
-      displayName: participant.name ?? participant.identity,
+      userId: rawId.replace(/^bot-/, ''),
+      username: participant.name ?? rawId,
+      displayName: participant.name ?? rawId,
       avatarHash,
       onlineStatus: 'online',
+      isBot: isBotUser,
     });
   }
 
@@ -404,7 +407,7 @@
     const focusMenuItems: ContextMenuItem[] = onSelect
       ? [
           {
-            label: focused ? 'Odaktan Ã‡Ä±k' : 'OdaÄŸa Al',
+            label: focused ? 'Odaktan Çık' : 'Odağa Al',
             icon: focused ? 'minimize-2' : 'maximize-2',
             onClick: () => onSelect(),
           },
@@ -416,36 +419,36 @@
       menuItems = [
         ...focusMenuItems,
         {
-          label: media.isMuted ? 'Mikrofonu AÃ§' : 'Mikrofonu Kapat',
+          label: media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat',
           icon: media.isMuted ? 'mic-off' : 'mic',
           onClick: () => void mediaStore.toggleMute(),
         },
         {
-          label: media.isCameraOn ? 'KamerayÄ± Kapat' : 'KamerayÄ± AÃ§',
+          label: media.isCameraOn ? 'Kamerayı Kapat' : 'Kamerayı Aç',
           icon: media.isCameraOn ? 'camera' : 'video-off',
           onClick: () => void mediaStore.toggleCamera(),
         },
         {
-          label: isMirrored ? 'Kamera AynalamayÄ± Kapat' : 'KamerayÄ± Aynala',
+          label: isMirrored ? 'Kamera Aynalamayı Kapat' : 'Kamerayı Aynala',
           icon: 'camera',
           onClick: () => void toggleMirror(),
         },
         {
-          label: media.isDeafened ? 'KulaklÄ±ÄŸÄ± AÃ§' : 'KulaklÄ±ÄŸÄ± Kapat',
+          label: media.isDeafened ? 'Kulaklığı Aç' : 'Kulaklığı Kapat',
           icon: 'volume',
           onClick: () => void mediaStore.toggleDeafen(),
         },
         { label: '', separator: true },
         {
-          label: 'KullanÄ±cÄ± AdÄ±nÄ± Kopyala',
+          label: 'Kullanıcı Adını Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(`@${auth.identity?.username || participantName}`);
-            toastStore.success('KullanÄ±cÄ± adÄ± kopyalandÄ±.');
+            toastStore.success('Kullanıcı adı kopyalandı.');
           },
         },
         {
-          label: 'Ses & GÃ¶rÃ¼ntÃ¼ AyarlarÄ±',
+          label: 'Ses & Görüntü Ayarları',
           icon: 'settings',
           onClick: () => uiStore.openModal('settings'),
         },
@@ -454,7 +457,7 @@
       menuItems = [
         ...focusMenuItems,
         {
-          label: 'KullanÄ±cÄ± Sesi',
+          label: 'Kullanıcı Sesi',
           icon: 'volume',
           isSlider: true,
           sliderValue: userVolume,
@@ -465,13 +468,13 @@
           },
         },
         {
-          label: userVolume === 0 ? 'Sesi AÃ§' : 'KullanÄ±cÄ±yÄ± Sustur',
+          label: userVolume === 0 ? 'Sesi Aç' : 'Kullanıcıyı Sustur',
           icon: userVolume === 0 ? 'volume' : 'volume-x',
           onClick: () => applyVolume(userVolume === 0 ? 100 : 0),
         },
         { label: '', separator: true },
         {
-          label: 'Profili GÃ¶r',
+          label: 'Profili Gör',
           icon: 'user',
           onClick: () => {
             uiStore.openModal('user-profile', {
@@ -483,11 +486,11 @@
           },
         },
         {
-          label: 'KullanÄ±cÄ± AdÄ±nÄ± Kopyala',
+          label: 'Kullanıcı Adını Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(`@${participant.name ?? participant.identity}`);
-            toastStore.success('KullanÄ±cÄ± adÄ± kopyalandÄ±.');
+            toastStore.success('Kullanıcı adı kopyalandı.');
           },
         },
         {
@@ -520,7 +523,7 @@
   oncontextmenu={openContextMenu}
   role={onSelect ? 'button' : 'region'}
   tabindex={onSelect ? 0 : undefined}
-  aria-label={focused ? `${participantName} (odakta â€” Ã§Ä±kmak iÃ§in tÄ±kla, tam ekran iÃ§in Ã§ift tÄ±kla)` : `${participantName}${onSelect ? ' â€” odaklamak iÃ§in tÄ±kla' : ''}`}
+  aria-label={focused ? `${participantName} (odakta — çıkmak için tıkla, tam ekran için çift tıkla)` : `${participantName}${onSelect ? ' — odaklamak için tıkla' : ''}`}
 >
   <video
     class="veil-tile-video"
@@ -535,7 +538,7 @@
 
   <div class="veil-tile-fallback" aria-hidden="true">
     <div class="veil-tile-avatar-wrap" class:speaking={isSpeaking} class:focused-avatar={focused}>
-      <button type="button" class="veil-tile-avatar-hit" onclick={openParticipantProfile} title="Profili gÃ¶r">
+      <button type="button" class="veil-tile-avatar-hit" onclick={openParticipantProfile} title="Profili gör">
         <Avatar
           name={participantName}
           size={avatarSize}
@@ -555,11 +558,11 @@
   <div class="veil-tile-meta">
     <span class="veil-tile-name">
       {#if isSpeaking}
-        <span class="veil-tile-speaking-dot" title="KonuÅŸuyor" aria-label="KonuÅŸuyor"></span>
+        <span class="veil-tile-speaking-dot" title="Konuşuyor" aria-label="Konuşuyor"></span>
       {/if}
       <span class="veil-tile-label" role="button" tabindex="0" onclick={openParticipantProfile} onkeydown={(e) => { if (e.key === 'Enter') openParticipantProfile(e as any); }}>{isLocal ? 'Sen' : participantName}</span>
       {#if !isMicOn}
-        <span class="veil-tile-muted" title="Sesi kapalÄ±" aria-label="Sesi kapalÄ±">
+        <span class="veil-tile-muted" title="Sesi kapalı" aria-label="Sesi kapalı">
           <Icon name="mic-off" size={12} />
         </span>
       {/if}
@@ -571,7 +574,7 @@
 
   {#if volumePopOpen}
     <div class="veil-vol-pop-backdrop" onclick={() => (volumePopOpen = false)} aria-hidden="true"></div>
-    <div class="veil-vol-pop" role="dialog" aria-label="Ses seviyesi ayarÄ±">
+    <div class="veil-vol-pop" role="dialog" aria-label="Ses seviyesi ayarı">
       <div class="veil-vol-pop-title">{participantName} Ses Seviyesi</div>
       <div class="veil-vol-pop-row">
         <input
@@ -732,7 +735,7 @@
   .veil-tile-avatar-hit {
     display: inline-flex; padding: 0; border: 0; background: transparent; cursor: pointer;
   }
-  .veil-tile-label { cursor: pointer; }
+  .veil-tile-label { cursor: pointer; pointer-events: auto; }
   .veil-tile-name {
     display: flex;
     align-items: center;

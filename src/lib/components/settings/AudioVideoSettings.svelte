@@ -7,6 +7,13 @@
   import { toastStore } from '$lib/stores/notifications';
   import { mediaStore } from '$lib/stores/media';
   import {
+    effectiveContentHint,
+    loadScreenShareQuality,
+    saveScreenShareQuality,
+    type ScreenShareFps,
+    type ScreenShareResolution,
+  } from '$lib/utils/screenShareQuality';
+  import {
     getSoundEnabled,
     getSoundVolume,
     playSound,
@@ -362,6 +369,52 @@
     if (!silent && hadSignal) toastStore.success('Ses testi başarılı.');
   }
 
+  function qualityToKey(res: ScreenShareResolution, fps: ScreenShareFps): string {
+    if (res === 'source') return 'source60';
+    return `${res}${fps}`;
+  }
+
+  let defaultQualityKey = $state(
+    (() => {
+      const q = loadScreenShareQuality();
+      return qualityToKey(q.resolution, q.fps);
+    })()
+  );
+
+  function onDefaultQualityChange(val: string) {
+    defaultQualityKey = val;
+    const prev = loadScreenShareQuality();
+    let resolution: ScreenShareResolution = '1080p';
+    let fps: ScreenShareFps = 60;
+    let label = '1080p 60 FPS';
+    if (val === 'source60') {
+      resolution = 'source';
+      fps = 60;
+      label = 'Kaynak 60 FPS';
+    } else if (val === '1080p30') {
+      resolution = '1080p';
+      fps = 30;
+      label = '1080p 30 FPS';
+    } else if (val === '720p60') {
+      resolution = '720p';
+      fps = 60;
+      label = '720p 60 FPS';
+    } else if (val === '720p30') {
+      resolution = '720p';
+      fps = 30;
+      label = '720p 30 FPS';
+    }
+    const next = {
+      ...prev,
+      resolution,
+      fps,
+      contentHint: effectiveContentHint({ fps }),
+    };
+    saveScreenShareQuality(next);
+    void mediaStore.applyScreenShareQuality(next);
+    toastStore.success(`Varsayılan yayın kalitesi ${label} olarak ayarlandı.`);
+  }
+
   onDestroy(() => {
     void stopMicTest(true);
     stopVideoTest();
@@ -598,17 +651,31 @@
           </div>
           <input
             class="veil-input veil-ptt-key"
-            value={settings.pushToTalkKey ?? ''}
-            maxlength={1}
+            value={settings.pushToTalkKey ?? 'V'}
             aria-label="Kısayol tuşu"
             placeholder="Tuşa bas…"
+            readonly
             onkeydown={(e) => {
+              if (e.key === 'Tab') return;
               e.preventDefault();
-              const k = e.key.length === 1 ? e.key.toUpperCase() : '';
+              if (e.key === 'Escape') {
+                (e.currentTarget as HTMLInputElement).blur();
+                return;
+              }
+              let k = '';
+              if (e.key === ' ' || e.code === 'Space') {
+                k = 'Space';
+              } else if (/^F(?:[1-9]|1[0-2])$/i.test(e.key)) {
+                k = e.key.toUpperCase();
+              } else if (e.key === 'Control' || e.key === 'Alt' || e.key === 'Shift' || e.key === 'CapsLock') {
+                k = e.key;
+              } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+                k = e.key.toUpperCase();
+              }
               if (k && settings && settings.pushToTalkKey !== k) {
                 settings = { ...settings, pushToTalkKey: k };
                 void save({ pushToTalkKey: k });
-                toastStore.success(`Bas-konuş tuşu: ${k}`);
+                toastStore.success(`Bas-konuş tuşu: ${k === 'Space' ? 'Boşluk (Space)' : k}`);
               }
             }}
           />
@@ -703,15 +770,15 @@
         </div>
         <VeilSelect
           options={[
+            { value: 'source60', label: 'Kaynak · 60 FPS (En İyi Kalite)' },
             { value: '1080p60', label: '1080p · 60 FPS (Yüksek Kalite / Akıcı)' },
             { value: '1080p30', label: '1080p · 30 FPS (Full HD Standart)' },
             { value: '720p60', label: '720p · 60 FPS (Akıcı HD)' },
             { value: '720p30', label: '720p · 30 FPS (Dengeli)' },
-            { value: '480p30', label: '480p · 30 FPS (Düşük Bant Genişliği)' },
           ]}
-          value={'1080p60'}
+          value={defaultQualityKey}
           label="Yayın Kalitesi"
-          onChange={() => toastStore.success('Varsayılan yayın kalitesi 1080p 60 FPS olarak ayarlandı.')}
+          onChange={onDefaultQualityChange}
         />
       </div>
     </div>

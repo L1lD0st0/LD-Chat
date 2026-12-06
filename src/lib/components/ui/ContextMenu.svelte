@@ -187,7 +187,7 @@
 <style>
   .veil-context-menu {
     position: fixed;
-    z-index: var(--z-dropdown);
+    z-index: var(--z-tooltip);
     min-width: 208px;
     max-width: 280px;
     padding: var(--space-1);

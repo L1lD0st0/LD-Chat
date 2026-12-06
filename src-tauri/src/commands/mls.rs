@@ -2340,19 +2340,27 @@ async fn sync_channel_inner(
     }
 
     if session_opt.is_none() {
+        let lowest_group_member = if ctx.space_id.is_none() {
+            let mut sorted = all_members.clone();
+            sorted.sort();
+            sorted.first().copied()
+        } else {
+            None
+        };
         let is_owner = ctx.owner_id == Some(identity.id)
             || (ctx.space_id.is_none()
-                && all_members.first().copied() == Some(identity.id));
+                && (lowest_group_member == Some(identity.id)
+                    || all_members.first().copied() == Some(identity.id)));
         if is_owner {
             // Split-brain guard: only ever create the epoch-0 group when the server
             // positively confirms there is no group yet AND the membership response
             // is trustworthy (a transient empty response must not create a new group).
+            let can_bootstrap = resolution.remote_rows.unwrap_or(0) >= 1
+                && (ctx.owner_id == Some(identity.id)
+                    || (all_members.len() <= 1 && all_members.first() == Some(&identity.id))
+                    || (ctx.space_id.is_none() && lowest_group_member == Some(identity.id)));
             match remote_group_exists(state, channel_id).await {
-                Ok(false)
-                    if resolution.remote_rows.unwrap_or(0) >= 1
-                        && all_members.len() <= 1
-                        && all_members.first() == Some(&identity.id) =>
-                {
+                Ok(false) if can_bootstrap => {
                     let new_session = MlsGroupSession::create_with_group_id(
                         MLS_CIPHERSUITE,
                         &identity.id.to_string(),
@@ -2805,11 +2813,42 @@ pub(crate) async fn decrypt_channel_messages(
 
 /// Derive deterministic 1:1 DM media E2EE call key via X25519 + HKDF so DM calls stay E2EE too.
 async fn derive_dm_call_key(state: &AppState, channel_id: &Uuid, self_id: &Uuid) -> Option<String> {
-    let members = {
+    let mut members = {
         let db = state.db.read().await;
-        db.list_channel_members(channel_id).ok()?
+        db.list_channel_members(channel_id).unwrap_or_default()
     };
-    let peer_id = members.into_iter().find(|m| m != self_id)?;
+    let mut peer_id = members.iter().copied().find(|m| m != self_id);
+    if peer_id.is_none() && config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(state).await;
+        let filter = format!("channel_id=eq.{}&select=user_id", channel_id);
+        let remote_rows = {
+            let network = state.network.read().await;
+            network
+                .api
+                .select::<serde_json::Value>("channel_members", &filter, None, Some(10))
+                .await
+                .unwrap_or_default()
+        };
+        let mut hydrated = Vec::new();
+        for row in remote_rows {
+            if let Some(uid) = row
+                .get("user_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            {
+                hydrated.push(uid);
+            }
+        }
+        if !hydrated.is_empty() {
+            let db = state.db.read().await;
+            for uid in &hydrated {
+                let _ = db.add_channel_member(channel_id, uid);
+            }
+            members = hydrated;
+            peer_id = members.into_iter().find(|m| m != self_id);
+        }
+    }
+    let peer_id = peer_id?;
     let peer_dh = resolve_peer_dh_public(state, &peer_id).await?;
     let device = state.device_identity.read().await.clone()?;
     let shared = device.dh_agree(&peer_dh).ok()?;

@@ -403,6 +403,13 @@ textarea,
     "bottom-user bottom-user main members";
 }
 
+.veil-app.with-dm-profile {
+  grid-template-columns: var(--sidebar-width) var(--channel-list-width) 1fr 330px;
+  grid-template-areas:
+    "sidebar channels main members"
+    "bottom-user bottom-user main members";
+}
+
 .veil-main {
   grid-area: main;
   display: flex;
@@ -661,7 +668,8 @@ textarea,
 .veil-presence.online  { background: var(--veil-online); }
 .veil-presence.away    { background: var(--veil-away); }
 .veil-presence.dnd     { background: var(--veil-dnd); }
-.veil-presence.offline { background: var(--veil-offline); }
+.veil-presence.offline   { background: var(--veil-offline); }
+.veil-presence.invisible { background: var(--veil-offline); }
 
 /* ── Badge ─────────────────────────────────────────────────── */
 .veil-badge {
@@ -719,6 +727,12 @@ textarea,
   opacity: 0;
   transition: height var(--t-fast), opacity var(--t-fast), background-color var(--t-fast);
   pointer-events: none;
+}
+
+.veil-sidebar-item.has-unread::before {
+  height: 8px;
+  opacity: 0.92;
+  background: var(--veil-text-primary);
 }
 
 .veil-sidebar-item:hover::before {
@@ -1060,27 +1074,19 @@ textarea,
   color: var(--veil-text-primary);
 }
 .veil-channel-item.active {
-  background: var(--veil-channel-active, #1a1f28);
+  background: rgba(255, 255, 255, 0.08);
   color: var(--veil-text-primary, #f3f4f6);
   font-weight: 600;
 }
 .veil-channel-item.active::before {
-  content: '';
-  position: absolute;
-  left: -8px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 2px;
-  height: 18px;
-  border-radius: 1px;
-  background: var(--veil-text-primary, #f3f4f6);
+  display: none;
 }
 .veil-channel-item:focus-visible {
   outline: 2px solid var(--veil-brand);
   outline-offset: 1px;
 }
 .veil-channel-item.unread { color: var(--veil-text-primary); font-weight: 600; }
-.veil-channel-item.unread::before {
+.veil-channel-item.unread:not(.active)::before {
   content: '';
   position: absolute;
   left: -8px;
@@ -1231,7 +1237,8 @@ textarea,
 }
 
 .veil-chat-header {
-  height: var(--header-height);
+  height: 48px;
+  min-height: 48px;
   border-bottom: 1px solid var(--veil-border-subtle);
   display: flex;
   align-items: center;
@@ -1242,7 +1249,11 @@ textarea,
   -webkit-app-region: drag;
 }
 
-.veil-chat-header .btn-icon { -webkit-app-region: no-drag; }
+.veil-chat-header .btn-icon,
+.veil-chat-header .veil-chat-dm-peer,
+.veil-chat-header .veil-e2ee-badge,
+.veil-chat-header .veil-dm-inline-search,
+.veil-chat-header .veil-header-topic-btn { -webkit-app-region: no-drag; }
 
 .veil-chat-title-group { flex: 1; min-width: 0; }
 .veil-chat-title {
@@ -1313,7 +1324,6 @@ textarea,
   display: flex;
   flex-direction: column;
   gap: 0;
-  contain: layout style;
 }
 
 .veil-message {
@@ -1324,7 +1334,6 @@ textarea,
   margin-top: 0;
   position: relative;
   border-radius: var(--radius-sm);
-  contain: layout style;
 }
 .veil-message:first-child {
   margin-top: 0;
@@ -1334,8 +1343,7 @@ textarea,
   padding-top: 1px;
 }
 .veil-message-body { gap: 1px; }
-.veil-message:hover { background: var(--veil-msg-hover); }
-.veil-message.own { background: var(--veil-msg-own); }
+.veil-message:hover { background: rgba(255, 255, 255, 0.03); }
 .veil-message.grouped {
   margin-top: 0;
   padding-top: 0;
@@ -1478,10 +1486,10 @@ textarea,
 .veil-day-divider {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-4) var(--space-4) var(--space-2);
-  color: var(--veil-text-muted);
-  font-size: var(--text-xs);
+  gap: 10px;
+  padding: 14px var(--space-4) 8px;
+  color: #6b7280;
+  font-size: 11px;
   font-weight: 600;
 }
 .veil-day-divider::before,
@@ -1489,7 +1497,7 @@ textarea,
   content: '';
   flex: 1;
   height: 1px;
-  background: var(--veil-border-subtle);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 /* ── Message Input ─────────────────────────────────────────── */
@@ -1502,16 +1510,15 @@ textarea,
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  background: var(--veil-bg-surface);
-  border: 1px solid var(--veil-border);
-  border-radius: var(--radius-xl);
-  padding: 6px 8px 6px 12px;
-  min-height: 48px;
-  transition: border-color var(--t-fast), box-shadow var(--t-fast);
+  background: #14181f;
+  border: 1px solid #222732;
+  border-radius: 8px;
+  padding: 4px 8px 4px 10px;
+  min-height: 44px;
+  transition: border-color var(--t-fast);
 }
 .veil-message-box:focus-within {
-  border-color: var(--veil-brand);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--veil-brand) 20%, transparent);
+  border-color: #303746;
 }
 
 .veil-message-textarea {
@@ -1540,23 +1547,26 @@ textarea,
   flex-shrink: 0;
 }
 
-/* Send button */
+/* Send button — subtle emerald arrow icon */
 .btn-send {
-  width: 36px;
-  height: 36px;
-  border-radius: var(--radius-lg);
-  background: var(--veil-brand);
-  color: #fff;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background: transparent;
+  color: #10b981;
   border: none;
   cursor: pointer;
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background var(--t-fast), transform var(--t-spring);
+  transition: background var(--t-fast), color var(--t-fast);
   flex-shrink: 0;
 }
-.btn-send:hover { background: var(--veil-brand-hover); }
-.btn-send:active { transform: scale(0.92); }
+.btn-send:hover {
+  background: rgba(16, 185, 129, 0.12);
+  color: #34d399;
+}
+.btn-send:active { transform: scale(0.95); }
 .btn-send:disabled { opacity: 0.35; cursor: not-allowed; }
 
 /* Typing indicator */
@@ -1954,7 +1964,7 @@ textarea,
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  z-index: var(--z-modal);
+  z-index: var(--z-toast);
   pointer-events: none;
 }
 
@@ -2018,15 +2028,15 @@ textarea,
   box-shadow: none !important;
 }
 .veil-mention {
-  color: var(--veil-brand);
-  background: var(--veil-brand-subtle);
-  border-radius: var(--radius-sm);
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.16);
+  border-radius: 4px;
   padding: 0 3px;
   font-weight: 500;
   cursor: pointer;
   transition: background var(--t-fast);
 }
-.veil-mention:hover { background: var(--veil-brand-border); }
+.veil-mention:hover { background: rgba(16, 185, 129, 0.26); }
 
 /* ── Spoiler ───────────────────────────────────────────────── */
 .veil-spoiler {
@@ -2073,13 +2083,10 @@ textarea,
 .veil-privacy-scope.none { color: var(--veil-danger); }
 
 /* ── Responsive ────────────────────────────────────────────── */
-@media (max-width: 900px) {
+@media (max-width: 780px) {
   :root {
-    --channel-list-width: 0px;
     --member-list-width: 0px;
   }
-  .veil-channel-list { display: none; }
-  .veil-channel-list.open { display: flex; position: fixed; z-index: var(--z-popover); height: 100dvh; top: 0; left: var(--sidebar-width); }
 }
 
 /* ── Selection ─────────────────────────────────────────────── */
@@ -2900,7 +2907,10 @@ select:-webkit-autofill {
 
 .veil-app.veil-has-custom-bg .veil-member-list,
 .veil-app[data-has-custom-bg="true"] .veil-member-list,
-[data-has-custom-bg="true"] .veil-member-list {
+[data-has-custom-bg="true"] .veil-member-list,
+.veil-app.veil-has-custom-bg .veil-dm-profile-sidebar,
+.veil-app[data-has-custom-bg="true"] .veil-dm-profile-sidebar,
+[data-has-custom-bg="true"] .veil-dm-profile-sidebar {
   background: color-mix(in srgb, var(--veil-bg-elevated, #121824) 68%, transparent) !important;
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;

@@ -112,7 +112,7 @@
       const track = pub?.track ?? null;
       const canAttach = Boolean(
         track &&
-        (isLocal ? true : (pub?.isSubscribed || !pub?.isMuted)) &&
+        (isLocal ? true : (pub?.isSubscribed && !pub?.isMuted)) &&
         track.kind === Track.Kind.Video
       );
       isSharingActive = canAttach;

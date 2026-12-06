@@ -275,7 +275,7 @@ function createFriendsStore() {
             });
           }
         } else if (isTarget && p.action === 'accepted' && p.sender_username) {
-          toastStore.success(`@${p.sender_username} arkadaşlık isteğini kabul etti! ğŸ‰`);
+          toastStore.success(`@${p.sender_username} arkadaşlık isteğini kabul etti! 🎉`);
         }
 
         scheduleLoad(100);

@@ -52,6 +52,8 @@ pub struct ChannelInfo {
     pub unread_count: u32,
     pub mentioned: bool,
     pub last_message_id: Option<String>,
+    pub topic: Option<String>,
+    pub slow_mode_seconds: u32,
     pub avatar_hash: Option<String>,
     pub peer_id: Option<String>,
     pub online_status: Option<String>,
@@ -96,6 +98,7 @@ pub struct MemberInfo {
     pub online_status: String,
     /// Bot platform account â€” MemberList renders the BOT badge from `isBot`.
     pub is_bot: bool,
+    pub timeout_until: Option<i64>,
 }
 
 // â”€â”€ Inputs (Tauri maps camelCase JS keys onto these snake_case fields) â”€â”€â”€â”€â”€â”€â”€
@@ -146,6 +149,9 @@ pub struct ChannelUpdateInput {
     pub id: String,
     pub name: Option<String>,
     pub position: Option<i32>,
+    pub topic: Option<String>,
+    pub slow_mode_seconds: Option<i32>,
+    pub is_nsfw: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,6 +257,17 @@ fn to_space_info(row: &SpaceRow) -> SpaceInfo {
 }
 
 pub(crate) fn to_channel_info(row: &ChannelRow) -> ChannelInfo {
+    to_channel_info_with_key(row, None)
+}
+
+pub(crate) fn to_channel_info_with_key(row: &ChannelRow, db_key: Option<&[u8; 32]>) -> ChannelInfo {
+    let topic = match (&row.topic_ciphertext, db_key) {
+        (Some(stored), Some(key)) => stored
+            .split_once('.')
+            .and_then(|(nonce, ct)| crate::db::cipher::decrypt(key, ct, nonce).ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok()),
+        _ => None,
+    };
     ChannelInfo {
         id: row.id.to_string(),
         space_id: row.space_id.map(|s| s.to_string()),
@@ -262,6 +279,8 @@ pub(crate) fn to_channel_info(row: &ChannelRow) -> ChannelInfo {
         unread_count: row.unread_count,
         mentioned: row.mentioned,
         last_message_id: row.last_message_id.map(|s| s.to_string()),
+        topic,
+        slow_mode_seconds: row.slow_mode_seconds,
         avatar_hash: None,
         peer_id: None,
         online_status: None,
@@ -311,19 +330,21 @@ fn parse_remote_timestamp(v: &serde_json::Value) -> Option<chrono::DateTime<chro
 }
 
 fn to_member_info(row: &MemberRow) -> MemberInfo {
+    let now = chrono::Utc::now().timestamp();
     MemberInfo {
         user_id: row.user_id.to_string(),
         username: row.username.clone(),
         display_name: row.display_name.clone(),
         avatar_hash: row.avatar_hash.clone(),
         role_ids: row.role_ids.iter().map(|r| r.to_string()).collect(),
-        // Bots have no presence heartbeat â€” they are online whenever installed.
+        // Bots have no presence heartbeat — they are online whenever installed.
         online_status: if row.is_bot {
             "online".to_string()
         } else {
             row.online_status.clone()
         },
         is_bot: row.is_bot,
+        timeout_until: row.timeout_until.filter(|u| *u > now),
     }
 }
 
@@ -553,6 +574,12 @@ struct RemoteChannelPage {
 
 fn remote_channel_from_value(ch: &serde_json::Value) -> Option<RemoteChannel> {
     let id = Uuid::parse_str(ch.get("id")?.as_str()?).ok()?;
+    let permission_overrides = ch
+        .get("permission_overrides")
+        .and_then(|v| {
+            serde_json::from_value::<Vec<crate::models::channel::PermissionOverride>>(v.clone()).ok()
+        })
+        .and_then(|ovs| serde_json::to_string(&ovs).ok());
     Some(RemoteChannel {
         id,
         name: ch.get("name").and_then(|v| v.as_str()).map(str::to_string),
@@ -566,6 +593,9 @@ fn remote_channel_from_value(ch: &serde_json::Value) -> Option<RemoteChannel> {
         position: ch.get("position").and_then(|v| v.as_i64()).map(|n| n as i32),
         is_nsfw: ch.get("is_nsfw").and_then(|v| v.as_bool()),
         is_e2ee: ch.get("is_e2ee").and_then(|v| v.as_bool()),
+        topic: ch.get("topic").and_then(|v| v.as_str()).map(str::to_string),
+        slow_mode_seconds: ch.get("slow_mode_seconds").and_then(|v| v.as_i64()).map(|n| n as i32),
+        permission_overrides,
     })
 }
 
@@ -576,7 +606,7 @@ async fn fetch_remote_channels(state: &AppState, space_id: Uuid) -> Option<Remot
         return None;
     }
     let filter = format!(
-        "space_id=eq.{}&select=id,name,channel_type,position,is_nsfw,is_e2ee",
+        "space_id=eq.{}&select=id,name,channel_type,position,is_nsfw,is_e2ee,topic,slow_mode_seconds,permission_overrides",
         space_id
     );
     let rows = {
@@ -836,7 +866,7 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
                     let Ok(id) = Uuid::parse_str(id_str) else { continue };
                     fetched_ids.insert(id);
 
-                    let icon = s.get("icon_hash").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+                    let remote_icon = s.get("icon_hash").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_string);
                     let link = s.get("custom_link").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
                     let remote_banner = s.get("banner_hash").and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_string);
                     let recent_local_change = {
@@ -846,18 +876,26 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
                             .map(|last_mod| last_mod.elapsed().as_secs() < 15)
                             .unwrap_or(false)
                     };
-                    // A fresh local banner must win over a stale/null remote row
-                    // until the remote write has visible propagated.
-                    let local_banner = {
+                    // A fresh local icon/banner must win over a stale/null remote row
+                    // until the remote write has visibly propagated.
+                    let (local_icon, local_banner) = {
                         let local = state.db.read().await.get_space(&id).ok().flatten();
-                        local.and_then(|sp| sp.banner_hash)
+                        match local {
+                            Some(sp) => (sp.icon_hash, sp.banner_hash),
+                            None => (None, None),
+                        }
+                    };
+                    let effective_icon: Option<String> = if recent_local_change {
+                        local_icon.clone().or(remote_icon.clone())
+                    } else {
+                        remote_icon.clone()
                     };
                     let banner: Option<String> = if recent_local_change {
                         local_banner.clone().or(remote_banner.clone())
                     } else {
                         remote_banner.clone()
                     };
-                    let heal_banner = remote_banner.is_none() && local_banner.is_some();
+                    let heal_banner = recent_local_change && remote_banner.is_none() && local_banner.is_some();
                     let desc = s.get("description").and_then(|v| v.as_str()).filter(|v| !v.is_empty());
                     let is_public = s.get("is_public").and_then(|v| v.as_bool()).unwrap_or(true);
                     let remote_owner_id = s
@@ -895,13 +933,21 @@ pub async fn spaces_list(state: State<'_, AppState>) -> Result<Vec<SpaceInfo>, V
                     let _ = db.insert_space_full(
                         &id,
                         name,
-                        icon,
+                        effective_icon.as_deref(),
                         &effective_owner,
                         banner.as_deref(),
                         desc,
                         link,
                         is_public,
                     );
+                    if !recent_local_change {
+                        if remote_banner.is_none() && local_banner.is_some() {
+                            let _ = db.update_space(&id, None, None, Some(None), None);
+                        }
+                        if remote_icon.is_none() && local_icon.is_some() {
+                            let _ = db.update_space(&id, None, Some(None), None, None);
+                        }
+                    }
                     let _ = db.add_space_member(&id, &user_id);
                     let _ = db.set_space_owner(&id, &user_id, effective_owner == user_id);
 
@@ -1105,8 +1151,8 @@ pub async fn spaces_update(
     let space_id = parse_space_id(&input.id)?;
 
     let db = state.db.read().await;
-    let row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-    if row.owner_id != identity.id {
+    let _row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
+    if !can_moderate(&db, &space_id, &identity.id, "manage_space")? {
         return Err(VeilError::PermissionDenied);
     }
 
@@ -1253,50 +1299,43 @@ pub async fn spaces_transfer_ownership(
     Ok(info)
 }
 
-fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilError> {
-    if path_or_data.starts_with("data:image/") {
-        let (header, b64) = path_or_data
-            .split_once(',')
-            .ok_or_else(|| VeilError::InvalidInput("GeÃ§ersiz data URL".into()))?;
-        let bytes = B64
-            .decode(b64)
-            .map_err(|_| VeilError::InvalidInput("GeÃ§ersiz base64 gÃ¶rsel verisi".into()))?;
-        let ext = if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") || header.contains("gif") {
-            "gif"
-        } else if (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP") || header.contains("webp") {
-            "webp"
-        } else if bytes.starts_with(b"\xFF\xD8\xFF") || header.contains("jpeg") || header.contains("jpg") {
-            "jpg"
-        } else if bytes.starts_with(b"\x89PNG") || header.contains("png") {
-            "png"
-        } else {
-            "png"
-        };
-        Ok((bytes, ext.to_string()))
+const MAX_SPACE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+fn sniff_space_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some("jpg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+        Some("png")
     } else {
-        let bytes = std::fs::read(path_or_data)
-            .map_err(|e| VeilError::FileError(e))?;
-        let ext = if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            "gif".to_string()
-        } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            "webp".to_string()
-        } else if bytes.starts_with(b"\xFF\xD8\xFF") {
-            "jpg".to_string()
-        } else if bytes.starts_with(b"\x89PNG") {
-            "png".to_string()
-        } else {
-            std::path::Path::new(path_or_data)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase())
-                .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
-                .unwrap_or_else(|| "png".to_string())
-        };
-        Ok((bytes, ext))
+        None
     }
 }
 
-/// Store a banner image for a space (owner only). Bytes are written atomically
+fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilError> {
+    let bytes = if path_or_data.starts_with("data:image/") {
+        let (_, b64) = path_or_data
+            .split_once(',')
+            .ok_or_else(|| VeilError::InvalidInput("Geçersiz data URL".into()))?;
+        B64.decode(b64)
+            .map_err(|_| VeilError::InvalidInput("Geçersiz base64 görsel verisi".into()))?
+    } else {
+        std::fs::read(path_or_data).map_err(VeilError::FileError)?
+    };
+    if bytes.is_empty() || bytes.len() > MAX_SPACE_IMAGE_BYTES {
+        return Err(VeilError::InvalidInput(
+            "Görsel boyutu 1 byte ile 10 MB arasında olmalıdır.".into(),
+        ));
+    }
+    let ext = sniff_space_image_ext(&bytes)
+        .ok_or_else(|| VeilError::InvalidInput("Desteklenmeyen görsel formatı (PNG, JPG, GIF veya WEBP olmalıdır).".into()))?;
+    Ok((bytes, ext.to_string()))
+}
+
+/// Store a banner image for a space (owner or `manage_space`). Bytes are written atomically
 /// into the durable app-data `banners/` folder and mirrored to Supabase Storage
 /// so other devices can render the same banner.
 #[tauri::command]
@@ -1309,13 +1348,15 @@ pub async fn spaces_set_banner(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&space_id)?;
 
-    let db = state.db.read().await;
-    let row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-    if row.owner_id != identity.id {
-        return Err(VeilError::PermissionDenied);
-    }
+    let previous_banner = {
+        let db = state.db.read().await;
+        let row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
+        if !can_moderate(&db, &space_id, &identity.id, "manage_space")? {
+            return Err(VeilError::PermissionDenied);
+        }
+        row.banner_hash.clone()
+    };
 
-    let previous_banner = row.banner_hash.clone();
     let (bytes, ext) = resolve_image_bytes(&path)?;
     if bytes.is_empty() {
         return Err(VeilError::InvalidInput("Banner görseli boş.".into()));
@@ -1325,8 +1366,10 @@ pub async fn spaces_set_banner(
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
     super::auth::write_blob_atomic(&banners_dir, &hash, &bytes)?;
 
-    db.update_space(&space_id, None, None, Some(Some(&hash)), None)?;
-    drop(db);
+    {
+        let db = state.db.read().await;
+        db.update_space(&space_id, None, None, Some(Some(&hash)), None)?;
+    }
     {
         let mut modified = state.spaces_modified.write().await;
         modified.insert(space_id.to_string(), Instant::now());
@@ -1378,7 +1421,7 @@ pub async fn spaces_set_banner(
     Ok(hash)
 }
 
-/// Store an icon image for a space (owner only). Same storage as banners.
+/// Store an icon image for a space (owner or `manage_space`).
 #[tauri::command]
 pub async fn spaces_set_icon(
     space_id: String,
@@ -1389,11 +1432,14 @@ pub async fn spaces_set_icon(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&space_id)?;
 
-    let db = state.db.read().await;
-    let row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-    if row.owner_id != identity.id {
-        return Err(VeilError::PermissionDenied);
-    }
+    let previous_icon = {
+        let db = state.db.read().await;
+        let row = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
+        if !can_moderate(&db, &space_id, &identity.id, "manage_space")? {
+            return Err(VeilError::PermissionDenied);
+        }
+        row.icon_hash.clone()
+    };
 
     let (bytes, ext) = resolve_image_bytes(&path)?;
 
@@ -1401,24 +1447,49 @@ pub async fn spaces_set_icon(
     let hash = format!("local-{}.{}", Uuid::new_v4(), ext);
     super::auth::write_blob_atomic(&avatars_dir, &hash, &bytes)?;
 
-    db.update_space(&space_id, None, Some(Some(&hash)), None, None)?;
-    drop(db);
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .upload_blob(&format!("files/avatars/{}", hash), bytes.clone())
-            .await;
+    {
+        let db = state.db.read().await;
+        db.update_space(&space_id, None, Some(Some(&hash)), None, None)?;
+    }
+    {
+        let mut modified = state.spaces_modified.write().await;
+        modified.insert(space_id.to_string(), Instant::now());
     }
 
-    best_effort_update(
-        &state,
-        "spaces",
-        &serde_json::json!({ "icon_hash": hash }),
-        &format!("id=eq.{}", space_id),
-    )
-    .await;
+    if config::configured("VEILANON_SUPABASE_URL") {
+        let remote_result = async {
+            {
+                let network = state.network.read().await;
+                network
+                    .api
+                    .upload_blob(&format!("avatars/{}", hash), bytes.clone())
+                    .await?;
+                network
+                    .api
+                    .upload_blob(&format!("files/avatars/{}", hash), bytes.clone())
+                    .await?;
+            }
+            let network = state.network.read().await;
+            network
+                .api
+                .update(
+                    "spaces",
+                    &format!("id=eq.{}", space_id),
+                    &serde_json::json!({ "icon_hash": hash }),
+                )
+                .await
+        }
+        .await;
+
+        if let Err(err) = remote_result {
+            let db = state.db.read().await;
+            let _ = db.update_space(&space_id, None, Some(previous_icon.as_deref()), None, None);
+            drop(db);
+            let _ = state.app.emit("spaces:changed", ());
+            warn!("Space icon upload/sync failed for {}: {}", space_id, err);
+            return Err(err);
+        }
+    }
 
     let _ = state.app.emit("space:updated", serde_json::json!({ "spaceId": space_id.to_string() }));
     let _ = state.app.emit("spaces:changed", ());
@@ -1500,17 +1571,27 @@ pub async fn channels_list(
     state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&space_id)?;
 
+    let db_key = state.get_db_key().await;
+
     // Remote reconciliation: other members' add/reorder/rename/delete must
     // propagate even when no realtime event was received. A failed or partial
     // page never deletes local rows.
     if let Some(page) = fetch_remote_channels(&state, space_id).await {
         let db = state.db.read().await;
         let _ = db.reconcile_space_channels(&space_id, &page.channels, page.complete);
+        for ch in &page.channels {
+            if let Some(ref topic) = ch.topic {
+                let _ = db.set_channel_topic_plain(&ch.id, Some(topic.as_str()), db_key.as_ref());
+            }
+        }
     }
 
     let db = state.db.read().await;
     let rows = db.get_channels_for_space(&space_id)?;
-    Ok(rows.iter().map(to_channel_info).collect())
+    Ok(rows
+        .iter()
+        .map(|row| to_channel_info_with_key(row, db_key.as_ref()))
+        .collect())
 }
 
 #[tauri::command]
@@ -1564,6 +1645,8 @@ pub async fn channels_create(
         unread_count: 0,
         mentioned: false,
         last_message_id: None,
+        topic: None,
+        slow_mode_seconds: 0,
         avatar_hash: None,
         peer_id: None,
         online_status: None,
@@ -1605,45 +1688,77 @@ pub async fn channels_update(
     input: ChannelUpdateInput,
     state: State<'_, AppState>,
 ) -> Result<ChannelInfo, VeilError> {
-    state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let identity = state.get_or_restore_identity().await;
+    let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
     let channel_id = parse_channel_id(&input.id)?;
-    let db = state.db.read().await;
     let db_key = state.get_db_key().await;
-    let mut channel = db
-        .get_channel(&channel_id, db_key.as_ref())?
-        .ok_or(VeilError::InvalidInput("Channel not found".into()))?;
 
-    if let Some(name) = &input.name {
-        if name.trim().is_empty() || name.len() > 64 {
-            return Err(VeilError::InvalidInput("Channel name must be 1-64 characters".into()));
+    let (info, space_id, needs_mls, topic_changed, slow_mode_changed, nsfw_changed) = {
+        let db = state.db.read().await;
+        let channel = db
+            .get_channel(&channel_id, db_key.as_ref())?
+            .ok_or(VeilError::InvalidInput("Channel not found".into()))?;
+        let space_id = channel
+            .space_id
+            .ok_or(VeilError::InvalidInput("DM channels are not editable here".into()))?;
+        if !can_moderate(&db, &space_id, &identity.id, "manage_channels")? {
+            return Err(VeilError::PermissionDenied);
         }
-        channel.name = name.trim().to_string();
-    }
-    if let Some(position) = input.position {
-        channel.position = position;
-    }
-    // Always-on E2EE: enforce encrypted flag on every channel update.
-    channel.is_e2ee = true;
-    db.upsert_channel(&channel, db_key.as_ref())?;
 
-    let space_id = channel.space_id.ok_or(VeilError::InvalidInput("DM channels are not editable here".into()))?;
-    let rows = db.get_channels_for_space(&space_id)?;
-    let row = rows
-        .iter()
-        .find(|r| r.id == channel_id)
-        .ok_or(VeilError::InvalidInput("Channel not found".into()))?;
-    let info = to_channel_info(row);
-    let needs_mls = !matches!(
-        channel.channel_type,
-        ChannelType::Category | ChannelType::DirectMessage | ChannelType::GroupDirectMessage
-    ) && !db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM mls_sessions WHERE channel_id = ?1)",
-            rusqlite::params![channel_id.to_string()],
-            |r| r.get::<_, bool>(0),
+        let next_name = if let Some(name) = &input.name {
+            if name.trim().is_empty() || name.len() > 64 {
+                return Err(VeilError::InvalidInput("Channel name must be 1-64 characters".into()));
+            }
+            name.trim().to_string()
+        } else {
+            channel.name.clone()
+        };
+        let next_position = input.position.unwrap_or(channel.position);
+        let next_nsfw = input.is_nsfw.unwrap_or(channel.is_nsfw);
+        let next_slow_mode = input
+            .slow_mode_seconds
+            .map(|s| s.clamp(0, 21_600) as u32)
+            .unwrap_or(channel.slow_mode_seconds);
+        let next_topic = input
+            .topic
+            .as_deref()
+            .map(|t| t.trim().chars().take(1024).collect::<String>());
+
+        db.update_channel_details(
+            &channel_id,
+            &next_name,
+            next_position,
+            next_nsfw,
+            next_slow_mode,
+            next_topic.as_deref(),
+            db_key.as_ref(),
+        )?;
+
+        let rows = db.get_channels_for_space(&space_id)?;
+        let row = rows
+            .iter()
+            .find(|r| r.id == channel_id)
+            .ok_or(VeilError::InvalidInput("Channel not found".into()))?;
+        let info = to_channel_info_with_key(row, db_key.as_ref());
+        let needs_mls = !matches!(
+            channel.channel_type,
+            ChannelType::Category | ChannelType::DirectMessage | ChannelType::GroupDirectMessage
+        ) && !db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM mls_sessions WHERE channel_id = ?1)",
+                rusqlite::params![channel_id.to_string()],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+        (
+            info,
+            space_id,
+            needs_mls,
+            next_topic,
+            input.slow_mode_seconds.is_some(),
+            input.is_nsfw.is_some(),
         )
-        .unwrap_or(false);
-    drop(db);
+    };
 
     if needs_mls {
         if let Err(e) = super::mls::mls_init_channel(channel_id.to_string(), state.clone()).await {
@@ -1651,18 +1766,31 @@ pub async fn channels_update(
         }
     }
 
+    let mut remote_patch = serde_json::Map::new();
+    remote_patch.insert("name".into(), serde_json::json!(info.name));
+    remote_patch.insert("position".into(), serde_json::json!(info.position));
+    remote_patch.insert("is_e2ee".into(), serde_json::json!(true));
+    if let Some(ref topic_val) = topic_changed {
+        remote_patch.insert("topic".into(), serde_json::json!(topic_val));
+    }
+    if slow_mode_changed {
+        remote_patch.insert("slow_mode_seconds".into(), serde_json::json!(info.slow_mode_seconds));
+    }
+    if nsfw_changed {
+        remote_patch.insert("is_nsfw".into(), serde_json::json!(info.is_nsfw));
+    }
     best_effort_update(
         &state,
         "channels",
-        &serde_json::json!({
-            "name": info.name,
-            "position": info.position,
-            "is_e2ee": true,
-        }),
+        &serde_json::Value::Object(remote_patch),
         &format!("id=eq.{}", channel_id),
     )
     .await;
 
+    let _ = state.app.emit(
+        "channels:changed",
+        serde_json::json!({ "spaceId": space_id.to_string(), "channelId": channel_id.to_string() }),
+    );
     Ok(info)
 }
 
@@ -1764,10 +1892,7 @@ pub async fn channels_delete(channel_id: String, state: State<'_, AppState>) -> 
         .ok_or(VeilError::InvalidInput("Channel not found".into()))?;
 
     if let Some(space_id) = channel.space_id {
-        let space = db
-            .get_space(&space_id)?
-            .ok_or(VeilError::InvalidInput("Space not found".into()))?;
-        if space.owner_id != identity.id {
+        if !can_moderate(&db, &space_id, &identity.id, "manage_channels")? {
             return Err(VeilError::PermissionDenied);
         }
     }
@@ -1833,8 +1958,13 @@ pub async fn roles_create(
     let row = {
         let db = state.db.read().await;
         let space = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-        if space.owner_id != identity.id && !space.is_owner && !can_moderate(&db, &space_id, &identity.id, "manage_roles")? {
-            return Err(VeilError::PermissionDenied);
+        if space.owner_id != identity.id && !space.is_owner {
+            if !can_moderate(&db, &space_id, &identity.id, "manage_roles")? {
+                return Err(VeilError::PermissionDenied);
+            }
+            if permissions.administrator && !can_moderate(&db, &space_id, &identity.id, "administrator")? {
+                return Err(VeilError::PermissionDenied);
+            }
         }
 
         let position = match input.position {
@@ -1894,8 +2024,13 @@ pub async fn roles_update(
         let db = state.db.read().await;
         let role = db.get_role(&role_id)?.ok_or(VeilError::InvalidInput("Role not found".into()))?;
         let space = db.get_space(&role.space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-        if space.owner_id != identity.id && !space.is_owner && !can_moderate(&db, &role.space_id, &identity.id, "manage_roles")? {
-            return Err(VeilError::PermissionDenied);
+        if space.owner_id != identity.id && !space.is_owner {
+            if !can_moderate(&db, &role.space_id, &identity.id, "manage_roles")? {
+                return Err(VeilError::PermissionDenied);
+            }
+            if permissions.as_ref().map_or(false, |p| p.administrator) && !can_moderate(&db, &role.space_id, &identity.id, "administrator")? {
+                return Err(VeilError::PermissionDenied);
+            }
         }
 
         if !can_manage_role_position(&db, &role.space_id, &identity.id, role.position)? {
@@ -1957,7 +2092,8 @@ pub async fn roles_reorder(
     let db = state.db.read().await;
 
     let space = db.get_space(&space_id)?.ok_or(VeilError::InvalidInput("Space not found".into()))?;
-    if space.owner_id != identity.id && !space.is_owner && !can_moderate(&db, &space_id, &identity.id, "manage_roles")? {
+    let is_owner = space.owner_id == identity.id || space.is_owner;
+    if !is_owner && !can_moderate(&db, &space_id, &identity.id, "manage_roles")? {
         return Err(VeilError::PermissionDenied);
     }
 
@@ -1975,11 +2111,22 @@ pub async fn roles_reorder(
         || role_uuids.iter().any(|id| !before.iter().any(|r| r.id == *id))
     {
         return Err(VeilError::InvalidInput(
-            "Rol sÄ±rasÄ± gÃ¼ncel deÄŸil; ayarlarÄ± yenileyip tekrar dene.".into(),
+            "Rol sırası güncel değil; ayarları yenileyip tekrar dene.".into(),
         ));
     }
     let old_order: Vec<Uuid> = before.iter().map(|r| r.id).collect();
     let old_positions: Vec<(Uuid, i32)> = before.iter().map(|r| (r.id, r.position)).collect();
+
+    if !is_owner {
+        let total = role_uuids.len() as i32;
+        for (idx, role_id) in role_uuids.iter().enumerate() {
+            let new_pos = total - idx as i32;
+            let old_pos = old_positions.iter().find(|(id, _)| id == role_id).map(|(_, p)| *p).unwrap_or(0);
+            if new_pos != old_pos && (!can_manage_role_position(&db, &space_id, &identity.id, old_pos)? || !can_manage_role_position(&db, &space_id, &identity.id, new_pos)?) {
+                return Err(VeilError::PermissionDenied);
+            }
+        }
+    }
 
     db.reorder_roles(&space_id, &role_uuids)?;
     drop(db);
@@ -1987,6 +2134,7 @@ pub async fn roles_reorder(
     // Persist to Supabase as well: local-only reordering used to be reverted on
     // the next settings reload (roles are re-read from the remote table).
     if config::configured("VEILANON_SUPABASE_URL") {
+        super::auth::ensure_supabase_session(&state).await;
         let total = role_uuids.len() as i32;
         let mut applied: Vec<(Uuid, i32)> = Vec::new();
         let mut failure: Option<VeilError> = None;
@@ -2135,6 +2283,16 @@ pub async fn channels_update_overrides(
         .collect();
 
     db.update_channel_overrides(&channel_id, &overrides)?;
+    drop(db);
+
+    best_effort_update(
+        &state,
+        "channels",
+        &serde_json::json!({ "permission_overrides": overrides }),
+        &format!("id=eq.{}", channel_id),
+    )
+    .await;
+
     let _ = state.app.emit(
         "channels:changed",
         serde_json::json!({ "spaceId": space_id.to_string(), "channelId": channel_id.to_string() }),
@@ -2487,6 +2645,7 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
 
     let mut space_id_opt: Option<Uuid> = None;
     let mut matched_invite_code: Option<(String, u32)> = None;
+    let mut redeemed_via_rpc = false;
     let now = chrono::Utc::now();
 
     // RLS-safe redemption: the SECURITY DEFINER RPC validates the code, the ban
@@ -2509,11 +2668,22 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
             Ok(value) => {
                 if let Some(sid) = value.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
                     space_id_opt = Some(sid);
-                    // The RPC already incremented used_count atomically.
+                    // The RPC already incremented used_count atomically and inserted membership.
                     matched_invite_code = None;
+                    redeemed_via_rpc = true;
                 }
             }
             Err(e) => {
+                let err_msg = e.to_string().to_lowercase();
+                if err_msg.contains("banned") || err_msg.contains("yasak") {
+                    return Err(VeilError::InvalidInput(BANNED_JOIN_MESSAGE.into()));
+                }
+                if err_msg.contains("expired") || err_msg.contains("süresi dolmuş") || err_msg.contains("dolmus") {
+                    return Err(VeilError::InvalidInput("Bu davet bağlantısının süresi dolmuş.".into()));
+                }
+                if err_msg.contains("max uses") || err_msg.contains("limit") || err_msg.contains("kullanım") {
+                    return Err(VeilError::InvalidInput("Bu davet bağlantısı kullanım limitine ulaşmış.".into()));
+                }
                 tracing::debug!("redeem_space_invite RPC unavailable/failed: {}", e);
             }
         }
@@ -2703,32 +2873,36 @@ pub async fn invites_redeem(code: String, state: State<'_, AppState>) -> Result<
 
     // 5. Supabase membership kaydÄ±nÄ± ekle ve davet kullanÄ±m sayacÄ±nÄ± artÄ±r
     if config::configured("VEILANON_SUPABASE_URL") {
-        best_effort_insert(
-            &state,
-            "memberships",
-            serde_json::json!({
-                "user_id": identity.id.to_string(),
-                "space_id": space_id.to_string(),
-            }),
-        )
-        .await;
+        if !redeemed_via_rpc {
+            best_effort_insert(
+                &state,
+                "memberships",
+                serde_json::json!({
+                    "user_id": identity.id.to_string(),
+                    "space_id": space_id.to_string(),
+                }),
+            )
+            .await;
+        }
         // Publish KeyPackages immediately and consume any pending Welcomes/Commits for this space.
         let _ = super::mls::ensure_key_packages_published(&state).await;
         let _ = super::mls::sync_space_inner(&state, &space_id).await;
     }
 
-    if let Some((ref inv_code, prev_uses)) = matched_invite_code {
-        {
-            let db = state.db.read().await;
-            let _ = db.increment_invite_uses(inv_code);
+    if !redeemed_via_rpc {
+        if let Some((ref inv_code, prev_uses)) = matched_invite_code {
+            {
+                let db = state.db.read().await;
+                let _ = db.increment_invite_uses(inv_code);
+            }
+            best_effort_update(
+                &state,
+                "invites",
+                &serde_json::json!({ "used_count": prev_uses.saturating_add(1) }),
+                &format!("code=eq.{}", inv_code),
+            )
+            .await;
         }
-        best_effort_update(
-            &state,
-            "invites",
-            &serde_json::json!({ "used_count": prev_uses.saturating_add(1) }),
-            &format!("code=eq.{}", inv_code),
-        )
-        .await;
     }
 
     let db = state.db.read().await;
@@ -3065,7 +3239,7 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
     let space_id = parse_space_id(&space_id)?;
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let filter = format!("space_id=eq.{}&select=user_id", space_id);
+        let filter = format!("space_id=eq.{}&select=user_id,timeout_until", space_id);
         if let Ok(memberships) = super::auth::select_authenticated::<serde_json::Value>(
             &state,
             "memberships",
@@ -3075,10 +3249,28 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
         )
         .await
         {
-            let mut user_ids: Vec<String> = memberships
-                .into_iter()
-                .filter_map(|m| m.get("user_id").and_then(|v| v.as_str()).map(str::to_string))
-                .collect();
+            let now = chrono::Utc::now().timestamp();
+            let mut timeout_updates: Vec<(Uuid, Option<i64>)> = Vec::new();
+            let mut user_ids: Vec<String> = Vec::new();
+            for m in &memberships {
+                if let Some(uid_str) = m.get("user_id").and_then(|v| v.as_str()) {
+                    user_ids.push(uid_str.to_string());
+                    if let Ok(uid) = Uuid::parse_str(uid_str) {
+                        let until_ts = m
+                            .get("timeout_until")
+                            .and_then(parse_remote_timestamp)
+                            .map(|dt| dt.timestamp())
+                            .filter(|t| *t > now);
+                        timeout_updates.push((uid, until_ts));
+                    }
+                }
+            }
+            if !timeout_updates.is_empty() {
+                let db = state.db.read().await;
+                for (uid, until_ts) in timeout_updates {
+                    let _ = db.set_member_timeout(&space_id, &uid, until_ts);
+                }
+            }
             user_ids.sort();
             user_ids.dedup();
 
@@ -3318,6 +3510,7 @@ pub async fn members_update(
                     &serde_json::json!({
                         "role_id": r_id.to_string(),
                         "user_id": user_id.to_string(),
+                        "space_id": space_id.to_string(),
                     }),
                     "role_id,user_id",
                 )
@@ -3464,15 +3657,17 @@ pub async fn spaces_timeout_member(
     db.set_member_timeout(&space_id, &user_id, until)?;
     drop(db);
 
-    if let Some(until) = until {
-        best_effort_update(
-            &state,
-            "memberships",
-            &serde_json::json!({ "timeout_until": until }),
-            &format!("user_id=eq.{}&space_id=eq.{}", user_id, space_id),
-        )
-        .await;
-    }
+    let timeout_iso: serde_json::Value = until
+        .and_then(|u| chrono::DateTime::from_timestamp(u, 0))
+        .map(|dt| serde_json::Value::String(dt.to_rfc3339()))
+        .unwrap_or(serde_json::Value::Null);
+    best_effort_update(
+        &state,
+        "memberships",
+        &serde_json::json!({ "timeout_until": timeout_iso }),
+        &format!("user_id=eq.{}&space_id=eq.{}", user_id, space_id),
+    )
+    .await;
     info!("Member timed out");
     Ok(())
 }
@@ -3510,10 +3705,26 @@ pub async fn spaces_search_public(
 
     if config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
-        let filter = if q.is_empty() {
+        let sanitized_q: String = q
+            .chars()
+            .filter(|c| !matches!(c, ',' | '(' | ')' | '*' | '%' | '&' | '=' | '\\'))
+            .take(64)
+            .collect();
+        let encoded_q: String = sanitized_q
+            .bytes()
+            .flat_map(|b| match b {
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+                b' ' => vec!['%', '2', '0'],
+                other => format!("%{:02X}", other).chars().collect(),
+            })
+            .collect();
+        let filter = if encoded_q.is_empty() {
             "is_public=eq.true&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description,is_public".to_string()
         } else {
-            format!("is_public=eq.true&or=(name.ilike.%25{}%25,custom_link.ilike.%25{}%25)&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description,is_public", q, q)
+            format!(
+                "is_public=eq.true&or=(name.ilike.%25{}%25,custom_link.ilike.%25{}%25)&select=id,name,icon_hash,owner_id,custom_link,banner_hash,description,is_public",
+                encoded_q, encoded_q
+            )
         };
         if let Ok(remote_spaces) = network.api.select::<serde_json::Value>("spaces", &filter, None, Some(50)).await {
             let space_ids: Vec<String> = remote_spaces.iter().filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(str::to_string)).collect();
@@ -3868,6 +4079,7 @@ mod tests {
             role_ids: Vec::new(),
             online_status: "offline".into(),
             is_bot: true,
+            timeout_until: None,
         };
         let info = to_member_info(&bot);
         assert_eq!(info.online_status, "online", "bots are always online");
@@ -3884,6 +4096,7 @@ mod tests {
             role_ids: Vec::new(),
             online_status: "away".into(),
             is_bot: false,
+            timeout_until: None,
         };
         let info = to_member_info(&human);
         assert_eq!(info.online_status, "away");

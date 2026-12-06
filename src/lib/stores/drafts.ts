@@ -103,6 +103,15 @@ function createDraftStore() {
         return { ...s, drafts: next };
       });
     },
+
+    clearAll() {
+      if (typeof window !== 'undefined') {
+        try {
+          sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+        } catch { /* ignored */ }
+      }
+      update(() => ({ drafts: {} }));
+    },
   };
 }
 

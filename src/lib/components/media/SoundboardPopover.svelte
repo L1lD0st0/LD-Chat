@@ -12,7 +12,7 @@
     soundboardState,
     soundboardFavorites,
     soundboardStats,
-    stopExternalPreview,
+    stopAllSoundboardAudio,
     toggleSoundboardFavorite,
     triggerCustom,
     type ExternalSound,
@@ -83,7 +83,17 @@
 
   function selectTab(next: Tab) {
     tab = next;
+    error = null;
     if (next === 'top' || next === 'trending') void loadTab(next);
+  }
+
+  let activeClearTimer: ReturnType<typeof setTimeout> | null = null;
+  function markPlaying(id: string) {
+    activeId = id;
+    if (activeClearTimer) clearTimeout(activeClearTimer);
+    activeClearTimer = setTimeout(() => {
+      if (activeId === id) activeId = null;
+    }, 5200);
   }
 
   function onSearchInput(value: string) {
@@ -98,7 +108,7 @@
 
   function play(sound: ExternalSound) {
     if (!inCall) { toastStore.warning('Ses tahtası için önce sesli kanala katıl.'); return; }
-    activeId = sound.id;
+    markPlaying(sound.id);
     void playExternal(sound);
   }
 
@@ -167,7 +177,7 @@
         />
         {#if searching}<span class="sb-spin"></span>{/if}
       </div>
-      <button type="button" class="sb-iconbtn" class:on={activeId !== null} title="Çalan sesi durdur" aria-label="Durdur" onclick={() => { stopExternalPreview(); activeId = null; }}>
+      <button type="button" class="sb-iconbtn" class:on={activeId !== null} title="Çalan sesi durdur" aria-label="Durdur" onclick={() => { stopAllSoundboardAudio(); activeId = null; if (activeClearTimer) clearTimeout(activeClearTimer); }}>
         <Icon name="square" size={13} />
       </button>
       <button type="button" class="sb-iconbtn" title="Kapat" aria-label="Kapat" onclick={onclose}>
@@ -185,26 +195,26 @@
     {/if}
 
     <div class="sb-body">
-      {#if error}
-        <div class="sb-empty">{error}</div>
-      {:else if loading || searching}
-        <div class="sb-empty">Yükleniyor...</div>
-      {:else if tab === 'custom' && !query.trim()}
+      {#if tab === 'custom' && !query.trim()}
         <button type="button" class="sb-add" onclick={openFilePicker} disabled={adding}>
           <Icon name="plus" size={14} /> {adding ? 'Ekleniyor...' : 'Özel Ses Ekle'}
         </button>
         <div class="sb-grid">
           {#each board.custom as sound (sound.id)}
             <div class="sb-card" class:playing={activeId === sound.id}>
-              <button class="sb-card-btn" onclick={() => { if (!inCall) return; activeId = sound.id; void triggerCustom(sound.id); }} title={sound.name}>
+              <button class="sb-card-btn" onclick={() => { if (!inCall) return; markPlaying(sound.id); void triggerCustom(sound.id); }} title={sound.name}>
                 <span class="sb-label">{sound.name}</span>
               </button>
-              <button class="sb-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id)}>★</button>
+              <button class="sb-star" class:on={stats[sound.id]?.favorite} title="Favori" onclick={() => toggleSoundboardFavorite(sound.id, sound.name, '')}>★</button>
               <button class="sb-del" title="Kaldır" onclick={() => removeCustomSound(sound.id)}>×</button>
             </div>
           {/each}
         </div>
         {#if board.custom.length === 0}<div class="sb-empty">Henüz özel ses eklenmedi.</div>{/if}
+      {:else if error && (query.trim() || tab === 'top' || tab === 'trending')}
+        <div class="sb-empty">{error}</div>
+      {:else if (loading || searching) && tab !== 'favorites'}
+        <div class="sb-empty">Yükleniyor...</div>
       {:else if activeList.length === 0}
         <div class="sb-empty">{tab === 'favorites' && !query.trim() ? 'Henüz favori ses yok.' : 'Sonuç bulunamadı.'}</div>
       {:else}

@@ -6,6 +6,10 @@
       avatarMemoryCache.set(hash.trim(), dataUrl);
     }
   }
+
+  export function clearAvatarCache() {
+    avatarMemoryCache.clear();
+  }
 </script>
 
 <script lang="ts">
@@ -36,8 +40,10 @@
   } = $props();
 
   const PUBLIC_AVATAR_BASE = 'https://api.80-253-246-50.sslip.io/storage/v1/object/public/avatars';
+  const PUBLIC_FILES_AVATAR_BASE = 'https://api.80-253-246-50.sslip.io/storage/v1/object/public/files/avatars';
   let resolvedSrc = $state<string | null>(null);
   let resolveFailed = $state(false);
+  let publicFallbackStage = $state<0 | 1 | 2>(0);
   let hoverAnimated = $state(false);
 
   const initials = $derived((name ?? 'veilanon').trim().slice(0, 2).toUpperCase() || 'V');
@@ -47,22 +53,36 @@
       ? hash
       : null)
   );
-  const publicFallbackSrc = $derived(
-    hash && typeof hash === 'string' && !/^(data:|https?:)/.test(hash.trim()) && !resolveFailed
-      ? `${PUBLIC_AVATAR_BASE}/${encodeURIComponent(hash.trim())}`
-      : null,
-  );
+  const publicFallbackSrc = $derived.by(() => {
+    if (!hash || typeof hash !== 'string') return null;
+    const clean = hash.trim();
+    if (!clean || /^(data:|https?:)/.test(clean)) return null;
+    if (publicFallbackStage === 0) return `${PUBLIC_AVATAR_BASE}/${encodeURIComponent(clean)}`;
+    if (publicFallbackStage === 1) return `${PUBLIC_FILES_AVATAR_BASE}/${encodeURIComponent(clean)}`;
+    return null;
+  });
   const imgSrc = $derived(resolvedSrc ?? directSrc ?? publicFallbackSrc);
   const isAnimated = $derived(!!imgSrc && isAnimatedGifUrl(imgSrc));
   const stillSrc = $derived(imgSrc ? getGiphyStillUrl(imgSrc) : null);
   const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
 
+  function handleImgError() {
+    if (!resolvedSrc && !directSrc && publicFallbackStage === 0) {
+      publicFallbackStage = 1;
+      return;
+    }
+    publicFallbackStage = 2;
+    resolveFailed = true;
+  }
+
   // Avatar dosyaları IPC üzerinden data URL olarak yüklenir (yerel önbellek + Supabase).
   $effect(() => {
+    void src;
+    resolvedSrc = null;
     resolveFailed = false;
+    publicFallbackStage = 0;
+    hoverAnimated = false;
     if (!hash || typeof hash !== 'string' || !hash.trim()) {
-      resolvedSrc = null;
-      resolveFailed = false;
       return;
     }
     const cleanHash = hash.trim();
@@ -85,6 +105,7 @@
         avatarMemoryCache.set(cleanHash, dataUrl);
         resolvedSrc = dataUrl;
         resolveFailed = false;
+        publicFallbackStage = 0;
       }
     }).catch(() => {
       if (!cancelled) resolveFailed = true;
@@ -120,10 +141,10 @@
   <div class="veil-avatar-inner">
     {#if imgSrc && !resolveFailed}
       {#if showAnimated}
-        <img class="veil-avatar-img" src={stillSrc} alt={name} onerror={() => (resolveFailed = true)} />
+        <img class="veil-avatar-img" src={stillSrc} alt={name} onerror={handleImgError} />
         <img class="veil-avatar-img veil-avatar-anim" src={imgSrc} alt="" aria-hidden="true" />
       {:else}
-        <img class="veil-avatar-img" src={stillSrc} alt={name} />
+        <img class="veil-avatar-img" src={stillSrc} alt={name} onerror={handleImgError} />
       {/if}
     {:else}
       {initials}

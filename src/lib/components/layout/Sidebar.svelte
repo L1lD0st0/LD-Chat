@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
-  import { toastStore } from '$lib/stores/notifications';
+  import { toastStore, mutedChannelsStore } from '$lib/stores/notifications';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
@@ -85,6 +86,58 @@
   const looseSpaces = $derived(
     spaces.filter(s => !spaceFolderMap.has(s.id))
   );
+
+  const spaceBadges = $derived.by(() => {
+    const muted = $mutedChannelsStore;
+    const bySpace = $spaceStore.channelsBySpace;
+    const map = new Map<string, { hasUnread: boolean; mentions: number }>();
+    for (const sp of spaces) {
+      const chs = bySpace[sp.id] ?? [];
+      let hasUnread = false;
+      let mentions = 0;
+      for (const ch of chs) {
+        if (muted.has(ch.id)) continue;
+        if (ch.unreadCount > 0) hasUnread = true;
+        if (ch.mentioned) mentions += Math.max(1, ch.unreadCount || 1);
+      }
+      if (hasUnread || mentions > 0) {
+        map.set(sp.id, { hasUnread, mentions });
+      }
+    }
+    return map;
+  });
+
+  async function markSpaceAsRead(sp: SpaceInfo) {
+    const chs = $spaceStore.channelsBySpace[sp.id] ?? [];
+    const targets = chs.filter(c => c.unreadCount > 0 || c.mentioned);
+    for (const ch of targets) {
+      spaceStore.markRead(ch.id);
+      void invoke('mark_as_read', { channelId: ch.id }).catch(() => {});
+    }
+    toastStore.success(`"${sp.name}" okundu olarak işaretlendi.`);
+  }
+
+  async function copyQuickInvite(sp: SpaceInfo) {
+    if (sp.customLink) {
+      await copyText(`https://ttmadethat.shop/join/${sp.customLink}`);
+      toastStore.success('Davet bağlantısı kopyalandı.');
+      return;
+    }
+    try {
+      const existing = await spaceApi.listInvites(sp.id).catch(() => []);
+      const active = existing.find(i => !i.expiresAt || i.expiresAt * 1000 > Date.now());
+      if (active) {
+        await copyText(`https://ttmadethat.shop/invite/${active.code}`);
+        toastStore.success('Davet bağlantısı kopyalandı.');
+        return;
+      }
+      const created = await spaceApi.createInvite({ spaceId: sp.id });
+      await copyText(`https://ttmadethat.shop/invite/${created.code}`);
+      toastStore.success('Davet bağlantısı oluşturuldu ve kopyalandı.');
+    } catch {
+      uiStore.openModal('invite', { spaceId: sp.id });
+    }
+  }
 
   let menuOpen = $state(false);
   let menuX = $state(0);
@@ -199,7 +252,17 @@
 
     items.push(
       {
-        label: 'Davet Bağlantısı',
+        label: 'Okundu Olarak İşaretle',
+        icon: 'check',
+        onClick: () => void markSpaceAsRead(sp),
+      },
+      {
+        label: 'Davet Kopyala',
+        icon: 'copy',
+        onClick: () => void copyQuickInvite(sp),
+      },
+      {
+        label: 'Davet Penceresi',
         icon: 'link',
         onClick: () => uiStore.openModal('invite', { spaceId: sp.id }),
       },
@@ -396,7 +459,12 @@
         {#if folder.expanded}
           <div class="veil-folder-children" style="--folder-bg: {folder.color};">
             {#each folderSpaces as space (space.id)}
-              <div class="veil-sidebar-item" class:active={ui.activeSpaceId === space.id}>
+              {@const badge = spaceBadges.get(space.id)}
+              <div
+                class="veil-sidebar-item"
+                class:active={ui.activeSpaceId === space.id}
+                class:has-unread={Boolean(badge?.hasUnread) && ui.activeSpaceId !== space.id}
+              >
                 <button
                   type="button"
                   class="veil-space-icon"
@@ -413,6 +481,11 @@
                 >
                   <Avatar name={space.name} hash={space.iconHash} size="lg" />
                 </button>
+                {#if badge && badge.mentions > 0}
+                  <span class="veil-space-mention-badge" aria-label="{badge.mentions} bahsedilme">
+                    {badge.mentions > 99 ? '99+' : badge.mentions}
+                  </span>
+                {/if}
               </div>
             {/each}
           </div>
@@ -423,7 +496,12 @@
 
   <!-- Loose (non-foldered) Spaces -->
   {#each looseSpaces as space (space.id)}
-    <div class="veil-sidebar-item" class:active={ui.activeSpaceId === space.id}>
+    {@const badge = spaceBadges.get(space.id)}
+    <div
+      class="veil-sidebar-item"
+      class:active={ui.activeSpaceId === space.id}
+      class:has-unread={Boolean(badge?.hasUnread) && ui.activeSpaceId !== space.id}
+    >
       <button
         type="button"
         class="veil-space-icon"
@@ -440,6 +518,11 @@
       >
         <Avatar name={space.name} hash={space.iconHash} size="lg" />
       </button>
+      {#if badge && badge.mentions > 0}
+        <span class="veil-space-mention-badge" aria-label="{badge.mentions} bahsedilme">
+          {badge.mentions > 99 ? '99+' : badge.mentions}
+        </span>
+      {/if}
     </div>
   {/each}
 
@@ -511,6 +594,27 @@
     display: flex;
     align-items: center;
     justify-content: center;
+  }
+
+  .veil-space-mention-badge {
+    position: absolute;
+    right: 8px;
+    bottom: -2px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #dc2626;
+    border: 2px solid #090b0e;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 2;
   }
 
   .veil-sidebar-tooltip {

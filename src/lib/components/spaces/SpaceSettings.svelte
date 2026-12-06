@@ -8,7 +8,6 @@
   import BannerCropModal from '../ui/BannerCropModal.svelte';
   import ImageCropModal from '../ui/ImageCropModal.svelte';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
-  import { convertFileSrc } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
@@ -366,7 +365,7 @@
     });
     if (!ok) return;
     try {
-      const updated = await spaceApi.update({ id: spaceId, iconHash: null });
+      const updated = await spaceApi.update({ id: spaceId, clearIcon: true });
       spaceStore.applySpace(updated);
       toastStore.success('İkon kaldırıldı.');
     } catch {

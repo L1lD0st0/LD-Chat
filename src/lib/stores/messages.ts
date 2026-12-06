@@ -810,8 +810,10 @@ function createMessageStore() {
               prev.pinned !== m.pinned ||
               prev.editedAt !== m.editedAt ||
               prev.deletedAt !== m.deletedAt ||
-              (prev.reactions?.length ?? 0) !== (m.reactions?.length ?? 0) ||
-              (prev.attachments?.length ?? 0) !== (m.attachments?.length ?? 0)
+              JSON.stringify(prev.reactions ?? []) !== JSON.stringify(m.reactions ?? []) ||
+              JSON.stringify(prev.attachments ?? []) !== JSON.stringify(m.attachments ?? []) ||
+              JSON.stringify(prev.embed ?? null) !== JSON.stringify(m.embed ?? null) ||
+              JSON.stringify(prev.components ?? null) !== JSON.stringify(m.components ?? null)
             );
           });
         if (!changed) return;
@@ -834,10 +836,12 @@ function createMessageStore() {
         const isCurrentActiveChannel = (ui.activeChannelId === channelId || ui.activeDmId === channelId);
         const windowFocused = typeof document === 'undefined' ? true : document.hasFocus();
         const suppressDesktop = isCurrentActiveChannel && windowFocused;
+        const isLocallyOnline = ui.presence === 'online';
 
         const spaces = get(spaceStore);
         let channelName = '';
         let isDm = false;
+        let matchedSpaceId: string | undefined = undefined;
         const foundDm = spaces.dmChannels.find(d => d.id === channelId);
         if (foundDm) {
           isDm = true;
@@ -847,6 +851,7 @@ function createMessageStore() {
             const ch = spaces.channelsBySpace[spaceId].find(c => c.id === channelId);
             if (ch) {
               channelName = ch.name;
+              matchedSpaceId = spaceId;
               break;
             }
           }
@@ -855,23 +860,26 @@ function createMessageStore() {
           void spaceStore.refreshDms();
         }
 
+        const permsMod = await import('./permissions').catch(() => null);
         for (const msg of incomingForNotify) {
-          if (!canNotifyMessage(msg, channelId)) continue;
           const text = msg.content ?? '';
-          let canMentionEveryone = false;
-          try {
-            const perms = get((await import('./permissions')).permissionsStore);
-            canMentionEveryone = perms.isOwner || perms.isAdmin || perms.has('mention_everyone');
-          } catch { /* ignore */ }
+          const canMentionEveryone = isDm
+            ? true
+            : permsMod
+            ? await permsMod.permissionsStore.canUserInSpaceAsync(matchedSpaceId, msg.senderId, 'mention_everyone')
+            : false;
           const isMention = isMentionForMe(text, {
             username: currentUsername,
-            online: true,
+            online: isLocallyOnline,
             canMentionEveryone,
           });
 
-          if (!isCurrentActiveChannel) {
+          // Never gate unread/mention badges behind toast cooldowns!
+          if (!isCurrentActiveChannel || !windowFocused) {
             spaceStore.incrementUnread(channelId, isMention);
           }
+
+          if (!canNotifyMessage(msg, channelId)) continue;
 
           markNotified(msg.id);
           recordNotify(channelId);
@@ -883,6 +891,7 @@ function createMessageStore() {
             isMention,
             isDm,
             channelId,
+            spaceId: matchedSpaceId,
             suppressDesktop,
           });
         }
@@ -1476,22 +1485,23 @@ function createMessageStore() {
 
     /** Local reaction update (server round-trip already done). */
     patchReaction(channelId: string, messageId: string, emoji: string, add: boolean) {
+      const myId = get(authStore).identity?.id || 'self';
       update(s => {
         const nextList = (s.byChannel[channelId] ?? []).map((m: Message) => {
           if (m.id !== messageId) return m;
-          const reactions = [...m.reactions];
+          const reactions = m.reactions.map(r => ({ ...r, userIds: [...r.userIds] }));
           const idx = reactions.findIndex(r => r.emoji === emoji);
           if (add) {
             if (idx >= 0) {
               const r = reactions[idx];
-              if (!r.userIds.includes('self')) r.userIds.push('self');
+              if (!r.userIds.includes(myId)) r.userIds.push(myId);
               r.count = r.userIds.length;
             } else {
-              reactions.push({ emoji, userIds: ['self'], count: 1 });
+              reactions.push({ emoji, userIds: [myId], count: 1 });
             }
           } else if (idx >= 0) {
             const r = reactions[idx];
-            r.userIds = r.userIds.filter((u: string) => u !== 'self');
+            r.userIds = r.userIds.filter((u: string) => u !== myId && u !== 'self');
             r.count = r.userIds.length;
             if (r.userIds.length === 0) reactions.splice(idx, 1);
           }

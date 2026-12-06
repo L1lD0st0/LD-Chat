@@ -280,9 +280,16 @@ pub async fn clear_local_data(
     let settings_path = data_dir.join("settings.json");
     if settings_path.exists() { std::fs::remove_file(&settings_path)?; }
 
-    // Delete logs directory recursively
+    // Delete logs & cached media directories recursively
     let logs_dir = data_dir.join("logs");
     if logs_dir.exists() { std::fs::remove_dir_all(&logs_dir)?; }
+    for sub in ["avatars", "banners", "blobs"] {
+        let dir = data_dir.join(sub);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    *state.supabase_refresh_token.write().await = None;
 
     // Keychain entries + salt — last: the point of no return
     state.keystore.delete_keys()?;

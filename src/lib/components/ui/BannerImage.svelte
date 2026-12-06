@@ -15,6 +15,10 @@
       bannerMemoryCache.delete(hash.trim());
     }
   }
+
+  export function clearBannerCache() {
+    bannerMemoryCache.clear();
+  }
 </script>
 
 <script lang="ts">
@@ -95,9 +99,11 @@
     lastHash = cleanHash;
     imgBroken = false;
     decodeRetried = false;
+    hoverAnimated = false;
 
     if (!cleanHash) {
       resolvedSrc = null;
+      lastGoodSrc = null;
       return;
     }
 

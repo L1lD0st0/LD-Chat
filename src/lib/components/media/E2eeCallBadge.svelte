@@ -49,17 +49,17 @@
     title={media.isE2ee ? 'Uçtan uca şifreli görüşme (E2EE)' : 'Medya şifrelemesi bu görüşmede etkin değil'}
   >
     <span class="veil-e2ee-lock" aria-hidden="true">
-      <Icon name="lock" size={11} />
+      <Icon name={media.isE2ee ? 'lock' : 'unlock'} size={11} />
     </span>
     <span class="veil-e2ee-text">{media.isE2ee ? 'E2EE' : 'Şifresiz'}</span>
   </button>
 
   {#if showDetails}
     <div class="veil-e2ee-backdrop" onclick={() => (showDetails = false)} aria-hidden="true"></div>
-    <div class="veil-e2ee-popover" role="tooltip">
+    <div class="veil-e2ee-popover" class:off={!media.isE2ee} role="tooltip">
       <div class="veil-e2ee-pop-header">
         <div class="veil-e2ee-icon-circle">
-          <Icon name="lock" size={14} />
+          <Icon name={media.isE2ee ? 'lock' : 'unlock'} size={14} />
         </div>
         <div class="veil-e2ee-header-titles">
           <div class="veil-e2ee-title">{media.isE2ee ? 'Uçtan Uca Şifreli Görüşme' : 'Medya Şifrelemesi Kapalı'}</div>
@@ -84,7 +84,7 @@
         </div>
         <div class="veil-e2ee-spec-row">
           <span>Gecikme</span>
-          <span class="val">{media.latencyMs ?? 18} ms</span>
+          <span class="val">{media.latencyMs != null ? `${media.latencyMs} ms` : '—'}</span>
         </div>
       </div>
     </div>
@@ -133,6 +133,12 @@
     display: inline-flex;
     align-items: center;
     color: #10b981;
+  }
+
+  .veil-e2ee-badge.off .veil-e2ee-lock,
+  .veil-e2ee-popover.off .veil-e2ee-icon-circle {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
   }
 
   .veil-e2ee-text {

@@ -9,7 +9,7 @@
  * Users can freely toggle it OFF in Settings -> Privacy.
  */
 
-import { writable, derived, get } from 'svelte/store';
+import { readonly, writable, derived, get } from 'svelte/store';
 import { mediaStore } from './media';
 import { streamerMode } from './streamerMode';
 
@@ -105,6 +105,7 @@ export const isShieldActive = derived(
  * Reactive derived store for revealed secrets - triggers UI updates
  */
 export const revealedMap = derived(revealedSecrets, ($map) => $map);
+export const revealedSecretsStore = readonly(revealedSecrets);
 
 export const privacyShield = {
   subscribe: configStore.subscribe,

@@ -151,23 +151,27 @@ pub async fn join_voice_channel(
     let accent_color = state.settings.read().await.accent_color.clone();
     let edge = fetch_livekit_token_from_edge(&state, &input.channel_id, accent_color).await?;
 
-    // Kanala ait MLS oturumu varsa (E2EE ses kanalı) oda anahtarı türet.
+    // Kanala ait MLS/DM E2EE oturumu varsa (veya DM kanalıysa) oda anahtarı türet.
     let mut is_e2ee = false;
     let mut e2ee_scope = "transport-encrypted".to_string();
     let mut e2ee_key = None;
-    let e2ee: i64 = {
+    let (e2ee, is_dm_like): (i64, bool) = {
         let db = state.db.read().await;
         db.query_row(
-            "SELECT is_e2ee FROM channels WHERE id = ?1",
+            "SELECT is_e2ee, CASE WHEN space_id IS NULL OR channel_type IN ('dm','group_dm') THEN 1 ELSE 0 END FROM channels WHERE id = ?1",
             rusqlite::params![input.channel_id],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0)),
         )
-        .unwrap_or(0)
+        .unwrap_or((1, true))
     };
-    if e2ee != 0 {
+    if e2ee != 0 || is_dm_like {
         if let Ok(Some(key)) = super::mls::mls_call_key(input.channel_id.clone(), state.clone()).await {
             is_e2ee = true;
-            e2ee_scope = "MLS media E2EE (odadaki herkes için uçtan uca)".to_string();
+            e2ee_scope = if is_dm_like {
+                "X25519 + HKDF DM media E2EE".to_string()
+            } else {
+                "MLS media E2EE (odadaki herkes için uçtan uca)".to_string()
+            };
             e2ee_key = Some(key);
         }
     }

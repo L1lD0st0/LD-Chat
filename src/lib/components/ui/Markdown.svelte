@@ -11,6 +11,7 @@
   let selectedUrl = $state('');
 
   $effect(() => {
+    void content;
     const el = containerEl;
     if (!el) return;
     const cleanupSpoiler = setupSpoilerReveal(el);
@@ -46,7 +47,7 @@
     };
   });
 
-  const MENTION_RE = /(^|\s)(@[A-Za-z0-9_.-]{1,64})/g;
+  const MENTION_RE = /(^|[\s(])(@[A-Za-z0-9_.-]{1,64})/g;
 
   /**
    * Replace rendered @mentions with interactive pills. Runs on text nodes only,
@@ -71,9 +72,10 @@
         const name = match[2].slice(1);
         if (idx > last) frag.appendChild(document.createTextNode(text.slice(last, idx)));
         if (match[1]) frag.appendChild(document.createTextNode(match[1]));
+        const lower = name.toLowerCase();
         const pill = document.createElement('button');
         pill.type = 'button';
-        pill.className = `mention-pill${name === 'everyone' || name === 'here' ? ' special' : ''}`;
+        pill.className = `mention-pill${lower === 'everyone' || lower === 'here' ? ' special' : ''}`;
         pill.textContent = `@${name}`;
         pill.dataset.username = name;
         frag.appendChild(pill);
@@ -138,17 +140,17 @@
   .veil-markdown :global(pre) { white-space: pre; }
   .veil-markdown :global(.mention-pill) {
     display: inline;
-    padding: 1px 5px;
-    border-radius: 5px;
-    border: 1px solid rgba(16, 185, 129, 0.28);
-    background: rgba(16, 185, 129, 0.14);
+    padding: 0 3px;
+    border-radius: 4px;
+    border: none;
+    background: rgba(16, 185, 129, 0.16);
     color: #6ee7b7;
     font-size: inherit;
     font-weight: 600;
     cursor: pointer;
     line-height: inherit;
   }
-  .veil-markdown :global(.mention-pill:hover) { background: rgba(16, 185, 129, 0.24); }
+  .veil-markdown :global(.mention-pill:hover) { background: rgba(16, 185, 129, 0.26); }
   .veil-markdown :global(.mention-pill.special) {
     border-color: rgba(245, 158, 11, 0.32);
     background: rgba(245, 158, 11, 0.14);

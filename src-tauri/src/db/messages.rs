@@ -331,12 +331,13 @@ impl Database {
 
     /// Tombstone an explicit id set (used by remote-first purge).
     pub fn tombstone_messages_by_ids(&self, channel_id: &Uuid, ids: &[Uuid]) -> VeilResult<usize> {
+        let now = chrono::Utc::now().timestamp();
         let mut n = 0usize;
         for id in ids {
             n += self.execute(
-                "UPDATE messages SET deleted_at = ?1, content = NULL, embed = NULL, components = NULL WHERE channel_id = ?2 AND id = ?3 AND deleted_at IS NULL",
+                "UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '', content = NULL, embed = NULL, components = NULL WHERE channel_id = ?2 AND id = ?3 AND deleted_at IS NULL",
                 rusqlite::params![
-                    chrono::Utc::now().to_rfc3339(),
+                    now,
                     channel_id.to_string(),
                     id.to_string()
                 ],
@@ -345,36 +346,11 @@ impl Database {
         Ok(n)
     }
 
-    /// Tombstone up to `limit` newest live messages in a channel (`limit=0` → all).
-    pub fn tombstone_recent_messages(&self, channel_id: &Uuid, limit: u32) -> VeilResult<usize> {
-        let now = chrono::Utc::now().to_rfc3339();
-        let sql_all = "UPDATE messages SET deleted_at = ?1, content = NULL, embed = NULL, components = NULL WHERE channel_id = ?2 AND deleted_at IS NULL";
-        let sql_limited = "UPDATE messages SET deleted_at = ?1, content = NULL, embed = NULL, components = NULL WHERE id IN (SELECT id FROM messages WHERE channel_id = ?2 AND deleted_at IS NULL ORDER BY created_at DESC LIMIT ?3)";
-        if limit == 0 {
-            self.execute(sql_all, rusqlite::params![now, channel_id.to_string()])
-        } else {
-            self.execute(
-                sql_limited,
-                rusqlite::params![now, channel_id.to_string(), limit as i64],
-            )
-        }
-    }
-
     pub fn soft_delete_message(&self, message_id: &Uuid) -> VeilResult<()> {
         use chrono::Utc;
         self.execute(
             "UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '', content = NULL, embed = NULL, components = NULL WHERE id = ?2",
             params![Utc::now().timestamp(), message_id.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Mark all messages in a channel as deleted
-    pub fn clear_channel_messages(&self, channel_id: &Uuid) -> VeilResult<()> {
-        use chrono::Utc;
-        self.execute(
-            "UPDATE messages SET deleted_at = ?1, ciphertext = '', iv = '', content = NULL, embed = NULL, components = NULL WHERE channel_id = ?2",
-            params![Utc::now().timestamp(), channel_id.to_string()],
         )?;
         Ok(())
     }

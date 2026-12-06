@@ -42,7 +42,7 @@
   let remotes = $state<RemoteParticipant[]>([]);
   let screenQuality = $state<ScreenShareQuality>(loadScreenShareQuality());
   let audioPopOpen = $state(false);
-  let masterVolume = $state(100);
+  let masterVolume = $state(Math.round(mediaStore.getMasterVolume() * 100));
   let deviceMenu = $state<'mic' | 'output' | 'camera' | 'screen' | 'soundboard' | null>(null);
   let watchOpen = $state(false);
   let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
@@ -145,7 +145,7 @@
 
     for (const p of remotes) {
       const pub = p.getTrackPublication(Track.Source.ScreenShare);
-      if (pub && (pub.isSubscribed || !pub.isMuted) && pub.track) {
+      if (pub && pub.isSubscribed && !pub.isMuted && pub.track) {
         const identity = p.identity || p.sid;
         list.push({
           tileId: `s:${identity}`,
@@ -281,19 +281,19 @@
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'f' || e.key === 'F') {
-        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-        if (!tag || !['input', 'textarea', 'select'].includes(tag)) {
-          e.preventDefault();
-          void toggleFullscreen();
-        }
+        if (e.ctrlKey || e.metaKey || e.altKey || $uiStore.openModal) return;
+        const el = e.target as HTMLElement | null;
+        const tag = el?.tagName?.toLowerCase();
+        if (el?.isContentEditable || (tag && ['input', 'textarea', 'select'].includes(tag))) return;
+        e.preventDefault();
+        void toggleFullscreen();
         return;
       }
       if (e.key === 'Escape') {
-        if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); }
-        if (deviceMenu) {
-          deviceMenu = null;
-          return;
-        }
+        if (audioPopOpen) { audioPopOpen = false; return; }
+        if (deviceMenu) { deviceMenu = null; return; }
+        if (watchOpen) { watchOpen = false; return; }
+        if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); return; }
         if (isCssFullscreen) {
           e.preventDefault();
           isCssFullscreen = false;
@@ -333,6 +333,12 @@
         output: s.outputDeviceId ?? null,
         video: s.videoDeviceId ?? null,
       };
+      const outVol = (s as { outputVolume?: number }).outputVolume;
+      if (outVol !== undefined) {
+        const clampedVol = Math.min(100, Math.max(0, Math.round(outVol)));
+        masterVolume = clampedVol;
+        mediaStore.setMasterVolume(clampedVol / 100);
+      }
     } catch { /* defaults */ }
   }
 
@@ -957,15 +963,17 @@
   .veil-video-call.is-fullscreen .veil-vc-dock-wrap {
     position: absolute;
     bottom: 16px;
-    left: 50%;
-    transform: translateX(-50%);
+    left: 0;
+    right: 0;
+    margin: 0 auto;
+    width: fit-content;
+    max-width: calc(100vw - 24px);
     padding: 0;
   }
 
   .veil-video-call.is-fullscreen.fs-chrome-hidden .veil-vc-dock-wrap {
     opacity: 0;
     pointer-events: none;
-    transform: translate(-50%, 10px);
   }
 
   /* Centered Matte Floating Control Capsule */

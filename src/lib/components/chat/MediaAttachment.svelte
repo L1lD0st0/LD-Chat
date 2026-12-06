@@ -3,6 +3,7 @@
   import { fileApi } from '$lib/api/tauri';
   import { save } from '@tauri-apps/plugin-dialog';
   import { toastStore } from '$lib/stores/notifications';
+  import { privacySettingsStore } from '$lib/stores/privacySettings';
   import Icon from '../ui/Icon.svelte';
   import LightboxModal from '../ui/LightboxModal.svelte';
 
@@ -19,8 +20,11 @@
 
   let dataUrl = $state<string | null>(null);
   let blobUrl = $state<string | null>(null);
-  let loading = $state(true);
+  let loading = $state(false);
   let error = $state(false);
+  let manualLoadRequested = $state(false);
+  let loadStarted = false;
+  let unmounted = false;
   let lightboxOpen = $state(false);
   let downloading = $state(false);
 
@@ -213,11 +217,14 @@
     }
   }
 
-  onMount(() => {
-    let cancelled = false;
+  function startLoadAttachment() {
+    if (loadStarted || unmounted || !attachment.fileId) return;
+    loadStarted = true;
+    loading = true;
+    error = false;
     fileApi.getDataUrl(attachment.fileId)
       .then((url) => {
-        if (!cancelled && url) {
+        if (!unmounted && url) {
           dataUrl = url;
           loading = false;
           const blob = createBlobFromDataUrl(url);
@@ -227,17 +234,28 @@
           if (mime === 'audio' || url.startsWith('data:audio/') || attachment.mimeTypeHint?.startsWith('audio/')) {
             void decodeAudioDurationAndPeaks(url);
           }
+        } else if (!unmounted) {
+          loading = false;
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!unmounted) {
           error = true;
           loading = false;
         }
       });
+  }
 
+  $effect(() => {
+    const shouldAuto = $privacySettingsStore.loaded && $privacySettingsStore.autoDownloadMedia;
+    if ((shouldAuto || manualLoadRequested) && !loadStarted) {
+      startLoadAttachment();
+    }
+  });
+
+  onMount(() => {
     return () => {
-      cancelled = true;
+      unmounted = true;
       if (blobUrl) {
         URL.revokeObjectURL(blobUrl);
         blobUrl = null;
@@ -441,10 +459,29 @@
 </script>
 
 <div class="veil-media-attachment">
-  {#if loading}
+  {#if loading || (!$privacySettingsStore.loaded && !manualLoadRequested)}
     <div class="veil-media-skeleton">
       <div class="veil-spinner veil-spinner-sm"></div>
       <span>Dosya şifresi çözülüyor…</span>
+    </div>
+  {:else if !dataUrl && !error && !manualLoadRequested && $privacySettingsStore.loaded && !$privacySettingsStore.autoDownloadMedia}
+    <div class="veil-file-card">
+      <div class="veil-file-icon" style="color: {fileTypeConfig.color};">
+        <Icon name="lock" size={20} />
+      </div>
+      <div class="veil-file-info">
+        <span class="veil-file-name">{displayFileName}</span>
+        <span class="veil-file-size">{formatBytes(attachment.sizeBytes)} · Otomatik indirme kapalı</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="btn btn-primary btn-sm" type="button" onclick={() => { manualLoadRequested = true; }}>
+          Önizle
+        </button>
+        <button class="btn btn-secondary btn-sm" type="button" onclick={handleDownload} disabled={downloading}>
+          <Icon name="download" size={14} />
+          {downloading ? 'İndiriliyor…' : 'İndir'}
+        </button>
+      </div>
     </div>
   {:else if error || !dataUrl || !attachment.fileId || attachment.sizeBytes === 0}
     <!-- Error / download fallback card -->

@@ -7,7 +7,7 @@
   import { authStore } from '$lib/stores/auth';
   import { mediaStore } from '$lib/stores/media';
   import { friendsStore } from '$lib/stores/friends';
-  import { toastStore } from '$lib/stores/notifications';
+  import { toastStore, mutedChannelsStore, toggleChannelMute } from '$lib/stores/notifications';
   import { channelNameFor } from '$lib/utils/channel';
   import { channelApi, spaceApi, memberApi } from '$lib/api/tauri';
   import { permissionsStore } from '$lib/stores/permissions';
@@ -17,6 +17,7 @@
   import Icon, { type IconName } from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { isDevMode } from '$lib/utils/devMode';
 
   /** Mobile overlay state — controlled by AppLayout */
   let { open = false }: { open?: boolean } = $props();
@@ -30,6 +31,19 @@
   const friends = $derived($friendsStore);
 
   const currentSpace = $derived(spaces.spaces.find(s => s.id === ui.activeSpaceId) ?? null);
+  const hasSpaceBanner = $derived(Boolean(currentSpace?.bannerHash));
+  let channelScrollTop = $state(0);
+  let lastHeroSpaceId = $state<string | null>(null);
+  const bannerCollapsed = $derived(hasSpaceBanner && channelScrollTop > 40);
+
+  $effect(() => {
+    const sid = ui.activeSpaceId ?? null;
+    if (sid !== lastHeroSpaceId) {
+      lastHeroSpaceId = sid;
+      channelScrollTop = 0;
+      if (channelScrollEl) channelScrollEl.scrollTop = 0;
+    }
+  });
 
   $effect(() => {
     const spaceId = currentSpace?.id;
@@ -67,7 +81,6 @@
       : []
   );
 
-  let dmFilter = $state('');
   const pendingIncomingCount = $derived(
     friends.friends.filter(f => f.status === 'pending_incoming').length
   );
@@ -99,16 +112,8 @@
   }
 
   const visibleDms = $derived.by(() => {
-    const q = dmFilter.trim().toLowerCase().replace(/^@/, '');
     const hiddenSet = new Set(spaces.hiddenDmIds);
     return spaces.dmChannels.filter(dm => {
-      const meta = resolveDmMeta(dm);
-      if (q) {
-        return (
-          meta.name.toLowerCase().includes(q) ||
-          (meta.username && meta.username.toLowerCase().includes(q))
-        );
-      }
       if (hiddenSet.has(dm.id) && ui.activeDmId !== dm.id && dm.unreadCount === 0) {
         return false;
       }
@@ -409,6 +414,8 @@
     const perms = $permissionsStore;
     const canManageChannel = perms.isOwner || perms.has('manage_channels');
 
+    const isMuted = $mutedChannelsStore.has(ch.id);
+
     const items: ContextMenuItem[] = [
       {
         label: ch.channelType === 'voice' ? 'Sese Bağlan' : 'Kanalı Aç',
@@ -422,6 +429,27 @@
         },
       },
     ];
+
+    if (ch.channelType !== 'voice') {
+      items.push({
+        label: 'Okundu Olarak İşaretle',
+        icon: 'check',
+        onClick: () => {
+          spaceStore.markRead(ch.id);
+          void invoke('mark_as_read', { channelId: ch.id }).catch(() => {});
+          toastStore.success(`#${ch.name} okundu olarak işaretlendi.`);
+        },
+      });
+    }
+
+    items.push({
+      label: isMuted ? 'Kanalın Sesini Aç' : 'Kanalı Sustur',
+      icon: isMuted ? 'bell' : 'volume-x',
+      onClick: () => {
+        const nowMuted = toggleChannelMute(ch.id);
+        toastStore.success(nowMuted ? `#${ch.name} susturuldu.` : `#${ch.name} bildirimleri açıldı.`);
+      },
+    });
 
     if (canManageChannel) {
       items.push({
@@ -495,11 +523,29 @@
     e.preventDefault();
     e.stopPropagation();
     const meta = resolveDmMeta(dm);
+    const isMuted = $mutedChannelsStore.has(dm.id);
     const items: ContextMenuItem[] = [
       {
         label: 'Sohbeti Aç',
         icon: 'chat',
         onClick: () => uiStore.navigateDm(dm.id),
+      },
+      {
+        label: 'Okundu Olarak İşaretle',
+        icon: 'check',
+        onClick: () => {
+          spaceStore.markRead(dm.id);
+          void invoke('mark_as_read', { channelId: dm.id }).catch(() => {});
+          toastStore.success(`${meta.name} okundu olarak işaretlendi.`);
+        },
+      },
+      {
+        label: isMuted ? 'Sohbetin Sesini Aç' : 'Sohbeti Sustur',
+        icon: isMuted ? 'bell' : 'volume-x',
+        onClick: () => {
+          const nowMuted = toggleChannelMute(dm.id);
+          toastStore.success(nowMuted ? `${meta.name} susturuldu.` : `${meta.name} bildirimleri açıldı.`);
+        },
       },
       {
         label: 'Sesli Ara',
@@ -529,6 +575,18 @@
       });
     }
 
+    const devItems: ContextMenuItem[] = [];
+    if (isDevMode()) {
+      devItems.push({
+        label: 'Kanal ID\'sini Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          await copyText(dm.id);
+          toastStore.success('ID kopyalandı.');
+        },
+      });
+    }
+
     items.push(
       { label: '', separator: true },
       {
@@ -544,14 +602,7 @@
           toastStore.success('DM bağlantısı kopyalandı.');
         },
       },
-      {
-        label: 'Kanal ID\'sini Kopyala',
-        icon: 'copy',
-        onClick: async () => {
-          await copyText(dm.id);
-          toastStore.success('ID kopyalandı.');
-        },
-      },
+      ...devItems,
     );
 
     menuItems = items;
@@ -574,10 +625,10 @@
     return id.replace(/^bot-/, '');
   }
 
-  function openVoiceProfile(p: { id: string; name: string; avatarHash?: string | null }, event?: MouseEvent): void {
+  function openVoiceProfile(p: { id: string; userId?: string; name: string; avatarHash?: string | null; isBot?: boolean }, event?: MouseEvent): void {
     event?.preventDefault();
     event?.stopPropagation();
-    const userId = voiceRowId(p.id);
+    const userId = p.userId ?? voiceRowId(p.id);
     if (!userId || userId.length < 8) return;
     const avatar = p.avatarHash
       ?? memberAvatars[p.id]
@@ -590,13 +641,16 @@
       displayName: p.name,
       avatarHash: avatar,
       onlineStatus: 'online',
+      isBot: !!p.isBot || p.id.startsWith('bot-'),
     });
   }
 
-  function openVoiceParticipantMenu(e: MouseEvent, p: { id: string; name: string; avatarHash?: string | null }) {
+  function openVoiceParticipantMenu(e: MouseEvent, p: { id: string; userId?: string; name: string; avatarHash?: string | null; isBot?: boolean }) {
     e.preventDefault();
     e.stopPropagation();
-    let currentVol = Math.round(mediaStore.getParticipantVolume(p.id) * 100);
+    const uid = p.userId ?? voiceRowId(p.id);
+    const volKey = uid;
+    let currentVol = Math.round(mediaStore.getParticipantVolume(volKey) * 100);
     menuItems = [
       {
         label: 'Kullanıcı Sesi',
@@ -607,7 +661,7 @@
         sliderMax: 200,
         onSliderChange: (val: number) => {
           currentVol = val;
-          mediaStore.setParticipantVolume(p.id, val / 100);
+          mediaStore.setParticipantVolume(volKey, val / 100);
         },
       },
       {
@@ -616,7 +670,7 @@
         onClick: () => {
           const next = currentVol === 0 ? 100 : 0;
           currentVol = next;
-          mediaStore.setParticipantVolume(p.id, next / 100);
+          mediaStore.setParticipantVolume(volKey, next / 100);
         },
       },
       { label: '', separator: true },
@@ -625,10 +679,11 @@
         icon: 'user',
         onClick: () => {
           uiStore.openModal('user-profile', {
-            userId: p.id,
+            userId: uid,
             username: p.name,
             displayName: p.name,
             avatarHash: p.avatarHash,
+            isBot: !!p.isBot || p.id.startsWith('bot-'),
           });
         },
       },
@@ -669,7 +724,10 @@
       {
         label: 'Ses Ayarları',
         icon: 'settings',
-        onClick: () => uiStore.openModal('settings'),
+        onClick: () => {
+          uiStore.setSettingsTab('audio-video');
+          uiStore.openModal('settings');
+        },
       },
     ];
     menuX = e.clientX;
@@ -858,13 +916,17 @@
 <aside class="veil-channels" class:open>
   <!-- Space name header -->
   {#if currentSpace}
-    <div class="veil-space-hero-wrap">
-      {#if currentSpace.bannerHash}
+    <div
+      class="veil-space-hero-wrap"
+      class:has-banner={hasSpaceBanner}
+      class:collapsed={bannerCollapsed}
+    >
+      {#if hasSpaceBanner}
         <div class="veil-channel-banner-container">
           <BannerImage hash={currentSpace.bannerHash} alt="" class="veil-channel-banner" />
         </div>
       {/if}
-      <div class="veil-channel-header">
+      <div class="veil-channel-header" class:overlay={hasSpaceBanner && !bannerCollapsed}>
         {#if canManageSpace}
           <button
             type="button"
@@ -876,61 +938,65 @@
             }}
             title="Topluluk Ayarları"
           >
-            {#if currentSpace.iconHash}
-              <Avatar hash={currentSpace.iconHash} name={currentSpace.name} size="sm" />
-            {/if}
             <span class="veil-space-header-name">{currentSpace.name}</span>
           </button>
+        {:else}
+          <span class="veil-space-header-name">{currentSpace.name}</span>
+        {/if}
+        <div class="veil-space-header-actions">
           <button
             type="button"
-            class="btn-icon veil-space-settings-btn"
-            title="Topluluk Ayarları"
-            aria-label="Topluluk ayarları"
+            class="btn-icon veil-space-header-icon-btn"
+            title="Hızlı Davet"
+            aria-label="Sunucuya davet et"
             onclick={() => {
               if (currentSpace) {
-                uiStore.openModal('channel-settings', { spaceId: currentSpace.id });
+                uiStore.openModal('invite', { spaceId: currentSpace.id });
               }
             }}
           >
-            <Icon name="cog" size={20} />
+            <Icon name="link" size={16} />
           </button>
-        {:else}
-          {#if currentSpace.iconHash}
-            <Avatar hash={currentSpace.iconHash} name={currentSpace.name} size="sm" />
+          {#if canManageSpace}
+            <button
+              type="button"
+              class="btn-icon veil-space-settings-btn veil-space-header-icon-btn"
+              title="Topluluk Ayarları"
+              aria-label="Topluluk ayarları"
+              onclick={() => {
+                if (currentSpace) {
+                  uiStore.openModal('channel-settings', { spaceId: currentSpace.id });
+                }
+              }}
+            >
+              <Icon name="cog" size={16} />
+            </button>
           {/if}
-          <span class="veil-space-header-name">{currentSpace.name}</span>
-        {/if}
+        </div>
       </div>
     </div>
   {:else}
     <div class="veil-channel-header veil-dm-search-header" role="banner">
-      <div class="veil-dm-quick-search">
-        <Icon name="search" size={13} />
-        <input
-          type="text"
-          class="veil-dm-quick-search-input"
-          bind:value={dmFilter}
-          placeholder="Sohbet bul veya ara"
-          aria-label="Direkt mesajlarda ara"
-          maxlength={40}
-        />
-        {#if dmFilter}
-          <button
-            type="button"
-            class="veil-dm-search-clear"
-            title="Temizle"
-            aria-label="Aramayı temizle"
-            onclick={() => (dmFilter = '')}
-          >
-            <Icon name="x" size={12} />
-          </button>
-        {/if}
-      </div>
+      <button
+        type="button"
+        class="veil-dm-quick-btn"
+        onclick={() => uiStore.openQuickSwitcher()}
+        title="Hızlı Geçiş (Ctrl+K)"
+        aria-label="Sohbet bul ya da başlat"
+      >
+        <span>Sohbet bul ya da başlat</span>
+      </button>
     </div>
   {/if}
 
   <!-- Channel scroll area -->
-  <div class="veil-channel-scroll" bind:this={channelScrollEl}>
+  <div
+    class="veil-channel-scroll"
+    bind:this={channelScrollEl}
+    onscroll={(e) => {
+      channelScrollTop = (e.currentTarget as HTMLElement).scrollTop;
+    }}
+  >
     {#if ui.activeSpaceId}
       <!-- Text channels (text, announcement, forum) -->
       <div
@@ -942,9 +1008,9 @@
       >
         <div class="veil-category-left">
           <span class="veil-category-caret" class:expanded={!collapsedCategories['text']} aria-hidden="true">
-            <Icon name="arrow-right" size={11} />
+            <Icon name="arrow-right" size={10} />
           </span>
-          <span>Metin Kanalları</span>
+          <span>METİN KANALLARI</span>
         </div>
         {#if $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
           <button
@@ -957,46 +1023,89 @@
               uiStore.openModal('create-channel', { spaceId: currentSpace?.id, defaultType: 'text' });
             }}
           >
-            <Icon name="plus" size={16} />
+            <Icon name="plus" size={14} />
           </button>
         {/if}
       </div>
 
       {#if !collapsedCategories['text']}
         {#each channels.filter(c => c.channelType === 'text' || c.channelType === 'announcement' || c.channelType === 'forum') as ch (ch.id)}
-          <button
-            class="veil-channel-item"
-            class:active={ui.activeChannelId === ch.id}
-            class:unread={ch.unreadCount > 0}
-            class:mentioned={ch.mentioned}
-            class:dragging={dragChannelId === ch.id && dragActive}
-            class:drag-before={dragOverId === ch.id && !dragOverAfter}
-            class:drag-after={dragOverId === ch.id && dragOverAfter}
-            class:reorderable={canReorderChannels}
-            class:grabbing={dragActive && dragChannelId === ch.id}
-            data-channel-row={ch.id}
-            data-channel-group="text"
-            aria-current={ui.activeChannelId === ch.id ? 'page' : undefined}
-            title={canReorderChannels ? 'Sürükleyerek sırala' : undefined}
-            onpointerdown={(e) => onChannelPointerDown(e, ch)}
-            onclick={() => handleChannelClick(ch)}
-            oncontextmenu={(e) => openChannelMenu(e, ch)}
+          {@const chMuted = $mutedChannelsStore.has(ch.id)}
+          {@const isActiveCh = ui.activeChannelId === ch.id}
+          {@const canEditCh = $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
+          <div
+            class="veil-channel-row-wrap"
+            class:active={isActiveCh}
+            class:unread={!chMuted && ch.unreadCount > 0}
+            class:mentioned={!chMuted && ch.mentioned}
           >
-            {#if canReorderChannels}
-              <span class="veil-drag-handle" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
-            {/if}
-            <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={20} /></span>
-            <span class="veil-channel-name">{ch.name}</span>
-            <span class="veil-channel-badges">
-              {#if ch.mentioned}
-                <span class="veil-badge" aria-label="Mention">@</span>
-              {:else if ch.unreadCount > 0}
-                <span class="veil-badge" aria-label="{ch.unreadCount} unread">
-                  {ch.unreadCount > 99 ? '99+' : ch.unreadCount}
-                </span>
+            <button
+              class="veil-channel-item"
+              class:active={isActiveCh}
+              class:unread={!chMuted && ch.unreadCount > 0}
+              class:mentioned={!chMuted && ch.mentioned}
+              class:muted-channel={chMuted}
+              class:dragging={dragChannelId === ch.id && dragActive}
+              class:drag-before={dragOverId === ch.id && !dragOverAfter}
+              class:drag-after={dragOverId === ch.id && dragOverAfter}
+              class:reorderable={canReorderChannels}
+              class:grabbing={dragActive && dragChannelId === ch.id}
+              data-channel-row={ch.id}
+              data-channel-group="text"
+              aria-current={isActiveCh ? 'page' : undefined}
+              title={canReorderChannels ? 'Sürükleyerek sırala' : undefined}
+              onpointerdown={(e) => onChannelPointerDown(e, ch)}
+              onclick={() => handleChannelClick(ch)}
+              oncontextmenu={(e) => openChannelMenu(e, ch)}
+            >
+              {#if canReorderChannels}
+                <span class="veil-drag-handle" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
               {/if}
-            </span>
-          </button>
+              <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={17} /></span>
+              <span class="veil-channel-name">{ch.name}</span>
+              <span class="veil-channel-badges">
+                {#if chMuted}
+                  <span class="veil-channel-muted-icon" title="Kanal susturuldu" aria-label="Susturuldu">
+                    <Icon name="volume-x" size={12} />
+                  </span>
+                {:else if ch.mentioned}
+                  <span class="veil-badge" aria-label="Mention">@</span>
+                {:else if ch.unreadCount > 0}
+                  <span class="veil-badge" aria-label="{ch.unreadCount} unread">
+                    {ch.unreadCount > 99 ? '99+' : ch.unreadCount}
+                  </span>
+                {/if}
+              </span>
+            </button>
+            <div class="veil-channel-inline-actions" data-no-drag>
+              <button
+                type="button"
+                class="veil-channel-inline-btn"
+                title="Davet Oluştur"
+                aria-label="Kanala davet et"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (currentSpace) uiStore.openModal('invite', { spaceId: currentSpace.id, channelId: ch.id });
+                }}
+              >
+                <Icon name="link" size={13} />
+              </button>
+              {#if canEditCh}
+                <button
+                  type="button"
+                  class="veil-channel-inline-btn"
+                  title="Kanalı Düzenle"
+                  aria-label="Kanal ayarları"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    if (currentSpace) uiStore.openModal('channel-edit', { spaceId: currentSpace.id, channelId: ch.id });
+                  }}
+                >
+                  <Icon name="cog" size={13} />
+                </button>
+              {/if}
+            </div>
+          </div>
         {/each}
       {/if}
 
@@ -1011,9 +1120,9 @@
         >
           <div class="veil-category-left">
             <span class="veil-category-caret" class:expanded={!collapsedCategories['voice']} aria-hidden="true">
-              <Icon name="arrow-right" size={11} />
+              <Icon name="arrow-right" size={10} />
             </span>
-            <span>Ses Kanalları</span>
+            <span>SES KANALLARI</span>
           </div>
           {#if $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
             <button
@@ -1026,44 +1135,76 @@
                 uiStore.openModal('create-channel', { spaceId: currentSpace?.id, defaultType: 'voice' });
               }}
             >
-              <Icon name="plus" size={16} />
+              <Icon name="plus" size={14} />
             </button>
           {/if}
         </div>
 
         {#if !collapsedCategories['voice']}
           {#each channels.filter(c => c.channelType === 'voice') as ch (ch.id)}
+            {@const isActiveCh = ui.activeChannelId === ch.id}
+            {@const canEditCh = $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
             <div class="veil-voice-channel">
-              <button
-                class="veil-channel-item veil-voice-item"
-                class:active={ui.activeChannelId === ch.id}
-                class:connected={media.isInCall && media.channelId === ch.id}
-                class:joining={joiningChannelId === ch.id}
-                class:dragging={dragChannelId === ch.id && dragActive}
-                class:drag-before={dragOverId === ch.id && !dragOverAfter}
-                class:drag-after={dragOverId === ch.id && dragOverAfter}
-                class:reorderable={canReorderChannels}
-                class:grabbing={dragActive && dragChannelId === ch.id}
-                data-channel-row={ch.id}
-                data-channel-group="voice"
-                aria-pressed={media.isInCall && media.channelId === ch.id}
-                title={canReorderChannels ? 'Sürükleyerek sırala' : undefined}
-                onpointerdown={(e) => onChannelPointerDown(e, ch)}
-                onclick={() => handleChannelClick(ch)}
-                oncontextmenu={(e) => openChannelMenu(e, ch)}
-              >
-                <span class="veil-channel-icon" aria-hidden="true">
-                  {#if joiningChannelId === ch.id}
-                    <div class="veil-spinner veil-spinner-sm"></div>
-                  {:else}
-                    <Icon name="volume" size={20} />
+              <div class="veil-channel-row-wrap" class:active={isActiveCh}>
+                <button
+                  class="veil-channel-item veil-voice-item"
+                  class:active={isActiveCh}
+                  class:connected={media.isInCall && media.channelId === ch.id}
+                  class:joining={joiningChannelId === ch.id}
+                  class:dragging={dragChannelId === ch.id && dragActive}
+                  class:drag-before={dragOverId === ch.id && !dragOverAfter}
+                  class:drag-after={dragOverId === ch.id && dragOverAfter}
+                  class:reorderable={canReorderChannels}
+                  class:grabbing={dragActive && dragChannelId === ch.id}
+                  data-channel-row={ch.id}
+                  data-channel-group="voice"
+                  aria-pressed={media.isInCall && media.channelId === ch.id}
+                  title={canReorderChannels ? 'Sürükleyerek sırala' : undefined}
+                  onpointerdown={(e) => onChannelPointerDown(e, ch)}
+                  onclick={() => handleChannelClick(ch)}
+                  oncontextmenu={(e) => openChannelMenu(e, ch)}
+                >
+                  <span class="veil-channel-icon" aria-hidden="true">
+                    {#if joiningChannelId === ch.id}
+                      <div class="veil-spinner veil-spinner-sm"></div>
+                    {:else}
+                      <Icon name="volume" size={17} />
+                    {/if}
+                  </span>
+                  <span class="veil-channel-name">{ch.name}</span>
+                  {#if media.isInCall && media.channelId === ch.id}
+                    <span class="veil-live-badge" title="Bağlısın" aria-label="Bağlısın"><span class="veil-live-dot" aria-hidden="true"></span></span>
                   {/if}
-                </span>
-                <span class="veil-channel-name">{ch.name}</span>
-                {#if media.isInCall && media.channelId === ch.id}
-                  <span class="veil-live-badge" title="Bağlısın" aria-label="Bağlısın"><span class="veil-live-dot" aria-hidden="true"></span></span>
-                {/if}
-              </button>
+                </button>
+                <div class="veil-channel-inline-actions" data-no-drag>
+                  <button
+                    type="button"
+                    class="veil-channel-inline-btn"
+                    title="Davet Oluştur"
+                    aria-label="Ses kanalına davet et"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      if (currentSpace) uiStore.openModal('invite', { spaceId: currentSpace.id, channelId: ch.id });
+                    }}
+                  >
+                    <Icon name="link" size={13} />
+                  </button>
+                  {#if canEditCh}
+                    <button
+                      type="button"
+                      class="veil-channel-inline-btn"
+                      title="Kanalı Düzenle"
+                      aria-label="Ses kanalı ayarları"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        if (currentSpace) uiStore.openModal('channel-edit', { spaceId: currentSpace.id, channelId: ch.id });
+                      }}
+                    >
+                      <Icon name="cog" size={13} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
               {#if media.isInCall && media.channelId === ch.id}
                 <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each media.participants as p (p.id)}
@@ -1079,6 +1220,9 @@
                     >
                       <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? memberAvatars[p.id.replace(/^bot-/, '')] ?? memberAvatarsByName[p.name?.toLowerCase()] ?? null} size="sm" speaking={p.isSpeaking} />
                       <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
+                      {#if p.isBot || p.id.startsWith('bot-')}
+                        <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
+                      {/if}
                       <div class="veil-voice-badges">
                         {#if p.isMuted}
                           <span class="veil-voice-status-icon muted" title="Mikrofon Kapalı"><Icon name="mic-off" size={12} /></span>
@@ -1219,28 +1363,26 @@
       <!-- DM list -->
       {#if visibleDms.length === 0}
         <div class="veil-dm-sidebar-empty">
-          {#if dmFilter.trim()}
-            <span>Eşleşen sohbet bulunamadı.</span>
-          {:else}
-            <span>Henüz açık sohbet yok. Bir arkadaşına tıklayıp mesaj yaz.</span>
-          {/if}
+          <span>Henüz açık sohbet yok. Bir arkadaşına tıklayıp mesaj yaz.</span>
         </div>
       {:else}
         <div class="veil-dm-sidebar-list" role="list" aria-label="Direkt mesajlar">
           {#each visibleDms as dm (dm.id)}
             {@const meta = resolveDmMeta(dm)}
+            {@const dmMuted = $mutedChannelsStore.has(dm.id)}
             {@const isInThisCall = media.isInCall && media.channelId === dm.id}
             <div
               class="veil-dm-row-wrap"
               class:active={ui.activeDmId === dm.id}
-              class:unread={dm.unreadCount > 0}
+              class:unread={!dmMuted && dm.unreadCount > 0}
               role="listitem"
             >
               <button
                 type="button"
                 class="veil-channel-item veil-dm-item-btn"
                 class:active={ui.activeDmId === dm.id}
-                class:unread={dm.unreadCount > 0}
+                class:unread={!dmMuted && dm.unreadCount > 0}
+                class:muted-channel={dmMuted}
                 onclick={() => uiStore.navigateDm(dm.id)}
                 oncontextmenu={(e) => openDmMenu(e, dm)}
               >
@@ -1271,7 +1413,11 @@
                     <Icon name="volume" size={13} />
                   </span>
                 {/if}
-                {#if dm.unreadCount > 0}
+                {#if dmMuted}
+                  <span class="veil-channel-muted-icon" title="Sohbet susturuldu" aria-label="Susturuldu">
+                    <Icon name="volume-x" size={12} />
+                  </span>
+                {:else if dm.unreadCount > 0}
                   <span class="veil-badge">{dm.unreadCount > 99 ? '99+' : dm.unreadCount}</span>
                 {/if}
               </button>
@@ -1306,22 +1452,32 @@
     border-bottom: 1px solid var(--veil-border-subtle);
     overflow: hidden;
   }
+  .veil-space-hero-wrap.has-banner {
+    height: 135px;
+    border-bottom: none;
+    transition: height 180ms ease;
+  }
+  .veil-space-hero-wrap.has-banner.collapsed {
+    height: 48px;
+    border-bottom: 1px solid var(--veil-border-subtle);
+  }
   .veil-channel-banner-container {
     width: 100%;
-    height: 105px;
-    max-height: 105px;
+    height: 100%;
     position: relative;
     overflow: hidden;
-    background:
-      radial-gradient(120% 160% at 15% 0%, var(--veil-brand-subtle), transparent 55%),
-      linear-gradient(160deg, var(--veil-bg-surface), var(--veil-bg-void));
+    background: var(--veil-bg-surface);
   }
   .veil-channel-banner-container::after {
     content: '';
     position: absolute;
     inset: 0;
-    background: linear-gradient(to top, var(--veil-channel-bg, #0d0f18) 0%, rgba(10, 12, 18, 0.45) 55%, transparent 100%);
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.65) 0%, rgba(0, 0, 0, 0) 60%);
     pointer-events: none;
+    transition: opacity 180ms ease;
+  }
+  .veil-space-hero-wrap.has-banner.collapsed .veil-channel-banner-container {
+    opacity: 0;
   }
   :global(.veil-channel-banner) {
     width: 100%;
@@ -1347,30 +1503,41 @@
     background: var(--veil-channel-bg);
   }
   .veil-channel-header {
-    height: var(--header-height);
-    min-height: var(--header-height);
-    max-height: var(--header-height);
+    height: 48px;
+    min-height: 48px;
+    max-height: 48px;
     display: flex;
     align-items: center;
-    padding: 0 16px;
-    font-weight: 600;
+    padding: 0 12px 0 16px;
+    font-weight: 700;
     font-size: 15px;
     letter-spacing: -0.01em;
     flex-shrink: 0;
     gap: 8px;
     box-sizing: border-box;
     background: var(--veil-channel-bg);
+    transition: background-color 180ms ease;
+  }
+  .veil-space-hero-wrap.has-banner .veil-channel-header {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 2;
+  }
+  .veil-channel-header.overlay {
+    background: transparent;
   }
   .veil-space-header-btn {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     background: transparent;
     border: none;
-    font-size: 17px;
-    font-weight: 600;
+    font-size: 15px;
+    font-weight: 700;
     letter-spacing: -0.01em;
-    color: var(--veil-text-primary);
+    color: #ffffff;
     cursor: pointer;
     flex: 1;
     min-width: 0;
@@ -1380,38 +1547,108 @@
   .veil-space-header-name {
     flex: 1;
     min-width: 0;
-    font-size: 17px;
-    font-weight: 600;
+    font-size: 15px;
+    font-weight: 700;
     letter-spacing: -0.01em;
+    color: var(--veil-text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .veil-channel-header.overlay .veil-space-header-name {
+    color: #ffffff;
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  }
+  .veil-space-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .veil-space-header-icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    color: #d1d5db;
+  }
+  .veil-channel-header.overlay .veil-space-header-icon-btn {
+    color: #f3f4f6;
+  }
+  .veil-channel-header.overlay .veil-space-header-icon-btn:hover {
+    background: rgba(0, 0, 0, 0.35);
+    color: #ffffff;
+  }
   .veil-category {
-    padding: 0 8px;
-    margin: 16px 8px 4px;
-    font-size: 12.5px;
-    font-weight: 600;
-    letter-spacing: 0.025em;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 6px;
+    margin: 14px 8px 3px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
     text-transform: uppercase;
     color: #9ca3af;
   }
   .veil-category-left { gap: 4px; }
+  .veil-channel-row-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    margin: 1px 8px;
+  }
   .veil-channel-item {
     position: relative;
-    height: 38px;
-    min-height: 38px;
-    padding: 7px 10px;
-    margin: 0 8px;
-    border-radius: 6px;
-    gap: 8px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0 8px;
+    margin: 0;
+    width: 100%;
+    border-radius: 5px;
+    gap: 7px;
     color: #9ca3af;
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 500;
   }
-  .veil-channel-item:hover {
-    background: #14181f;
+  .veil-channel-item:hover,
+  .veil-channel-row-wrap:hover .veil-channel-item {
+    background: rgba(255, 255, 255, 0.05);
     color: #e5e7eb;
+  }
+  .veil-channel-row-wrap:hover .veil-channel-item,
+  .veil-channel-row-wrap.active .veil-channel-item {
+    padding-right: 48px;
+  }
+  .veil-channel-inline-actions {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    display: none;
+    align-items: center;
+    gap: 2px;
+    z-index: 2;
+  }
+  .veil-channel-row-wrap:hover .veil-channel-inline-actions,
+  .veil-channel-row-wrap.active .veil-channel-inline-actions {
+    display: inline-flex;
+  }
+  .veil-channel-inline-btn {
+    width: 20px;
+    height: 20px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #9ca3af;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    padding: 0;
+  }
+  .veil-channel-inline-btn:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.1);
   }
   .veil-channel-item.reorderable {
     cursor: grab;
@@ -1467,12 +1704,22 @@
     bottom: -1px;
   }
   .veil-channel-item.active {
-    background: #1b2029;
+    background: rgba(255, 255, 255, 0.08);
     color: #ffffff;
-    font-weight: 500;
+    font-weight: 600;
+  }
+  .veil-channel-item.muted-channel {
+    opacity: 0.56;
+  }
+  .veil-channel-muted-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #6b7280;
+    flex-shrink: 0;
   }
   .veil-channel-name {
-    font-size: 16px;
+    font-size: 14px;
     font-weight: 500;
   }
   .veil-channel-scroll {
@@ -1571,65 +1818,45 @@
 
   .veil-dm-search-header {
     border-bottom: 1px solid var(--veil-border-subtle);
-    padding: 0 var(--space-2);
+    padding: 0 10px !important;
   }
-  .veil-dm-quick-search {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+  .veil-dm-quick-btn {
     width: 100%;
-    height: 30px;
-    padding: 0 8px;
+    height: 28px;
+    padding: 0 10px;
     background: var(--veil-bg-void);
     border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-md);
+    border-radius: 5px;
     color: var(--veil-text-muted);
-    transition: border-color var(--t-fast);
-  }
-  .veil-dm-quick-search:focus-within {
-    border-color: var(--veil-border-focus);
-  }
-  .veil-dm-quick-search-input {
-    flex: 1;
-    min-width: 0;
-    background: transparent;
-    border: none;
-    outline: none;
-    color: var(--veil-text-primary);
-    font-size: var(--text-xs);
+    font-size: 12.5px;
+    font-weight: 500;
     font-family: var(--font-sans);
-  }
-  .veil-dm-quick-search-input::placeholder {
-    color: var(--veil-text-muted);
-  }
-  .veil-dm-search-clear {
-    display: inline-flex;
+    text-align: left;
+    display: flex;
     align-items: center;
-    justify-content: center;
-    width: 18px;
-    height: 18px;
-    border-radius: var(--radius-sm);
-    color: var(--veil-text-muted);
-    flex-shrink: 0;
+    cursor: pointer;
+    transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
   }
-  .veil-dm-search-clear:hover {
-    color: var(--veil-text-primary);
-    background: var(--veil-bg-overlay);
+  .veil-dm-quick-btn:hover {
+    background: #14181f;
+    border-color: #262c38;
+    color: var(--veil-text-secondary);
   }
 
   .veil-home-nav {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: var(--space-1) var(--space-2) var(--space-2);
+    padding: 6px 8px;
   }
   .veil-home-nav-btn {
     display: flex;
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 8px 10px;
-    border-radius: var(--radius-md);
+    height: 38px;
+    padding: 0 10px;
+    border-radius: 6px;
     background: transparent;
     color: #9ca3af;
     font-size: var(--text-base);
@@ -1721,13 +1948,18 @@
   .veil-dm-item-btn {
     flex: 1;
     min-width: 0;
-    height: 40px;
-    min-height: 40px;
-    padding: 5px 28px 5px 8px !important;
+    height: 42px;
+    min-height: 42px;
+    padding: 4px 28px 4px 8px !important;
+    border-radius: 6px;
     gap: 10px;
   }
+  .veil-dm-item-btn.active::before,
+  .veil-dm-item-btn.unread::before {
+    display: none;
+  }
   .veil-dm-item-btn .veil-channel-name {
-    font-size: 15.5px;
+    font-size: 14.5px;
     font-weight: 500;
   }
   .veil-dm-avatar-wrap {

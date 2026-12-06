@@ -642,6 +642,27 @@ pub async fn login_with_credentials(
 
     reset_attempts(&state);
 
+    let target_identity_id = auth_user_id.unwrap_or_else(|| stable_identity_id(&public.dh_public_key));
+    let switching_account = {
+        let db = state.db.read().await;
+        db.query_row("SELECT id, username FROM local_identity LIMIT 1", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok()
+        .map(|(old_id, old_un)| {
+            old_id != target_identity_id.to_string()
+                || !old_un.eq_ignore_ascii_case(&clean_username)
+        })
+        .unwrap_or(false)
+    };
+    if switching_account {
+        {
+            let db = state.db.read().await;
+            let _ = db.wipe_user_tables();
+        }
+        wipe_local_media_dirs(&state.app);
+    }
+
     // Yeni oturum anahtarlarını kaydetmeden önce eski anahtarlık kaydını temizle
     let _ = state.keystore.delete_keys();
     let _ = state.keystore.clear_auto_unlock();
@@ -657,7 +678,7 @@ pub async fn login_with_credentials(
         // The remote row can lack the banner (older schema, cleared elsewhere).
         // Never let that drop a banner whose bytes already exist on this device:
         // local wins unless the remote hash is actually renderable here.
-        let (local_avatar, local_banner) = {
+        let (_local_avatar, local_banner) = {
             let db = state.db.read().await;
             db.query_row(
                 "SELECT avatar_hash, banner_hash FROM local_identity LIMIT 1",
@@ -666,7 +687,7 @@ pub async fn login_with_credentials(
             ).unwrap_or((None, None))
         };
         let banner = adopt_remote_banner(&state, local_banner, b).await;
-        (u, d, a.or(local_avatar), banner)
+        (u, d, a, banner)
     } else {
         // Remote profil alınamadıysa yerel DB'de kayıtlı profil korunur;
         // aksi halde avatar/banner yanlışlıkla temizlenir (sync bozulması).
@@ -714,8 +735,8 @@ pub async fn login_with_credentials(
                ON CONFLICT(id) DO UPDATE SET
                  username = excluded.username,
                  display_name = excluded.display_name,
-                 avatar_hash = COALESCE(excluded.avatar_hash, local_identity.avatar_hash),
-                 banner_hash = COALESCE(excluded.banner_hash, local_identity.banner_hash)"#,
+                 avatar_hash = excluded.avatar_hash,
+                 banner_hash = excluded.banner_hash"#,
             rusqlite::params![
                 identity.id.to_string(),
                 identity.username,
@@ -733,8 +754,8 @@ pub async fn login_with_credentials(
                ON CONFLICT(id) DO UPDATE SET
                  username = excluded.username,
                  display_name = excluded.display_name,
-                 avatar_hash = COALESCE(excluded.avatar_hash, user_profiles.avatar_hash),
-                 banner_hash = COALESCE(excluded.banner_hash, user_profiles.banner_hash),
+                 avatar_hash = excluded.avatar_hash,
+                 banner_hash = excluded.banner_hash,
                  updated_at = unixepoch()"#,
             rusqlite::params![
                 identity.id.to_string(),
@@ -2080,7 +2101,7 @@ pub async fn bind_control_plane_handles(
 
     // Fetch existing remote profile once so we don't clobber data from another device.
     // Release `network_arc` before touching `db_arc` to preserve global lock order (db → network).
-    let (remote_disp, remote_avatar, remote_banner, remote_bio, remote_status) = {
+    let (remote_row_exists, remote_disp, remote_avatar, remote_banner, remote_bio, remote_status) = {
         let network = network_arc.read().await;
         let rows = network.api.select::<serde_json::Value>(
             "users",
@@ -2090,6 +2111,7 @@ pub async fn bind_control_plane_handles(
         ).await.unwrap_or_default();
         if let Some(r) = rows.first() {
             (
+                true,
                 r.get("display_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
                 r.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
                 r.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
@@ -2097,7 +2119,7 @@ pub async fn bind_control_plane_handles(
                 r.get("custom_status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string),
             )
         } else {
-            (None, None, None, None, None)
+            (false, None, None, None, None, None)
         }
     };
 
@@ -2113,10 +2135,18 @@ pub async fn bind_control_plane_handles(
 
     let network = network_arc.read().await;
 
-    let avatar_opt: Option<String> = local_avatar.or_else(|| identity.avatar_hash.clone()).or(remote_avatar);
-    let banner_opt: Option<String> = local_banner.or(remote_banner);
-    let bio_opt: Option<String> = local_bio.or(remote_bio);
-    let status_opt: Option<String> = local_custom_status.or(remote_status);
+    let avatar_opt: Option<String> = if remote_row_exists {
+        remote_avatar
+    } else {
+        local_avatar.or_else(|| identity.avatar_hash.clone())
+    };
+    let banner_opt: Option<String> = if remote_row_exists {
+        remote_banner
+    } else {
+        local_banner
+    };
+    let bio_opt: Option<String> = remote_bio.or(local_bio);
+    let status_opt: Option<String> = remote_status.or(local_custom_status);
 
     let _ = upsert_remote_user_resilient(
         &network.api,
@@ -2248,6 +2278,7 @@ pub async fn reset_identity(state: State<'_, AppState>) -> Result<(), VeilError>
         // Existence-guarded: lazily created tables (MLS caches) may be absent.
         let _ = db.wipe_user_tables();
     }
+    wipe_local_media_dirs(&state.app);
 
     info!("Identity reset — device wiped, onboarding will start fresh");
     Ok(())
@@ -2265,6 +2296,7 @@ pub async fn sign_out(state: State<'_, AppState>) -> Result<(), VeilError> {
         network.realtime.set_token(None);
         network.realtime.force_reconnect();
     }
+    *state.supabase_refresh_token.write().await = None;
     SESSION_REFRESH.forget_access_token();
     state.keystore.clear_cached_secrets();
     state.clear_db_key().await;
@@ -2636,47 +2668,51 @@ pub async fn get_device_info(state: State<'_, AppState>) -> Result<DeviceInfo, V
 /// Pick an image file and register it as the local profile avatar.
 /// The image is copied into the app data dir; the returned hash is stored as
 /// `avatarHash` via update_profile. Only the local filename is stored — the
+const MAX_PROFILE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+pub(crate) fn wipe_local_media_dirs(app: &tauri::AppHandle) {
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        for sub in ["avatars", "banners", "blobs"] {
+            let dir = data_dir.join(sub);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        Some("jpg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
+        Some("png")
+    } else {
+        None
+    }
+}
+
 fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilError> {
-    if path_or_data.starts_with("data:image/") {
-        let (header, b64) = path_or_data
+    let bytes = if path_or_data.starts_with("data:image/") {
+        let (_, b64) = path_or_data
             .split_once(',')
             .ok_or_else(|| VeilError::InvalidInput("Geçersiz data URL".into()))?;
-        let bytes = B64
-            .decode(b64)
-            .map_err(|_| VeilError::InvalidInput("Geçersiz base64 görsel verisi".into()))?;
-        let ext = if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") || header.contains("gif") {
-            "gif"
-        } else if (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP") || header.contains("webp") {
-            "webp"
-        } else if bytes.starts_with(b"\xFF\xD8\xFF") || header.contains("jpeg") || header.contains("jpg") {
-            "jpg"
-        } else if bytes.starts_with(b"\x89PNG") || header.contains("png") {
-            "png"
-        } else {
-            "png"
-        };
-        Ok((bytes, ext.to_string()))
+        B64.decode(b64)
+            .map_err(|_| VeilError::InvalidInput("Geçersiz base64 görsel verisi".into()))?
     } else {
-        let bytes = std::fs::read(path_or_data)
-            .map_err(|e| VeilError::FileError(e))?;
-        let ext = if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            "gif".to_string()
-        } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            "webp".to_string()
-        } else if bytes.starts_with(b"\xFF\xD8\xFF") {
-            "jpg".to_string()
-        } else if bytes.starts_with(b"\x89PNG") {
-            "png".to_string()
-        } else {
-            std::path::Path::new(path_or_data)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase())
-                .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
-                .unwrap_or_else(|| "png".to_string())
-        };
-        Ok((bytes, ext))
+        std::fs::read(path_or_data).map_err(VeilError::FileError)?
+    };
+    if bytes.is_empty() || bytes.len() > MAX_PROFILE_IMAGE_BYTES {
+        return Err(VeilError::InvalidInput(
+            "Görsel boyutu 1 byte ile 10 MB arasında olmalıdır.".into(),
+        ));
     }
+    let ext = sniff_image_ext(&bytes)
+        .ok_or_else(|| VeilError::InvalidInput("Desteklenmeyen görsel formatı (PNG, JPG, GIF veya WEBP olmalıdır).".into()))?;
+    Ok((bytes, ext.to_string()))
 }
 
 // ── Media blobs (avatars, banners, space icons) ─────────────────────────────
@@ -2802,15 +2838,10 @@ async fn access_token_for_storage(state: &AppState) -> Option<String> {
 /// dangling hash that would render as an empty banner.
 pub(crate) async fn adopt_remote_banner(
     state: &AppState,
-    local: Option<String>,
+    _local: Option<String>,
     remote: Option<String>,
 ) -> Option<String> {
-    let Some(remote) = remote.filter(|s| !s.is_empty()) else {
-        return local;
-    };
-    if local.as_deref() == Some(remote.as_str()) {
-        return Some(remote);
-    }
+    let remote = remote.filter(|s| !s.is_empty())?;
     if remote.starts_with("http://") || remote.starts_with("https://") || remote.starts_with("data:") {
         return Some(remote);
     }
@@ -2818,19 +2849,16 @@ pub(crate) async fn adopt_remote_banner(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&remote);
-    if read_media_blob(state, safe).await.is_some() {
-        Some(remote)
-    } else {
-        local
-    }
+    let _ = read_media_blob(state, safe).await;
+    Some(remote)
 }
 
 /// Pick an image file (or base64 data URL) and register it as the local user's avatar.
 #[tauri::command]
 pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<String, VeilError> {
-    let (identity_id, username, display_name) = {
+    let (identity_id, username, display_name, prev_avatar) = {
         let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
-        (identity.id, identity.username.clone(), identity.display_name.clone())
+        (identity.id, identity.username.clone(), identity.display_name.clone(), identity.avatar_hash.clone())
     };
 
     let (bytes, ext) = resolve_image_bytes(&path)?;
@@ -2852,22 +2880,42 @@ pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<Stri
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        network.api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await?;
-        network.api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await?;
-        network
-            .api
-            .upsert(
-                "users",
-                &serde_json::json!({
-                    "id": identity_id.to_string(),
-                    "username": username,
-                    "display_name": display_name,
-                    "avatar_hash": hash,
-                }),
-                "id",
-            )
-            .await?;
+        let remote_res = async {
+            {
+                let network = state.network.read().await;
+                network.api.upload_blob(&format!("avatars/{}", hash), bytes.clone()).await?;
+                network.api.upload_blob(&format!("files/avatars/{}", hash), bytes.clone()).await?;
+            }
+            let network = state.network.read().await;
+            network
+                .api
+                .upsert(
+                    "users",
+                    &serde_json::json!({
+                        "id": identity_id.to_string(),
+                        "username": username,
+                        "display_name": display_name,
+                        "avatar_hash": hash,
+                    }),
+                    "id",
+                )
+                .await
+        }
+        .await;
+        if let Err(err) = remote_res {
+            {
+                let db = state.db.read().await;
+                let _ = db.update_local_identity(&identity_id, &display_name, prev_avatar.as_deref());
+                let _ = db.upsert_profile(&identity_id, &username, &display_name, prev_avatar.as_deref(), None, None, None, None, None);
+            }
+            {
+                let mut guard = state.identity.write().await;
+                if let Some(identity) = guard.as_mut() {
+                    identity.avatar_hash = prev_avatar;
+                }
+            }
+            return Err(err);
+        }
     }
 
     let _ = state.app.emit("user:updated", serde_json::json!({ "userId": identity_id.to_string() }));
@@ -2878,9 +2926,9 @@ pub async fn set_avatar(path: String, state: State<'_, AppState>) -> Result<Stri
 /// Pick an image file (or base64 data URL) and register it as the local profile banner.
 #[tauri::command]
 pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<String, VeilError> {
-    let identity_id = {
+    let (identity_id, username, display_name, prev_banner) = {
         let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
-        identity.id
+        (identity.id, identity.username.clone(), identity.display_name.clone(), identity.banner_hash.clone())
     };
 
     let (bytes, ext) = resolve_image_bytes(&path)?;
@@ -2894,33 +2942,50 @@ pub async fn set_banner(path: String, state: State<'_, AppState>) -> Result<Stri
         db.set_local_identity_banner(&identity_id, Some(&hash))?;
         let _ = db.set_user_profile_banner(&identity_id, Some(&hash));
     }
-    let (username, display_name) = {
+    {
         let mut guard = state.identity.write().await;
         if let Some(identity) = guard.as_mut() {
             identity.banner_hash = Some(hash.clone());
-            (identity.username.clone(), identity.display_name.clone())
-        } else {
-            (String::new(), String::new())
         }
-    };
+    }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await?;
-        network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await?;
-        network
-            .api
-            .upsert(
-                "users",
-                &serde_json::json!({
-                    "id": identity_id.to_string(),
-                    "username": username,
-                    "display_name": display_name,
-                    "banner_hash": hash,
-                }),
-                "id",
-            )
-            .await?;
+        let remote_res = async {
+            {
+                let network = state.network.read().await;
+                network.api.upload_blob(&format!("banners/{}", hash), bytes.clone()).await?;
+                network.api.upload_blob(&format!("files/banners/{}", hash), bytes.clone()).await?;
+            }
+            let network = state.network.read().await;
+            network
+                .api
+                .upsert(
+                    "users",
+                    &serde_json::json!({
+                        "id": identity_id.to_string(),
+                        "username": username,
+                        "display_name": display_name,
+                        "banner_hash": hash,
+                    }),
+                    "id",
+                )
+                .await
+        }
+        .await;
+        if let Err(err) = remote_res {
+            {
+                let db = state.db.read().await;
+                let _ = db.set_local_identity_banner(&identity_id, prev_banner.as_deref());
+                let _ = db.set_user_profile_banner(&identity_id, prev_banner.as_deref());
+            }
+            {
+                let mut guard = state.identity.write().await;
+                if let Some(identity) = guard.as_mut() {
+                    identity.banner_hash = prev_banner;
+                }
+            }
+            return Err(err);
+        }
     }
 
     let _ = state.app.emit("user:updated", serde_json::json!({ "userId": identity_id.to_string() }));

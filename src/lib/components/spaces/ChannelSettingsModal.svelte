@@ -208,6 +208,9 @@
         id: channelId,
         name: trimmed,
         position: channel?.position,
+        topic: topic.trim(),
+        slowModeSeconds,
+        isNsfw,
       });
       if (spaceId) {
         await spaceStore.loadChannels(spaceId);

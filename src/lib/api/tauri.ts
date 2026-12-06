@@ -90,6 +90,7 @@ export interface MemberInfo {
   onlineStatus: PresenceStatus;
   /** Bot platform accounts carry a BOT badge. */
   isBot?: boolean;
+  timeoutUntil?: number | null;
 }
 
 export interface BanInfo {
@@ -709,7 +710,7 @@ export const channelApi = {
   create(input: { spaceId: string; name: string; channelType: ChannelType; position?: number; e2ee?: boolean }) {
     return invoke<ChannelInfo>('channels_create', { input });
   },
-  update(input: { id: string; name?: string; position?: number }) {
+  update(input: { id: string; name?: string; position?: number; topic?: string; slowModeSeconds?: number; isNsfw?: boolean }) {
     return invoke<ChannelInfo>('channels_update', { input });
   },
   reorder(input: { spaceId: string; channelIds: string[] }) {
@@ -820,6 +821,9 @@ export const friendApi = {
 export const dmApi = {
   list() {
     return invoke<ChannelInfo[]>('dm_list');
+  },
+  members(channelId: string) {
+    return invoke<MemberInfo[]>('channel_members_list', { channelId });
   },
   open(userId: string) {
     return invoke<ChannelInfo>('dm_open', { input: { userId } });

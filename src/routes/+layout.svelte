@@ -113,6 +113,12 @@
     return cachedMediaStore;
   }
 
+  function normalizePttKey(raw: string | null | undefined): string {
+    const val = (raw || 'V').trim();
+    if (val === ' ') return 'SPACE';
+    return val.toUpperCase();
+  }
+
   async function refreshPttCache() {
     if (pttRefreshInFlight) return pttRefreshInFlight;
     pttRefreshInFlight = (async () => {
@@ -121,7 +127,7 @@
         const s = await withTimeout(settingsApi.get(), 3000);
         if (s) {
           pttEnabled = Boolean(s.pushToTalk);
-          pttKey = (s.pushToTalkKey || 'V').toUpperCase();
+          pttKey = normalizePttKey(s.pushToTalkKey);
           cachedAutoUpdateCheck = s.autoUpdateCheck ?? true;
         }
       } catch { /* ignored */ } finally {
@@ -177,7 +183,7 @@
       const s = await withTimeout(settingsApi.get(), 4000);
       if (s) {
         pttEnabled = Boolean(s.pushToTalk);
-        pttKey = (s.pushToTalkKey || 'V').toUpperCase();
+        pttKey = normalizePttKey(s.pushToTalkKey);
         cachedAutoUpdateCheck = s.autoUpdateCheck ?? true;
         if (s.theme) {
           uiStore.setTheme(s.theme as any);
@@ -339,7 +345,7 @@
     // Global Push-to-Talk window listener — synchronous O(1) check, zero IPC on normal typing
     const onWindowKeyDown = (e: KeyboardEvent) => {
       if (!pttEnabled || pttKeyDown || e.repeat) return;
-      if (e.key.toUpperCase() !== pttKey) return;
+      if (normalizePttKey(e.key) !== pttKey) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
@@ -350,7 +356,7 @@
 
     const onWindowKeyUp = (e: KeyboardEvent) => {
       if (!pttKeyDown) return;
-      if (e.key.toUpperCase() !== pttKey) return;
+      if (normalizePttKey(e.key) !== pttKey) return;
       pttKeyDown = false;
       void getMediaStore().then((ms) => ms.pttRelease()).catch(() => {});
     };
@@ -559,7 +565,7 @@
   }
   .veil-offline-banner {
     position: fixed;
-    top: 0;
+    top: var(--titlebar-height, 36px);
     left: 0;
     right: 0;
     z-index: var(--z-toast);

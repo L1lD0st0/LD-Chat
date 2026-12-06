@@ -5,7 +5,6 @@
   import { formatFingerprint } from '$lib/crypto/verify';
   import { toastStore } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
-  import { convertFileSrc } from '@tauri-apps/api/core';
   import { open } from '@tauri-apps/plugin-dialog';
   import Avatar, { cacheAvatar } from '$lib/components/ui/Avatar.svelte';
   import BannerImage, { cacheBanner, removeBannerCache } from '$lib/components/ui/BannerImage.svelte';
@@ -17,7 +16,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
   import { streamerMode, maskUserId, maskText } from '$lib/stores/streamerMode';
-  import { privacyShield, isShieldActive, isScreenShareActive } from '$lib/stores/privacyShield';
+  import { privacyShield, isShieldActive, isScreenShareActive, revealedSecretsStore } from '$lib/stores/privacyShield';
   import { copyText as copyToClipboard } from '$lib/utils/clipboard';
 
   let cropSrc = $state<string | null>(null);
@@ -55,6 +54,18 @@
   const usernameUnchanged = $derived(trimmedUsername === committedUsername.toLowerCase());
   const bioUnchanged = $derived(bioDraft.trim() === committedBio);
   const bioTooLong = $derived(bioDraft.length > 200);
+  const devIdRevealed = $derived.by(() => {
+    void $revealedSecretsStore;
+    return privacyShield.isSecretRevealed('device-id');
+  });
+  const devIdDisplay = $derived.by(() => {
+    void $revealedSecretsStore;
+    return privacyShield.formatSecret(identity?.deviceId, 'device-id');
+  });
+  const fpRevealed = $derived.by(() => {
+    void $revealedSecretsStore;
+    return privacyShield.isSecretRevealed('fingerprint');
+  });
 
   onMount(async () => {
     try {
@@ -120,6 +131,11 @@
     if (un !== committedUsername) {
       committedUsername = un;
       usernameDraft = un;
+    }
+    const bio = identity?.bio ?? '';
+    if (bio !== committedBio) {
+      committedBio = bio;
+      bioDraft = bio;
     }
   });
 
@@ -216,6 +232,7 @@
     try {
       const bio = bioDraft.trim();
       await identityApi.updateProfile({ displayName: identity.displayName, bio: bio || null });
+      authStore.updateIdentity({ bio: bio || null });
       committedBio = bio;
       toastStore.success('Hakkında güncellendi.');
     } catch {
@@ -590,9 +607,9 @@
           class="veil-settings-row-desc veil-mono"
           data-streamer-mask="id"
           data-auto-protect="secret"
-          data-revealed={privacyShield.isSecretRevealed('device-id')}
+          data-revealed={devIdRevealed}
         >
-          {privacyShield.formatSecret(identity?.deviceId, 'device-id')}
+          {devIdDisplay}
         </div>
       </div>
       {#if identity?.deviceId}
@@ -600,10 +617,10 @@
           <button
             class="btn-icon"
             type="button"
-            title={privacyShield.isSecretRevealed('device-id') ? 'Gizle' : '5 saniyeliğine göster'}
+            title={devIdRevealed ? 'Gizle' : '5 saniyeliğine göster'}
             onclick={() => privacyShield.toggleSecret('device-id', 5)}
           >
-            <Icon name={privacyShield.isSecretRevealed('device-id') ? 'eye-off' : 'eye'} size={14} />
+            <Icon name={devIdRevealed ? 'eye-off' : 'eye'} size={14} />
           </button>
           <button
             class="btn-icon"
@@ -635,16 +652,16 @@
         aria-label="Kimlik parmak izi"
         data-streamer-mask="id"
         data-auto-protect="secret"
-        data-revealed={privacyShield.isSecretRevealed('fingerprint')}
-      >{privacyShield.isSecretRevealed('fingerprint') ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? '•••• •••• •••• •••• •••• •••• •••• ••••' : formatFingerprint(fingerprint))}</pre>
+        data-revealed={fpRevealed}
+      >{fpRevealed ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? '•••• •••• •••• •••• •••• •••• •••• ••••' : formatFingerprint(fingerprint))}</pre>
       <div style="display:flex;gap:8px;margin-top:4px;">
         <button
           class="btn btn-secondary btn-sm"
           type="button"
           onclick={() => privacyShield.toggleSecret('fingerprint', 5)}
         >
-          <Icon name={privacyShield.isSecretRevealed('fingerprint') ? 'eye-off' : 'eye'} size={14} />
-          {privacyShield.isSecretRevealed('fingerprint') ? 'Gizle' : '5 sn Göster'}
+          <Icon name={fpRevealed ? 'eye-off' : 'eye'} size={14} />
+          {fpRevealed ? 'Gizle' : '5 sn Göster'}
         </button>
         <button
           class="btn btn-secondary btn-sm"

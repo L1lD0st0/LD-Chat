@@ -549,6 +549,18 @@ export function stopExternalPreview(): void {
   previewAudio = null;
 }
 
+export function stopAllSoundboardAudio(): void {
+  stopExternalPreview();
+  for (const audio of Array.from(activeAudio)) {
+    try { audio.pause(); audio.currentTime = 0; } catch { /* */ }
+  }
+  activeAudio.clear();
+  for (const url of Array.from(activeUrls)) {
+    try { URL.revokeObjectURL(url); } catch { /* */ }
+  }
+  activeUrls.clear();
+}
+
 function playUrl(url: string, volume: number, incoming: boolean): void {
   if (previewAudio) {
     try { previewAudio.pause(); } catch { /* */ }
@@ -592,24 +604,41 @@ export async function triggerCustom(id: string): Promise<void> {
     return;
   }
   const dataBase64 = sound.dataUrl.slice(sound.dataUrl.indexOf(',') + 1);
-  playClip(dataBase64, board.volume);
+  playClip(dataBase64, 1);
   registerSoundboardPlay(sound.id);
   await publish({ type: 'soundboard', id: sound.id, name: sound.name, dataBase64, gain: board.volume });
+}
+
+function isAllowedSoundboardUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'myinstants.com' ||
+      host.endsWith('.myinstants.com') ||
+      host === 'ttmadethat.shop' ||
+      host === 'api.80-253-246-50.sslip.io'
+    );
+  } catch {
+    return false;
+  }
 }
 
 function handlePayload(payload: unknown): void {
   if (!payload || typeof payload !== 'object') return;
   const data = payload as Partial<SoundboardPayload>;
   if (data.type !== 'soundboard' || typeof data.id !== 'string') return;
-  if (!get(soundboardState).enabled) return;
-  const incomingGain = typeof data.gain === 'number' ? Math.min(1, Math.max(0, data.gain)) : get(soundboardState).volume;
-  if (typeof data.url === 'string' && /^https?:\/\//.test(data.url)) {
-    playUrl(data.url, incomingGain, true);
+  const board = get(soundboardState);
+  if (!board.enabled || board.volume <= 0) return;
+  if (get(mediaStore).isDeafened) return;
+  if (typeof data.url === 'string' && isAllowedSoundboardUrl(data.url)) {
+    playUrl(data.url, board.volume, true);
     return;
   }
   if (typeof data.dataBase64 === 'string' && data.dataBase64.length > 0) {
     if (data.dataBase64.length > MAX_CUSTOM_BYTES * 1.5) return;
-    playClip(data.dataBase64, incomingGain);
+    playClip(data.dataBase64, 1);
   }
 }
 

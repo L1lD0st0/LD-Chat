@@ -46,6 +46,8 @@
   let ytFrame = $state<HTMLIFrameElement | null>(null);
   let ytPlaying = $state(false);
   let ytTime = $state(0);
+  let ytReady = false;
+  let pendingYtSync: WatchSync | null = null;
   const YT_RE = /(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/;
   let volume = $state(Number(localStorage.getItem('ldchat_watch_volume') ?? '0.8'));
   let rate = $state(1);
@@ -56,6 +58,7 @@
   let lastApplyAt = 0;
   let lastPublishAt = 0;
   let applyingRemote = false;
+  const hasActiveMedia = $derived(Boolean(streamUrl || (playerModeYoutube && youtubeId)));
 
   function newSession(): string {
     return `watch-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -70,26 +73,55 @@
     ytFrame?.contentWindow?.postMessage({ source: 'ld-chat', ...message }, 'https://ttmadethat.shop');
   }
 
+  function isAllowedWatchUrl(raw: string): boolean {
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      if (
+        host === 'localhost' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host === '::1' ||
+        host === '0.0.0.0'
+      ) {
+        return false;
+      }
+      if (/^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function openUrl(raw: string, announce = true): Promise<void> {
     const value = raw.trim();
     if (!value) return;
+    if (!isAllowedWatchUrl(value)) {
+      error = 'Yerel veya geçersiz ağ bağlantıları engellendi.';
+      return;
+    }
     loading = true;
     error = '';
     try {
       const id = youtubeIdFrom(value);
       if (id) {
+        cleanupMediaElements();
         youtubeId = id;
         playerModeYoutube = true;
+        ytReady = false;
+        pendingYtSync = null;
         streamUrl = '';
         dualAudioUrl = null;
         sourceUrl = value;
         title = 'YouTube';
         isLive = false;
         sessionId = sessionId || newSession();
-        ytPlaying = true;
+        ytPlaying = announce;
         await tick();
-        postYt({ type: 'play' });
-        postYt({ type: 'volume', volume });
         if (announce) void publish('WATCH_START');
         return;
       }
@@ -112,15 +144,30 @@
     }
   }
 
+  function cleanupMediaElements(): void {
+    hls?.destroy();
+    hls = null;
+    if (audioEl) {
+      try { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); } catch { /* */ }
+      audioEl = null;
+    }
+  }
+
   function setupVideo(): void {
     const el = videoEl;
     if (!el) return;
+    cleanupMediaElements();
+    const deafened = get(mediaStore).isDeafened;
     el.volume = volume;
     el.playbackRate = rate;
     if (dualAudioUrl) {
       el.muted = true;
       audioEl = new Audio(dualAudioUrl);
       audioEl.volume = volume;
+      audioEl.muted = deafened;
+      audioEl.playbackRate = rate;
+    } else {
+      el.muted = deafened;
     }
     if (streamUrl.includes('.m3u8')) {
       void import('hls.js').then(({ default: Hls }) => {
@@ -141,7 +188,7 @@
   }
 
   function publish(type: WatchSync['type']): void {
-    if (!streamUrl) return;
+    if (!streamUrl && !(playerModeYoutube && youtubeId)) return;
     const sentAt = Date.now();
     lastPublishAt = sentAt;
     const payload: WatchSync = {
@@ -161,6 +208,10 @@
 
   function applySync(data: WatchSync): void {
     if (playerModeYoutube) {
+      if (!ytReady) {
+        pendingYtSync = data;
+        return;
+      }
       const pos = data.positionSec ?? data.currentTime ?? 0;
       const at = data.updatedAtMs ?? data.sentAt ?? Date.now();
       ytTime = pos + Math.min(5, Math.max(0, (Date.now() - at) / 1000));
@@ -170,6 +221,7 @@
       postYt({ type: shouldPlay ? 'play' : 'pause' });
       if (data.playbackRate) { rate = data.playbackRate; postYt({ type: 'rate', rate }); }
       synced = true;
+      lastApplyAt = Date.now();
       return;
     }
     const pos = data.positionSec ?? data.currentTime ?? 0;
@@ -181,8 +233,12 @@
     if (data.playbackRate && Math.abs(el.playbackRate - data.playbackRate) > 0.01) {
       rate = data.playbackRate;
       el.playbackRate = rate;
+      if (audioEl) audioEl.playbackRate = rate;
     }
-    if (Math.abs(el.currentTime - target) > 1.2) el.currentTime = target;
+    if (Math.abs(el.currentTime - target) > 1.2) {
+      el.currentTime = target;
+      if (audioEl) audioEl.currentTime = target;
+    }
     const shouldPlay = data.isPlaying ?? data.playing ?? false;
     if (shouldPlay && el.paused) { void el.play().catch(() => {}); void audioEl?.play().catch(() => {}); }
     if (!shouldPlay && !el.paused) { el.pause(); audioEl?.pause(); }
@@ -200,11 +256,12 @@
     const host = data.hostUserId ?? null;
     if (host) hostUserId = host;
 
-    if (!streamUrl) {
-      if (data.url) {
+    if (!streamUrl && !(playerModeYoutube && youtubeId)) {
+      if (loading) return;
+      if (data.url && isAllowedWatchUrl(data.url)) {
         synced = true;
         void openUrl(data.url, false).then(() => {
-          if (data.type !== 'WATCH_START' && data.type !== 'WATCH_SYNC_STATE') applySync(data);
+          applySync(data);
         });
       }
       return;
@@ -212,26 +269,56 @@
     if (Date.now() - lastApplyAt > 900) applySync(data);
   }
 
-  // Host heartbeat keeps late joiners and reconnects in sync.
+  // Only the host broadcasts periodic state so viewers never pull the host backward.
   const heartbeat = setInterval(() => {
-    if (!streamUrl || !inCall) return;
-    if (audioEl && videoEl && Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.35) audioEl.currentTime = videoEl.currentTime;
+    const myId = get(authStore).identity?.id;
+    if ((!streamUrl && !(playerModeYoutube && youtubeId)) || !inCall) return;
+    if (audioEl && videoEl) {
+      audioEl.muted = get(mediaStore).isDeafened;
+      if (Math.abs(audioEl.currentTime - videoEl.currentTime) > 0.35) audioEl.currentTime = videoEl.currentTime;
+    } else if (videoEl) {
+      videoEl.muted = get(mediaStore).isDeafened;
+    }
+    if (!hostUserId || hostUserId !== myId) return;
     if (Date.now() - lastPublishAt > 3500) publish('WATCH_SYNC_STATE');
   }, 4000);
 
   onMount(() => {
     const onWindowMessage = (event: MessageEvent) => {
+      if (event.origin !== 'https://ttmadethat.shop') return;
       const data = event.data;
       if (!data || data.source !== 'ld-watch') return;
+      if (data.type === 'error') {
+        error = typeof data.message === 'string' ? data.message : 'YouTube oynatıcı hatası oluştu.';
+        return;
+      }
+      const prevPlaying = ytPlaying;
       if (typeof data.playing === 'boolean') ytPlaying = data.playing;
       if (typeof data.time === 'number') ytTime = data.time;
-      if (data.type === 'ready') { postYt({ type: 'volume', volume }); }
+      if (data.type === 'ready') {
+        ytReady = true;
+        postYt({ type: 'volume', volume: get(mediaStore).isDeafened ? 0 : volume });
+        if (pendingYtSync) {
+          const queued = pendingYtSync;
+          pendingYtSync = null;
+          applySync(queued);
+        } else if (ytPlaying) {
+          postYt({ type: 'play' });
+        }
+      } else if (data.type === 'state' && typeof data.playing === 'boolean' && data.playing !== prevPlaying && !applyingRemote) {
+        publish(data.playing ? 'WATCH_PLAY' : 'WATCH_PAUSE');
+      }
     };
     window.addEventListener('message', onWindowMessage);
-    mediaStore.onRoomData(onRoomData);
-    return () => { clearInterval(heartbeat); hls?.destroy(); window.removeEventListener('message', onWindowMessage); };
+    const unlistenRoomData = mediaStore.onRoomData(onRoomData);
+    return () => {
+      unlistenRoomData();
+      clearInterval(heartbeat);
+      cleanupMediaElements();
+      window.removeEventListener('message', onWindowMessage);
+    };
   });
-  onDestroy(() => { clearInterval(heartbeat); hls?.destroy(); });
+  onDestroy(() => { clearInterval(heartbeat); cleanupMediaElements(); });
 
   function togglePlay(): void {
     if (playerModeYoutube) { ytPlaying = !ytPlaying; postYt({ type: ytPlaying ? 'play' : 'pause' }); publish(ytPlaying ? 'WATCH_PLAY' : 'WATCH_PAUSE'); return; }
@@ -271,15 +358,14 @@
 
   function closePlayer(announce = true): void {
     if (announce) publish('WATCH_STOP');
-    hls?.destroy();
-    hls = null;
-    audioEl?.pause();
-    audioEl = null;
+    cleanupMediaElements();
     dualAudioUrl = null;
     streamUrl = '';
     sourceUrl = '';
     youtubeId = null;
     playerModeYoutube = false;
+    ytReady = false;
+    pendingYtSync = null;
     ytPlaying = false;
     ytTime = 0;
     title = '';
@@ -296,7 +382,7 @@
   }
 
   function onVideoEvent(type: 'play' | 'pause' | 'seeked' | 'ratechange'): void {
-    if (applyingRemote || !streamUrl) return;
+    if (applyingRemote || !hasActiveMedia) return;
     if (type === 'play') { void audioEl?.play().catch(() => {}); publish('WATCH_PLAY'); }
     else if (type === 'pause') { audioEl?.pause(); publish('WATCH_PAUSE'); }
     else if (type === 'seeked') { if (audioEl && videoEl) audioEl.currentTime = videoEl.currentTime; publish('WATCH_SEEK'); }
@@ -354,6 +440,10 @@
         onseeked={() => onVideoEvent('seeked')}
         onratechange={() => onVideoEvent('ratechange')}
       ></video>
+    {:else}
+      <div class="wt-empty">{inCall ? 'Bir bağlantı yapıştırıp "Aç" de.' : 'Birlikte izlemek için önce sesli kanala katıl.'}</div>
+    {/if}
+    {#if hasActiveMedia}
       <div class="wt-controls">
         <button type="button" onclick={togglePlay}>▶ / ⏸</button>
         <button type="button" onclick={() => seek(-10)}>−10s</button>
@@ -368,8 +458,6 @@
           <b>%{Math.round(volume * 100)}</b>
         </label>
       </div>
-    {:else}
-      <div class="wt-empty">{inCall ? 'Bir bağlantı yapıştırıp "Aç" de.' : 'Birlikte izlemek için önce sesli kanala katıl.'}</div>
     {/if}
   </div>
 </div>

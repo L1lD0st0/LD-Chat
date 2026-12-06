@@ -294,7 +294,6 @@ fn validate_download_path(input_path: &str, data_dir: &std::path::Path) -> Resul
         let downloads = dirs_next();
         p.starts_with(data_dir)
             || downloads.iter().any(|d| p.starts_with(d))
-            || p.extension().is_some()
     };
     if !allowed { return Err(VeilError::InvalidInput("Dosya yalnızca güvenli klasörlere indirilebilir".into())); }
     Ok(p.to_path_buf())

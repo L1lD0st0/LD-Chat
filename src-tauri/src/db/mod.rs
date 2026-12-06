@@ -395,6 +395,11 @@ const EXPORT_TABLES: &[&str] = &[
     "mls_welcomes",
     "mls_local_key_packages",
     "mls_decrypted_cache",
+    "mls_pending_publish",
+    "mls_handshake_attempts",
+    "message_sync_state",
+    "soundboard_stats",
+    "soundboard_favorites",
     "discord_webhooks",
 ];
 
