@@ -59,12 +59,12 @@
 #### 🔒 Kriptografi & Gizlilik Motoru
 - **1:1 DM (Double Ratchet):** `HKDF-SHA256` tabanlı anahtar zinciri ile her mesajda iletim gizliliği (PFS) ve oturum kurtarma (PCS).
 - **Sunucu Kanalları (MLS RFC 9420):** Ağaç tabanlı grup anahtar uzlaşması, `KeyPackage` ve otomatik `Welcome` eşleştirmesi.
-- **Yerel Kasa (AES-256-GCM + Argon2id):** Şifreli mesaj önbelleği, kimlik deposu ve parola kilit koruması.
-- **Şifreli Dosya Kasası:** Yükleme öncesi istemci tarafında şifrelenen medya ve dosya ekleri.
-- **Kaybolan Mesajlar:** Yapılandırılabilir süre sonunda yerel ve uzak otomatik imha.
+- **Yerel Kasa (SQLite + AES-256-GCM + Argon2id):** Uygulama katmanında AES-256-GCM ile şifrelenen yerel SQLite veritabanı, Argon2id anahtar türetimi ve işletim sistemi anahtarlık (OS keyring) desteği.
+- **Şifreli Dosya Kasası (ChaCha20-Poly1305):** Yükleme öncesi istemci tarafında `ChaCha20-Poly1305` ile şifrelenen medya ve dosya ekleri.
+- **Kaybolan Mesajlar:** Yapılandırılabilir süre sonunda (`disappears_at`) otomatik silme ve temizlik mekanizması.
 
 #### 🎙️ Ses, Video, Ekran Paylaşımı & Birlikte İzle
-- **LiveKit SFU & Medya E2EE:** Düşük gecikmeli HD ses, kamera ve 1080p 60 FPS ekran paylaşımı.
+- **LiveKit SFU & Medya E2EE:** Düşük gecikmeli HD ses, kamera, `720p / 1080p / Kaynak (Source)` çözünürlükte `30/60 FPS` ekran paylaşımı ve istemci tarafı WebRTC SFrame Medya E2EE (bot yayınları hariç).
 - **Bağımsız Yayın Sesi:** `Track.Source.ScreenShareAudio` için `GainNode` tabanlı `%0 – %200` ses artırma ve ayrı susturma.
 - **Split View & Odak Sahnesi:** Birlikte İzle ve aktif ekran paylaşımını oynatmayı kesmeden Yan Yana / Tek Ekran modlarında yönetme.
 
@@ -112,11 +112,11 @@
 ### 🛠️ Kurulum, Geliştirme ve Derleme
 
 #### Gereksinimler
-- **Rust:** `1.80+` (`stable` toolchain)
-- **Node.js:** `22+`
+- **Rust:** `stable` toolchain (`edition = "2021"`)
+- **Node.js:** `22+` (CI derleme ortamı)
 - **Platform SDK'ları:** [Tauri v2 Ön Koşulları](https://v2.tauri.app/start/prerequisites/) (Windows WebView2 & MSVC Build Tools / Linux `libwebkit2gtk-4.1-dev` / macOS Xcode CLT)
 
-> **Windows Son Kullanıcı İndirmesi:** Derlenmiş kurulum paketini doğrudan **[https://ttmadethat.shop/ldchat/](https://ttmadethat.shop/ldchat/)** veya **[GitHub Releases](https://github.com/L1lD0st0/LD-Chat/releases)** üzerinden edinebilirsiniz.
+> **Windows Kurulum Paketi & Kaynak Kodu:** Hazır Windows kurulum paketini (`.exe`) **[https://ttmadethat.shop/ldchat/](https://ttmadethat.shop/ldchat/)** üzerinden, kaynak kodu arşivlerini ise **[GitHub Releases](https://github.com/L1lD0st0/LD-Chat/releases)** üzerinden indirebilirsiniz (GitHub Releases şu an yalnızca kaynak kodu arşivi içerir).
 
 #### Yerel Geliştirme & Self-Hosting
 
@@ -153,10 +153,10 @@ npm run tauri:build
 ### 📜 Gizlilik Taahhüdü
 
 1. **İçerikler Cihazda Şifrelenir:** Metinler ve ekler ağa çıkmadan önce yerel cihazda şifrelenir.
-2. **Sıfır Telemetri:** Kullanım analitiği, reklam kimliği veya davranış izleme kodu içermez.
+2. **Sıfır Analitik / Reklam İzleme:** Yerleşik kullanım analitiği veya reklam kimliği içermez; isteğe bağlı Sentry hata raporlaması (`VEILANON_SENTRY_DSN`) yalnızca self-host ortamında açıkça tanımlanırsa etkinleşir.
 3. **Kendi Altyapını Kullan (Self-Host):** `.env.example` üzerinden tamamen kendi Supabase ve LiveKit sunucularınızla çalışır.
 4. **Yerel Kasa Koruması:** İstemci veritabanı Argon2id + AES-256-GCM ile şifrelenir.
-5. **Üçüncü Taraf Sızdırması Yoktur:** İsteğe bağlı araçlar ve önizlemeler açık izin ve minimum veri prensibiyle çalışır.
+5. **Şeffaf Dış Bağlantılar:** Birlikte İzle (YouTube/Twitch/HLS), GIF araması (Tenor/Giphy) veya isteğe bağlı ses/görüntü araçları yalnızca kullanıcı açıkça başlattığında ilgili dış servise bağlanır.
 6. **Denetlenebilir Kaynak Kodu:** Tüm istemci ve Rust çekirdeği açık kaynaklıdır.
 7. **Güçlü Lisans Koruması:** AGPLv3 kapsamında yapılan türev geliştirmeler de açık kalır.
 
@@ -199,12 +199,12 @@ npm run tauri:build
 #### 🔒 Cryptography & Privacy Engine
 - **1:1 Direct Messages (Double Ratchet):** Forward secrecy and post-compromise security per message (`HKDF-SHA256`).
 - **Server Channels (MLS RFC 9420):** Tree-based group key agreement with `KeyPackage` and `Welcome` handshakes.
-- **Local Vault (AES-256-GCM + Argon2id):** Encrypted local message history and credential storage.
-- **Encrypted File Vault:** Client-side encrypted file attachments before upload.
-- **Disappearing Messages:** Timed auto-expiration and tombstone synchronization.
+- **Local Vault (SQLite + AES-256-GCM + Argon2id):** Local SQLite database with application-layer AES-256-GCM encryption, Argon2id key derivation, and OS keyring integration.
+- **Encrypted File Vault (ChaCha20-Poly1305):** File and media attachments encrypted client-side with `ChaCha20-Poly1305` before upload.
+- **Disappearing Messages:** Configurable auto-expiration (`disappears_at`) with scheduled cleanup.
 
 #### 🎙️ Voice, Video, Screen Share & Watch Together
-- **LiveKit SFU & Media E2EE:** Low-latency voice, camera, and 1080p 60 FPS screen sharing.
+- **LiveKit SFU & Media E2EE:** Low-latency voice, camera, `720p / 1080p / Source (native)` screen sharing at `30/60 FPS`, and client-side WebRTC SFrame Media E2EE (excluding bot streams).
 - **Per-Stream Audio Boost:** Separate `GainNode` gain control (`0% – 200%`) for `Track.Source.ScreenShareAudio`.
 - **Co-Viewing Stage:** Switch between Watch Together, Split View, and focused Screen Share without unmounting playback.
 
@@ -252,11 +252,11 @@ npm run tauri:build
 ### 🛠️ Setup, Development & Build
 
 #### Prerequisites
-- **Rust:** `1.80+` (`stable` toolchain)
-- **Node.js:** `22+`
+- **Rust:** `stable` toolchain (`edition = "2021"`)
+- **Node.js:** `22+` (CI build environment)
 - **Platform SDKs:** [Tauri v2 Prerequisites](https://v2.tauri.app/start/prerequisites/)
 
-> **Windows End-User Download:** Grab the latest installer from **[https://ttmadethat.shop/ldchat/](https://ttmadethat.shop/ldchat/)** or **[GitHub Releases](https://github.com/L1lD0st0/LD-Chat/releases)**.
+> **Windows Installer & Source Code:** Download the ready-to-use Windows installer (`.exe`) from **[https://ttmadethat.shop/ldchat/](https://ttmadethat.shop/ldchat/)**. **[GitHub Releases](https://github.com/L1lD0st0/LD-Chat/releases)** currently provides source code archives only (no prebuilt `.exe` binaries attached).
 
 #### Local Setup & Self-Hosting
 
@@ -288,10 +288,10 @@ npm run tauri:build
 ### 📜 Privacy Commitments
 
 1. **Client-Side Encryption:** Message content and attachments are encrypted before leaving the device.
-2. **Zero Telemetry:** No analytics, ad identifiers, or behavioral tracking.
+2. **Zero Analytics / Ad Tracking:** No built-in usage analytics or ad identifiers; optional Sentry crash reporting (`VEILANON_SENTRY_DSN`) remains disabled unless explicitly configured by a self-hoster.
 3. **Self-Hostable Control Plane:** Works with your own Supabase and LiveKit instances via `.env.example`.
 4. **Encrypted Local Vault:** Local SQLite storage protected by Argon2id + AES-256-GCM.
-5. **Minimal Network Surface:** No hidden background reporting or silent data sharing.
+5. **Explicit Third-Party Integrations:** Optional features such as Watch Together (YouTube/Twitch/HLS), GIF search (Tenor/Giphy), or media effects only connect to external services when explicitly triggered by the user.
 6. **Auditable Codebase:** Full frontend and Rust backend sources are publicly inspectable.
 7. **Copyleft Protection:** AGPLv3 ensures derivative network deployments remain open source.
 
