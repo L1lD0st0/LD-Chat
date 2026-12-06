@@ -2,63 +2,6 @@
 
 Bu belge, kısa vadede implemente edilen özelliklerin ötesinde kalan, mimari ağırlıklı işleri ve "tamamlanma" tanımlarını listeler. İçerik, ürün gereksinim dokümanındaki (PRD) bağlayıcı kararlarla tutarlıdır.
 
-## Tamamlanan (v0.0.1 — Proje Çöp Temizliği, Sohbet Barı Piksel Hizalama & Çoklu Platform Release Senkronizasyonu)
-
-- **Kapsamlı Depo ve Çöp Dosya Temizliği**:
-  - Projedeki tüm tek seferlik geçici scriptler (`brand/make_svg.py`, `release-sync-check/`), çift raster logolar (`brand/veilanon-logo.jpg`, `src-tauri/icons/source/veilanon-logo.jpg`), mükerrer Vercel konfigürasyonu (`static/vercel.json`) ve eski/kopya veritabanı scriptleri temizlendi.
-- **Sohbet Giriş Barı (MessageInput) Tasarım & Hizalama Devrimi**:
-  - Yanıtlanan mesaj, bekleyen dosya ekleri ve link önizleme kartları için dikey istiflenen `.veil-composer-top-stack` mimarisi kuruldu; absolute çakışma ve üst üste binme hatası tamamen giderildi.
-  - Textarea metin dolguları ve butonlar (`36px x 36px`) tam dikey merkezde piksel piksel hizalandı.
-  - `isMultiline` hesaplaması metin kaydırmasını (`textareaScrollHeight > 42`) kapsayacak şekilde güçlendirildi.
-  - `TypingIndicator` boşluk hatası giderilerek mesaj listesi ile input barı arasındaki 20px gereksiz boşluk kaldırıldı.
-- **Tüm Platformlar İçin Kurulum Paketleri & GitHub v0.0.1 Güncellemesi**:
-  - Windows Setup EXE (`veilanon_0.0.1_x64-setup.exe`), Windows MSI (`veilanon_0.0.1_x64_en-US.msi`), Windows ZIP (`veilanon_0.0.1_x64.zip`), Windows Tar.gz (`veilanon_0.0.1_x64.tar.gz`), Linux AppImage (`veilanon_0.0.1_amd64.AppImage`), Linux DEB (`veilanon_0.0.1_amd64.deb`), Linux RPM (`veilanon-0.0.1-1.x86_64.rpm`), macOS DMG (`veilanon_0.0.1_aarch64.dmg`), macOS App Tar.gz (`veilanon_0.0.1_aarch64.app.tar.gz`, `veilanon.app.tar.gz`) ve doğrulanmış `SHA256SUMS.txt` taze olarak derlenip paketlendi ve GitHub Release `v0.0.1` varlıklarına yüklendi.
-- **Test ve Tip Doğrulama**:
-  - 192/192 E2E testi, 162/162 Kamera & Efekt testi, SvelteCheck ve Rust derlemesi %100 başarıyla doğrulandı.
-
-## Tamamlanan (v0.0.1 — E2EE Key Sync, Kesintisiz Ses/Görüntü, Topluluk & Çoklu Platform Release Turu)
-
-- **E2EE Mesajlaşma & Anahtar Senkronizasyonu Kusursuzlaştırıldı**:
-  - `[Şifreli mesaj — anahtar senkronizasyonu bekleniyor]` hatası tamamen giderildi.
-  - Double Ratchet `RatchetState::encrypt_with_key` ile türetilen mesaj anahtarının yerel SQLite'a (`save_message_key`) anında kaydedilmesi sağlandı. Gönderen kendi mesajını yeniden yüklediğinde şifre çözme hatası oluşması engellendi.
-  - `decrypt_batch` ve `decrypt_message_content` içinde çok kademeli fallback mimarisi (MLS/Ratchet -> Deterministik Kanal Anahtarı -> db_key) devreye alındı.
-  - `sync_messages` içinde sunucu kanalları için varsayılan `is_e2ee` değeri `false` olarak düzeltildi.
-- **Ses Kanalları ve DM Arama UX & Mantık Devrimi**:
-  - Sunucu ses kanallarında yanlışlıkla gösterilen "aranıyor / kabul bekleniyor" engelleri tamamen kaldırıldı. Sunucu ses kanalları doğrudan, anında ve serbest katılımlı lobi yapısına kavuşturuldu.
-  - DM sesli/görüntülü aramalarında odaya anında bağlanılırken karşı tarafa arkaplanda non-blocking çağrı daveti (`call_invite`) ve ringing bildirimi iletildi.
-  - Ses kanalındaki katılımcıların anlık görünürlüğü ve avatar halkası senkronizasyonu optimize edildi.
-- **Kamera Açma/Kapama ve Cihaz Geçiş Güvenliği ("Kamera Değiştirilemedi" Çözümü)**:
-  - LiveKit `room.switchActiveDevice` kapalı track üzerindeyken hata fırlatmasını önlemek için track durum kontrolü eklendi; ayarlar menüsünden kamera seçimi artık hata vermez.
-  - `toggleCamera` donanım ve çözünürlük kısıtları (1080p -> 720p -> 480p -> OS Default) için esnek fallback ile güçlendirildi.
-- **Topluluk Katılımı ve Arayüz Gezinimi Onarımı**:
-  - `CreateSpace.svelte` içinde `spaceStore.joinPublic` entegre edilerek katılım sonrası doğrudan `#genel` kanalının açılması sağlandı.
-  - `spaces_join_public` sunucu kanalları için Supabase `channel_members` ve yerel SQLite kayıtlarını anında oluşturacak şekilde güncellendi.
-- **Supabase Realtime ve Canlı Profil Senkronizasyonu**:
-  - `get_user_profile` içinde bio, custom status ve banner alanları tek seferde güncellenecek şekilde optimize edildi.
-- **Tüm Platformlar İçin Kurulum Paketleri & GitHub v0.0.1 Release Güncellemesi**:
-  - Windows MSI (`veilanon_0.0.1_x64_en-US.msi`), Windows Setup EXE (`veilanon_0.0.1_x64-setup.exe`), Windows Zip (`veilanon_0.0.1_x64.zip`), Windows Tar.gz (`veilanon_0.0.1_x64.tar.gz`), macOS DMG (`veilanon_0.0.1_aarch64.dmg`), macOS App Tar.gz (`veilanon_0.0.1_aarch64.app.tar.gz`), Linux DEB (`veilanon_0.0.1_amd64.deb`), Linux AppImage (`veilanon_0.0.1_amd64.AppImage`), Linux RPM (`veilanon-0.0.1-1.x86_64.rpm`) ve doğrulanmış `SHA256SUMS.txt` derlenip GitHub Release `v0.0.1` varlıklarına yüklendi.
-  - 113/113 Rust birim testi, Svelte 5 tip denetimi ve üretim derlemeleri %100 başarıyla tamamlandı.
-
-## Tamamlanan (v0.0.1 — önceki doğrulama & release yenileme turu)
-
-- **Kapsamlı kod incelemesi tamamlandı** — kullanıcı bildirilen tüm hataların koddaki durumu doğrulandı:
-  - DM isim flicker'ı → `setDmChannels` placeholder/merge koruması (UUID/kendi nick asla gösterilmez).
-  - Çevrimdışı arkadaş / "arkadaş bekleniyor" flicker'ı → `safeDoLoad` + loadVersion concurrency kilidi + 45sn presence poll.
-  - Topluluk katılımı "local database error" → `spaces_join_public` / `invites_redeem` FK-onarım (spaces satırı eksikse önce insert, sonra membership; açık hata mesajı).
-  - Hayalet mesaj bildirimi → `syncChannel` içerik+ek yoksa bildirim engeli.
-  - Mesajların kaybolması / sync gelmemesi → optimistic merge + `sync_messages` deleted_at filtresi + clear gate + tombstone pası.
-  - "Sohbet geçmişini temizle" → `clear_channel_messages` hem local hem uzak `deleted_at` tombstone; sync gate ile geri gelmez.
-  - Kamera açık ama karşıya görünmüyor / ekran paylaşımı siyah → LiveKit track publish teyidi (`syncLocalState` her katılımda) + WebView2 SCREEN_CAPTURE otomatik izni + streamer mode ekran paylaşımı muafiyeti.
-  - Profil avatar/banner yavaş sync → `updateIdentity` + `refreshRemoteProfile` + Supabase Realtime ile anlık yayın.
-  - Arkaplan parlaklık slider'ı → `setBgBrightness` (0.2–2.5) + `--veil-bg-brightness` / `filter: brightness()` uygulaması.
-  - GIF önizleme aç-kapa bozması → `shouldSuppressPreview` (tenor/giphy/.gif) ile link önizleme kartı GIF'ler için tamamen devre dışı.
-  - Durum badge / E2EE rozet / bildirim popup'ları → premium glass tasarım; toast stack input bar'ın üstünde (`bottom: 132px`).
-  - Ses kanalı üyeleri görünürlüğü → `broadcast_voice_state` + `request_voice_presence` presence yayını.
-  - Çağrı bekleniyor durumu → `VideoCall` "Aranıyor…" sahnesi + incoming ring (`call_invite` broadcast + toast + desktop bildirimi).
-- **Doğrulama kanıtları** — `npm run check` (0 hata, 0 uyarı), frontend üretim build ✓, Tauri Windows release build ✓ (MSI + NSIS), Rust birim testleri 113/113 ✓, Supabase REST bağlantısı ✓ (users tablosu erişilebilir; spaces/channels kullanıcı JWT'siyle RLS üzerinden erişilir — bare anon key'in 401'i beklenendir).
-- **Yerel release klasörü yenilendi** — taze Windows `veilanon_0.0.1_x64-setup.exe`, `veilanon_0.0.1_x64_en-US.msi`, `veilanon_0.0.1_x64.zip`, `veilanon_0.0.1_x64.tar.gz` + `SHA256SUMS.txt`. macOS/Linux paketleri (.dmg/.app.tar.gz/.deb/.rpm/.AppImage) CI üzerinde güncellenir.
-- **GitHub v0.0.1 release yenilemesi** — main'e push, `build.yml`'in `release` job'unu tetikler; 3 platformda taze derleme yapılır ve tüm bundle'lar `gh release upload --clobber` ile v0.0.1'e yüklenir; `finalize-release` birleşik `SHA256SUMS.txt` üretir.
-
 ## Tamamlanan (v0.0.1 — Bildirim Merkezi, Medya, Profil & UI Mükemmelleştirme)
 
 - **Gelişmiş Bildirim Merkezi (Notification Center & Inbox)**:
@@ -172,8 +115,6 @@ Bu belge, kısa vadede implemente edilen özelliklerin ötesinde kalan, mimari a
 - **Topluluk** — "Alan" terminolojisi "Topluluk" oldu; topluluk oluşturulunca otomatik `#genel` + `Genel` ses kanalı; ayarlar çark ikonu düzeltildi; davet linkleri `veilanon.com/invite/{kod}` formatında kopyalanıyor, URL yapıştırınca kabul ediliyor.
 - **Profil** — avatar yükleme/kaldırma (yerel, IPC ile), "Hakkımda" (şifreli saklanır), zengin profil modalı (durum, bio, DM/arkadaşlık/engelle, profil linki).
 - **Kullanıcı adı benzersizliği** — kayıtta sunucu kontrolü + Supabase `citext unique` indeksi.
-- **Local AI** — Ollama üzerinden gerçek bağlantı (durum kontrolü + test), sahte toggle yok.
-- **Discord köprüsü** — OAuth2 stub yerine resmî webhook tabanlı gerçek uygulama: kanal başına webhook, "[köprü]" etiketli yansıtma, gizlilik uyarısı.
 - **Türkçe** — varsayılan dil `tr`; eksik çeviriler tamamlandı; boş durum mesajları komik/dostane.
 
 ## Tamamlanan (bu tur — kamera efekt sistemi)
@@ -213,7 +154,6 @@ Bu işlerin hiçbiri bu dönem implemente edilmedi. Her biri için "tamamlanma" 
 
 - **Durum:** ✅ **Tamamlandı** — 
   - **Tor & Relay Anonymity Check**: `check_tor_status` ile Tor çıkış düğümü tespiti.
-  - **Multi-DoH Benchmark & Sansür Tespiti**: `check_multi_doh_status` ile Cloudflare, Google, Quad9, AdGuard ve Mullvad DoH sağlayıcılarında gerçek zamanlı gecikme ölçümü ve DNS manipülasyon/sansür uyarısı.
   - **k-Anonymity Parola Sızıntı Denetimi**: `check_password_pwned` ile SHA-1 5-karakter prefix modeli üzerinden parola gönderilmeden HIBP sızıntı denetimi.
   - **URLhaus Canlı Tehdit Tarayıcısı**: `scan_urlhaus` ile Abuse.ch veritabanından kötü amaçlı bağlantı ve zararlı yazılım tespiti.
   - **SSRF-Korumalı Güvenli Bağlantı Önizleme**: `fetch_link_preview` ile döngüsel/yerel IP'leri engelleyen OpenGraph meta veri önizleme kartı.
@@ -224,12 +164,10 @@ Bu işlerin hiçbiri bu dönem implemente edilmedi. Her biri için "tamamlanma" 
 
 - **`sign_message`** — ✅ çalışıyor (`device_identity.sign` — oturum açıkken Ed25519 imzası).
 - **`list_sessions`/`revoke_session`** — ✅ gerçek: `devices` tablosundan okur/siler (Supabase).
-- **Discord köprüsü** — ✅ webhook tabanlı gerçek uygulama (`discord_set/clear/get_webhook` + `mirror_message`); OAuth2 uygulama akışı için Discord uygulama kimlikleri gerektiğinde eklenir.
-- **Local AI** — ✅ Ollama (`/api/tags`, `/api/chat`) üzerinden çalışıyor; gizlilik ayarlarında durum + test.
 - **GIF arama** — ✅ Tenor/Giphy (anahtar `.env`'den); anahtar yoksa net hata.
 - **kullanıcı arama, kick/ban/timeout** — ürün katmanı işleri; komut imzaları PRD'de tanımlı, IPC yüzeyi hazır.
 
 ### 6. Kontrol düzlemi senkronu (2026-08-16)
 
 - **Durum:** ✅ **Düzeltildi** — `best_effort_insert` ve mesaj yükleme artık JSON null taşımıyor (400 hatası) ve plain insert kullanıyor (PostgREST `on_conflict` + RLS 403 tuzağı); space → membership → channel → message zinciri Supabase'e kaydediliyor. Anonim oturum refresh token'ı kalıcılaştırıldı (0007 migration) — her kilit açmada yeni kullanıcı oluşmuyor (MAU şişmesi çözüldü).
-- **Kalan:** `R2/Upstash/Qdrant/Discord/Sentry` env anahtarları şu an kullanılmıyor (Supabase Storage + Realtime her şeyi karşılıyor); ilgili servisler eklendiğinde bağlanacak.
+- **Kalan:** `R2/Upstash/Qdrant/Sentry` env anahtarları şu an kullanılmıyor (Supabase Storage + Realtime her şeyi karşılıyor); ilgili servisler eklendiğinde bağlanacak.

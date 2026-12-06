@@ -51,16 +51,35 @@ export function createFocusTrap(container: HTMLElement): () => void {
   };
 }
 
-/** Escape-key handler for dialogs; returns cleanup. */
-export function handleEscape(onEscape: () => void): () => void {
-  function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      onEscape();
-    }
+/** LIFO stack of active Escape-key handlers so only the topmost layer closes. */
+const escapeStack: Array<() => void> = [];
+let escapeListenerAttached = false;
+
+function onGlobalEscapeKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || escapeStack.length === 0) return;
+  const top = escapeStack[escapeStack.length - 1];
+  if (top) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    top();
   }
-  document.addEventListener('keydown', onKeydown, true);
-  return () => document.removeEventListener('keydown', onKeydown, true);
+}
+
+/** Escape-key handler for dialogs/menus; invokes only the topmost registered layer. */
+export function handleEscape(onEscape: () => void): () => void {
+  escapeStack.push(onEscape);
+  if (!escapeListenerAttached && typeof document !== 'undefined') {
+    document.addEventListener('keydown', onGlobalEscapeKeydown, true);
+    escapeListenerAttached = true;
+  }
+  return () => {
+    const idx = escapeStack.lastIndexOf(onEscape);
+    if (idx >= 0) escapeStack.splice(idx, 1);
+    if (escapeStack.length === 0 && escapeListenerAttached && typeof document !== 'undefined') {
+      document.removeEventListener('keydown', onGlobalEscapeKeydown, true);
+      escapeListenerAttached = false;
+    }
+  };
 }
 
 /** Announce a message to screen readers. */

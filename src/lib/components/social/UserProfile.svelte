@@ -1,22 +1,28 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
   import { authStore } from '$lib/stores/auth';
   import { friendsStore } from '$lib/stores/friends';
   import { spaceStore } from '$lib/stores/spaces';
+  import { mediaStore } from '$lib/stores/media';
   import { toastStore } from '$lib/stores/notifications';
-  import { dmApi, socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
+  import { humanizeError } from '$lib/utils/humanizeError';
+  import { localActivity, peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
+  import { clockSeconds } from '$lib/stores/clock';
+  import { socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
   import { open } from '@tauri-apps/plugin-dialog';
   import { identityApi } from '$lib/api/tauri';
   import Avatar, { cacheAvatar } from '../ui/Avatar.svelte';
-  import BannerImage, { cacheBanner, removeBannerCache } from '../ui/BannerImage.svelte';
+  import BannerImage, { cacheBanner } from '../ui/BannerImage.svelte';
   import Icon from '../ui/Icon.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
   import ImageCropModal from '../ui/ImageCropModal.svelte';
   import BannerCropModal from '../ui/BannerCropModal.svelte';
+  import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
+  import { isDevMode } from '$lib/utils/devMode';
 
   const ui = $derived($uiStore);
 
@@ -25,17 +31,36 @@
     username: string;
     displayName?: string;
     avatarHash?: string | null;
-    bannerHash?: string | null;
     onlineStatus?: string;
+    /** Optional initial tab when opened from a specific summary row. */
+    initialTab?: ProfileTab;
+    /** Bot platform account: no friendship/presence data exists for it. */
+    isBot?: boolean;
+    /** Bot description when the opener has it (the cached profile bio is used
+     *  as the fallback, so a bot always has a description to show). */
+    botDescription?: string | null;
   }
 
   const profile = $derived((ui.modalData as ProfileData | null) ?? null);
+
+  // Bots have no friendship rows, no mutual spaces and no presence heartbeat.
+  // The opener marks them (`isBot`); a member-list lookup covers every other
+  // opener that only passes a user id.
+  let spaceSaysBot = $state(false);
+  const isBot = $derived(profile?.isBot === true || spaceSaysBot);
 
   let full = $state<UserProfileInfo | null>(null);
   let loading = $state(false);
 
   type ProfileTab = 'overview' | 'mutual_friends' | 'mutual_spaces';
   let activeTab = $state<ProfileTab>('overview');
+
+  $effect(() => {
+    const requestedTab = profile?.initialTab;
+    if (requestedTab === 'overview' || requestedTab === 'mutual_friends' || requestedTab === 'mutual_spaces') {
+      activeTab = requestedTab;
+    }
+  });
 
   interface MutualFriend {
     userId: string;
@@ -64,35 +89,14 @@
   let showRolePicker = $state(false);
   let serverRoleLoading = $state(false);
 
-  const localFriend = $derived.by(() => {
-    if (!profile) return null;
-    const list = $friendsStore.friends;
-    return list.find(
-      f => (profile.userId && f.userId === profile.userId) ||
-           (full?.userId && f.userId === full.userId) ||
-           (profile.username && f.username.toLowerCase() === profile.username.toLowerCase()) ||
-           (full?.username && f.username.toLowerCase() === full.username.toLowerCase())
-    ) ?? null;
-  });
-  const status = $derived.by(() => {
-    const lf = localFriend?.status;
-    const ff = full?.friendStatus as string | undefined;
-    const norm = (s: string | undefined) => (s === 'accepted' ? 'friends' : s);
-    const a = norm(lf);
-    const b = norm(ff);
-    if (b === 'friends' || a === 'friends') return 'friends';
-    if (b === 'blocked' || a === 'blocked') return 'blocked';
-    if (b === 'pending_incoming' || a === 'pending_incoming') return 'pending_incoming';
-    if (b === 'pending_outgoing' || a === 'pending_outgoing') return 'pending_outgoing';
-    if ($friendsStore.loading && !full && !localFriend) {
-      return 'loading' as any;
-    }
-    if (ff && ff !== 'none') return ff as any;
-    return (a ?? b ?? 'none') as any;
-  });
+  const status = $derived(full?.friendStatus ?? 'none');
   const isSelf = $derived(!!profile && profile.userId === $authStore.identity?.id);
   const onlineStatus = $derived(
-    (isSelf ? $uiStore.presence : (localFriend?.onlineStatus ?? full?.onlineStatus ?? profile?.onlineStatus ?? 'offline')) as 'online' | 'away' | 'dnd' | 'offline' | 'invisible'
+    (isBot
+      ? 'online'
+      : isSelf
+        ? $uiStore.presence
+        : (full?.onlineStatus ?? profile?.onlineStatus ?? 'offline')) as 'online' | 'away' | 'dnd' | 'offline' | 'invisible'
   );
 
   const PRESENCE_LABELS: Record<string, string> = {
@@ -134,6 +138,8 @@
       const member = members.find(m => m.userId === profile!.userId);
       if (member) {
         serverRoles = roles.filter(r => member.roleIds.includes(r.id));
+        // Covers openers that only pass a user id (message author, mention…).
+        if (member.isBot) spaceSaysBot = true;
       } else {
         serverRoles = [];
       }
@@ -145,7 +151,7 @@
   }
 
   async function loadMutuals() {
-    if (!profile || isSelf) return;
+    if (!profile || isSelf || isBot) return;
     mutualLoading = true;
     try {
       const [friends, spaces] = await Promise.all([
@@ -183,73 +189,26 @@
       serverRoles = member ? roles.filter(r => member.roleIds.includes(r.id)) : [];
       toastStore.success('Roller güncellendi.');
     } catch (err) {
-      toastStore.error(`Rol güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol güncellenemedi.'));
     }
   }
 
-  const unlistenFns: Array<() => void> = [];
-
   onMount(async () => {
-    const friendsPromise = $friendsStore.friends.length > 0 ? Promise.resolve() : friendsStore.load();
+    friendsStore.load();
+    initPeerActivityListener();
     if (profile) {
       loading = true;
-      const profilePromise = socialApi.getUserProfile(profile.userId).then((p) => {
-        full = p;
-      }).catch(() => {});
-      await Promise.allSettled([friendsPromise, profilePromise]);
-      loading = false;
-      loadedProfileId = profile.userId;
+      try {
+        full = await socialApi.getUserProfile(profile.userId);
+      } catch {
+        // Profil önbellekte yoksa temel verilerle devam et.
+      } finally {
+        loading = false;
+      }
       void loadServerRoles();
       if (!isSelf) {
         void loadMutuals();
       }
-    } else {
-      await friendsPromise;
-    }
-
-    if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
-      try {
-        const { listen } = await import('@tauri-apps/api/event');
-        listen<Record<string, unknown>>('veilanon:broadcast', (event) => {
-          const actual = ((event.payload?.payload || event.payload) as Record<string, unknown>) || {};
-          const type = actual.type as string;
-          if (type === 'profile_updated' || type === 'avatar_updated' || type === 'banner_updated' || type === 'user_updated') {
-            const targetUserId = (actual.user_id || actual.id) as string | undefined;
-            if (profile && targetUserId === profile.userId) {
-              if (isSelf) {
-                void authStore.refreshRemoteProfile();
-              } else {
-                void socialApi.getUserProfile(profile.userId).then((p) => { full = p; }).catch(() => {});
-              }
-            }
-            void friendsStore.load();
-          }
-          if (type === 'friend_accepted' || type === 'friend_removed' || type === 'friend_request') {
-            void friendsStore.load();
-          }
-        }).then(u => unlistenFns.push(u));
-      } catch { /* ignore */ }
-    }
-  });
-
-  onDestroy(() => {
-    for (const u of unlistenFns) {
-      try { u(); } catch { /* ignore */ }
-    }
-  });
-
-  let loadedProfileId = $state<string | null>(null);
-
-  $effect(() => {
-    const pid = profile?.userId;
-    if (pid && pid !== loadedProfileId) {
-      loadedProfileId = pid;
-      const fp = friendsStore.load();
-      const pp = socialApi.getUserProfile(pid).then((p) => { full = p; }).catch(() => {});
-      Promise.allSettled([fp, pp]).then(() => {
-        void loadServerRoles();
-        if (!isSelf) void loadMutuals();
-      });
     }
   });
 
@@ -281,8 +240,30 @@
   const bannerHash = $derived(
     isSelf
       ? ($authStore.identity?.bannerHash ?? null)
-      : (full?.bannerHash ?? profile?.bannerHash ?? (localFriend as any)?.bannerHash ?? null)
+      : (full?.bannerHash ?? null)
   );
+
+  // Bots describe themselves instead of having a "Hakkımda": use the cached
+  // description/bio, or whatever the opener passed when the profile is not
+  // cached yet.
+  const description = $derived(isBot ? (bio ?? profile?.botDescription ?? null) : bio);
+
+  /** "Şu An Dinliyor / Oynuyor" — kendi aktivitem ya da eşin yayınladığı aktivite. */
+  const activity = $derived<LocalActivity | null>(
+    isSelf ? $localActivity : ($peerActivity.get(profile?.userId ?? '') ?? null)
+  );
+
+  /** mm:ss (1 saatten az) / hh:mm. */
+  function formatElapsed(startedAt: number, now: number): string {
+    const total = Math.max(0, Math.floor(now - startedAt));
+    const minutes = Math.floor(total / 60);
+    if (minutes < 60) return `${minutes}:${String(total % 60).padStart(2, '0')}`;
+    return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
+  }
+
+  function activityDetail(a: LocalActivity): string {
+    return a.detail ?? (a.kind === 'listening' ? 'Dinliyor' : 'Oynuyor');
+  }
 
   async function addFriend() {
     if (!profile || isSelf || profile.userId === $authStore.identity?.id) return;
@@ -290,7 +271,6 @@
       await friendsStore.add(username);
       full = full ? { ...full, friendStatus: 'pending_outgoing' } : full;
       toastStore.success('Arkadaşlık isteği gönderildi.');
-      void friendsStore.load();
     } catch {
       toastStore.error('İstek gönderilemedi.');
     }
@@ -304,6 +284,24 @@
       toastStore.success('Arkadaşlık isteği kabul edildi.');
     } catch {
       toastStore.error('İşlem başarısız.');
+    }
+  }
+
+  async function removeFriend(): Promise<void> {
+    if (!profile) return;
+    const ok = await uiStore.confirm(`${displayName} adlı kullanıcıyı arkadaş listenden çıkarmak istiyor musun?`, {
+      title: 'Arkadaşı Çıkar',
+      confirmLabel: 'Çıkar',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await invoke('friends_remove', { userId: profile.userId });
+      await friendsStore.load(true).catch(() => {});
+      toastStore.success('Arkadaş listenden çıkarıldı.');
+      uiStore.closeModal();
+    } catch (err) {
+      toastStore.error(humanizeError(err, 'Üye topluluktan çıkarılamadı.'));
     }
   }
 
@@ -339,6 +337,7 @@
     if (!profile) return;
     try {
       await friendsStore.reject(profile.userId);
+      full = full ? { ...full, friendStatus: 'none' } : full;
       toastStore.info('İstek reddedildi.');
     } catch {
       toastStore.error('İşlem başarısız.');
@@ -348,7 +347,8 @@
   async function cancelOutgoing() {
     if (!profile) return;
     try {
-      await friendsStore.remove(profile.userId);
+      await friendsStore.cancel(profile.userId);
+      full = full ? { ...full, friendStatus: 'none' } : full;
       toastStore.info('İstek iptal edildi.');
     } catch {
       toastStore.error('İşlem başarısız.');
@@ -358,18 +358,42 @@
   async function startDm() {
     if (!profile) return;
     try {
-      const channel = await dmApi.open(profile.userId);
-      await spaceStore.loadDms();
+      const channel = await spaceStore.openDirectMessage(profile.userId);
       uiStore.closeModal();
       uiStore.navigateDm(channel.id);
     } catch (err) {
-      const msg = String(err).replace(/^Error:\s*/, '');
-      toastStore.error(msg || 'DM kanalı açılamadı.');
+      toastStore.error(humanizeError(err, 'Özel sohbet açılamadı.'));
+    }
+  }
+
+  async function startCall(withCamera = false) {
+    if (!profile) return;
+    try {
+      const channel = await spaceStore.openDirectMessage(profile.userId);
+      uiStore.closeModal();
+      uiStore.navigateDm(channel.id);
+      const currentMedia = $mediaStore;
+      if (currentMedia.isInCall && currentMedia.channelId === channel.id) {
+        if (withCamera && !currentMedia.isCameraOn) {
+          await mediaStore.toggleCamera();
+        }
+        return;
+      }
+      if (currentMedia.isInCall) {
+        await mediaStore.switchVoiceChannel(channel.id, withCamera);
+      } else {
+        await mediaStore.joinVoice(channel.id, withCamera);
+      }
+    } catch (err) {
+      const msg = String(err);
+      if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
+        toastStore.error(humanizeError(err, 'Arama başlatılamadı.'));
+      }
     }
   }
 
   async function copyProfileLink() {
-    await copyText(`https://veilanon.com/u/${username}`);
+    await copyText(`https://example.com/u/${username}`);
     toastStore.success('Profil linki kopyalandı.');
   }
 
@@ -428,9 +452,6 @@
     bannerCropSrc = null;
     profileEditBusy = true;
     try {
-      // Eski banner hash'ini cache'den temizle
-      const oldHash = $authStore.identity?.bannerHash;
-      if (oldHash) removeBannerCache(oldHash);
       const hash = await identityApi.setBanner(croppedDataUrl);
       cacheBanner(hash, croppedDataUrl);
       authStore.updateIdentity({ bannerHash: hash });
@@ -446,326 +467,201 @@
     uiStore.closeModal();
     void uiStore.navigateSpace(s.id);
   }
+
+  // ── Geliştirici modu: kullanıcı ID'sini kopyala ─────────────────────────
+  let menuOpen = $state(false);
+  let menuX = $state(0);
+  let menuY = $state(0);
+  let menuItems = $state<ContextMenuItem[]>([]);
+
+  function openIdMenu(e: MouseEvent) {
+    if (!isDevMode() || !profile) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const userId = profile.userId;
+    menuItems = [
+      {
+        label: 'Kullanıcı ID Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          if (await copyText(userId)) toastStore.success('Kullanıcı ID kopyalandı.');
+          else toastStore.error('Kopyalanamadı.');
+        },
+      },
+    ];
+    menuX = e.clientX;
+    menuY = e.clientY;
+    menuOpen = true;
+  }
 </script>
 
 {#if profile}
-  <div class="veil-user-profile">
-    <!-- Header Banner -->
-    <div class="veil-up-banner" class:placeholder={!bannerHash}>
+  <div class="ldp" role="dialog" aria-label="Kullanıcı profili">
+    <div
+      class="ldp-banner"
+      style={bannerHash ? '' : `background:linear-gradient(135deg, hsl(${(profile.userId.charCodeAt(0) * 7) % 360} 35% 18%), hsl(${(profile.userId.charCodeAt(1) * 11) % 360} 40% 10%));`}
+    >
       {#if bannerHash}
-        <BannerImage hash={bannerHash} alt="" class="veil-up-banner-img" />
+        <BannerImage hash={bannerHash} alt="" class="ldp-banner-img" animate={true} />
       {/if}
-      <div class="veil-up-banner-overlay"></div>
-      {#if isSelf}
-        <button
-          type="button"
-          class="veil-up-banner-edit-btn"
-          onclick={changeBannerDirect}
-          disabled={profileEditBusy}
-          title="Bannerı Değiştir / Konumlandır"
-        >
-          <Icon name="image" size={13} />
-          <span>{bannerHash ? 'Bannerı Değiştir' : 'Banner Ekle'}</span>
+      <div class="ldp-banner-fade"></div>
+      <div class="ldp-banner-actions">
+        {#if isSelf}
+          <button type="button" class="ldp-glass" onclick={() => { uiStore.setSettingsTab('account'); uiStore.openModal('settings'); }} title="Profili düzenle">
+            <Icon name="settings" size={13} /><span>Profili Düzenle</span>
+          </button>
+        {/if}
+        <button type="button" class="ldp-glass ldp-close" onclick={() => uiStore.closeModal()} aria-label="Kapat" title="Kapat">
+          <Icon name="x" size={14} />
         </button>
-      {/if}
+      </div>
     </div>
 
-    <!-- Body content cleanly below banner -->
-    <div class="veil-up-body">
-      <!-- Avatar row & Primary ID -->
-      <div class="veil-up-avatar-section">
-        <div class="veil-up-avatar-wrapper">
-          <Avatar name={displayName} size="2xl" hash={avatarHash} presence={onlineStatus} />
-          {#if isSelf}
-            <button
-              type="button"
-              class="veil-up-avatar-edit-btn"
-              onclick={changeAvatarDirect}
-              disabled={profileEditBusy}
-              title="Fotoğrafı Değiştir / Konumlandır"
-            >
-              <Icon name="user" size={16} />
-            </button>
-          {/if}
-        </div>
-        
-        <div class="veil-up-primary-actions">
-          {#if isSelf}
-            <button class="btn btn-secondary btn-sm" onclick={() => { uiStore.closeModal(); uiStore.openModal('settings'); }}>
-              <Icon name="settings" size={14} />
-              <span>Profili Düzenle</span>
-            </button>
-            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
-              <Icon name="link" size={14} />
-            </button>
-          {:else if status === 'friends'}
-            <button class="btn btn-primary btn-sm" onclick={startDm}>
-              <Icon name="chat" size={14} />
-              <span>Mesaj</span>
-            </button>
-            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
-              <Icon name="link" size={14} />
-            </button>
-            <button class="btn btn-danger btn-sm" onclick={block} title="Engelle">
-              <Icon name="x" size={14} />
-            </button>
+    <div class="ldp-avatar-row">
+      <div class="ldp-avatar" oncontextmenu={openIdMenu} role="presentation">
+        <Avatar name={displayName} size="2xl" hash={avatarHash} presence={onlineStatus} animate={true} />
+        {#if isSelf}
+          <button type="button" class="ldp-avatar-edit" onclick={changeAvatarDirect} disabled={profileEditBusy} title="Fotoğrafı değiştir">
+            <Icon name="user" size={13} />
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <div class="ldp-content">
+      <div class="ldp-name-row">
+        <span class="ldp-name">{displayName}</span>
+        <span class="ldp-presence" class:on={onlineStatus === 'online' || onlineStatus === 'dnd' || onlineStatus === 'away'}>
+          {onlineStatus === 'online' ? 'Çevrimiçi' : onlineStatus === 'dnd' ? 'Rahatsız Etme' : onlineStatus === 'away' ? 'Uzakta' : 'Çevrimdışı'}
+        </span>
+        {#if isBot}<span class="ldp-bot">BOT</span>{/if}
+        <span class="ldp-e2ee" title="Uçtan uca şifreli mesajlaşma"><Icon name="lock" size={10} /></span>
+      </div>
+      <div class="ldp-username">@{username || profile.displayName || 'kullanıcı'}</div>
+      {#if description}<p class="ldp-bio">{description}</p>{/if}
+
+      {#if !isSelf && !isBot}
+        <div class="ldp-actions">
+          {#if status === 'friends'}
+            <button class="ldp-btn primary" onclick={startDm}><Icon name="chat" size={14} /><span>Mesaj</span></button>
+            <button class="ldp-btn" onclick={() => void startCall(false)}><Icon name="phone" size={14} /><span>Ara</span></button>
           {:else if status === 'pending_incoming'}
-            <button class="btn btn-primary btn-sm" onclick={accept}>
-              <Icon name="check" size={14} />
-              <span>Kabul Et</span>
-            </button>
-            <button class="btn btn-secondary btn-sm" onclick={startDm}>
-              <Icon name="chat" size={14} />
-              <span>Mesaj</span>
-            </button>
-            <button class="btn btn-danger btn-sm" onclick={reject} title="İsteği Reddet">
-              <Icon name="x" size={14} />
-            </button>
+            <button class="ldp-btn primary" onclick={accept}><Icon name="check" size={14} /><span>Kabul Et</span></button>
+            <button class="ldp-btn" onclick={reject}><Icon name="x" size={14} /><span>Reddet</span></button>
+            <button class="ldp-btn" onclick={startDm}><Icon name="chat" size={14} /><span>Mesaj</span></button>
           {:else if status === 'pending_outgoing'}
-            <button class="btn btn-secondary btn-sm" disabled>İstek Gönderildi</button>
-            <button class="btn btn-primary btn-sm" onclick={startDm}>
-              <Icon name="chat" size={14} />
-              <span>Mesaj</span>
-            </button>
-            <button class="btn btn-secondary btn-sm" onclick={cancelOutgoing} title="İsteği İptal Et">
-              <Icon name="x" size={14} />
-            </button>
+            <button class="ldp-btn" onclick={cancelOutgoing}><Icon name="clock" size={14} /><span>İstek Gönderildi</span></button>
           {:else if status === 'blocked'}
-            <button class="btn btn-secondary btn-sm" onclick={unblock}>Engeli Kaldır</button>
-          {:else if status === 'loading'}
-            <div class="veil-spinner veil-spinner-sm" style="margin: 4px;"></div>
+            <button class="ldp-btn" onclick={unblock}><Icon name="unlock" size={14} /><span>Engeli Kaldır</span></button>
           {:else}
-            <button class="btn btn-primary btn-sm" onclick={addFriend}>
-              <Icon name="plus" size={14} />
-              <span>Arkadaş Ekle</span>
-            </button>
-            <button class="btn btn-secondary btn-sm" onclick={startDm}>
-              <Icon name="chat" size={14} />
-              <span>Mesaj</span>
-            </button>
-            <button class="btn btn-secondary btn-sm" onclick={copyProfileLink} title="Profili paylaş">
-              <Icon name="link" size={14} />
-            </button>
+            <button class="ldp-btn primary" onclick={addFriend}><Icon name="users" size={14} /><span>Arkadaş Ekle</span></button>
           {/if}
+          <button
+            type="button"
+            class="ldp-btn ldp-more"
+            title="Daha fazla"
+            aria-label="Daha fazla işlem"
+            onclick={(e) => {
+              const items: ContextMenuItem[] = [
+                { label: 'Kullanıcı ID Kopyala', icon: 'copy', onClick: async () => { await copyText(profile.userId); toastStore.success('Kullanıcı ID kopyalandı.'); } },
+                { label: 'Profil Bağlantısını Kopyala', icon: 'link', onClick: copyProfileLink },
+              ];
+              if (status === 'friends') items.unshift({ label: 'Arkadaşı Çıkar', icon: 'users', onClick: removeFriend });
+              if (!isBot) {
+                if (status === 'blocked') {
+                  items.push({ label: 'Engeli Kaldır', icon: 'unlock', onClick: unblock });
+                } else {
+                  items.push({ label: 'Engelle', icon: 'shield', danger: true, onClick: block });
+                }
+              }
+              menuItems = items;
+              menuX = (e.currentTarget as HTMLElement).getBoundingClientRect().left;
+              menuY = (e.currentTarget as HTMLElement).getBoundingClientRect().bottom + 4;
+              menuOpen = true;
+            }}
+          >⋯</button>
         </div>
-      </div>
+      {/if}
 
-      <!-- Identity Details Card -->
-      <div class="veil-up-card veil-up-identity-card">
-        <div class="veil-up-name-row">
-          <h2 class="veil-user-profile-name">{displayName}</h2>
-          <span class="veil-up-presence-pill {onlineStatus}">
-            <span class="veil-up-dot {onlineStatus}" aria-hidden="true"></span>
-            {PRESENCE_LABELS[onlineStatus] ?? 'Çevrimdışı'}
-          </span>
-          <span class="veil-up-e2ee-badge" title="Tüm iletişim uçtan uca şifreli (E2EE) olarak korunur">
-            <Icon name="lock" size={11} />
-            <span>E2EE</span>
-          </span>
-        </div>
-        <p class="veil-user-profile-tag" data-streamer-mask="id" data-auto-protect="secret">
-          @{$streamerMode.enabled && $streamerMode.hideUserIds ? maskUserId(username) : username}
-        </p>
-
-        {#if customStatus}
-          <div class="veil-up-custom-status">
-            <Icon name="chat" size={13} />
-            <span>{customStatus}</span>
-          </div>
-        {/if}
-
-        {#if full?.createdAt && (isSelf || full.showJoinDate !== false)}
-          <div class="veil-up-join">
-            <Icon name="calendar" size={13} />
-            <span>Katılım: {formatJoinDate(full.createdAt)}</span>
-          </div>
-        {/if}
-      </div>
-
-      <!-- Tab Navigation -->
-      {#if !isSelf}
-        <div class="veil-up-tabs" role="tablist">
-          <button
-            type="button"
-            class="veil-up-tab"
-            class:active={activeTab === 'overview'}
-            onclick={() => (activeTab = 'overview')}
-            role="tab"
-            aria-selected={activeTab === 'overview'}
-          >
-            <Icon name="shield" size={14} />
-            <span>Genel Bakış</span>
+      {#if !isSelf && !isBot}
+        <div class="ldp-tabs" role="tablist">
+          <button class="ldp-tab" class:active={activeTab === 'overview'} onclick={() => (activeTab = 'overview')} role="tab">Genel Bakış</button>
+          <button class="ldp-tab" class:active={activeTab === 'mutual_friends'} onclick={() => (activeTab = 'mutual_friends')} role="tab">
+            Ortak Arkadaşlar{#if mutualFriends.length > 0}<em>{mutualFriends.length}</em>{/if}
           </button>
-          <button
-            type="button"
-            class="veil-up-tab"
-            class:active={activeTab === 'mutual_friends'}
-            onclick={() => (activeTab = 'mutual_friends')}
-            role="tab"
-            aria-selected={activeTab === 'mutual_friends'}
-          >
-            <Icon name="users" size={14} />
-            <span>Ortak Arkadaşlar</span>
-            {#if mutualFriends.length > 0}
-              <span class="veil-up-tab-count">{mutualFriends.length}</span>
-            {/if}
-          </button>
-          <button
-            type="button"
-            class="veil-up-tab"
-            class:active={activeTab === 'mutual_spaces'}
-            onclick={() => (activeTab = 'mutual_spaces')}
-            role="tab"
-            aria-selected={activeTab === 'mutual_spaces'}
-          >
-            <Icon name="hash" size={14} />
-            <span>Ortak Sunucular</span>
-            {#if mutualSpaces.length > 0}
-              <span class="veil-up-tab-count">{mutualSpaces.length}</span>
-            {/if}
+          <button class="ldp-tab" class:active={activeTab === 'mutual_spaces'} onclick={() => (activeTab = 'mutual_spaces')} role="tab">
+            Ortak Sunucular{#if mutualSpaces.length > 0}<em>{mutualSpaces.length}</em>{/if}
           </button>
         </div>
       {/if}
 
-      <!-- Tab Contents -->
       {#if activeTab === 'overview' || isSelf}
-        <!-- Bio -->
-        {#if bio}
-          <div class="veil-up-card veil-up-bio">
-            <div class="veil-up-card-label">Hakkımda</div>
-            <p class="veil-up-bio-text">{bio}</p>
-          </div>
-        {/if}
-
-        <!-- Server Roles -->
         {#if serverRoles.length > 0 || canManageRoles}
-          <div class="veil-up-card veil-up-roles">
-            <div class="veil-up-roles-head">
-              <div class="veil-up-card-label">Bu Topluluktaki Rolleri</div>
+          <div class="ldp-section">
+            <div class="ldp-section-head">
+              <span>Bu Sunucudaki Roller</span>
               {#if canManageRoles && allSpaceRoles.length > 0}
-                <button
-                  type="button"
-                  class="veil-up-add-role-btn"
-                  onclick={() => (showRolePicker = !showRolePicker)}
-                  title="Rolleri Yönet"
-                >
-                  <Icon name="shield" size={12} />
-                  <span>{showRolePicker ? 'Kapat' : 'Rol Yönet'}</span>
+                <button type="button" class="ldp-add-role" title="Rol ekle" onclick={() => (showRolePicker = !showRolePicker)}>
+                  <Icon name="plus" size={12} />
                 </button>
               {/if}
             </div>
-
-            <div class="veil-up-roles-list">
+            <div class="ldp-roles">
               {#each serverRoles as role (role.id)}
-                <span
-                  class="veil-up-role"
-                  class:colored={!!role.color}
-                  style={role.color ? `--role-color:${role.color}` : ''}
-                  title={role.name}
-                >
-                  <span class="veil-up-role-dot" style={role.color ? `background:${role.color}` : ''}></span>
-                  <span>{role.name}</span>
+                <span class="ldp-role" style={role.color ? `background:${role.color}1f;border-color:${role.color}4d;color:${role.color};` : ''}>
+                  {#if role.color}<i style="background:{role.color}"></i>{/if}
+                  {role.name}
                   {#if canManageRoles}
-                    <button
-                      type="button"
-                      class="veil-up-role-remove"
-                      title="{role.name} rolünü kaldır"
-                      onclick={() => toggleRole(role.id)}
-                    >
-                      <Icon name="x" size={10} />
-                    </button>
+                    <button type="button" title="{role.name} rolünü kaldır" onclick={() => toggleRole(role.id)}>×</button>
                   {/if}
                 </span>
               {/each}
-              {#if serverRoles.length === 0}
-                <span class="veil-up-noroles">Bu sunucuda henüz rol atanmamış</span>
-              {/if}
+              {#if serverRoles.length === 0}<span class="ldp-muted">Henüz rol atanmamış</span>{/if}
             </div>
-
             {#if showRolePicker && canManageRoles}
-              <div class="veil-up-role-picker">
-                <div class="veil-up-picker-title">Sunucu Rolleri</div>
-                <div class="veil-up-picker-grid">
-                  {#each allSpaceRoles as role (role.id)}
-                    {@const isAssigned = serverRoles.some(r => r.id === role.id)}
-                    <button
-                      type="button"
-                      class="veil-up-picker-item"
-                      class:assigned={isAssigned}
-                      onclick={() => toggleRole(role.id)}
-                    >
-                      <span
-                        class="veil-up-picker-dot"
-                        style={role.color ? `background:${role.color}` : ''}
-                      ></span>
-                      <span class="veil-up-picker-name">{role.name}</span>
-                      {#if isAssigned}
-                        <Icon name="check" size={13} />
-                      {/if}
-                    </button>
-                  {/each}
-                </div>
+              <div class="ldp-picker">
+                {#each allSpaceRoles as role (role.id)}
+                  <button type="button" class="ldp-picker-item" onclick={() => toggleRole(role.id)}>
+                    {#if role.color}<i style="background:{role.color}"></i>{/if}{role.name}
+                  </button>
+                {/each}
               </div>
             {/if}
           </div>
-        {:else if serverRoleLoading}
-          <div class="veil-up-card veil-up-roles">
-            <div class="veil-up-card-label">Bu Topluluktaki Rolleri</div>
-            <div class="veil-spinner veil-spinner-sm" style="margin:0.5rem 0;"></div>
-          </div>
         {/if}
 
-      {:else if activeTab === 'mutual_friends'}
-        <div class="veil-up-card">
-          <div class="veil-up-card-label">Ortak Arkadaşlar ({mutualFriends.length})</div>
-          {#if mutualLoading}
-            <div class="veil-spinner veil-spinner-sm" style="margin:1rem auto;"></div>
-          {:else if mutualFriends.length === 0}
-            <p class="veil-up-empty-text">Ortak arkadaş bulunmuyor.</p>
-          {:else}
-            <div class="veil-up-mutual-list">
-              {#each mutualFriends as friend (friend.userId)}
-                <button type="button" class="veil-up-mutual-item" onclick={() => openFriendProfile(friend)}>
-                  <Avatar name={friend.displayName} size="md" hash={friend.avatarHash} presence={friend.onlineStatus as any} />
-                  <div class="veil-up-mutual-info">
-                    <span class="veil-up-mutual-name">{friend.displayName}</span>
-                    <span class="veil-up-mutual-tag">@{friend.username}</span>
-                  </div>
-                </button>
-              {/each}
-            </div>
+        <div class="ldp-divider"></div>
+        <div class="ldp-meta">
+          <div class="ldp-meta-row"><span>LD Chat'e Katılım</span><b>{full?.createdAt ? formatJoinDate(full.createdAt) : 'Bilinmiyor'}</b></div>
+          {#if activity}
+            <div class="ldp-meta-row"><span>{activity.kind === 'listening' ? 'Dinliyor' : 'Oynuyor'}</span><b>{activityDetail(activity)}</b></div>
           {/if}
         </div>
-
+      {:else if activeTab === 'mutual_friends'}
+        <div class="ldp-list">
+          {#each mutualFriends as friend (friend.userId)}
+            <button type="button" class="ldp-list-row" onclick={() => openFriendProfile(friend)}>
+              <Avatar name={friend.displayName || friend.username} size="sm" hash={friend.avatarHash} />
+              <span>{friend.displayName || friend.username}</span>
+            </button>
+          {/each}
+          {#if mutualFriends.length === 0}<div class="ldp-muted ldp-empty">Ortak arkadaş yok.</div>{/if}
+        </div>
       {:else if activeTab === 'mutual_spaces'}
-        <div class="veil-up-card">
-          <div class="veil-up-card-label">Ortak Sunucular ({mutualSpaces.length})</div>
-          {#if mutualLoading}
-            <div class="veil-spinner veil-spinner-sm" style="margin:1rem auto;"></div>
-          {:else if mutualSpaces.length === 0}
-            <p class="veil-up-empty-text">Ortak topluluk bulunmuyor.</p>
-          {:else}
-            <div class="veil-up-mutual-list">
-              {#each mutualSpaces as space (space.id)}
-                <button type="button" class="veil-up-mutual-item" onclick={() => openSpace(space)}>
-                  <div class="veil-up-space-icon">
-                    <Avatar name={space.name} hash={space.iconHash} size="md" />
-                  </div>
-                  <div class="veil-up-mutual-info">
-                    <span class="veil-up-mutual-name">{space.name}</span>
-                    <span class="veil-up-mutual-tag">{space.memberCount} üye{space.description ? ` · ${space.description}` : ''}</span>
-                  </div>
-                  <Icon name="arrow-right" size={14} />
-                </button>
-              {/each}
-            </div>
-          {/if}
+        <div class="ldp-list">
+          {#each mutualSpaces as mutual (mutual.id)}
+            <button type="button" class="ldp-list-row" onclick={() => openSpace(mutual)}>
+              <span class="ldp-space-icon">{mutual.name?.slice(0, 2).toUpperCase()}</span>
+              <span>{mutual.name}</span>
+            </button>
+          {/each}
+          {#if mutualSpaces.length === 0}<div class="ldp-muted ldp-empty">Ortak sunucu yok.</div>{/if}
         </div>
       {/if}
-
-      <button class="btn btn-ghost veil-close-profile" onclick={() => uiStore.closeModal()}>Kapat</button>
     </div>
   </div>
+
+  <ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
 
   {#if avatarCropSrc}
     <ImageCropModal
@@ -795,461 +691,134 @@
 {/if}
 
 <style>
-  .veil-user-profile {
-    display: flex;
-    flex-direction: column;
+  .veil-empty-inline { padding: 24px; text-align: center; color: #8b8b93; }
+
+  /* ── 2026 compact profile ─────────────────────────────────────────── */
+  .ldp {
     width: 100%;
-    max-width: 580px;
-    background: var(--veil-bg-elevated);
-    border-radius: var(--radius-2xl);
-    border: 1px solid var(--veil-border);
+    max-width: 520px;
+    margin: 0 auto;
+    background: #111317;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 16px;
     overflow: hidden;
-    box-shadow: var(--shadow-2xl);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    color: #e4e4e7;
   }
-
-  .veil-up-banner {
+  .ldp-banner {
     position: relative;
-    width: 100%;
-    height: 150px;
-    background:
-      radial-gradient(120% 160% at 15% 0%, var(--veil-brand-subtle), transparent 60%),
-      linear-gradient(160deg, #181926, #0e0f17);
-    overflow: hidden;
+    z-index: var(--z-base);
+    height: 176px;
+    background: linear-gradient(135deg, #1b2430, #0f1419);
   }
-
-  :global(.veil-up-banner-img) {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    object-position: center;
-    display: block;
+  .ldp-banner :global(img) { width: 100%; height: 100%; object-fit: cover; display: block; position: relative; z-index: var(--z-base); }
+  .ldp-banner-fade {
+    position: absolute; inset: 0;
+    background: linear-gradient(180deg, rgba(17,19,23,0) 40%, rgba(17,19,23,.85) 100%);
   }
-
-  .veil-up-banner-overlay {
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(to bottom, transparent 60%, rgba(12, 14, 20, 0.7));
-    pointer-events: none;
+  .ldp-banner-actions {
+    position: absolute; top: 10px; right: 10px;
+    z-index: var(--z-sidebar);
+    display: flex; align-items: center; gap: 6px;
   }
-
-  .veil-up-banner-edit-btn {
-    position: absolute;
-    top: var(--space-3);
-    right: var(--space-3);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 12px;
-    background: rgba(15, 17, 23, 0.75);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    border: 1px solid rgba(255, 255, 255, 0.15);
-    border-radius: var(--radius-full);
-    color: #fff;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.2s ease;
-    z-index: 10;
-  }
-  .veil-up-banner-edit-btn:hover {
-    background: rgba(15, 17, 23, 0.92);
-    border-color: var(--veil-brand);
-    transform: translateY(-1px);
-  }
-
-  .veil-up-body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-    padding: 0 var(--space-5) var(--space-5);
-    background: var(--veil-bg-elevated);
-  }
-
-  .veil-up-avatar-section {
-    display: flex;
-    align-items: flex-end;
-    justify-content: space-between;
-    margin-top: -50px;
+  .ldp-glass {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 28px; padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,.12);
+    background: rgba(0,0,0,.45);
+    color: #e4e4e7; font-size: 11px; font-weight: 500;
+    backdrop-filter: blur(12px); cursor: pointer;
     position: relative;
-    z-index: 20;
+    z-index: var(--z-sidebar);
   }
+  .ldp-glass:hover { background: rgba(0,0,0,.65); }
+  .ldp-close { width: 28px; padding: 0; justify-content: center; }
+  .ldp-avatar-row { padding: 0 18px; position: relative; z-index: var(--z-sidebar); }
+  .ldp-avatar {
+    position: relative; z-index: var(--z-sidebar); width: 112px; height: 112px;
+    margin-top: -56px; border-radius: 999px;
+    box-shadow: 0 0 0 5px #111317;
+    background: #111317;
+  }
+  .ldp-avatar :global(.avatar), .ldp-avatar :global(> *) { width: 112px; height: 112px; }
+  .ldp-avatar :global(.veil-avatar-fallback) { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; }
+  .ldp-avatar-edit {
+    position: absolute; right: 2px; bottom: 2px;
+    z-index: calc(var(--z-header) + 2);
+    width: 28px; height: 28px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 2px solid #111317; background: #1f2937; color: #d1d5db; cursor: pointer;
+  }
+  .ldp-content { padding: 10px 18px 18px; }
+  .ldp-name-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .ldp-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: #fff; }
+  .ldp-presence {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 18px; padding: 0 7px; border-radius: 999px;
+    background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.08);
+    font-size: 9.5px; font-weight: 600; color: #9ca3af;
+  }
+  .ldp-presence.on { color: #34d399; border-color: rgba(16,185,129,.3); background: rgba(16,185,129,.08); }
+  .ldp-bot {
+    height: 16px; padding: 0 6px; border-radius: 4px;
+    background: rgba(16,185,129,.15); color: #34d399;
+    font-size: 8.5px; font-weight: 800; letter-spacing: .08em;
+    display: inline-flex; align-items: center;
+  }
+  .ldp-e2ee { display: inline-flex; color: #52525b; }
+  .ldp-username { margin-top: 3px; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #8b8b93; }
+  .ldp-bio { margin: 9px 0 0; font-size: 12px; line-height: 1.45; color: #b4b4bb; white-space: pre-wrap; }
+  .ldp-actions { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+  .ldp-btn {
+    height: 32px; padding: 0 12px; border-radius: 8px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid rgba(255,255,255,.09); background: rgba(255,255,255,.04);
+    color: #d4d4d8; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  .ldp-btn:hover { background: rgba(255,255,255,.08); }
+  .ldp-btn.primary { flex: 1; background: #10b981; border-color: #10b981; color: #08110d; }
+  .ldp-btn.primary:hover { background: #34d399; }
+  .ldp-btn:not(.primary) { flex: 1; }
+  .ldp-more { flex: 0 0 34px !important; width: 34px; padding: 0; font-size: 15px; color: #a1a1aa; }
+  .ldp-tabs { display: flex; gap: 14px; margin-top: 14px; border-bottom: 1px solid rgba(255,255,255,.07); }
+  .ldp-tab {
+    position: relative; padding: 0 0 8px; border: 0; background: transparent;
+    color: #8b8b93; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  .ldp-tab.active { color: #f4f4f5; }
+  .ldp-tab.active::after {
+    content: ''; position: absolute; left: 0; right: 0; bottom: -1px;
+    height: 2px; border-radius: 2px; background: #10b981;
+  }
+  .ldp-tab em { font-style: normal; margin-left: 4px; color: #71717a; font-size: 9.5px; }
+  .ldp-section { margin-top: 14px; }
+  .ldp-section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px; font-size: 10px; font-weight: 700; letter-spacing: .06em; color: #71717a; text-transform: uppercase; }
+  .ldp-add-role { width: 20px; height: 20px; border-radius: 5px; border: 1px solid rgba(255,255,255,.09); background: transparent; color: #a1a1aa; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .ldp-roles { display: flex; flex-wrap: wrap; gap: 5px; }
+  .ldp-role {
+    display: inline-flex; align-items: center; gap: 5px;
+    height: 22px; padding: 0 8px; border-radius: 999px;
+    font-size: 10.5px; font-weight: 600;
+    background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.1); color: #d4d4d8;
+  }
+  .ldp-role i { width: 6px; height: 6px; border-radius: 999px; }
+  .ldp-role button { border: 0; background: transparent; color: inherit; opacity: .5; cursor: pointer; padding: 0; font-size: 12px; line-height: 1; }
+  .ldp-role button:hover { opacity: 1; }
+  .ldp-muted { font-size: 11px; color: #71717a; }
+  .ldp-picker { margin-top: 8px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+  .ldp-picker-item { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border-radius: 6px; border: 1px solid rgba(255,255,255,.07); background: rgba(255,255,255,.03); color: #d4d4d8; font-size: 10.5px; cursor: pointer; text-align: left; }
+  .ldp-picker-item i { width: 6px; height: 6px; border-radius: 999px; }
+  .ldp-divider { height: 1px; margin: 14px 0 10px; background: rgba(255,255,255,.07); }
+  .ldp-meta { display: flex; flex-direction: column; gap: 7px; }
+  .ldp-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 11px; color: #71717a; }
+  .ldp-meta-row b { font-weight: 500; color: #d4d4d8; text-align: right; }
+  .ldp-list { display: flex; flex-direction: column; gap: 2px; margin-top: 10px; max-height: 220px; overflow-y: auto; }
+  .ldp-list-row { display: flex; align-items: center; gap: 8px; padding: 6px; border: 0; border-radius: 7px; background: transparent; color: #d4d4d8; font-size: 12px; text-align: left; cursor: pointer; }
+  .ldp-list-row:hover { background: rgba(255,255,255,.05); }
+  .ldp-space-icon { width: 24px; height: 24px; border-radius: 7px; background: #1f2937; color: #9ca3af; display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; }
+  .ldp-empty { padding: 18px 0; text-align: center; }
 
-  .veil-up-avatar-wrapper {
-    position: relative;
-    border-radius: var(--radius-full);
-    display: inline-flex;
-  }
 
-  .veil-up-avatar-wrapper :global(.veil-avatar) {
-    border: 5px solid var(--veil-bg-elevated);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-    background: var(--veil-bg-surface);
-    overflow: visible;
-  }
-
-  .veil-up-avatar-wrapper :global(.veil-presence) {
-    border-color: var(--veil-bg-elevated);
-    z-index: 30;
-    bottom: 2px;
-    right: 2px;
-  }
-
-  .veil-up-avatar-edit-btn {
-    position: absolute;
-    bottom: 4px;
-    right: 4px;
-    width: 32px;
-    height: 32px;
-    border-radius: var(--radius-full);
-    background: var(--veil-brand);
-    color: var(--veil-brand-foreground, #fff);
-    border: 3px solid var(--veil-bg-elevated);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
-    transition: all 0.2s ease;
-    z-index: 35;
-  }
-  .veil-up-avatar-edit-btn:hover {
-    transform: scale(1.1);
-    background: var(--veil-brand-hover, var(--veil-brand));
-  }
-
-  .veil-up-primary-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    margin-bottom: 4px;
-  }
-
-  .veil-up-card {
-    background: var(--veil-bg-surface);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-xl);
-    padding: var(--space-3) var(--space-4);
-  }
-
-  .veil-up-card-label {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--veil-text-muted);
-    margin-bottom: var(--space-2);
-  }
-
-  .veil-up-name-row {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-  }
-
-  .veil-user-profile-name {
-    font-size: 1.35rem;
-    font-weight: 700;
-    letter-spacing: var(--tracking-tight);
-    color: var(--veil-text-primary);
-  }
-
-  .veil-up-presence-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--veil-text-muted);
-  }
-  .veil-up-presence-pill.online { color: var(--veil-success); border-color: hsl(142 71% 45% / 0.3); }
-  .veil-up-presence-pill.away { color: var(--veil-warning); border-color: hsl(38 92% 50% / 0.3); }
-  .veil-up-presence-pill.dnd { color: var(--veil-danger); border-color: hsl(0 84% 60% / 0.3); }
-
-  .veil-up-e2ee-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 7px;
-    border-radius: var(--radius-full);
-    background: color-mix(in srgb, var(--veil-brand) 15%, transparent);
-    border: 1px solid color-mix(in srgb, var(--veil-brand) 30%, transparent);
-    color: var(--veil-brand);
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-  }
-
-  .veil-user-profile-tag {
-    font-size: var(--text-sm);
-    color: var(--veil-text-muted);
-    font-family: var(--font-mono);
-    margin-top: 2px;
-  }
-
-  .veil-up-custom-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--veil-text-primary);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-md);
-    padding: 4px 10px;
-    margin-top: var(--space-2);
-    font-weight: 500;
-  }
-
-  .veil-up-join {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    margin-top: var(--space-2);
-  }
-
-  .veil-up-tabs {
-    display: flex;
-    gap: var(--space-1);
-    border-bottom: 1px solid var(--veil-border-subtle);
-    padding-bottom: var(--space-1);
-  }
-
-  .veil-up-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 12px;
-    border: none;
-    background: transparent;
-    border-radius: var(--radius-md);
-    color: var(--veil-text-secondary);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 0.15s ease;
-  }
-
-  .veil-up-tab:hover {
-    color: var(--veil-text-primary);
-    background: var(--veil-bg-surface);
-  }
-
-  .veil-up-tab.active {
-    color: var(--veil-brand);
-    background: color-mix(in srgb, var(--veil-brand) 12%, transparent);
-  }
-
-  .veil-up-tab-count {
-    padding: 1px 5px;
-    background: var(--veil-bg-elevated);
-    border-radius: var(--radius-full);
-    font-size: 10px;
-  }
-
-  .veil-up-bio-text {
-    font-size: var(--text-sm);
-    color: var(--veil-text-secondary);
-    line-height: var(--leading-relaxed);
-    user-select: text;
-    word-break: break-word;
-  }
-
-  .veil-up-roles-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .veil-up-add-role-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--veil-brand);
-    padding: 3px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--veil-brand-subtle);
-    border: 1px solid var(--veil-brand-border);
-    cursor: pointer;
-    transition: background 0.15s ease;
-  }
-  .veil-up-add-role-btn:hover {
-    background: color-mix(in srgb, var(--veil-brand) 25%, transparent);
-  }
-
-  .veil-up-roles-list {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  .veil-up-role {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    border-radius: var(--radius-full);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border);
-    color: var(--veil-text-secondary);
-  }
-  .veil-up-role.colored {
-    color: var(--role-color, var(--veil-brand));
-    border-color: color-mix(in srgb, var(--role-color, var(--veil-brand)) 40%, transparent);
-    background: color-mix(in srgb, var(--role-color, var(--veil-brand)) 12%, transparent);
-  }
-
-  .veil-up-role-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-text-muted);
-  }
-
-  .veil-up-role-remove {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    background: transparent;
-    border: none;
-    padding: 2px;
-    margin-left: 2px;
-    color: inherit;
-    opacity: 0.6;
-    cursor: pointer;
-    border-radius: var(--radius-full);
-  }
-  .veil-up-role-remove:hover { opacity: 1; background: rgba(255, 255, 255, 0.15); }
-
-  .veil-up-noroles, .veil-up-empty-text {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    font-style: italic;
-    padding: var(--space-2) 0;
-  }
-
-  .veil-up-role-picker {
-    margin-top: var(--space-2);
-    padding: var(--space-3);
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-md);
-  }
-  .veil-up-picker-title {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--veil-text-muted);
-    margin-bottom: var(--space-2);
-  }
-  .veil-up-picker-grid {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-1);
-  }
-  .veil-up-picker-item {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: 4px 10px;
-    font-size: var(--text-xs);
-    font-weight: 500;
-    border-radius: var(--radius-md);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    color: var(--veil-text-secondary);
-    cursor: pointer;
-  }
-  .veil-up-picker-item.assigned {
-    background: var(--veil-brand-subtle);
-    border-color: var(--veil-brand-border);
-    color: var(--veil-brand);
-    font-weight: 600;
-  }
-  .veil-up-picker-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-text-muted);
-  }
-
-  .veil-up-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-offline);
-  }
-  .veil-up-dot.online { background: var(--veil-online); }
-  .veil-up-dot.away { background: var(--veil-away); }
-  .veil-up-dot.dnd { background: var(--veil-dnd); }
-
-  .veil-up-mutual-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    max-height: 200px;
-    overflow-y: auto;
-  }
-
-  .veil-up-mutual-item {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    padding: var(--space-2) var(--space-3);
-    border: none;
-    background: transparent;
-    border-radius: var(--radius-lg);
-    cursor: pointer;
-    text-align: left;
-    transition: background 0.15s ease;
-  }
-  .veil-up-mutual-item:hover {
-    background: var(--veil-bg-elevated);
-  }
-
-  .veil-up-space-icon {
-    width: 36px;
-    height: 36px;
-    border-radius: var(--radius-full);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--veil-text-secondary);
-  }
-
-  .veil-up-mutual-info {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-  .veil-up-mutual-name {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--veil-text-primary);
-  }
-  .veil-up-mutual-tag {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    font-family: var(--font-mono);
-  }
-
-  .veil-close-profile {
-    margin-top: var(--space-2);
-    align-self: center;
-  }
 </style>
+

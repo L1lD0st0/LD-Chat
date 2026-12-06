@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { roleApi, type RoleInfo } from '$lib/api/tauri';
   import Icon from '../ui/Icon.svelte';
 
@@ -27,7 +28,7 @@
     { id: 'manage_roles', label: 'Rolleri Yönet', desc: 'Kendi rolünden daha düşük seviyedeki rolleri oluşturabilir, düzenleyebilir ve üyelere atayabilir.', category: 'general' },
     { id: 'manage_channels', label: 'Kanalları Yönet', desc: 'Yeni kanallar oluşturabilir, kanal adlarını ve izin kısıtlamalarını düzenleyebilir.', category: 'general' },
     { id: 'manage_invites', label: 'Davetleri Yönet', desc: 'Topluluk için davet bağlantıları oluşturabilir ve aktif davetleri iptal edebilir.', category: 'general' },
-    { id: 'manage_webhooks', label: 'Webhook & Entegrasyonları Yönet', desc: 'Discord köprüsü ve harici bot webhook entegrasyonlarını yönetebilir.', category: 'general' },
+    { id: 'manage_webhooks', label: 'Webhook & Entegrasyonları Yönet', desc: 'Harici webhook ve bot entegrasyonlarını yönetebilir.', category: 'general' },
 
     // Moderasyon & Üyeler
     { id: 'kick_members', label: 'Üyeleri At (Kick)', desc: 'Kendinden alt seviyedeki üyeleri topluluktan çıkarabilir.', category: 'moderation' },
@@ -128,7 +129,7 @@
       toastStore.success(role ? 'Rol güncellendi.' : 'Rol oluşturuldu.');
       uiStore.closeModal();
     } catch (err) {
-      toastStore.error(`Rol kaydedilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol kaydedilemedi, lütfen tekrar dene.'));
     } finally {
       saving = false;
     }

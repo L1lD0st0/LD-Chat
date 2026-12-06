@@ -6,7 +6,7 @@
   - `src-tauri/src/lib.rs`: Tauri builder, IPC command registration, background tasks (disappearing messages purge, offline sync, Phoenix WS).
   - `src-tauri/src/crypto/`: Argon2id KDF, DeviceIdentity (Ed25519/X25519), KeyStore v2, Double Ratchet, OpenMLS 0.8 RFC 9420, ChaCha20-Poly1305 file encryption.
   - `src-tauri/src/db/`: SQLite WAL with 11 migrations (0001..0011), column-level cipher encryption, offline queue.
-  - `src-tauri/src/commands/`: Domain IPC modules (`auth`, `crypto`, `messages`, `media`, `files`, `spaces`, `social`, `settings`, `logging`, `gifs`, `local_ai`, `mls`, `privacy_tools`).
+  - `src-tauri/src/commands/`: Domain IPC modules (`auth`, `crypto`, `messages`, `media`, `files`, `spaces`, `social`, `settings`, `logging`, `gifs`, `mls`, `privacy_tools`).
 - **Frontend Architecture (`src/`)**:
   - `src/lib/api/tauri.ts`: Strictly-typed IPC bridge with camelCase <-> snake_case translation.
   - `src/lib/stores/`: Svelte reactive stores (`auth`, `spaces`, `messages`, `media`, `privacyShield`, `streamerMode`, `notifications`, `theme`, `settings`).

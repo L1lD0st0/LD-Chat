@@ -2,7 +2,7 @@
  * veilanon auth store
  * Manages identity state without exposing private keys to the store.
  */
-import { writable } from 'svelte/store';
+import { writable, derived } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { IdentityInfo, IdentityHint } from '$lib/api/tauri';
@@ -10,6 +10,11 @@ import { spaceStore } from './spaces';
 import { messageStore } from './messages';
 import { friendsStore } from './friends';
 import { uiStore } from './ui';
+import { draftStore } from './drafts';
+import { privacySettingsStore } from './privacySettings';
+import { clearAvatarCache } from '$lib/components/ui/Avatar.svelte';
+import { clearBannerCache } from '$lib/components/ui/BannerImage.svelte';
+import { clearAllRecentMedia } from '$lib/utils/recentMedia';
 
 export type { IdentityInfo };
 
@@ -35,6 +40,36 @@ function resetAllStores() {
   spaceStore.reset();
   messageStore.reset();
   friendsStore.reset();
+  draftStore.clearAll();
+  privacySettingsStore.reset();
+  clearAvatarCache();
+  clearBannerCache();
+  clearAllRecentMedia();
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (
+          k.startsWith('veilanon_msg_cache_') ||
+          k.startsWith('veil_last_channel_') ||
+          k === 'veil_server_folders' ||
+          k === 'veilanon_hidden_dms' ||
+          k === 'veilanon_dm_privacy' ||
+          k === 'veilanon-settings-tab' ||
+          k === 'veilanon-pending-deeplink' ||
+          k.startsWith('veil_voice_vol_') ||
+          k.startsWith('veil_screen_vol_')
+        ) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) {
+        localStorage.removeItem(k);
+      }
+    } catch { /* ignored */ }
+  }
   uiStore.navigate(null, null);
   uiStore.closeModal();
   uiStore.resetThemeToDefault();
@@ -232,7 +267,16 @@ function createAuthStore() {
 
     updateIdentity(partial: Partial<IdentityInfo>) {
       update(s => {
-        const identity = s.identity ? { ...s.identity, ...partial } : s.identity;
+        // Spread-merge keeps every omitted field; bannerHash is pinned
+        // explicitly so `undefined` in a partial can never drop the banner.
+        const identity = s.identity
+          ? {
+              ...s.identity,
+              ...partial,
+              bannerHash: partial.bannerHash !== undefined ? partial.bannerHash : s.identity.bannerHash,
+              avatarHash: partial.avatarHash !== undefined ? partial.avatarHash : s.identity.avatarHash,
+            }
+          : s.identity;
         const hint = s.identityHint
           ? {
               ...s.identityHint,

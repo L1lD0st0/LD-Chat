@@ -9,7 +9,7 @@
  * Users can freely toggle it OFF in Settings -> Privacy.
  */
 
-import { writable, derived, get } from 'svelte/store';
+import { readonly, writable, derived, get } from 'svelte/store';
 import { mediaStore } from './media';
 import { streamerMode } from './streamerMode';
 
@@ -105,6 +105,7 @@ export const isShieldActive = derived(
  * Reactive derived store for revealed secrets - triggers UI updates
  */
 export const revealedMap = derived(revealedSecrets, ($map) => $map);
+export const revealedSecretsStore = readonly(revealedSecrets);
 
 export const privacyShield = {
   subscribe: configStore.subscribe,
@@ -171,37 +172,24 @@ export const privacyShield = {
 
   isSecretRevealed(key: string): boolean {
     const map = get(revealedSecrets);
-    const v = map[key];
-    return typeof v === 'number' && v > Date.now();
-  },
-  isRevealedReactive(key: string): boolean {
-    const map = get(revealedSecrets);
-    const v = map[key];
-    return typeof v === 'number' && v > Date.now();
+    const currentValue = map[key];
+    return typeof currentValue === 'number' && currentValue > Date.now();
   },
 
   formatSecret(value: string | null | undefined, key: string, forceMask = false): string {
     if (!value) return '';
-    if (privacyShield.isSecretRevealed(key)) {
+    if (!forceMask && privacyShield.isSecretRevealed(key)) {
       return value;
     }
-    if (forceMask) {
-      const cfg = get(configStore);
-      const style = cfg.maskStyle;
-      if (style === 'bullets') return '•'.repeat(Math.min(Math.max(value.length, 8), 24));
-      if (style === 'asterisks') return '*'.repeat(Math.min(Math.max(value.length, 8), 24));
-      if (style === 'hidden') return '[GİZLENDİ]';
-      return '••••••••••••';
-    }
+
     const cfg = get(configStore);
     const shieldActive = get(isShieldActive);
     const streamer = get(streamerMode);
-    const shouldMask = shieldActive || streamer.enabled;
-    if (!shouldMask) {
-      const autoHide = cfg.autoHideTimeoutSeconds;
-      if (autoHide === 0) return value;
+
+    if (!forceMask && !shieldActive) {
       return value;
     }
+
     const style = cfg.maskStyle;
     if (style === 'bullets') {
       return '•'.repeat(Math.min(Math.max(value.length, 8), 24));
@@ -210,17 +198,6 @@ export const privacyShield = {
     } else if (style === 'hidden') {
       return '[GİZLENDİ]';
     }
-    return '••••••••••••';
-  },
-
-  formatSecretManual(value: string | null | undefined, key: string): string {
-    if (!value) return '';
-    if (privacyShield.isSecretRevealed(key)) return value;
-    const cfg = get(configStore);
-    const style = cfg.maskStyle;
-    if (style === 'bullets') return '•'.repeat(Math.min(Math.max(value.length, 8), 24));
-    if (style === 'asterisks') return '*'.repeat(Math.min(Math.max(value.length, 8), 24));
-    if (style === 'hidden') return '[GİZLENDİ]';
     return '••••••••••••';
   },
 

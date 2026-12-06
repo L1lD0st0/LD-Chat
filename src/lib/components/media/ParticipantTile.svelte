@@ -1,51 +1,87 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { RoomEvent, ParticipantEvent, Track } from 'livekit-client';
-  import type { Participant, Room, Track as TrackType } from 'livekit-client';
+  import { onMount, onDestroy } from 'svelte';
+  import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
+  import type { Participant, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
-  import { settingsApi } from '$lib/api/tauri';
+  import { settingsApi, memberApi } from '$lib/api/tauri';
   import Avatar from '../ui/Avatar.svelte';
+  import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
-  import EffectsCanvas from './EffectsCanvas.svelte';
-  import { effectsStore } from '$lib/effects/store';
-  import type { EffectBroadcastPayload, TrackingResult } from '$lib/effects/types';
-  import { getEffect } from '$lib/effects/effects';
 
   let {
     participant,
     isLocal = false,
     room = null,
     compact = false,
-    remoteEffect = null,
+    focused = false,
+    onSelect,
+    onDoubleClick,
   }: {
     participant: Participant;
     isLocal?: boolean;
     room?: Room | null;
     compact?: boolean;
-    remoteEffect?: EffectBroadcastPayload | null;
+    focused?: boolean;
+    onSelect?: () => void;
+    onDoubleClick?: () => void;
   } = $props();
 
   const auth = $derived($authStore);
   const media = $derived($mediaStore);
-  const fx = $derived($effectsStore);
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let menuOpen = $state(false);
   let menuX = $state(0);
   let menuY = $state(0);
   let menuItems = $state<ContextMenuItem[]>([]);
+  let memberAvatars = $state<Record<string, string | null>>({});
+  let memberAvatarsByName = $state<Record<string, string | null>>({});
   let volumePopOpen = $state(false);
   let userVolume = $state(100);
   let isMirrored = $state(true);
-
-  let isTrackAttached = $state(false);
   let remoteVideoActive = $state(false);
   let remoteMicActive = $state(true);
   let remoteSpeaking = $state(false);
+
+  // Track currently attached to `videoEl` (non-reactive refs: mutating them must
+  // never re-trigger the sync effect and cause attach/detach churn).
+  let attachedTrack: TrackType | null = null;
+  let attachedNode: HTMLVideoElement | null = null;
+  let attachedSid: string | null = null;
+  let loggedPubSid: string | null = null;
+  let subscribeRequestedSid: string | null = null;
+  let subscribeRetry: { sid: string; timer: ReturnType<typeof setTimeout> } | null = null;
+
+  function clearSubscribeRetry() {
+    if (subscribeRetry) {
+      clearTimeout(subscribeRetry.timer);
+      subscribeRetry = null;
+    }
+  }
+
+  function computeAmbientGradient(seed: string): string {
+    let hash = 2166136261;
+    for (let i = 0; i < seed.length; i++) {
+      hash ^= seed.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const hue = Math.abs(hash) % 360;
+    const hue2 = (hue + 28) % 360;
+    return `radial-gradient(circle at 35% 30%, hsl(${hue} 28% 23%) 0%, hsl(${hue2} 22% 13%) 70%, #0d0f14 100%)`;
+  }
+
+  let clickTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearClickTimer() {
+    if (clickTimer) {
+      clearTimeout(clickTimer);
+      clickTimer = null;
+    }
+  }
 
   $effect(() => {
     if (!isLocal && participant?.sid) {
@@ -62,7 +98,22 @@
     }).catch(() => {});
   });
 
-  const isVideoOn = $derived(isLocal ? media.isCameraOn : remoteVideoActive);
+  onDestroy(() => {
+    clearClickTimer();
+    clearSubscribeRetry();
+    if (attachedTrack && attachedNode) {
+      try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
+    }
+    if (attachedNode) {
+      attachedNode.srcObject = null;
+    }
+    attachedTrack = null;
+    attachedNode = null;
+  });
+
+  // Driven by the real camera publication (see syncVideoAttachment), never by the
+  // store flag alone: a failed publish must not paint an empty black box.
+  const isVideoOn = $derived(isLocal ? (media.isCameraOn && remoteVideoActive) : remoteVideoActive);
   const isMicOn = $derived(isLocal ? !media.isMuted : remoteMicActive);
   const isSpeaking = $derived(
     isLocal
@@ -70,64 +121,31 @@
       : (remoteSpeaking && remoteMicActive)
   );
 
-  // Remote effect overlay state
-  let remoteCanvasEl = $state<HTMLCanvasElement | null>(null);
-  const hasRemoteEffect = $derived(!isLocal && !!remoteEffect?.effectId);
-  let remoteAnimFrame = $state<number | null>(null);
-
-  /** Decompress flattened number[] back to Landmark[]. */
-  function decompressLandmarks(arr: number[]): { x: number; y: number; z: number }[] {
-    const out: { x: number; y: number; z: number }[] = [];
-    for (let i = 0; i + 2 < arr.length; i += 3) {
-      out.push({ x: arr[i], y: arr[i + 1], z: arr[i + 2] });
-    }
-    return out;
-  }
-
-  /** Build a TrackingResult from broadcast payload landmarks. */
-  function buildTrackingFromBroadcast(payload: EffectBroadcastPayload): TrackingResult {
-    return {
-      face: payload.landmarks?.face ? [decompressLandmarks(payload.landmarks.face)] : undefined,
-      hands: payload.landmarks?.hands ? [decompressLandmarks(payload.landmarks.hands)] : undefined,
-      pose: payload.landmarks?.pose ? [decompressLandmarks(payload.landmarks.pose)] : undefined,
-      timestamp: performance.now(),
-    };
-  }
-
-  function renderRemoteEffect() {
-    if (!remoteCanvasEl || !remoteEffect?.effectId) return;
-    const effect = getEffect(remoteEffect.effectId);
-    if (!effect) return;
-    const ctx = remoteCanvasEl.getContext('2d');
-    if (!ctx) return;
-    const w = remoteCanvasEl.width;
-    const h = remoteCanvasEl.height;
-    if (w <= 0 || h <= 0) return;
-    const tracking = buildTrackingFromBroadcast(remoteEffect);
-    ctx.clearRect(0, 0, w, h);
-    try {
-      effect.process(ctx, w, h, tracking, remoteEffect.params, performance.now());
-    } catch { /* effect render error — ignore */ }
-    remoteAnimFrame = requestAnimationFrame(renderRemoteEffect);
-  }
-
-  $effect(() => {
-    if (hasRemoteEffect && remoteCanvasEl) {
-      remoteAnimFrame = requestAnimationFrame(renderRemoteEffect);
-    }
-    return () => {
-      if (remoteAnimFrame) {
-        cancelAnimationFrame(remoteAnimFrame);
-        remoteAnimFrame = null;
-      }
-    };
-  });
-
   const participantName = $derived(
     isLocal
       ? (auth.identity?.displayName || auth.identity?.username || 'Sen')
       : (participant.name ?? participant.identity)
   );
+
+  $effect(() => {
+    if (isLocal) return;
+    const spaceId = $uiStore.activeSpaceId;
+    if (!spaceId) return;
+    let cancelled = false;
+    void memberApi.list(spaceId).then((rows) => {
+      if (cancelled) return;
+      const map: Record<string, string | null> = {};
+      const byName: Record<string, string | null> = {};
+      for (const m of rows) {
+        map[m.userId] = m.avatarHash ?? null;
+        if (m.username) byName[m.username.toLowerCase()] = m.avatarHash ?? null;
+        if (m.displayName) byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
+      }
+      memberAvatars = map;
+      memberAvatarsByName = byName;
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  });
 
   const avatarHash = $derived.by(() => {
     if (isLocal) return auth.identity?.avatarHash ?? null;
@@ -137,224 +155,244 @@
         return meta.avatarHash || meta.avatar_hash || null;
       }
     } catch { /* ignored */ }
-    return null;
+    return memberAvatars[participant.identity]
+      ?? memberAvatars[participant.identity.replace(/^bot-/, '')]
+      ?? memberAvatarsByName[(participant.name ?? '').toLowerCase()]
+      ?? null;
   });
 
-  const bannerHash = $derived.by(() => {
-    if (isLocal) return auth.identity?.bannerHash ?? null;
-    try {
-      if (participant.metadata) {
-        const meta = JSON.parse(participant.metadata);
-        return meta.bannerHash || meta.banner_hash || null;
+  const avatarSize = $derived(compact ? 'md' : '2xl');
+
+  function cameraPublication(p: Participant, currentRoom: Room | null): TrackPublication | undefined {
+    const target = (isLocal ? (currentRoom?.localParticipant ?? p) : p) as
+      | (Participant & { getTrackPublication?: (s: Track.Source) => unknown })
+      | null;
+    if (!target || typeof target.getTrackPublication !== 'function') return undefined;
+    return target.getTrackPublication(Track.Source.Camera) as TrackPublication | undefined;
+  }
+
+  function detachCurrent(node: HTMLVideoElement | null) {
+    if (attachedTrack && node) {
+      try { attachedTrack.detach(node); } catch { /* best effort */ }
+    }
+    if (node) {
+      node.srcObject = null;
+    }
+    attachedTrack = null;
+    attachedNode = null;
+    attachedSid = null;
+  }
+
+  function syncVideoAttachment(node: HTMLVideoElement | null, currentRoom: Room | null, p: Participant) {
+    if (!node || !p) return;
+
+    // Audio state is independent of the camera publication. Compute it BEFORE the
+    // camera lookup so a participant without a camera publication still gets the
+    // mute icon and speaking ring (they used to be skipped by the early return).
+    remoteMicActive = p.isMicrophoneEnabled;
+    remoteSpeaking = p.isSpeaking;
+
+    const pub = cameraPublication(p, currentRoom);
+    if (!pub) {
+      remoteVideoActive = false;
+      if (attachedTrack) detachCurrent(node);
+      return;
+    }
+
+    // A tile mounted before the publisher's camera appeared never gets a
+    // TrackSubscribed event for it: request the subscription ourselves, once per
+    // SID, and retry once in case the publication was mid-negotiation.
+    if (!isLocal && !pub.isSubscribed && !pub.isMuted && pub.trackSid !== subscribeRequestedSid) {
+      subscribeRequestedSid = pub.trackSid;
+      (pub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+      console.debug('[camera] remote publication', pub.trackSid, p.identity, 'subscription requested');
+      clearSubscribeRetry();
+      const retryPub = pub;
+      subscribeRetry = {
+        sid: pub.trackSid,
+        timer: setTimeout(() => {
+          subscribeRetry = null;
+          if (!retryPub.isSubscribed && !retryPub.isMuted) {
+            (retryPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+            console.debug('[camera] remote publication', retryPub.trackSid, 'subscription retried');
+          }
+        }, 1500),
+      };
+    }
+
+    const track = (pub.track ?? (pub as unknown as { videoTrack?: TrackType })?.videoTrack) as
+      | TrackType
+      | undefined;
+
+    if (loggedPubSid !== pub.trackSid) {
+      loggedPubSid = pub.trackSid;
+      console.debug(
+        '[camera] remote publication',
+        pub.trackSid,
+        isLocal ? 'local' : p.identity,
+        'track:', Boolean(track),
+        'subscribed:', pub.isSubscribed,
+        'muted:', pub.isMuted,
+      );
+    }
+
+    // Enabled publication â‡’ show the video box even before frames arrive: a
+    // display:none element also keeps adaptiveStream from resuming the stream.
+    remoteVideoActive = !pub.isMuted;
+
+    if (!track || track.kind !== Track.Kind.Video || pub.isMuted) {
+      if (attachedTrack) detachCurrent(node);
+      return;
+    }
+
+    // Attach only when the track SID changes, so participant updates never
+    // detach â†’ re-attach (black frame).
+    const sid = track.sid ?? track.mediaStreamTrack?.id ?? null;
+    if (attachedTrack !== track || attachedNode !== node || attachedSid !== sid) {
+      if (attachedTrack && attachedNode) {
+        try { attachedTrack.detach(attachedNode); } catch { /* best effort */ }
       }
-    } catch { /* ignored */ }
-    return null;
-  });
-
-  const speakingColor = $derived.by(() => {
-    if (isLocal) {
-      return 'var(--veil-accent, var(--veil-brand, #7c3aed))';
-    }
-    if (participant.metadata) {
+      attachedTrack = track;
+      attachedNode = node;
+      attachedSid = sid;
       try {
-        const meta = JSON.parse(participant.metadata);
-        if (meta.accentColor || meta.themeColor || meta.roleColor) {
-          return meta.accentColor || meta.themeColor || meta.roleColor;
+        track.attach(node);
+      } catch {
+        if (track.mediaStreamTrack) {
+          node.srcObject = new MediaStream([track.mediaStreamTrack]);
         }
-      } catch { /* ignored */ }
+      }
+      console.debug('[camera] attach', sid, isLocal ? 'local' : p.identity);
     }
-    return 'var(--veil-accent, var(--veil-brand, #7c3aed))';
-  });
 
-  const avatarSize = $derived(compact ? 'md' : 'xl');
-
-  let attachedTrack: TrackType | null = null;
-  let retryTimer: ReturnType<typeof setInterval> | null = null;
-
-  function stopRetryTimer() {
-    if (retryTimer) {
-      clearInterval(retryTimer);
-      retryTimer = null;
+    // Only the local preview is muted (feedback). A remote camera carries no
+    // audio — remote audio plays through the store's own <audio> elements — and
+    // muting the remote <video> is what can keep frames from being rendered.
+    node.muted = isLocal;
+    node.autoplay = true;
+    node.playsInline = true;
+    if (node.paused) {
+      void node.play().catch(() => {
+        // Strict autoplay policy fallback: a camera stream carries no audio, so
+        // muting the element cannot lose sound.
+        node.muted = true;
+        void node.play().catch(() => {});
+      });
     }
   }
 
-  function syncVideoAttachment() {
+  // Event-driven reactive sync — zero setInterval polling!
+  $effect(() => {
     const node = videoEl;
+    const currentRoom = room;
+    const p = participant;
+    // React to the store's camera flag (local preview) and to participant
+    // updates (mute/speaking/video changes pushed by mediaStore).
+    void media.isCameraOn;
+    void media.participants;
+
     if (!node) return;
 
-    if (isLocal) {
-      if (!media.isCameraOn) {
-        stopRetryTimer();
-        if (attachedTrack) {
-          try { attachedTrack.detach(node); } catch { /* best effort */ }
-          attachedTrack = null;
-        }
-        node.srcObject = null;
-        isTrackAttached = false;
-        return;
-      }
+    const runSync = () => syncVideoAttachment(node, currentRoom, p);
+    runSync();
 
-      // Camera is ON locally — find local camera track
-      const lp = room?.localParticipant ?? (typeof (participant as any)?.getTrackPublication === 'function' ? participant : null);
-      const pub = lp?.getTrackPublication?.(Track.Source.Camera) ?? (lp ? Array.from((lp as any).videoTrackPublications?.values?.() || [])[0] : null) as any;
-      const track = pub?.track ?? pub?.videoTrack;
+    const pHasEvents = p && typeof p.on === 'function' && typeof p.off === 'function';
+    if (pHasEvents) {
+      p.on(ParticipantEvent.TrackPublished, runSync);
+      p.on(ParticipantEvent.TrackUnpublished, runSync);
+      p.on(ParticipantEvent.TrackSubscribed, runSync);
+      p.on(ParticipantEvent.TrackUnsubscribed, runSync);
+      p.on(ParticipantEvent.TrackMuted, runSync);
+      p.on(ParticipantEvent.TrackUnmuted, runSync);
+      p.on(ParticipantEvent.LocalTrackPublished, runSync);
+      p.on(ParticipantEvent.LocalTrackUnpublished, runSync);
+      p.on(ParticipantEvent.IsSpeakingChanged, runSync);
+    }
 
-      if (track && track.kind === 'video') {
-        stopRetryTimer();
-        if (attachedTrack !== track || !isTrackAttached) {
-          if (attachedTrack && attachedTrack !== track) {
-            try { attachedTrack.detach(node); } catch { /* best effort */ }
-          }
-          attachedTrack = track as TrackType;
-          try {
-            (track as TrackType).attach(node);
-          } catch {
-            if ((track as any).mediaStreamTrack) {
-              node.srcObject = new MediaStream([(track as any).mediaStreamTrack]);
-            }
-          }
-        }
-        node.muted = true;
-        node.autoplay = true;
-        node.playsInline = true;
-        if (node.paused) {
-          void node.play().catch(() => {});
-        }
-        isTrackAttached = true;
-      } else {
-        if (!retryTimer) {
-          let attempts = 0;
-          retryTimer = setInterval(() => {
-            attempts++;
-            const currLp = room?.localParticipant;
-            const currPub = currLp?.getTrackPublication(Track.Source.Camera) ?? (currLp ? Array.from(currLp.videoTrackPublications.values())[0] : null);
-            const currTrack = currPub?.track ?? (currPub as any)?.videoTrack;
-            if (currTrack && currTrack.kind === 'video' && videoEl) {
-              stopRetryTimer();
-              syncVideoAttachment();
-            } else if (attempts > 60 || !media.isCameraOn) {
-              stopRetryTimer();
-            }
-          }, 80);
-        }
+    const rHasEvents = currentRoom && typeof currentRoom.on === 'function' && typeof currentRoom.off === 'function';
+    if (rHasEvents) {
+      currentRoom.on(RoomEvent.TrackPublished, runSync);
+      currentRoom.on(RoomEvent.TrackUnpublished, runSync);
+      currentRoom.on(RoomEvent.LocalTrackPublished, runSync);
+      currentRoom.on(RoomEvent.LocalTrackUnpublished, runSync);
+      currentRoom.on(RoomEvent.TrackSubscribed, runSync);
+      currentRoom.on(RoomEvent.TrackUnsubscribed, runSync);
+      currentRoom.on(RoomEvent.TrackMuted, runSync);
+      currentRoom.on(RoomEvent.TrackUnmuted, runSync);
+      currentRoom.on(RoomEvent.TrackStreamStateChanged, runSync);
+    }
+
+    return () => {
+      if (pHasEvents) {
+        p.off(ParticipantEvent.TrackPublished, runSync);
+        p.off(ParticipantEvent.TrackUnpublished, runSync);
+        p.off(ParticipantEvent.TrackSubscribed, runSync);
+        p.off(ParticipantEvent.TrackUnsubscribed, runSync);
+        p.off(ParticipantEvent.TrackMuted, runSync);
+        p.off(ParticipantEvent.TrackUnmuted, runSync);
+        p.off(ParticipantEvent.LocalTrackPublished, runSync);
+        p.off(ParticipantEvent.LocalTrackUnpublished, runSync);
+        p.off(ParticipantEvent.IsSpeakingChanged, runSync);
       }
+      if (rHasEvents) {
+        currentRoom.off(RoomEvent.TrackPublished, runSync);
+        currentRoom.off(RoomEvent.TrackUnpublished, runSync);
+        currentRoom.off(RoomEvent.LocalTrackPublished, runSync);
+        currentRoom.off(RoomEvent.LocalTrackUnpublished, runSync);
+        currentRoom.off(RoomEvent.TrackSubscribed, runSync);
+        currentRoom.off(RoomEvent.TrackUnsubscribed, runSync);
+        currentRoom.off(RoomEvent.TrackMuted, runSync);
+        currentRoom.off(RoomEvent.TrackUnmuted, runSync);
+        currentRoom.off(RoomEvent.TrackStreamStateChanged, runSync);
+      }
+    };
+  });
+
+  function isInteractiveTarget(target: EventTarget | null): boolean {
+    const el = target as HTMLElement | null;
+    if (!el) return false;
+    return !!el.closest('button, input, a, .veil-tile-label, .veil-vol-pop, .veil-vol-pop-backdrop');
+  }
+
+  function openParticipantProfile(event: MouseEvent): void {
+    event.stopPropagation();
+    const rawId = participant.identity ?? '';
+    const isBotUser = rawId.startsWith('bot-');
+    uiStore.openModal('user-profile', {
+      userId: rawId.replace(/^bot-/, ''),
+      username: participant.name ?? rawId,
+      displayName: participant.name ?? rawId,
+      avatarHash,
+      onlineStatus: 'online',
+      isBot: isBotUser,
+    });
+  }
+
+  function handleTileClick(e: MouseEvent) {
+    if (!onSelect || isInteractiveTarget(e.target)) return;
+    if (onDoubleClick) {
+      clearClickTimer();
+      clickTimer = setTimeout(() => {
+        clickTimer = null;
+        onSelect();
+      }, 210);
     } else {
-      // Remote participant
-      const p = participant;
-      if (!p) return;
-      const camPub = p.getTrackPublication?.(Track.Source.Camera) ??
-        (p.videoTrackPublications ? Array.from(p.videoTrackPublications.values())[0] : null);
-      const camTrack = (camPub?.track ?? (camPub as any)?.videoTrack) as TrackType | undefined;
-      const hasTrack = Boolean(camPub && camTrack && camTrack.kind === 'video' && !camPub.isMuted);
-      remoteVideoActive = hasTrack;
-      remoteMicActive = p.isMicrophoneEnabled;
-      remoteSpeaking = p.isSpeaking;
-
-      if (hasTrack && camTrack) {
-        if (attachedTrack !== camTrack || !isTrackAttached) {
-          if (attachedTrack && attachedTrack !== camTrack) {
-            try { attachedTrack.detach(node); } catch { /* best effort */ }
-          }
-          attachedTrack = camTrack;
-          try {
-            camTrack.attach(node);
-          } catch {
-            if ((camTrack as any).mediaStreamTrack) {
-              node.srcObject = new MediaStream([(camTrack as any).mediaStreamTrack]);
-            }
-          }
-        }
-        node.muted = false;
-        node.autoplay = true;
-        node.playsInline = true;
-        if (node.paused) {
-          void node.play().catch(() => {});
-        }
-        isTrackAttached = true;
-      } else if (attachedTrack) {
-        try { attachedTrack.detach(node); } catch { /* best effort */ }
-        attachedTrack = null;
-        isTrackAttached = false;
-        node.srcObject = null;
-      }
+      onSelect();
     }
   }
 
-  // Reactive effect to keep video element in sync whenever camera, participant or room updates
-  $effect(() => {
-    const _cam = media.isCameraOn;
-    const _p = participant;
-    const _r = room;
-    const _v = videoEl;
-    if (_v) {
-      syncVideoAttachment();
+  function handleTileDblClick(e: MouseEvent) {
+    if (!onDoubleClick || isInteractiveTarget(e.target)) return;
+    clearClickTimer();
+    onDoubleClick();
+  }
+
+  function handleTileKeydown(e: KeyboardEvent) {
+    if (!onSelect || isInteractiveTarget(e.target)) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onSelect();
     }
-  });
-
-  function setupVideoElement(node: HTMLVideoElement) {
-    videoEl = node;
-    syncVideoAttachment();
-
-    const p = participant;
-    const onTrackEvent = () => {
-      syncVideoAttachment();
-    };
-
-    if (p && typeof (p as any).on === 'function') {
-      (p as any).on(ParticipantEvent.TrackSubscribed, onTrackEvent);
-      (p as any).on(ParticipantEvent.TrackUnsubscribed, onTrackEvent);
-      (p as any).on(ParticipantEvent.TrackMuted, onTrackEvent);
-      (p as any).on(ParticipantEvent.TrackUnmuted, onTrackEvent);
-      (p as any).on(ParticipantEvent.TrackPublished, onTrackEvent);
-      (p as any).on(ParticipantEvent.TrackUnpublished, onTrackEvent);
-      (p as any).on(ParticipantEvent.IsSpeakingChanged, onTrackEvent);
-    }
-    if (room && typeof room.on === 'function') {
-      room.on(RoomEvent.LocalTrackPublished, onTrackEvent);
-      room.on(RoomEvent.LocalTrackUnpublished, onTrackEvent);
-      room.on(RoomEvent.TrackSubscribed, onTrackEvent);
-      room.on(RoomEvent.TrackUnsubscribed, onTrackEvent);
-      room.on(RoomEvent.TrackPublished, onTrackEvent);
-      room.on(RoomEvent.TrackUnpublished, onTrackEvent);
-      room.on(RoomEvent.TrackMuted, onTrackEvent);
-      room.on(RoomEvent.TrackUnmuted, onTrackEvent);
-      room.on(RoomEvent.ActiveSpeakersChanged, onTrackEvent);
-    }
-
-    return {
-      update() {
-        syncVideoAttachment();
-      },
-      destroy() {
-        stopRetryTimer();
-        if (p && typeof (p as any).off === 'function') {
-          (p as any).off(ParticipantEvent.TrackSubscribed, onTrackEvent);
-          (p as any).off(ParticipantEvent.TrackUnsubscribed, onTrackEvent);
-          (p as any).off(ParticipantEvent.TrackMuted, onTrackEvent);
-          (p as any).off(ParticipantEvent.TrackUnmuted, onTrackEvent);
-          (p as any).off(ParticipantEvent.TrackPublished, onTrackEvent);
-          (p as any).off(ParticipantEvent.TrackUnpublished, onTrackEvent);
-          (p as any).off(ParticipantEvent.IsSpeakingChanged, onTrackEvent);
-        }
-        if (room && typeof room.off === 'function') {
-          room.off(RoomEvent.LocalTrackPublished, onTrackEvent);
-          room.off(RoomEvent.LocalTrackUnpublished, onTrackEvent);
-          room.off(RoomEvent.TrackSubscribed, onTrackEvent);
-          room.off(RoomEvent.TrackUnsubscribed, onTrackEvent);
-          room.off(RoomEvent.TrackPublished, onTrackEvent);
-          room.off(RoomEvent.TrackUnpublished, onTrackEvent);
-          room.off(RoomEvent.TrackMuted, onTrackEvent);
-          room.off(RoomEvent.TrackUnmuted, onTrackEvent);
-          room.off(RoomEvent.ActiveSpeakersChanged, onTrackEvent);
-        }
-        if (attachedTrack) {
-          try { attachedTrack.detach(node); } catch { /* best effort */ }
-          attachedTrack = null;
-        }
-        node.srcObject = null;
-        isTrackAttached = false;
-      }
-    };
   }
 
   async function toggleMirror() {
@@ -376,8 +414,20 @@
     e.preventDefault();
     e.stopPropagation();
 
+    const focusMenuItems: ContextMenuItem[] = onSelect
+      ? [
+          {
+            label: focused ? 'Odaktan Çık' : 'Odağa Al',
+            icon: focused ? 'minimize-2' : 'maximize-2',
+            onClick: () => onSelect(),
+          },
+          { label: '', separator: true },
+        ]
+      : [];
+
     if (isLocal) {
       menuItems = [
+        ...focusMenuItems,
         {
           label: media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat',
           icon: media.isMuted ? 'mic-off' : 'mic',
@@ -415,6 +465,7 @@
       ];
     } else {
       menuItems = [
+        ...focusMenuItems,
         {
           label: 'Kullanıcı Sesi',
           icon: 'volume',
@@ -441,7 +492,6 @@
               username: participant.name ?? participant.identity,
               displayName: participant.name ?? participant.identity,
               avatarHash,
-              bannerHash,
             });
           },
         },
@@ -469,64 +519,55 @@
   }
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
   class="veil-participant-tile"
   class:speaking={isSpeaking}
-  class:video-on={isVideoOn && isTrackAttached}
+  class:video-on={isVideoOn}
   class:compact
-  style="--speaking-ring-color: {speakingColor};"
+  class:focused
+  class:clickable={!!onSelect}
+  style={!isVideoOn && !focused ? `background: ${computeAmbientGradient(avatarHash || participant?.identity || participant?.name || 'user')};` : undefined}
+  onclick={handleTileClick}
+  ondblclick={handleTileDblClick}
+  onkeydown={handleTileKeydown}
   oncontextmenu={openContextMenu}
-  role="region"
-  aria-label={participantName}
+  role={onSelect ? 'button' : 'region'}
+  tabindex={onSelect ? 0 : undefined}
+  aria-label={focused ? `${participantName} (odakta — çıkmak için tıkla, tam ekran için çift tıkla)` : `${participantName}${onSelect ? ' — odaklamak için tıkla' : ''}`}
 >
   <video
     class="veil-tile-video"
     class:mirrored={isLocal && isMirrored}
-    use:setupVideoElement
+    class:contain={focused}
+    bind:this={videoEl}
+    muted={isLocal}
+    autoplay
+    playsinline
     aria-hidden="true"
   ></video>
 
-  {#if isLocal && (fx.activeEffects.length > 0 || fx.activeEffect)}
-    <EffectsCanvas videoElement={videoEl} mirrored={isLocal && isMirrored} />
-  {/if}
-
-  {#if hasRemoteEffect}
-    <canvas
-      bind:this={remoteCanvasEl}
-      class="veil-remote-fx-canvas"
-      width={640}
-      height={480}
-      aria-hidden="true"
-    ></canvas>
-    <div class="veil-fx-badge" aria-label="Uzaktan efekt aktif">
-      <span class="veil-fx-badge-text">FX</span>
-    </div>
-  {/if}
-
   <div class="veil-tile-fallback" aria-hidden="true">
-    <div class="veil-tile-avatar-wrap" class:speaking={isSpeaking}>
-      <Avatar
-        name={participantName}
-        size={avatarSize}
-        hash={avatarHash}
-        speaking={isSpeaking}
-        themeColor={speakingColor}
-      />
+    <div class="veil-tile-avatar-wrap" class:speaking={isSpeaking} class:focused-avatar={focused}>
+      <button type="button" class="veil-tile-avatar-hit" onclick={openParticipantProfile} title="Profili gör">
+        <Avatar
+          name={participantName}
+          size={avatarSize}
+          hash={avatarHash}
+        />
+      </button>
     </div>
   </div>
 
   <div class="veil-tile-meta">
     <span class="veil-tile-name">
-      <span class="veil-tile-label">{isLocal ? 'Sen' : participantName}</span>
       {#if isSpeaking}
-        <span class="veil-tile-speaking" title="Konuşuyor" aria-label="Konuşuyor">
-          <span class="veil-pulse-wave"></span>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6.5 8.5H3.5v7h3L11 19Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18 6a8.5 8.5 0 0 1 0 12"/></svg>
-        </span>
+        <span class="veil-tile-speaking-dot" title="Konuşuyor" aria-label="Konuşuyor"></span>
       {/if}
+      <span class="veil-tile-label" role="button" tabindex="0" onclick={openParticipantProfile} onkeydown={(e) => { if (e.key === 'Enter') openParticipantProfile(e as any); }}>{participantName}</span>
       {#if !isMicOn}
         <span class="veil-tile-muted" title="Sesi kapalı" aria-label="Sesi kapalı">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 2 22"/><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/></svg>
+          <Icon name="mic-off" size={12} />
         </span>
       {/if}
       {#if !isLocal && userVolume !== 100}
@@ -534,6 +575,23 @@
       {/if}
     </span>
   </div>
+
+  <button
+    type="button"
+    class="veil-tile-more-btn"
+    title="Katılımcı seçenekleri"
+    aria-label="{participantName} seçenekleri"
+    onclick={(e) => {
+      e.stopPropagation();
+      openContextMenu(e);
+    }}
+  >
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <circle cx="5" cy="12" r="2" />
+      <circle cx="12" cy="12" r="2" />
+      <circle cx="19" cy="12" r="2" />
+    </svg>
+  </button>
 
   {#if volumePopOpen}
     <div class="veil-vol-pop-backdrop" onclick={() => (volumePopOpen = false)} aria-hidden="true"></div>
@@ -550,7 +608,7 @@
         />
         <span class="veil-vol-pop-val">%{userVolume}</span>
       </div>
-      <button class="btn btn-primary btn-sm" onclick={() => (volumePopOpen = false)}>Tamam</button>
+      <button type="button" class="btn btn-primary btn-sm" onclick={() => (volumePopOpen = false)}>Tamam</button>
     </div>
   {/if}
 </div>
@@ -560,11 +618,11 @@
 <style>
   .veil-participant-tile {
     position: relative;
-    border-radius: var(--radius-xl, 14px);
-    background: var(--veil-bg-elevated, #111420);
+    border-radius: 12px;
+    background: #13171e;
     overflow: hidden;
-    border: 2px solid transparent;
-    transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    transition: border-color 0.15s ease;
     width: 100%;
     height: 100%;
     max-width: 100%;
@@ -574,31 +632,33 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+    box-shadow: none;
     box-sizing: border-box;
+    user-select: none;
   }
+
+  .veil-participant-tile.clickable {
+    cursor: pointer;
+  }
+
+  .veil-participant-tile.clickable:not(.focused):hover {
+    border-color: #343d4e;
+  }
+
+  .veil-participant-tile.clickable:focus-visible {
+    outline: 2px solid #10b981;
+    outline-offset: 2px;
+  }
+
   .veil-participant-tile.speaking {
-    border-color: var(--speaking-ring-color, var(--veil-brand, #7c3aed));
-    box-shadow:
-      0 0 0 3px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 35%, transparent),
-      0 0 20px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 40%, transparent),
-      0 8px 24px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 25%, transparent);
-    animation: veil-speaking-glow 1.5s ease-in-out infinite;
+    border: 2px solid #10b981;
+    box-shadow: none;
   }
-  @keyframes veil-speaking-glow {
-    0%, 100% {
-      box-shadow:
-        0 0 0 2px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 30%, transparent),
-        0 0 16px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 35%, transparent),
-        0 6px 20px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 20%, transparent);
-    }
-    50% {
-      box-shadow:
-        0 0 0 3px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 45%, transparent),
-        0 0 28px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 55%, transparent),
-        0 10px 30px color-mix(in srgb, var(--speaking-ring-color, var(--veil-brand, #7c3aed)) 30%, transparent);
-    }
+
+  .veil-participant-tile.focused {
+    background: #0b0d11;
   }
+
   .veil-tile-video {
     position: absolute;
     inset: 0;
@@ -608,96 +668,149 @@
     display: none;
     background: #000;
   }
+
+  .veil-tile-video.contain {
+    object-fit: contain;
+  }
+
   .veil-tile-video.mirrored {
     transform: scaleX(-1);
   }
+
   .veil-participant-tile.video-on .veil-tile-video { display: block; }
   .veil-participant-tile.video-on .veil-tile-fallback { display: none; }
+
   .veil-tile-fallback {
     display: flex;
     align-items: center;
     justify-content: center;
     width: 100%;
     height: 100%;
-    background:
-      radial-gradient(100% 100% at 50% 40%, rgba(99, 102, 241, 0.15), transparent 75%),
-      linear-gradient(160deg, #131724, #080a10);
+    background: #13171e;
   }
+
   .veil-tile-avatar-wrap {
-    transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
     display: flex;
     align-items: center;
     justify-content: center;
+    border-radius: 50%;
+    border: 2px solid transparent;
+    transition: border-color 0.15s ease;
   }
+
   .veil-tile-avatar-wrap.speaking {
-    transform: scale(1.08);
+    border-color: #10b981;
   }
+
+  .veil-tile-avatar-wrap.focused-avatar {
+    transform: scale(1.2);
+  }
+
+  .veil-tile-avatar-wrap :global(.veil-avatar-fallback) {
+    background: #1e2430;
+    color: #e5e7eb;
+    border: 1px solid #2a3242;
+    font-weight: 600;
+  }
+
   .veil-tile-meta {
     position: absolute;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    padding: 6px 10px;
-    background: linear-gradient(to top, rgba(0, 0, 0, 0.85) 0%, rgba(0, 0, 0, 0.4) 60%, transparent 100%);
-    font-size: var(--text-xs, 12px);
-    color: #fff;
-    z-index: 10;
+    bottom: 10px;
+    left: 10px;
+    right: auto;
+    max-width: calc(100% - 56px);
+    padding: 3px 8px;
+    background: rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    border: none;
+    border-radius: 6px;
+    font-size: 12px;
+    color: #f3f4f6;
+    z-index: var(--z-sidebar);
     pointer-events: none;
   }
+
+  .veil-tile-more-btn {
+    position: absolute;
+    bottom: 10px;
+    right: 10px;
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.58);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    color: #e5e7eb;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    z-index: var(--z-sidebar);
+    transition: opacity 0.14s ease, background-color 0.14s ease;
+  }
+  .veil-participant-tile:hover .veil-tile-more-btn,
+  .veil-participant-tile:focus-within .veil-tile-more-btn {
+    opacity: 1;
+  }
+  .veil-tile-more-btn:hover {
+    background: rgba(0, 0, 0, 0.8);
+    color: #ffffff;
+  }
+
+  .veil-tile-avatar-hit {
+    display: inline-flex; padding: 0; border: 0; background: transparent; cursor: pointer;
+  }
+  .veil-tile-label { cursor: pointer; pointer-events: auto; }
   .veil-tile-name {
     display: flex;
     align-items: center;
     gap: 6px;
-    font-weight: 600;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+    font-weight: 500;
     min-width: 0;
   }
+
   .veil-tile-label {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     min-width: 0;
   }
-  .veil-tile-speaking {
-    color: var(--veil-success, #22c55e);
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    flex-shrink: 0;
-  }
-  .veil-pulse-wave {
+
+  .veil-tile-speaking-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--veil-success, #22c55e);
-    animation: veil-speak-pulse 1.2s infinite ease-in-out;
+    background: #10b981;
+    flex-shrink: 0;
   }
-  @keyframes veil-speak-pulse {
-    0%, 100% { transform: scale(0.9); opacity: 0.8; }
-    50% { transform: scale(1.4); opacity: 1; }
-  }
+
   .veil-tile-muted {
-    color: var(--veil-danger, #ef4444);
+    color: #f87171;
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
   }
+
   .veil-tile-vol-badge {
     font-size: 10px;
-    background: rgba(0, 0, 0, 0.6);
-    backdrop-filter: blur(4px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: #1a1f28;
+    border: 1px solid #2a313e;
     padding: 1px 5px;
     border-radius: 4px;
-    color: var(--veil-brand, #818cf8);
+    color: #9ca3af;
     font-weight: 600;
     flex-shrink: 0;
   }
+
   .veil-vol-pop {
     position: absolute;
-    bottom: calc(100% + 8px);
-    right: 8px;
-    z-index: 100;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: var(--z-popover);
     background: var(--veil-bg-surface, #1e2230);
     border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.12));
     border-radius: var(--radius-lg, 10px);
@@ -707,13 +820,14 @@
     flex-direction: column;
     gap: var(--space-2, 8px);
     width: 200px;
-    backdrop-filter: blur(16px);
   }
+
   .veil-vol-pop-title {
     font-size: var(--text-xs, 12px);
     font-weight: 700;
     color: var(--veil-text-primary, #f1f5f9);
   }
+
   .veil-vol-pop-row {
     display: flex;
     align-items: center;
@@ -721,55 +835,28 @@
     font-size: var(--text-xs, 12px);
     color: var(--veil-text-secondary, #94a3b8);
   }
+
   .veil-vol-pop-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 99;
+    z-index: var(--z-popover);
   }
+
   .veil-vol-pop-val {
     font-variant-numeric: tabular-nums;
     font-weight: 600;
   }
 
   .veil-participant-tile.compact {
-    border-radius: var(--radius-lg, 10px);
-  }
-  .veil-participant-tile.compact .veil-tile-meta {
-    padding: 3px 6px;
-    font-size: 11px;
+    border-radius: 10px;
   }
 
-  .veil-remote-fx-canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    z-index: 5;
-    pointer-events: none;
-    border-radius: inherit;
-  }
-  .veil-fx-badge {
-    position: absolute;
-    top: 8px;
-    right: 8px;
-    z-index: 6;
-    background: rgba(124, 58, 237, 0.85);
-    backdrop-filter: blur(8px);
-    border-radius: 6px;
-    padding: 2px 6px;
-    pointer-events: none;
-    animation: veil-fx-badge-pulse 2s ease-in-out infinite;
-  }
-  .veil-fx-badge-text {
-    font-size: 10px;
-    font-weight: 700;
-    color: #fff;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-  }
-  @keyframes veil-fx-badge-pulse {
-    0%, 100% { opacity: 0.85; }
-    50% { opacity: 1; }
+  .veil-participant-tile.compact .veil-tile-meta {
+    bottom: 6px;
+    left: 6px;
+    max-width: calc(100% - 12px);
+    padding: 3px 7px;
+    font-size: 11px;
   }
 </style>
+

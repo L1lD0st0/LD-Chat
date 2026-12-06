@@ -16,10 +16,8 @@ import {
   assertThrowsAsync,
   TorMockProvider,
   IpTraceMockProvider,
-  DohMockProvider,
   PwnedPasswordsMockProvider,
   UrlHausMockProvider,
-  MultiDohBenchmarkMockProvider,
   LinkPreviewMockProvider,
   ClockSkewMockProvider,
   TauriIpcMockRouter,
@@ -129,43 +127,6 @@ export async function runTier1Tests(reporter) {
   });
 
   // ═══════════════════════════════════════════════════════════════════
-  // FEATURE 3: Encrypted DoH Test
-  // ═══════════════════════════════════════════════════════════════════
-  await reporter.test(FEATURES.DOH_TEST, '3.1 check_doh_status validates Cloudflare DoH resolver', async () => {
-    const doh = new DohMockProvider();
-    const res = await doh.checkDohStatus();
-    assertEqual(res.cloudflare_ok, true, 'Cloudflare DoH should be marked working');
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.2 check_doh_status validates Google DoH resolver', async () => {
-    const doh = new DohMockProvider();
-    const res = await doh.checkDohStatus();
-    assertEqual(res.google_ok, true, 'Google DoH should be marked working');
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.3 check_doh_status measures latency for active resolvers', async () => {
-    const doh = new DohMockProvider();
-    const res = await doh.checkDohStatus();
-    assertGreaterThanOrEqual(res.latency_cloudflare_ms, 1, 'Cloudflare latency should be positive');
-    assertGreaterThanOrEqual(res.latency_google_ms, 1, 'Google latency should be positive');
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.4 check_doh_status flags doh_working=true when resolvers respond', async () => {
-    const doh = new DohMockProvider();
-    const res = await doh.checkDohStatus();
-    assertEqual(res.doh_working, true, 'DoH overall status should be true');
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.5 check_doh_status handles single provider block gracefully', async () => {
-    const doh = new DohMockProvider();
-    doh.setBlocked('google');
-    const res = await doh.checkDohStatus();
-    assertEqual(res.cloudflare_ok, true, 'Cloudflare should remain ok');
-    assertEqual(res.google_ok, false, 'Google should be marked blocked');
-    assertEqual(res.doh_working, true, 'DoH should remain working via fallback');
-  });
-
-  // ═══════════════════════════════════════════════════════════════════
   // FEATURE 4: k-Anonymity Password Leak Check
   // ═══════════════════════════════════════════════════════════════════
   await reporter.test(FEATURES.PASSWORD_CHECK, '4.1 check_password_pwned hashes input and queries 5-char prefix', async () => {
@@ -246,50 +207,6 @@ export async function runTier1Tests(reporter) {
     const res = await ipc.invoke('scan_urlhaus', { url: 'http://malware-drop.example.com/payload.exe' });
     assertEqual(res.query_status, 'ok', 'IPC should return threat status ok');
     assertEqual(res.threat, 'malware_download', 'IPC should return threat type');
-  });
-
-  // ═══════════════════════════════════════════════════════════════════
-  // FEATURE 6: Multi-Resolver DoH & Tamper Benchmark
-  // ═══════════════════════════════════════════════════════════════════
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.1 check_multi_doh_status probes all 5 major global privacy resolvers', async () => {
-    const multiDoh = new MultiDohBenchmarkMockProvider();
-    const res = await multiDoh.checkMultiDohStatus();
-    assertEqual(res.providers.length, 5, 'Should probe 5 providers');
-    const names = res.providers.map(p => p.name);
-    assertIncludes(names.join(','), 'Cloudflare', 'Includes Cloudflare');
-    assertIncludes(names.join(','), 'Google', 'Includes Google');
-    assertIncludes(names.join(','), 'Quad9', 'Includes Quad9');
-    assertIncludes(names.join(','), 'AdGuard', 'Includes AdGuard');
-    assertIncludes(names.join(','), 'Mullvad', 'Includes Mullvad');
-  });
-
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.2 check_multi_doh_status calculates fastest provider correctly', async () => {
-    const multiDoh = new MultiDohBenchmarkMockProvider();
-    const res = await multiDoh.checkMultiDohStatus();
-    assertEqual(res.fastestProvider, 'Cloudflare', 'Cloudflare should be fastest with 14ms');
-  });
-
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.3 check_multi_doh_status computes average latency across reachable resolvers', async () => {
-    const multiDoh = new MultiDohBenchmarkMockProvider();
-    const res = await multiDoh.checkMultiDohStatus();
-    assert(res.averageLatencyMs > 0, 'Average latency should be positive');
-    assertLessThanOrEqual(res.averageLatencyMs, 50, 'Average latency should be reasonable (<50ms)');
-  });
-
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.4 check_multi_doh_status flags censorship and tampering when resolvers blocked', async () => {
-    const multiDoh = new MultiDohBenchmarkMockProvider();
-    multiDoh.setTamper(true);
-    const res = await multiDoh.checkMultiDohStatus();
-    assertEqual(res.censorshipTamperDetected, true, 'Tamper flag should be raised when <3 resolvers reachable');
-  });
-
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.5 check_multi_doh_status and link preview operate cleanly via IPC router', async () => {
-    const ipc = new TauriIpcMockRouter();
-    const dohRes = await ipc.invoke('check_multi_doh_status');
-    assertEqual(dohRes.providers.length, 5, 'IPC should return 5 providers');
-    const previewRes = await ipc.invoke('fetch_link_preview', { url: 'https://github.com/MrSpy00/veilanon' });
-    assertEqual(previewRes.isSafe, true, 'Link preview should be safe');
-    assertEqual(previewRes.siteName, 'GitHub', 'Site name should be GitHub');
   });
 
   // ═══════════════════════════════════════════════════════════════════
@@ -561,7 +478,6 @@ export async function runTier1Tests(reporter) {
     const content = readFileSync(projectPath, 'utf8');
     assertIncludes(content, 'check_tor_status', 'PROJECT.md must document check_tor_status');
     assertIncludes(content, 'check_ip_leak', 'PROJECT.md must document check_ip_leak');
-    assertIncludes(content, 'check_doh_status', 'PROJECT.md must document check_doh_status');
     assertIncludes(content, 'check_password_pwned', 'PROJECT.md must document check_password_pwned');
     assertIncludes(content, 'scan_urlhaus', 'PROJECT.md must document scan_urlhaus');
   });
@@ -629,7 +545,6 @@ export async function runTier1Tests(reporter) {
     const ipc = new TauriIpcMockRouter();
     assert(ipc.torProvider instanceof TorMockProvider, 'TorProvider initialized');
     assert(ipc.ipTraceProvider instanceof IpTraceMockProvider, 'IpTraceProvider initialized');
-    assert(ipc.dohProvider instanceof DohMockProvider, 'DohProvider initialized');
   });
 
   await reporter.test(FEATURES.E2E_SUITE, '14.2 test harness assertions throw structured AssertionError on mismatch', async () => {

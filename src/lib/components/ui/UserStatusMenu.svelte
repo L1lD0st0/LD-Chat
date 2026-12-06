@@ -40,6 +40,8 @@
     placement = 'up',
     showLabel = true,
     actions = [],
+    statusText = '',
+    inVoice = false,
     class: className = '',
   }: {
     name?: string;
@@ -50,6 +52,10 @@
     showLabel?: boolean;
     /** Extra menu actions rendered below the status list (settings, mic…). */
     actions?: Array<{ icon: IconName; label: string; danger?: boolean; onClick: () => void }>;
+    /** Optional second line override (e.g. “Sesli aramada”). */
+    statusText?: string;
+    /** Renders a compact green speaker indicator next to the second line. */
+    inVoice?: boolean;
     class?: string;
   } = $props();
 
@@ -239,8 +245,16 @@
     {#if showLabel}
       <span class="veil-status-trigger-label">
         <span class="veil-user-name">{name}</span>
-        <span class="veil-status-trigger-sub" title={customStatus || STATUS_LABELS[current]}>
-          {#if customStatus}
+        <span class="veil-status-trigger-sub" class:in-voice={inVoice} title={statusText || customStatus || STATUS_LABELS[current]}>
+          {#if inVoice}
+            <svg class="veil-status-voice-icon" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            </svg>
+          {/if}
+          {#if statusText}
+            <span class="veil-custom-status-text">{statusText}</span>
+          {:else if customStatus}
             <span class="veil-custom-status-text">{customStatus}</span>
           {:else}
             {STATUS_LABELS[current]}

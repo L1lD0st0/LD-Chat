@@ -411,3 +411,15 @@ s3_secret_key = "env(S3_SECRET_KEY)"
 # declarative_schema_path = "./database"
 # JSON string passed through to pg-delta SQL formatting.
 # format_options = "{\"keywordCase\":\"upper\",\"indent\":2,\"maxWidth\":80,\"commaStyle\":\"trailing\"}"
+
+# ============================================================================
+# Edge Functions
+# ============================================================================
+# bot-api does its own auth: it accepts either `Authorization: Bot <token>`
+# (bot credential, verified inside the function) or `Authorization: Bearer
+# <jwt>` (human, verified through Supabase Auth). A bot token is not a JWT, so
+# the gateway JWT check has to stay off for this function; every route checks
+# its own credential and every bot route re-checks `server_bots.permissions`.
+[functions.bot-api]
+enabled = true
+verify_jwt = false

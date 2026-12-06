@@ -3,17 +3,22 @@
   import type { IdentityHint } from '$lib/api/tauri';
   import Icon from '$lib/components/ui/Icon.svelte';
   import Avatar from '$lib/components/ui/Avatar.svelte';
+  import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { recoveryAcknowledged } from './Welcome.svelte';
 
   let {
     onBack,
     onReset = null,
+    onModeChange = undefined,
     identityHint: propHint = null,
     initialMode = 'pass',
   }: {
     onBack: () => void;
     /** Called when the user requests a device factory reset from this screen. */
     onReset?: (() => void) | null;
+    /** Notifies parent split-screen left panel when unlock mode switches. */
+    onModeChange?: (mode: 'pass' | 'credentials' | 'recover') => void;
     /** Optional hint showing which identity is being unlocked. */
     identityHint?: IdentityHint | null;
     /** Which unlock form to show first: passphrase or recovery code. */
@@ -65,6 +70,10 @@
     } else if (hint && !hint.hasIdentity) {
       mode = 'credentials';
     }
+  });
+
+  $effect(() => {
+    onModeChange?.(mode);
   });
 
   // Rate-limit cooldown
@@ -133,7 +142,7 @@
     } else if (msg.includes('identity not found') || msg.includes('kayıtlı bir kimlik bulunamadı')) {
       error = 'Kayıtlı bir kimlik bulunamadı. Kullanıcı adı ve parolanızla giriş yapabilir veya yeni bir kimlik oluşturabilirsiniz.';
     } else {
-      error = raw || 'Giriş işlemi tamamlanamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.';
+      error = humanizeError(err, 'Giriş işlemi tamamlanamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.');
     }
   }
 
@@ -159,6 +168,22 @@
       handleError(err);
     } finally {
       loading = false;
+    }
+  }
+
+  async function pasteRecoveryCode() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+        const clip = (await navigator.clipboard.readText()).trim();
+        if (clip) {
+          recoveryCode = clip;
+          toastStore.info('Kurtarma kodu panodan yapıştırıldı.');
+        } else {
+          toastStore.warn('Pano boş.');
+        }
+      }
+    } catch {
+      toastStore.warn('Pano okunamadı — kodu Ctrl+V ile yapıştırabilirsin.');
     }
   }
 
@@ -188,49 +213,62 @@
   }
 </script>
 
-<div class="veil-unlock-card">
-  <div class="veil-unlock-header">
-    {#if mode === 'pass' && hint?.hasIdentity}
-      <div class="veil-unlock-avatar-wrap">
-        <Avatar name={(hint.displayName || hint.username) ?? 'veilanon'} size="xl" hash={hint.avatarHash ?? null} />
+<div class="ld-unlock-view">
+  {#if mode === 'pass' && hint?.hasIdentity}
+    <div class="ld-auth-header">
+      <div class="ld-step-kicker">
+        <Icon name="lock" size={12} />
+        <span>OTURUM AÇ</span>
       </div>
-      <h2 class="veil-unlock-title">{hint.displayName || hint.username}</h2>
-      {#if hint.username}
-        <div class="veil-unlock-tag-badge">
-          <span class="veil-unlock-tag">@{hint.username}</span>
+      <div class="ld-local-identity">
+        <Avatar name={(hint.displayName || hint.username) ?? 'LD Chat'} size="md" hash={hint.avatarHash ?? null} />
+        <div class="ld-local-identity-meta">
+          <h2 class="ld-auth-title" style="margin-bottom: 2px;">{hint.displayName || hint.username}</h2>
+          {#if hint.username}
+            <span class="ld-local-handle">@{hint.username}</span>
+          {/if}
         </div>
-      {/if}
-    {:else if mode === 'credentials'}
-      <div class="veil-lock-icon" aria-hidden="true">
-        <Icon name="user" size={32} />
       </div>
-      <h2 class="veil-unlock-title">Mevcut Kimliğinle Giriş Yap</h2>
-      <p class="veil-unlock-desc">Kullanıcı adını ve parolanı girerek hesabını bu cihaza güvenle yükle.</p>
-    {:else}
-      <div class="veil-lock-icon" aria-hidden="true">
-        <Icon name="shield" size={32} />
+    </div>
+  {:else if mode === 'credentials'}
+    <div class="ld-auth-header">
+      <div class="ld-step-kicker">
+        <Icon name="key" size={12} />
+        <span>OTURUM AÇ</span>
       </div>
-      <h2 class="veil-unlock-title">Parolayı Sıfırla & Hesabı Kurtar</h2>
-      <p class="veil-unlock-desc">Kurtarma kodunuz ile hesabınıza yeni bir parola belirleyerek hesabınızı kurtarın.</p>
-    {/if}
-  </div>
+      <h2 class="ld-auth-title">Mevcut Kimliğimle Giriş Yap</h2>
+      <p class="ld-auth-desc">Kullanıcı adını ve parolanı girerek hesabını bu cihaza güvenle yükle.</p>
+    </div>
+  {:else}
+    <div class="ld-auth-header">
+      <div class="ld-step-kicker">
+        <Icon name="shield" size={12} />
+        <span>HESABI KURTAR</span>
+      </div>
+      <h2 class="ld-auth-title">Hesabı Kurtar</h2>
+      <p class="ld-auth-desc">Kurtarma kodunuzla hesabınıza yeni bir parola belirleyerek erişin.</p>
+    </div>
+  {/if}
 
   {#if error}
-    <div class="veil-alert-error" role="alert">
-      <Icon name="warning" size={16} />
+    <div class="ld-alert-error" role="alert">
+      <Icon name="warning" size={15} />
       <span>{error}</span>
     </div>
   {/if}
 
   {#if mode === 'pass'}
-    <form onsubmit={(e) => { e.preventDefault(); unlock(); }}>
-      <div class="veil-form-group">
-        <label class="veil-form-label" for="unlockPass">Parola</label>
-        <div class="veil-pass-field">
+    <form class="ld-form" onsubmit={(e) => { e.preventDefault(); unlock(); }}>
+      <div class="ld-field">
+        <div class="ld-field-head">
+          <label class="ld-field-label" for="unlockPass">Parola</label>
+          <span class="ld-field-hint">Yerel kasa şifresi</span>
+        </div>
+        <div class="ld-input-wrap">
           <!-- svelte-ignore a11y_autofocus -->
           <input
             id="unlockPass"
-            class="veil-input"
+            class="ld-input has-toggle"
             type={showPass ? 'text' : 'password'}
             bind:value={pass}
             placeholder="Parolanı gir"
@@ -241,65 +279,68 @@
           />
           <button
             type="button"
-            class="btn-icon veil-pass-toggle"
+            class="ld-input-icon-btn"
             title={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
             aria-label={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
             onclick={() => (showPass = !showPass)}
           >
-            <Icon name={showPass ? 'eye-off' : 'eye'} size={16} />
+            <Icon name={showPass ? 'eye-off' : 'eye'} size={15} />
           </button>
         </div>
       </div>
 
-      <label class="veil-remember-box">
-        <input type="checkbox" bind:checked={rememberMe} />
+      <label class="ld-remember-row">
+        <input class="ld-checkbox" type="checkbox" bind:checked={rememberMe} />
         <span>Bu cihazda beni hatırla (Açılışta parola sorma)</span>
       </label>
 
-      <div class="veil-form-row">
-        <button type="button" class="btn btn-secondary" onclick={onBack}>
-          <Icon name="arrow-left" size={16} />
-          Geri
+      <div class="ld-form-actions">
+        <button type="button" class="ld-btn-back" onclick={onBack}>
+          <Icon name="arrow-left" size={15} />
+          <span>Geri</span>
         </button>
-        <button type="submit" class="btn btn-primary" disabled={!canSubmit}>
+        <button type="submit" class="ld-btn-submit" disabled={!canSubmit}>
           {#if loading}
             <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-            Açılıyor…
+            <span>Açılıyor…</span>
           {:else if cooldown > 0}
-            <Icon name="lock" size={16} />
-            Bekle ({cooldown} sn)
+            <Icon name="lock" size={15} />
+            <span>Bekle ({cooldown} sn)</span>
           {:else}
-            Kilidi Aç
+            <Icon name="unlock" size={15} />
+            <span>Kilidi Aç</span>
           {/if}
         </button>
       </div>
     </form>
 
-    <div class="veil-unlock-links">
-      <button type="button" class="veil-recovery-link" onclick={switchToCredentials}>
-        <Icon name="user" size={14} />
-        Farklı bir hesapla giriş yap
+    <div class="ld-auth-links">
+      <button type="button" class="ld-text-link" onclick={switchToCredentials}>
+        <Icon name="user" size={13} />
+        <span>Farklı bir hesapla giriş yap</span>
       </button>
-      <button type="button" class="veil-recovery-link" onclick={switchToRecover}>
-        <Icon name="key" size={14} />
-        Parolanı mı unuttun? Kurtarma kodu ile sıfırla
+      <button type="button" class="ld-text-link" onclick={switchToRecover}>
+        <Icon name="key" size={13} />
+        <span>Parolanı mı unuttun? Kurtarma kodu ile sıfırla</span>
       </button>
       {#if onReset}
-        <button type="button" class="veil-reset-link" onclick={onReset}>
-          <Icon name="trash" size={14} />
-          Kod da mı yok? Cihazı sıfırla
+        <button type="button" class="ld-text-link danger" onclick={onReset}>
+          <Icon name="trash" size={13} />
+          <span>Kod da mı yok? Cihazı sıfırla</span>
         </button>
       {/if}
     </div>
 
   {:else if mode === 'credentials'}
-    <form onsubmit={(e) => { e.preventDefault(); unlock(); }}>
-      <div class="veil-form-group">
-        <label class="veil-form-label" for="loginUsername">Kullanıcı Adı</label>
+    <form class="ld-form" onsubmit={(e) => { e.preventDefault(); unlock(); }}>
+      <div class="ld-field">
+        <div class="ld-field-head">
+          <label class="ld-field-label" for="loginUsername">Kullanıcı Adı</label>
+        </div>
         <!-- svelte-ignore a11y_autofocus -->
         <input
           id="loginUsername"
-          class="veil-input"
+          class="ld-input"
           type="text"
           bind:value={username}
           placeholder="kullaniciadi"
@@ -310,75 +351,82 @@
         />
       </div>
 
-      <div class="veil-form-group">
-        <label class="veil-form-label" for="loginPass">Parola</label>
-        <div class="veil-pass-field">
+      <div class="ld-field">
+        <div class="ld-field-head">
+          <label class="ld-field-label" for="loginPass">Parola</label>
+          <span class="ld-field-hint">En az 8 karakter</span>
+        </div>
+        <div class="ld-input-wrap">
           <input
             id="loginPass"
-            class="veil-input"
+            class="ld-input has-toggle"
             type={showPass ? 'text' : 'password'}
             bind:value={pass}
-            placeholder="Parolanı gir (en az 8 karakter)"
+            placeholder="••••••••"
             autocomplete="current-password"
             spellcheck={false}
             required
           />
           <button
             type="button"
-            class="btn-icon veil-pass-toggle"
+            class="ld-input-icon-btn"
             title={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
             aria-label={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
             onclick={() => (showPass = !showPass)}
           >
-            <Icon name={showPass ? 'eye-off' : 'eye'} size={16} />
+            <Icon name={showPass ? 'eye-off' : 'eye'} size={15} />
           </button>
         </div>
       </div>
 
-      <label class="veil-remember-box">
-        <input type="checkbox" bind:checked={rememberMe} />
+      <label class="ld-remember-row">
+        <input class="ld-checkbox" type="checkbox" bind:checked={rememberMe} />
         <span>Bu cihazda beni hatırla (Açılışta parola sorma)</span>
       </label>
 
-      <div class="veil-form-row">
-        <button type="button" class="btn btn-secondary" onclick={onBack}>
-          <Icon name="arrow-left" size={16} />
-          Geri
+      <div class="ld-form-actions">
+        <button type="button" class="ld-btn-back" onclick={onBack}>
+          <Icon name="arrow-left" size={15} />
+          <span>Geri</span>
         </button>
-        <button type="submit" class="btn btn-primary" disabled={!canSubmit}>
+        <button type="submit" class="ld-btn-submit" disabled={!canSubmit}>
           {#if loading}
             <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-            Giriş Yapılıyor…
+            <span>Giriş Yapılıyor…</span>
           {:else if cooldown > 0}
-            <Icon name="lock" size={16} />
-            Bekle ({cooldown} sn)
+            <Icon name="lock" size={15} />
+            <span>Bekle ({cooldown} sn)</span>
           {:else}
-            Giriş Yap
+            <span>Giriş Yap</span>
+            <Icon name="arrow-right" size={15} />
           {/if}
         </button>
       </div>
     </form>
 
-    <div class="veil-unlock-links">
+    <div class="ld-auth-links">
       {#if hint?.hasIdentity}
-        <button type="button" class="veil-recovery-link" onclick={switchToPass}>
-          <Icon name="arrow-left" size={14} />
-          Cihazdaki kayıtlı hesaba dön
+        <button type="button" class="ld-text-link" onclick={switchToPass}>
+          <Icon name="arrow-left" size={13} />
+          <span>Cihazdaki kayıtlı hesaba dön</span>
         </button>
       {/if}
-      <button type="button" class="veil-recovery-link" onclick={switchToRecover}>
-        <Icon name="shield" size={14} />
-        Parolanı mı unuttun? Kurtarma kodu ile sıfırla
+      <button type="button" class="ld-text-link" onclick={switchToRecover}>
+        <Icon name="shield" size={13} />
+        <span>Parolanı mı unuttun? Kurtarma kodu ile sıfırla</span>
       </button>
     </div>
 
   {:else}
-    <form onsubmit={(e) => { e.preventDefault(); unlock(); }}>
-      <div class="veil-form-group">
-        <label class="veil-form-label" for="recoveryUser">Kullanıcı Adı</label>
+    <form class="ld-form" onsubmit={(e) => { e.preventDefault(); unlock(); }}>
+      <div class="ld-field">
+        <div class="ld-field-head">
+          <label class="ld-field-label" for="recoveryUser">Kullanıcı Adı</label>
+          <span class="ld-field-hint">Kurtarılacak hesap</span>
+        </div>
         <input
           id="recoveryUser"
-          class="veil-input"
+          class="ld-input"
           type="text"
           bind:value={username}
           placeholder={hint?.username ?? 'kullaniciadi'}
@@ -386,82 +434,102 @@
           spellcheck={false}
           required={!hint?.username}
         />
-        <span class="veil-form-desc">Kurtarmak istediğiniz hesabın kullanıcı adı</span>
       </div>
 
-      <div class="veil-form-group">
-        <label class="veil-form-label" for="recoveryCode">Kurtarma Kodu (Acil Durum Kiti)</label>
-        <!-- svelte-ignore a11y_autofocus -->
-        <input
-          id="recoveryCode"
-          class="veil-input veil-mono-input"
-          type="text"
-          bind:value={recoveryCode}
-          placeholder="Kurtarma kodunuzu girin veya yapıştırın"
-          autocomplete="off"
-          spellcheck={false}
-          autofocus
-          required
-        />
-      </div>
-
-      <div class="veil-form-group">
-        <label class="veil-form-label" for="newPass">Yeni Parola Belirleyin</label>
-        <div class="veil-pass-field">
+      <div class="ld-field">
+        <div class="ld-field-head">
+          <label class="ld-field-label" for="recoveryCode">Kurtarma Kodu</label>
+          <span class="ld-field-hint">Acil Durum Kiti</span>
+        </div>
+        <div class="ld-input-wrap">
+          <!-- svelte-ignore a11y_autofocus -->
           <input
-            id="newPass"
-            class="veil-input"
-            type={showNewPass ? 'text' : 'password'}
-            bind:value={newPass}
-            placeholder="En az 8 karakter"
-            autocomplete="new-password"
+            id="recoveryCode"
+            class="ld-input ld-mono has-paste"
+            type="text"
+            bind:value={recoveryCode}
+            placeholder="XXXX-XXXX-XXXX-XXXX"
+            autocomplete="off"
             spellcheck={false}
+            autofocus
             required
           />
           <button
             type="button"
-            class="btn-icon veil-pass-toggle"
-            title={showNewPass ? 'Parolayı gizle' : 'Parolayı göster'}
-            aria-label={showNewPass ? 'Parolayı gizle' : 'Parolayı göster'}
-            onclick={() => (showNewPass = !showNewPass)}
+            class="ld-paste-btn"
+            onclick={pasteRecoveryCode}
+            title="Panodan kurtarma kodunu yapıştır"
           >
-            <Icon name={showNewPass ? 'eye-off' : 'eye'} size={16} />
+            Yapıştır
           </button>
         </div>
       </div>
 
-      <div class="veil-form-group">
-        <label class="veil-form-label" for="confirmNewPass">Yeni Parolayı Doğrulayın</label>
-        <div class="veil-pass-field">
-          <input
-            id="confirmNewPass"
-            class="veil-input"
-            type={showNewPass ? 'text' : 'password'}
-            bind:value={confirmNewPass}
-            placeholder="Yeni parolayı tekrar girin"
-            autocomplete="new-password"
-            spellcheck={false}
-            required
-          />
+      <div class="ld-field">
+        <div class="ld-pass-grid">
+          <div class="ld-field">
+            <div class="ld-field-head">
+              <label class="ld-field-label" for="newPass">Yeni Parola</label>
+              <span class="ld-field-hint">En az 8</span>
+            </div>
+            <div class="ld-input-wrap">
+              <input
+                id="newPass"
+                class="ld-input has-toggle"
+                type={showNewPass ? 'text' : 'password'}
+                bind:value={newPass}
+                placeholder="••••••••"
+                autocomplete="new-password"
+                spellcheck={false}
+                required
+              />
+              <button
+                type="button"
+                class="ld-input-icon-btn"
+                title={showNewPass ? 'Parolayı gizle' : 'Parolayı göster'}
+                aria-label={showNewPass ? 'Parolayı gizle' : 'Parolayı göster'}
+                onclick={() => (showNewPass = !showNewPass)}
+              >
+                <Icon name={showNewPass ? 'eye-off' : 'eye'} size={15} />
+              </button>
+            </div>
+          </div>
+
+          <div class="ld-field">
+            <div class="ld-field-head">
+              <label class="ld-field-label" for="confirmNewPass">Yeni Parolayı Doğrula</label>
+            </div>
+            <input
+              id="confirmNewPass"
+              class="ld-input"
+              class:error={passMismatch}
+              type={showNewPass ? 'text' : 'password'}
+              bind:value={confirmNewPass}
+              placeholder="••••••••"
+              autocomplete="new-password"
+              spellcheck={false}
+              required
+            />
+          </div>
         </div>
         {#if passMismatch}
-          <span class="veil-form-error">Parolalar eşleşmiyor!</span>
+          <span class="ld-field-error" role="alert">Parolalar eşleşmiyor.</span>
         {/if}
-        <p class="veil-form-desc">Kurtarma kodu doğrulandığında yeni parolanız kaydedilir ve hesabınıza giriş yapılır.</p>
+        <span class="ld-field-subhint">Kurtarma kodu doğrulandığında yeni parolanız kaydedilir ve giriş yapılır.</span>
       </div>
 
-      <div class="veil-form-row">
-        <button type="button" class="btn btn-secondary" onclick={backFromRecover}>
-          <Icon name="arrow-left" size={16} />
-          Geri
+      <div class="ld-form-actions">
+        <button type="button" class="ld-btn-back" onclick={backFromRecover}>
+          <Icon name="arrow-left" size={15} />
+          <span>Geri</span>
         </button>
-        <button type="submit" class="btn btn-primary" disabled={!canSubmit}>
+        <button type="submit" class="ld-btn-submit" disabled={!canSubmit}>
           {#if loading}
             <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-            Sıfırlanıyor…
+            <span>Sıfırlanıyor…</span>
           {:else}
-            <Icon name="shield" size={16} />
-            Parolayı Sıfırla ve Giriş Yap
+            <Icon name="shield" size={15} />
+            <span>Parolayı Sıfırla ve Giriş Yap</span>
           {/if}
         </button>
       </div>
@@ -470,31 +538,34 @@
 </div>
 
 <style>
-  .veil-remember-box {
+  .ld-unlock-view {
+    width: 100%;
+  }
+
+  .ld-local-identity {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    margin-bottom: var(--space-4);
-    font-size: var(--text-xs);
-    color: var(--veil-text-secondary);
-    cursor: pointer;
-    user-select: none;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #14181f;
+    border: 1px solid #232934;
+    margin-top: 2px;
   }
-  .veil-remember-box input[type="checkbox"] {
-    accent-color: var(--veil-brand);
-    width: 16px;
-    height: 16px;
-    cursor: pointer;
-    border-radius: var(--radius-sm);
-  }
-  .veil-remember-box:hover {
-    color: var(--veil-text-primary);
-  }
-  .veil-unlock-links {
+
+  .ld-local-identity-meta {
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
-    margin-top: var(--space-3);
-    align-items: center;
+    gap: 2px;
+  }
+
+  .ld-local-handle {
+    font-family: 'JetBrains Mono', 'Fira Code', var(--font-mono);
+    font-size: 11.5px;
+    color: #34d399;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

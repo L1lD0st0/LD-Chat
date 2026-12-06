@@ -1,39 +1,50 @@
 {
   "$schema": "https://schema.tauri.app/capability/2",
   "identifier": "default",
-  "description": "Default veilanon capabilities — minimal privilege, scoped filesystem and opener",
+  "description": "Default LD Chat capabilities — minimal privilege, scoped filesystem, window controls, updater and opener",
   "platforms": ["macOS", "windows", "linux"],
   "windows": ["main"],
   "permissions": [
     "core:default",
     "core:window:default",
+    "core:window:allow-close",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-minimize",
+    "core:window:allow-unminimize",
+    "core:window:allow-maximize",
+    "core:window:allow-unmaximize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-set-focus",
+    "core:window:allow-start-dragging",
     "core:tray:default",
     "core:path:default",
     "core:event:default",
     "core:app:default",
     {
       "identifier": "fs:allow-read-text-file",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }, { "path": "$APPDATA/com.aegissoft.veilanon" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }, { "path": "$APPDATA/com.ldchat.desktop" }]
     },
     {
       "identifier": "fs:allow-write-text-file",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }, { "path": "$APPDATA/com.aegissoft.veilanon" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }, { "path": "$APPDATA/com.ldchat.desktop" }]
     },
     {
       "identifier": "fs:allow-read-dir",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }, { "path": "$APPDATA/com.aegissoft.veilanon" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }, { "path": "$APPDATA/com.ldchat.desktop" }]
     },
     {
       "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }, { "path": "$APPDATA/com.aegissoft.veilanon" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }, { "path": "$APPDATA/com.ldchat.desktop" }]
     },
     {
       "identifier": "fs:allow-exists",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }, { "path": "$APPDATA/com.aegissoft.veilanon" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }, { "path": "$APPDATA/com.ldchat.desktop" }]
     },
     {
       "identifier": "fs:allow-remove",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }, { "path": "$APPDATA/com.aegissoft.veilanon" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }, { "path": "$APPDATA/com.ldchat.desktop" }]
     },
     "dialog:default",
     "dialog:allow-open",
@@ -41,13 +52,14 @@
     "dialog:allow-message",
     {
       "identifier": "shell:allow-open",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }]
     },
     "notification:default",
     "notification:allow-request-permission",
     "notification:allow-notify",
     "process:default",
     "process:allow-restart",
+    "updater:default",
     "clipboard-manager:default",
     "clipboard-manager:allow-read-text",
     "clipboard-manager:allow-write-text",
@@ -55,15 +67,11 @@
     {
       "identifier": "opener:allow-open-url",
       "allow": [
+        { "url": "https://example.com/**" },
         { "url": "https://veilanon.com/**" },
         { "url": "https://www.veilanon.com/**" },
-        { "url": "https://veilanon.online/**" },
-        { "url": "https://veilanon.info/**" },
         { "url": "https://github.com/**" },
         { "url": "https://www.github.com/**" },
-        { "url": "https://aegissoft.com.tr/**" },
-        { "url": "https://www.aegissoft.com.tr/**" },
-        { "url": "https://buymeacoffee.com/**" },
         { "url": "https://google.com/**" },
         { "url": "https://www.google.com/**" },
         { "url": "https://youtube.com/**" },
@@ -89,11 +97,11 @@
     },
     {
       "identifier": "opener:allow-reveal-item-in-dir",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }]
     },
     {
       "identifier": "opener:allow-open-path",
-      "allow": [{ "path": "$APPDATA/com.aegissoft.veilanon/**" }]
+      "allow": [{ "path": "$APPDATA/com.ldchat.desktop/**" }]
     },
     "autostart:default",
     "autostart:allow-enable",

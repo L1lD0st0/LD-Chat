@@ -1,24 +1,36 @@
 <script lang="ts">
-  import { tick, onDestroy } from 'svelte';
+  import { tick, onDestroy, onMount } from 'svelte';
   import { messageStore } from '$lib/stores/messages';
   import { authStore } from '$lib/stores/auth';
   import { toastStore } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
-  import { fileApi, messageApi, presenceApi, privacyToolsApi, type GifResult, type LinkPreviewResult } from '$lib/api/tauri';
+  import { fileApi, messageApi, presenceApi, privacyToolsApi, memberApi, type MemberInfo, type GifResult, type LinkPreviewResult } from '$lib/api/tauri';
   import { permissionsStore } from '$lib/stores/permissions';
   import { formatTimeoutRemaining } from '$lib/utils/permissions';
   import { open, type DialogFilter } from '@tauri-apps/plugin-dialog';
   import Icon, { type IconName } from '../ui/Icon.svelte';
+  import Avatar from '../ui/Avatar.svelte';
   import EmojiGifPicker from './EmojiGifPicker.svelte';
+  import GifPicker from './GifPicker.svelte';
+  import type { GiphyGif } from '$lib/utils/giphy';
   import { draftStore } from '$lib/stores/drafts';
   import { extractImageFromClipboard } from '$lib/utils/clipboard';
   import type { Message } from '$lib/stores/messages';
   import { detectDomains, containsUnsuppressedLink } from '$lib/utils/domainDetector';
+  import { listCommands, type BotCommand } from '$lib/bots/api';
+  import { privacySettingsStore } from '$lib/stores/privacySettings';
 
-  let { channelId, placeholder = 'Mesaj yaz...' } = $props<{
+  let { channelId, placeholder = 'Mesaj yaz...', slowModeSeconds = 0 } = $props<{
     channelId: string;
     placeholder?: string;
+    slowModeSeconds?: number;
   }>();
+
+  function formatSlowModeLabel(sec: number): string {
+    if (sec >= 3600) return `${Math.round(sec / 3600)} sa`;
+    if (sec >= 60) return `${Math.round(sec / 60)} dk`;
+    return `${sec} sn`;
+  }
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -28,66 +40,158 @@
   let inputFocused = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let pickerOpen = $state(false);
+  let gifPickerOpen = $state(false);
   let uploadMenuOpen = $state(false);
   let pendingFiles = $state<Array<{ name: string; fileId: string; r2Key: string; sizeBytes: number; mimeTypeHint: string | null; contentKeyCiphertext?: string | null }>>([]);
   let uploading = $state(false);
 
-  // Disappearing messages preset state
-  let disappearSeconds = $state<number | null>(null);
-  let disappearMenuOpen = $state(false);
-  let customDisappearVal = $state<number>(10);
-  let customDisappearUnit = $state<'seconds' | 'minutes' | 'hours' | 'days' | 'weeks'>('minutes');
-  let showCustomDisappear = $state(false);
+  // ── Eğik çizgi komut menüsü ──────────────────────────────────────────────
+  let slashCommands = $state<BotCommand[]>([]);
+  let slashLoading = $state(false);
+  let slashError = $state(false);
+  let slashIndex = $state(0);
+  let slashDismissed = $state(false);
 
-  const DISAPPEAR_PRESETS = [
-    { label: 'Süresiz (Kalıcı)', value: null },
-    { label: '10 saniye', value: 10 },
-    { label: '30 saniye', value: 30 },
-    { label: '1 dakika', value: 60 },
-    { label: '5 dakika', value: 300 },
-    { label: '1 saat', value: 3600 },
-    { label: '24 saat', value: 86400 },
-    { label: '7 gün', value: 604800 },
-  ];
-
-  function applyCustomDisappear() {
-    let multiplier = 1;
-    if (customDisappearUnit === 'seconds') multiplier = 1;
-    else if (customDisappearUnit === 'minutes') multiplier = 60;
-    else if (customDisappearUnit === 'hours') multiplier = 3600;
-    else if (customDisappearUnit === 'days') multiplier = 86400;
-    else if (customDisappearUnit === 'weeks') multiplier = 604800;
-    const val = Math.max(1, Number(customDisappearVal) || 1);
-    disappearSeconds = val * multiplier;
-    disappearMenuOpen = false;
-    showCustomDisappear = false;
-  }
-
-  const disappearBadgeText = $derived.by(() => {
-    if (!disappearSeconds) return null;
-    if (disappearSeconds < 60) return `${disappearSeconds}sn`;
-    if (disappearSeconds < 3600) {
-      const m = Math.floor(disappearSeconds / 60);
-      const s = disappearSeconds % 60;
-      return s > 0 ? `${m}dk ${s}sn` : `${m}dk`;
-    }
-    if (disappearSeconds < 86400) {
-      const h = Math.floor(disappearSeconds / 3600);
-      const m = Math.floor((disappearSeconds % 3600) / 60);
-      return m > 0 ? `${h}sa ${m}dk` : `${h}sa`;
-    }
-    if (disappearSeconds < 604800) {
-      const d = Math.floor(disappearSeconds / 86400);
-      const h = Math.floor((disappearSeconds % 86400) / 3600);
-      return h > 0 ? `${d}g ${h}sa` : `${d}g`;
-    }
-    const w = Math.floor(disappearSeconds / 604800);
-    const d = Math.floor((disappearSeconds % 604800) / 86400);
-    return d > 0 ? `${w}hf ${d}g` : `${w}hf`;
+  const slashQuery = $derived.by<string | null>(() => {
+    const match = /^\/([^\s]*)$/.exec(content);
+    return match ? match[1].toLowerCase() : null;
   });
 
-  let textareaScrollHeight = $state(0);
-  const isMultiline = $derived(content.includes('\n') || textareaScrollHeight > 42);
+  const slashMatches = $derived.by(() => {
+    if (slashQuery === null) return [] as BotCommand[];
+    return slashCommands
+      .filter((command) => !slashQuery || command.name.toLowerCase().startsWith(slashQuery))
+      .slice(0, 8);
+  });
+
+  const slashOpen = $derived(slashQuery !== null && !slashDismissed && Boolean(ui.activeSpaceId));
+  // ── @mention autocomplete ──────────────────────────────────────────────
+  let mentionMembers = $state<MemberInfo[]>([]);
+  let mentionMembersSpaceId = $state<string | null>(null);
+  let mentionIndex = $state(0);
+  let mentionDismissed = $state(false);
+  let mentionLoading = $state(false);
+  let cursorPos = $state(0);
+
+  function updateCursorPos() {
+    cursorPos = textareaEl?.selectionStart ?? content.length;
+  }
+
+  const mentionToken = $derived.by<{ query: string; start: number; end: number } | null>(() => {
+    const end = Math.min(cursorPos, content.length);
+    const before = content.slice(0, end);
+    const match = /(^|\s)@([^\s@]{0,40})$/.exec(before);
+    if (!match) return null;
+    const start = match.index + match[1].length;
+    return { query: match[2], start, end };
+  });
+
+  const mentionOpen = $derived(
+    mentionToken !== null && !mentionDismissed && Boolean(ui.activeSpaceId) && !slashOpen,
+  );
+
+  const canMentionEveryone = $derived(
+    $permissionsStore.isOwner || $permissionsStore.isAdmin || $permissionsStore.has('mention_everyone'),
+  );
+
+  const mentionMatches = $derived.by(() => {
+    if (!mentionToken) return [] as Array<{ id: string; username: string; name: string; avatarHash?: string | null; online?: boolean; special?: boolean }>;
+    const q = mentionToken.query.toLowerCase();
+    const specials = canMentionEveryone
+      ? [
+          { id: '@everyone', username: 'everyone', name: 'everyone', special: true, avatarHash: null, online: false },
+          { id: '@here', username: 'here', name: 'here', special: true, avatarHash: null, online: false },
+        ]
+      : [];
+    const people = mentionMembers
+      .filter((m) => {
+        if (!q) return true;
+        return (m.username ?? '').toLowerCase().includes(q) || (m.displayName ?? '').toLowerCase().includes(q);
+      })
+      .map((m) => ({
+        id: m.userId,
+        username: m.username,
+        name: m.displayName || m.username,
+        avatarHash: m.avatarHash ?? null,
+        online: m.onlineStatus !== 'offline',
+        special: false,
+      }));
+    return [...specials, ...people].filter((m) => !q || m.username.toLowerCase().includes(q) || m.name.toLowerCase().includes(q)).slice(0, 8);
+  });
+
+  const mentionActiveIndex = $derived(Math.min(mentionIndex, Math.max(mentionMatches.length - 1, 0)));
+
+  $effect(() => {
+    const spaceId = ui.activeSpaceId ?? null;
+    if (spaceId !== mentionMembersSpaceId) {
+      mentionMembersSpaceId = spaceId;
+      mentionMembers = [];
+      mentionLoading = false;
+    }
+  });
+
+  $effect(() => {
+    if (!mentionOpen || mentionMembers.length > 0 || mentionLoading) return;
+    const spaceId = ui.activeSpaceId;
+    if (!spaceId) return;
+    const targetSpace = spaceId;
+    mentionLoading = true;
+    memberApi.list(targetSpace)
+      .then((rows) => {
+        if (ui.activeSpaceId === targetSpace) {
+          mentionMembers = rows;
+        }
+      })
+      .catch(() => {
+        if (ui.activeSpaceId === targetSpace) {
+          mentionMembers = [];
+        }
+      })
+      .finally(() => { mentionLoading = false; });
+  });
+
+  const slashActiveIndex = $derived(Math.min(slashIndex, Math.max(slashMatches.length - 1, 0)));
+
+  $effect(() => {
+    if (slashQuery === null) return;
+    const spaceId = ui.activeSpaceId;
+    if (!spaceId) return;
+    let cancelled = false;
+    slashLoading = true;
+    slashError = false;
+    listCommands(spaceId)
+      .then((commands) => {
+        if (!cancelled) slashCommands = commands;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        slashCommands = [];
+        slashError = true;
+      })
+      .finally(() => {
+        if (!cancelled) slashLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  // Menü her açıldığında / sorgu değiştiğinde seçimi başa al.
+  $effect(() => {
+    void slashQuery;
+    slashIndex = 0;
+    slashDismissed = false;
+  });
+
+  function completeCommand(command: BotCommand) {
+    content = `/${command.name} `;
+    slashDismissed = true;
+    syncDraft();
+    void tick().then(() => {
+      textareaEl?.focus();
+      resizeTextarea();
+    });
+  }
 
   // Link preview detection and sender toggle
   let linkPreview = $state<LinkPreviewResult | null>(null);
@@ -96,46 +200,18 @@
   let dismissedUrl = $state<string | null>(null);
   let linkPreviewDebounce: ReturnType<typeof setTimeout> | null = null;
 
-  const isGifContent = $derived(
-    content.includes('![') && /!\[[^\]]*\]\(https?:\/\/[^)]+\)/.test(content)
-  );
-  const containsGifDomain = $derived.by(() => {
-    const lower = content.toLowerCase();
-    return lower.includes('tenor.com') || lower.includes('giphy.com') || lower.includes('media.giphy') || lower.includes('.gif');
-  });
-  const shouldSuppressPreview = $derived(isGifContent || containsGifDomain);
-
   const detectedUrl = $derived.by(() => {
-    if (shouldSuppressPreview) return null;
+    // Use universal domain detector — catches all domains worldwide, not just http/https
     const domains = detectDomains(content);
     const first = domains.find(d => !d.suppressed);
-    // Direct gif url should not trigger link preview card
-    if (first?.url && (first.url.toLowerCase().endsWith('.gif') || first.url.includes('tenor.com') || first.url.includes('giphy.com'))) {
-      return null;
-    }
     return first?.url ?? null;
   });
 
-  const hasTopStack = $derived(
-    Boolean(
-      (ui.replyTo && ui.replyTo.channelId === channelId) ||
-      pendingFiles.length > 0 ||
-      (!shouldSuppressPreview && detectedUrl && dismissedUrl !== detectedUrl && (linkPreview || linkPreviewLoading))
-    )
-  );
-
   $effect(() => {
-    if (shouldSuppressPreview) {
-      if (linkPreviewDebounce) clearTimeout(linkPreviewDebounce);
-      linkPreview = null;
-      linkPreviewLoading = false;
-      dismissedUrl = null;
-      linkPreviewEnabled = true;
-      return;
-    }
     const url = detectedUrl;
+    const allowPreview = $privacySettingsStore.linkPreviews;
     if (linkPreviewDebounce) clearTimeout(linkPreviewDebounce);
-    if (!url || url === dismissedUrl) {
+    if (!allowPreview || !url || url === dismissedUrl) {
       linkPreview = null;
       linkPreviewLoading = false;
       return;
@@ -230,9 +306,15 @@
 
       // 2. Load draft for the channel we are entering
       activeTrackedChannel = nextChannel;
+      uploadMenuOpen = false;
+      pickerOpen = false;
+      gifPickerOpen = false;
+      mentionDismissed = false;
+      slashDismissed = false;
       if (nextChannel) {
         const draft = draftStore.getDraft(nextChannel);
         content = draft?.content ?? '';
+        cursorPos = content.length;
         pendingFiles = draft?.files ? [...draft.files] : [];
         if (draft?.replyTo) {
           uiStore.setReplyTo(draft.replyTo);
@@ -245,6 +327,32 @@
         resizeTextarea();
       });
     }
+  });
+
+  onMount(() => {
+    function handleOutsideMouseDown(e: MouseEvent) {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (uploadMenuOpen && !target.closest('.veil-upload-wrap')) {
+        uploadMenuOpen = false;
+      }
+      if (pickerOpen && !target.closest('.veil-eg-wrap')) {
+        pickerOpen = false;
+      }
+      if (gifPickerOpen && !target.closest('.veil-send-wrap')) {
+        gifPickerOpen = false;
+      }
+      if (mentionOpen && !target.closest('.veil-mention-menu') && !target.closest('.veil-message-textarea')) {
+        mentionDismissed = true;
+      }
+      if (slashOpen && !target.closest('.veil-slash-menu') && !target.closest('.veil-message-textarea')) {
+        slashDismissed = true;
+      }
+    }
+    window.addEventListener('mousedown', handleOutsideMouseDown);
+    return () => {
+      window.removeEventListener('mousedown', handleOutsideMouseDown);
+    };
   });
 
   onDestroy(() => {
@@ -270,6 +378,10 @@
 
   function sendTyping() {
     if (!channelId) return;
+    if (!$privacySettingsStore.showTypingIndicator) {
+      if (typingSent) stopTypingNow(channelId);
+      return;
+    }
     if (typingTimer) clearTimeout(typingTimer);
     if (!typingSent) {
       typingSent = true;
@@ -322,13 +434,19 @@
         mimeTypeHint: f.mimeTypeHint,
         fileName: f.name,
       }));
-      await messageStore.sendMessage(channelId, messageToSend, replyTarget?.messageId, attachments, disappearSeconds);
+      await messageStore.sendMessage(channelId, messageToSend, replyTarget?.messageId, attachments);
       draftStore.clearDraft(channelId);
       uiStore.setReplyTo(null);
     } catch (err) {
-      content = prev;
-      pendingFiles = files;
-      syncDraft();
+      // A failed send must not overwrite text the user typed after pressing
+      // Enter. Restore the previous draft only while the composer is still
+      // empty (the state right after a send), never over new input.
+      const draftUnchanged = content.trim() === '' && pendingFiles.length === 0;
+      if (draftUnchanged) {
+        content = prev;
+        pendingFiles = files;
+        syncDraft();
+      }
       const errorMsg = String(err);
       if (errorMsg.includes('Kullanıcının genel anahtarı henüz kayıtlı değil')) {
         toastStore.error('Karşının anahtarı henüz senkronize edilmemiş. Karşı taraf uygulamayı açtığında otomatik düzelecek.');
@@ -338,13 +456,8 @@
         toastStore.error('Mesaj içeriği boş olamaz.');
       } else {
         toastStore.error('Mesaj gönderilemedi. Yeniden deneniyor...');
-        setTimeout(() => {
-          if (prev.trim()) {
-            content = prev;
-            pendingFiles = files;
-            syncDraft();
-          }
-        }, 2000);
+        // No delayed re-restore here: a timer would clobber whatever the user
+        // typed during the next two seconds, which was the original bug.
       }
     } finally {
       sending = false;
@@ -360,13 +473,13 @@
     const lastOwn = [...list].reverse().find(m => m.senderId === myId || m.isOwn || m.senderId === 'self');
     const hasAtt = !!(lastOwn && Array.isArray((lastOwn as any).attachments) && (lastOwn as any).attachments.length > 0);
     if (!lastOwn || (!lastOwn.content && !hasAtt)) return;
-    const next = await uiStore.promptInput('Mesajı düzenle:', {
-      title: 'Son Mesajı Düzenle',
-      confirmLabel: 'Kaydet',
-      defaultValue: lastOwn.content ?? '',
-    });
-    if (next === null || next.trim() === (lastOwn.content ?? '')) return;
     try {
+      const next = await uiStore.promptInput('Mesajı düzenle:', {
+        title: 'Son Mesajı Düzenle',
+        confirmLabel: 'Kaydet',
+        defaultValue: lastOwn.content ?? '',
+      });
+      if (next === null || next.trim() === (lastOwn.content ?? '')) return;
       const edited = await messageApi.edit(lastOwn.id, next.trim());
       messageStore.patchMessage(channelId, lastOwn.id, {
         content: edited.content,
@@ -375,30 +488,95 @@
       toastStore.success('Mesaj düzenlendi.');
     } catch {
       toastStore.error('Mesaj düzenlenemedi.');
+    } finally {
+      void tick().then(() => textareaEl?.focus());
     }
   }
 
+  function completeMention(name: string): void {
+    const tok = mentionToken;
+    const inserted = `@${name} `;
+    let nextPos: number;
+    if (tok) {
+      content = `${content.slice(0, tok.start)}${inserted}${content.slice(tok.end)}`;
+      nextPos = tok.start + inserted.length;
+    } else {
+      content = content.replace(/(^|\s)@([^\s@]{0,40})$/, (_m, lead) => `${lead}${inserted}`);
+      nextPos = content.length;
+    }
+    cursorPos = nextPos;
+    mentionDismissed = true;
+    void tick().then(() => {
+      textareaEl?.focus();
+      textareaEl?.setSelectionRange(nextPos, nextPos);
+      resizeTextarea();
+      syncDraft();
+    });
+  }
+
   function onKeydown(e: KeyboardEvent) {
+    if (mentionOpen) {
+      if (e.key === 'ArrowDown' && mentionMatches.length > 0) {
+        e.preventDefault();
+        mentionIndex = (mentionActiveIndex + 1) % mentionMatches.length;
+        return;
+      }
+      if (e.key === 'ArrowUp' && mentionMatches.length > 0) {
+        e.preventDefault();
+        mentionIndex = (mentionActiveIndex - 1 + mentionMatches.length) % mentionMatches.length;
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && mentionMatches.length > 0) {
+        e.preventDefault();
+        completeMention(mentionMatches[mentionActiveIndex].username);
+        return;
+      }
+      if (e.key === 'Escape' || e.key === ' ') {
+        if (e.key === 'Escape') e.preventDefault();
+        mentionDismissed = true;
+        return;
+      }
+    }
+    if (slashOpen) {
+      if (e.key === 'ArrowDown' && slashMatches.length > 0) {
+        e.preventDefault();
+        slashIndex = (slashActiveIndex + 1) % slashMatches.length;
+        return;
+      }
+      if (e.key === 'ArrowUp' && slashMatches.length > 0) {
+        e.preventDefault();
+        slashIndex = (slashActiveIndex - 1 + slashMatches.length) % slashMatches.length;
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && slashMatches.length > 0) {
+        e.preventDefault();
+        completeCommand(slashMatches[slashActiveIndex]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        slashDismissed = true;
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       send();
     } else if (e.key === 'Escape') {
-      if (disappearMenuOpen) {
+      if (gifPickerOpen) {
         e.preventDefault();
-        disappearMenuOpen = false;
-      }
-      if (uploadMenuOpen) {
+        gifPickerOpen = false;
+      } else if (uploadMenuOpen) {
         e.preventDefault();
         uploadMenuOpen = false;
-      }
-      if (ui.replyTo) {
+      } else if (pickerOpen) {
+        e.preventDefault();
+        pickerOpen = false;
+      } else if (ui.replyTo) {
         e.preventDefault();
         uiStore.setReplyTo(null);
         syncDraft();
-      }
-      if (pickerOpen) {
-        e.preventDefault();
-        pickerOpen = false;
       }
     } else if (e.key === 'ArrowUp' && content === '' && pendingFiles.length === 0) {
       e.preventDefault();
@@ -409,18 +587,13 @@
   function resizeTextarea() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
-    // Gönderim sonrası bayat yükseklik: içerik boşsa CSS min-height devreye
-    // girsin (style.height '' olur) — altta kalıcı boş satır kalmaz.
-    if (!content.trim()) {
-      textareaEl.style.height = '';
-      textareaScrollHeight = 0;
-      return;
-    }
-    textareaScrollHeight = textareaEl.scrollHeight;
-    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, window.innerHeight * 0.45)}px`;
+    textareaEl.style.height = `${Math.min(textareaEl.scrollHeight, window.innerHeight * 0.5)}px`;
   }
 
   function onInput() {
+    updateCursorPos();
+    mentionDismissed = false;
+    mentionIndex = 0;
     resizeTextarea();
     syncDraft();
     if (content.trim().length > 0) {
@@ -724,6 +897,17 @@
     sendTyping();
   }
 
+  async function pickGif(gif: GiphyGif) {
+    gifPickerOpen = false;
+    try {
+      await messageStore.sendMessage(channelId, gif.fullUrl);
+    } catch {
+      toastStore.error('GIF gönderilemedi.');
+    } finally {
+      void tick().then(() => textareaEl?.focus());
+    }
+  }
+
   function removePending(index: number) {
     pendingFiles = pendingFiles.filter((_, i) => i !== index);
     syncDraft();
@@ -762,35 +946,31 @@
 </script>
 
 {#if isTimedOut}
-  <div class="veil-message-wrapper">
-    <div class="veil-message-box veil-message-box-locked timeout" role="alert">
-      <Icon name="moon" size={18} />
-      <span class="locked-text">
-        Bu toplulukta susturuldunuz. Kalan süre: <strong>{formatTimeoutRemaining(timeoutSeconds)}</strong>
-      </span>
-    </div>
+  <div class="veil-message-box veil-message-box-locked timeout" role="alert">
+    <Icon name="moon" size={18} />
+    <span class="locked-text">
+      Bu toplulukta susturuldunuz. Kalan süre: <strong>{formatTimeoutRemaining(timeoutSeconds)}</strong>
+    </span>
   </div>
 {:else if !canSend}
-  <div class="veil-message-wrapper">
-    <div class="veil-message-box veil-message-box-locked" role="alert">
-      <Icon name="lock" size={18} />
-      <span class="locked-text">Bu kanala mesaj gönderme yetkiniz bulunmuyor.</span>
-    </div>
+  <div class="veil-message-box veil-message-box-locked" role="alert">
+    <Icon name="lock" size={18} />
+    <span class="locked-text">Bu kanala mesaj gönderme yetkiniz bulunmuyor.</span>
   </div>
 {:else}
-<div class="veil-message-wrapper" class:has-top-stack={hasTopStack}>
-  {#if hasTopStack}
-    <div class="veil-composer-top-stack">
+<div class="veil-composer-root">
+  {#if (ui.replyTo && ui.replyTo.channelId === channelId) || pendingFiles.length > 0 || (detectedUrl && dismissedUrl !== detectedUrl && (linkPreview || linkPreviewLoading))}
+    <div class="veil-composer-stack">
       {#if ui.replyTo && ui.replyTo.channelId === channelId}
         <div class="veil-reply-target">
           <span class="veil-reply-arrow">↩</span>
-          <div class="veil-reply-meta">
+          <span class="veil-reply-meta">
             <span class="veil-reply-author">{ui.replyTo.author}</span>
             <span class="veil-reply-snippet">{ui.replyTo.content || 'Mesaj'}</span>
-          </div>
+          </span>
           <button
             type="button"
-            class="veil-input-btn-sm veil-reply-cancel"
+            class="btn-icon veil-reply-cancel"
             aria-label="Yanıtı iptal et"
             title="Yanıtı iptal et"
             onclick={() => uiStore.setReplyTo(null)}
@@ -803,24 +983,24 @@
       {#if pendingFiles.length > 0}
         <div class="veil-pending-files" aria-label="Bekleyen dosyalar">
           {#each pendingFiles as file, i (file.fileId)}
-            <div class="veil-pending-file" title={file.name}>
+            <span class="veil-pending-file" title={file.name}>
               <Icon name="upload" size={12} />
               <span class="veil-pending-name">{file.name}</span>
               <span class="veil-pending-size">{formatBytes(file.sizeBytes)}</span>
               <button
                 type="button"
-                class="veil-input-btn-sm veil-pending-remove"
+                class="btn-icon veil-pending-remove"
                 aria-label="Dosyayı kaldır"
                 onclick={() => removePending(i)}
               >
                 <Icon name="x" size={12} />
               </button>
-            </div>
+            </span>
           {/each}
         </div>
       {/if}
 
-      {#if !shouldSuppressPreview && detectedUrl && dismissedUrl !== detectedUrl && (linkPreview || linkPreviewLoading)}
+      {#if detectedUrl && dismissedUrl !== detectedUrl && (linkPreview || linkPreviewLoading)}
         <div class="veil-composer-link-preview" role="region" aria-label="Bağlantı önizleme çubuğu">
           <div class="veil-clp-info">
             {#if linkPreview?.image}
@@ -836,9 +1016,17 @@
             </div>
           </div>
           <div class="veil-clp-controls">
+            <label class="veil-clp-toggle" title="Önizlemeyi aç / kapat">
+              <input
+                type="checkbox"
+                checked={linkPreviewEnabled}
+                onchange={(e) => (linkPreviewEnabled = (e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span class="veil-clp-toggle-label">{linkPreviewEnabled ? 'Önizleme Açık' : 'Önizleme Kapalı'}</span>
+            </label>
             <button
               type="button"
-              class="veil-input-btn-sm veil-clp-close"
+              class="btn-icon veil-clp-close"
               onclick={dismissLinkPreview}
               title="Önizlemeyi kaldır"
               aria-label="Önizlemeyi kaldır"
@@ -851,243 +1039,212 @@
     </div>
   {/if}
 
-  <div class="veil-message-box" class:multiline={isMultiline} role="form" aria-label="Mesaj gir">
-    <div class="veil-upload-wrap">
-      <button
-        type="button"
-        class="veil-input-btn veil-attach-btn"
-        title={canAttach ? 'Dosya veya medya ekle' : 'Dosya ekleme izniniz yok'}
-        aria-label="Dosya ekle"
-        aria-expanded={uploadMenuOpen}
-        disabled={uploading || !canAttach}
-        onclick={() => { if (canAttach) uploadMenuOpen = !uploadMenuOpen; }}
-      >
-        {#if uploading}
-          <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-        {:else}
-          <Icon name="plus" size={18} />
-        {/if}
-      </button>
-      {#if uploadMenuOpen}
-        <div class="veil-upload-menu veil-pop-in" role="menu" aria-label="Eklenecek tür">
-          {#each UPLOAD_KINDS as kind (kind.id)}
-            <button type="button" role="menuitem" onclick={() => pickFiles(kind)}>
-              <Icon name={kind.icon} size={15} />
-              {kind.label}
-            </button>
-          {/each}
+<div class="veil-message-box" role="form" aria-label="Mesaj gir">
+  {#if slashOpen}
+    <div class="veil-slash-menu" role="listbox" aria-label="Eğik çizgi komutları">
+      {#if slashLoading && slashMatches.length === 0}
+        <div class="veil-slash-state">
+          <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+          Komutlar yükleniyor…
         </div>
+      {:else if slashError && slashCommands.length === 0}
+        <div class="veil-slash-state">Bot komutları alınamadı.</div>
+      {:else if slashMatches.length === 0}
+        <div class="veil-slash-state">
+          {slashQuery ? `"/${slashQuery}" ile eşleşen komut yok.` : 'Bu sunucuda kayıtlı bot komutu yok.'}
+        </div>
+      {:else}
+        {#each slashMatches as command, i (command.id)}
+          <button
+            type="button"
+            role="option"
+            aria-selected={i === slashActiveIndex}
+            class="veil-slash-item"
+            class:active={i === slashActiveIndex}
+            onmouseenter={() => (slashIndex = i)}
+            onclick={() => completeCommand(command)}
+          >
+            <span class="veil-slash-row">
+              <span class="veil-slash-name">/{command.name}</span>
+              {#if command.optionsHint}
+                <span class="veil-slash-options">{command.optionsHint}</span>
+              {/if}
+            </span>
+            <span class="veil-slash-desc">{command.description || 'Açıklama yok'}</span>
+            <span class="veil-slash-bot">
+              <span class="veil-bot-badge">BOT</span>
+              {command.botName}
+            </span>
+          </button>
+        {/each}
       {/if}
     </div>
+  {/if}
 
-    {#if isRecordingVoice}
-      <div class="veil-voice-recording-bar" role="region" aria-label="Ses kaydı yapılıyor">
-        <div class="veil-recording-pulse" aria-hidden="true"></div>
-        <span class="veil-recording-time">{formatDuration(voiceDuration)}</span>
-        <span class="veil-recording-label">Ses kaydediliyor…</span>
-        <button
-          type="button"
-          class="veil-input-btn veil-voice-cancel-btn"
-          title="Kaydı iptal et"
-          aria-label="Kaydı iptal et"
-          onclick={cancelVoiceRecording}
-        >
-          <Icon name="trash" size={16} />
-        </button>
-        <button
-          type="button"
-          class="btn-send veil-voice-stop-btn"
-          title="Kaydı tamamla ve ekle"
-          aria-label="Kaydı tamamla"
-          onclick={stopVoiceRecording}
-        >
-          <Icon name="check" size={16} />
-        </button>
+  <div class="veil-upload-wrap">
+    <button
+      class="veil-attach-circle-btn"
+      title={canAttach ? 'Dosya ekle' : 'Dosya ekleme izniniz yok'}
+      aria-label="Dosya ekle"
+      aria-expanded={uploadMenuOpen}
+      disabled={uploading || !canAttach}
+      onclick={() => { if (canAttach) uploadMenuOpen = !uploadMenuOpen; }}
+    >
+      {#if uploading}
+        <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
+      {:else}
+        <Icon name="plus" size={15} />
+      {/if}
+    </button>
+    {#if uploadMenuOpen}
+      <div class="veil-upload-menu veil-pop-in" role="menu" aria-label="Eklenecek tür">
+        {#each UPLOAD_KINDS as kind (kind.id)}
+          <button type="button" role="menuitem" onclick={() => pickFiles(kind)}>
+            <Icon name={kind.icon} size={15} />
+            {kind.label}
+          </button>
+        {/each}
       </div>
-    {:else}
-      <textarea
-        bind:this={textareaEl}
-        bind:value={content}
-        class="veil-message-textarea"
-        {placeholder}
-        rows={1}
-        aria-label="Mesaj içeriği"
-        aria-multiline="true"
-        maxlength={4000}
-        onkeydown={onKeydown}
-        oninput={onInput}
-        onpaste={onPaste}
-        ondrop={onDrop}
-        onfocus={() => (inputFocused = true)}
-        onblur={() => (inputFocused = false)}
-      ></textarea>
     {/if}
+  </div>
 
-    <div class="veil-input-actions">
-      <!-- Rich Character Counter with Radial Progress Ring -->
-      {#if showCharCounter}
-        <div
-          class="veil-char-counter {counterLevel}"
-          class:near-limit={charCount >= 3400}
-          role="status"
-          aria-label="Karakter sayısı: {charCount} / {MAX_CHAR_LIMIT}"
-        >
-          <svg class="veil-char-ring" width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
-            <circle
-              cx="10"
-              cy="10"
-              r={ringRadius}
-              class="veil-ring-track"
-            />
-            <circle
-              cx="10"
-              cy="10"
-              r={ringRadius}
-              class="veil-ring-progress"
-              style="stroke-dasharray: {ringCircumference}; stroke-dashoffset: {strokeDashoffset};"
-            />
-          </svg>
+  {#if mentionOpen}
+    <div class="veil-mention-menu" role="listbox" aria-label="Etiketleme önerileri">
+      {#if mentionMatches.length === 0}
+        <div class="veil-mention-empty">{mentionLoading ? 'Üyeler yükleniyor…' : 'Eşleşen üye yok'}</div>
+      {:else}
+        {#each mentionMatches as item, i (item.id)}
+          <button
+            type="button"
+            role="option"
+            aria-selected={i === mentionActiveIndex}
+            class="veil-mention-item"
+            class:active={i === mentionActiveIndex}
+            onmousedown={(e) => { e.preventDefault(); completeMention(item.username); }}
+          >
+            {#if item.special}
+              <span class="veil-mention-special">@</span>
+            {:else}
+              <Avatar name={item.name} size="sm" hash={item.avatarHash} presence={item.online ? 'online' : 'offline'} />
+            {/if}
+            <span class="veil-mention-text">
+              <b>{item.special ? `@${item.username}` : item.name}</b>
+              <small>{item.special ? (item.username === 'everyone' ? 'Bu kanaldaki tüm üyelere bildirim gönderir' : 'Şu anda çevrimiçi olan üyelere bildirim gönderir') : `@${item.username}`}</small>
+            </span>
+            {#if !item.special && item.online}<span class="veil-mention-dot"></span>{/if}
+          </button>
+        {/each}
+      {/if}
+    </div>
+  {/if}
 
-          {#if charCount >= 3400}
-            <span class="veil-char-remaining">{charCount}/{MAX_CHAR_LIMIT}</span>
-          {:else}
-            <span class="veil-char-badge">{charCount}/{MAX_CHAR_LIMIT}</span>
-          {/if}
+  {#if isRecordingVoice}
+    <div class="veil-voice-recording-bar" role="region" aria-label="Ses kaydı yapılıyor">
+      <div class="veil-recording-pulse" aria-hidden="true"></div>
+      <span class="veil-recording-time">{formatDuration(voiceDuration)}</span>
+      <span class="veil-recording-label">Ses kaydediliyor…</span>
+      <button
+        type="button"
+        class="btn-icon veil-voice-cancel-btn"
+        title="Kaydı iptal et"
+        aria-label="Kaydı iptal et"
+        onclick={cancelVoiceRecording}
+      >
+        <Icon name="trash" size={16} />
+      </button>
+      <button
+        type="button"
+        class="btn-send veil-voice-stop-btn"
+        title="Kaydı tamamla ve ekle"
+        aria-label="Kaydı tamamla"
+        onclick={stopVoiceRecording}
+      >
+        <Icon name="check" size={16} />
+      </button>
+    </div>
+  {:else}
+    <textarea
+      bind:this={textareaEl}
+      bind:value={content}
+      class="veil-message-textarea"
+      {placeholder}
+      rows={1}
+      aria-label="Mesaj içeriği"
+      aria-multiline="true"
+      maxlength={4000}
+      onkeydown={onKeydown}
+      oninput={onInput}
+      onclick={updateCursorPos}
+      onkeyup={updateCursorPos}
+      onpaste={onPaste}
+      ondrop={onDrop}
+      onfocus={() => (inputFocused = true)}
+      onblur={() => (inputFocused = false)}
+    ></textarea>
+  {/if}
 
-          <div class="veil-char-tooltip" role="tooltip" aria-hidden="true">
-            <div class="veil-char-tooltip-header">
-              <span class="veil-char-tooltip-count">{charCount}</span>
-              <span class="veil-char-tooltip-slash">/</span>
-              <span class="veil-char-tooltip-max">{MAX_CHAR_LIMIT}</span>
-            </div>
-            <div class="veil-char-tooltip-sub">
-              <span class="veil-char-tooltip-remain">{remainingChars} karakter kaldı</span>
-              <span class="veil-char-tooltip-percent">%{Math.round((charCount / MAX_CHAR_LIMIT) * 100)}</span>
-            </div>
+  <div class="veil-input-actions">
+    <!-- Rich Character Counter with Radial Progress Ring -->
+    {#if showCharCounter}
+      <div
+        class="veil-char-counter {counterLevel}"
+        role="status"
+        aria-label="Karakter sayısı: {charCount} / {MAX_CHAR_LIMIT}"
+      >
+        <svg class="veil-char-ring" width="19" height="19" viewBox="0 0 20 20" aria-hidden="true">
+          <circle
+            cx="10"
+            cy="10"
+            r={ringRadius}
+            class="veil-ring-track"
+          />
+          <circle
+            cx="10"
+            cy="10"
+            r={ringRadius}
+            class="veil-ring-progress"
+            style="stroke-dasharray: {ringCircumference}; stroke-dashoffset: {strokeDashoffset};"
+          />
+        </svg>
+
+        <div class="veil-char-tooltip" role="tooltip" aria-hidden="true">
+          <div class="veil-char-tooltip-header">
+            <span class="veil-char-tooltip-count">{charCount}</span>
+            <span class="veil-char-tooltip-slash">/</span>
+            <span class="veil-char-tooltip-max">{MAX_CHAR_LIMIT}</span>
+          </div>
+          <div class="veil-char-tooltip-sub">
+            <span class="veil-char-tooltip-remain">{remainingChars} karakter kaldı</span>
+            <span class="veil-char-tooltip-percent">%{Math.round((charCount / MAX_CHAR_LIMIT) * 100)}</span>
           </div>
         </div>
-      {/if}
+      </div>
+    {/if}
 
-      {#if !isRecordingVoice}
-        <!-- Disappearing Message Timer Selector -->
-        <div class="veil-disappear-wrap">
-          <button
-            type="button"
-            class="veil-input-btn veil-disappear-btn"
-            class:active={disappearSeconds !== null}
-            title={disappearSeconds ? `Kaybolan mesaj: ${disappearBadgeText}` : 'Kaybolan mesaj süresi ayarla'}
-            aria-label="Kaybolan mesaj ayarı"
-            aria-expanded={disappearMenuOpen}
-            onclick={() => (disappearMenuOpen = !disappearMenuOpen)}
-          >
-            <Icon name="flame" size={18} />
-            {#if disappearBadgeText}
-              <span class="veil-disappear-badge">{disappearBadgeText}</span>
-            {/if}
-          </button>
-          {#if disappearMenuOpen}
-            <div class="veil-disappear-menu veil-pop-in" role="menu" aria-label="Kaybolan mesaj süresi">
-              <div class="veil-disappear-menu-header">
-                <Icon name="flame" size={12} />
-                <span>Kaybolan Mesaj</span>
-              </div>
+    {#if !isRecordingVoice}
+      <div class="veil-send-wrap">
+        <button
+          type="button"
+          class="veil-gif-btn"
+          title="GIF gönder"
+          aria-label="GIF seç"
+          aria-expanded={gifPickerOpen}
+          data-gif-toggle
+          onclick={() => (gifPickerOpen = !gifPickerOpen)}
+        >GIF</button>
+        {#if gifPickerOpen}
+          <GifPicker onSelect={pickGif} onClose={() => (gifPickerOpen = false)} />
+        {/if}
 
-              <!-- Quick presets grid -->
-              <div class="veil-disappear-presets-grid">
-                {#each DISAPPEAR_PRESETS as preset}
-                  <button
-                    type="button"
-                    class="veil-disappear-preset-btn"
-                    class:selected={disappearSeconds === preset.value && !showCustomDisappear}
-                    class:none-btn={preset.value === null}
-                    role="menuitem"
-                    onclick={() => {
-                      disappearSeconds = preset.value;
-                      showCustomDisappear = false;
-                      disappearMenuOpen = false;
-                    }}
-                    title={preset.label}
-                  >
-                    {#if disappearSeconds === preset.value && !showCustomDisappear}
-                      <span class="veil-preset-check">✓</span>
-                    {/if}
-                    <span class="veil-preset-label">{preset.label}</span>
-                  </button>
-                {/each}
-              </div>
-
-              <div class="veil-disappear-divider"></div>
-
-              <!-- Custom duration toggle -->
-              <button
-                type="button"
-                class="veil-disappear-custom-toggle"
-                class:open={showCustomDisappear}
-                onclick={() => (showCustomDisappear = !showCustomDisappear)}
-              >
-                <Icon name="settings" size={13} />
-                <span>Özel Süre</span>
-                <Icon name={showCustomDisappear ? 'arrow-down' : 'arrow-right'} size={11} />
-              </button>
-
-              {#if showCustomDisappear}
-                <div class="veil-custom-disappear-box">
-                  <div class="veil-custom-disappear-inputs">
-                    <input
-                      type="number"
-                      min="1"
-                      max="9999"
-                      bind:value={customDisappearVal}
-                      class="veil-custom-num-input"
-                      placeholder="Süre"
-                      aria-label="Süre değeri"
-                      onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyCustomDisappear(); } }}
-                    />
-                    <div class="veil-custom-unit-btns">
-                      {#each [
-                        { val: 'seconds', label: 'sn', title: 'Saniye' },
-                        { val: 'minutes', label: 'dk', title: 'Dakika' },
-                        { val: 'hours', label: 'sa', title: 'Saat' },
-                        { val: 'days', label: 'gün', title: 'Gün' },
-                        { val: 'weeks', label: 'hf', title: 'Hafta' },
-                      ] as unit}
-                        <button
-                          type="button"
-                          class="veil-unit-chip"
-                          class:active={customDisappearUnit === unit.val}
-                          onclick={() => (customDisappearUnit = unit.val as any)}
-                          title={unit.title}
-                        >{unit.label}</button>
-                      {/each}
-                    </div>
-                  </div>
-                  <div class="veil-custom-preview">
-                    {#if customDisappearVal > 0}
-                      <span class="veil-custom-preview-label">
-                        {{ seconds: 'Saniye', minutes: 'Dakika', hours: 'Saat', days: 'Gün', weeks: 'Hafta' }[customDisappearUnit]}: {customDisappearVal}
-                      </span>
-                    {/if}
-                  </div>
-                  <button type="button" class="btn btn-primary btn-sm veil-custom-apply-btn" onclick={applyCustomDisappear}>
-                    Uygula
-                  </button>
-                </div>
-              {/if}
-            </div>
-          {/if}
-        </div>
-
-        <!-- Emoji & GIF Picker -->
         <div class="veil-eg-wrap">
           <button
-            type="button"
-            class="veil-input-btn"
+            class="btn-icon"
             title="Emoji ve GIF"
             aria-label="Emoji ve GIF ekle"
             aria-expanded={pickerOpen}
             onclick={() => (pickerOpen = !pickerOpen)}
           >
-            <Icon name="sparkle" size={18} />
+            <Icon name="smile" size={17} />
           </button>
           {#if pickerOpen}
             <EmojiGifPicker
@@ -1098,170 +1255,245 @@
           {/if}
         </div>
 
-        <!-- Voice Message Recorder Button -->
         <button
-          type="button"
-          class="veil-input-btn"
+          class="btn-icon"
           title="Sesli mesaj kaydet"
           aria-label="Sesli mesaj kaydet"
           onclick={startVoiceRecording}
           disabled={uploading || !canAttach}
         >
-          <Icon name="mic" size={18} />
+          <Icon name="mic" size={17} />
         </button>
 
-        <!-- Send Button -->
-        <button
-          type="button"
-          class="btn-send"
-          onclick={send}
-          disabled={(!content.trim() && pendingFiles.length === 0) || sending || uploading}
-          aria-label="Mesaj gönder"
-          title="Gönder (Enter)"
-        >
-          {#if sending}
-            <div class="veil-spinner" style="width:16px;height:16px;border-width:2px;"></div>
-          {:else}
-            <Icon name="arrow-right" size={18} />
-          {/if}
-        </button>
-      {/if}
-    </div>
+        {#if content.trim().length > 0 || pendingFiles.length > 0 || sending}
+          <button
+            class="btn-send"
+            onclick={send}
+            disabled={sending || uploading}
+            aria-label="Mesaj gönder"
+            title="Gönder (Enter)"
+          >
+            {#if sending}
+              <div class="veil-spinner" style="width:14px;height:14px;border-width:2px;"></div>
+            {:else}
+              <Icon name="arrow-right" size={16} />
+            {/if}
+          </button>
+        {/if}
+      </div>
+    {/if}
   </div>
+</div>
+{#if slowModeSeconds > 0}
+  <div class="veil-composer-slowmode" role="status">
+    <Icon name="clock" size={11} />
+    <span>Yavaş mod açık ({formatSlowModeLabel(slowModeSeconds)})</span>
+  </div>
+{/if}
 </div>
 {/if}
 
 <style>
-  .veil-message-wrapper {
-    position: relative;
+  .veil-composer-slowmode {
     display: flex;
-    flex-direction: column;
-    width: 100%;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    padding: 0 4px;
+    font-size: 11px;
+    font-weight: 500;
+    color: #9ca3af;
   }
-
-  .veil-composer-top-stack {
+  .veil-composer-root {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 8px 12px;
-    background: color-mix(in srgb, var(--veil-bg-elevated) 95%, transparent);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid var(--veil-border);
-    border-bottom: none;
-    border-top-left-radius: var(--radius-xl);
-    border-top-right-radius: var(--radius-xl);
-    box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.15);
-    animation: top-stack-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    position: relative;
   }
-
-  .veil-message-wrapper.has-top-stack .veil-message-box {
-    border-top-left-radius: 0;
-    border-top-right-radius: 0;
-    border-top-color: var(--veil-border-subtle);
+  .veil-composer-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
-
-  @keyframes top-stack-in {
-    from { opacity: 0; transform: translateY(6px); }
-    to { opacity: 1; transform: translateY(0); }
-  }
-
   .veil-pending-files {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: var(--space-1);
+    padding: 0 2px;
   }
   .veil-pending-file {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 4px 8px;
-    background: var(--veil-bg-surface);
+    gap: var(--space-1);
+    padding: 3px var(--space-2);
+    background: var(--veil-bg-elevated);
     border: 1px solid var(--veil-border);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-full);
     font-size: var(--text-xs);
     color: var(--veil-text-secondary);
-    max-width: 240px;
+    max-width: 220px;
   }
   .veil-pending-name {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .veil-pending-size { color: var(--veil-text-muted); flex-shrink: 0; font-size: 11px; }
-  .veil-pending-remove {
-    padding: 2px;
+  .veil-pending-size { color: var(--veil-text-muted); flex-shrink: 0; }
+  .veil-pending-remove { padding: 1px; }
+  .veil-message-box { position: relative; }
+
+  /* ── Eğik çizgi komut menüsü ─────────────────────────────────── */
+  .veil-slash-menu {
+    position: absolute;
+    bottom: 100%;
+    left: 0;
+    margin-bottom: 8px;
+    width: 420px;
+    max-width: calc(100vw - 40px);
+    max-height: 320px;
+    overflow-y: auto;
+    padding: 6px;
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-radius: 12px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    z-index: var(--z-popover);
+  }
+  .veil-slash-state {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    color: #9CA3AF;
+  }
+  .veil-slash-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 100%;
+    padding: 8px 10px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .veil-slash-item.active,
+  .veil-slash-item:hover { background: #1C212B; }
+  .veil-slash-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .veil-slash-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #E5E7EB;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-slash-options {
+    font-size: 11px;
+    color: #9CA3AF;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-slash-desc {
+    font-size: 12px;
+    color: #9CA3AF;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-slash-bot {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: #9CA3AF;
+  }
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
   }
 
   .veil-reply-target {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
-    background: var(--veil-bg-surface);
+    gap: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    background: var(--veil-bg-elevated);
     border: 1px solid var(--veil-border);
     border-left: 3px solid var(--veil-brand);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-lg);
     font-size: var(--text-xs);
     color: var(--veil-text-muted);
   }
-  .veil-reply-arrow { color: var(--veil-brand); font-weight: bold; }
+  .veil-reply-arrow { color: var(--veil-brand); }
   .veil-reply-meta {
     flex: 1;
     min-width: 0;
     display: flex;
     align-items: baseline;
-    gap: 6px;
+    gap: var(--space-2);
   }
   .veil-reply-author { font-weight: 600; color: var(--veil-brand); flex-shrink: 0; }
   .veil-reply-snippet {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    color: var(--veil-text-secondary);
   }
   .veil-reply-cancel { padding: 2px; }
 
-  .veil-input-btn-sm {
-    width: 22px;
-    height: 22px;
-    min-width: 22px;
-    min-height: 22px;
-    padding: 0;
-    margin: 0;
-    border-radius: var(--radius-sm);
+  .veil-upload-wrap { position: relative; flex-shrink: 0; }
+  .veil-attach-circle-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    border: none;
+    background: #1f2530;
+    color: #9ca3af;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: transparent;
-    color: var(--veil-text-muted);
-    border: none;
     cursor: pointer;
-    flex-shrink: 0;
     transition: background var(--t-fast), color var(--t-fast);
   }
-  .veil-input-btn-sm:hover {
-    background: var(--veil-bg-overlay);
-    color: var(--veil-text-primary);
+  .veil-attach-circle-btn:hover:not(:disabled) {
+    background: #2b3342;
+    color: #ffffff;
   }
-
-  .veil-upload-wrap { position: relative; flex-shrink: 0; align-self: flex-start; }
+  .veil-attach-circle-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
   .veil-upload-menu {
     position: absolute;
     bottom: calc(100% + 8px);
     left: 0;
-    z-index: 9999;
+    z-index: var(--z-popover);
     min-width: 180px;
-    background: color-mix(in srgb, var(--veil-bg-raised) 94%, transparent);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
+    background: color-mix(in srgb, var(--veil-bg-raised) 92%, transparent);
+    backdrop-filter: blur(14px);
     border: 1px solid var(--veil-border);
     border-radius: var(--radius-xl);
     box-shadow: var(--shadow-xl);
     padding: var(--space-1);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
   }
   .veil-upload-menu button {
     display: flex;
@@ -1283,235 +1515,33 @@
 
   .veil-eg-wrap { position: relative; }
 
-  /* ── Disappearing Message Selector ── */
-  .veil-disappear-wrap {
+  .veil-send-wrap {
     position: relative;
-    display: inline-flex;
-    align-items: center;
-  }
-  .veil-disappear-btn.active {
-    color: hsl(38 96% 54%);
-    background: color-mix(in srgb, hsl(38 96% 54%) 16%, transparent);
-  }
-  .veil-disappear-badge {
-    position: absolute;
-    top: -2px;
-    right: -2px;
-    background: hsl(38 96% 54%);
-    color: #000;
-    font-weight: 800;
-    font-size: 9px;
-    line-height: 1;
-    padding: 2px 4px;
-    border-radius: var(--radius-full);
-    pointer-events: none;
-    font-family: var(--font-mono, monospace);
-  }
-  .veil-disappear-menu {
-    position: absolute;
-    bottom: calc(100% + 8px);
-    right: 0;
-    z-index: 9999;
-    min-width: 220px;
-    background: color-mix(in srgb, var(--veil-bg-raised) 97%, transparent);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border: 1px solid var(--veil-border);
-    border-radius: var(--radius-xl);
-    box-shadow: var(--shadow-xl), 0 0 0 1px rgba(255,255,255,0.04);
-    padding: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .veil-disappear-menu-header {
     display: flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--veil-text-muted);
-    padding: 4px 6px 6px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-  }
-
-  /* Presets as a 2-column grid */
-  .veil-disappear-presets-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-  }
-  .veil-disappear-preset-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    padding: 7px 6px;
-    border: 1px solid var(--veil-border-subtle);
-    background: color-mix(in srgb, var(--veil-bg-surface) 80%, transparent);
-    border-radius: var(--radius-lg);
-    color: var(--veil-text-secondary);
-    font-size: 12px;
-    font-family: var(--font-sans);
-    cursor: pointer;
-    text-align: center;
-    transition: background var(--t-fast), color var(--t-fast), border-color var(--t-fast);
-    position: relative;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .veil-disappear-preset-btn:hover {
-    background: var(--veil-bg-overlay);
-    color: var(--veil-text-primary);
-    border-color: var(--veil-border);
-  }
-  .veil-disappear-preset-btn.selected {
-    background: color-mix(in srgb, hsl(38 96% 54%) 18%, transparent);
-    color: hsl(38 96% 54%);
-    border-color: color-mix(in srgb, hsl(38 96% 54%) 40%, transparent);
-    font-weight: 600;
-  }
-  .veil-disappear-preset-btn.none-btn {
-    grid-column: 1 / -1;
-    background: transparent;
-    border-style: dashed;
-    color: var(--veil-text-muted);
-    font-size: 11px;
-  }
-  .veil-disappear-preset-btn.none-btn.selected {
-    background: color-mix(in srgb, var(--veil-brand) 12%, transparent);
-    color: var(--veil-brand);
-    border-color: color-mix(in srgb, var(--veil-brand) 35%, transparent);
-    border-style: solid;
-  }
-  .veil-preset-check {
-    font-size: 11px;
-    font-weight: 800;
-  }
-  .veil-preset-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .veil-disappear-divider {
-    height: 1px;
-    background: var(--veil-border-subtle, rgba(255, 255, 255, 0.08));
-    margin: 2px 2px;
-  }
-
-  /* Custom toggle button */
-  .veil-disappear-custom-toggle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 7px 8px;
-    border: 1px solid transparent;
-    background: transparent;
-    border-radius: var(--radius-md);
-    color: var(--veil-brand);
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: pointer;
-    text-align: left;
-    transition: background var(--t-fast), border-color var(--t-fast);
-  }
-  .veil-disappear-custom-toggle:hover {
-    background: color-mix(in srgb, var(--veil-brand) 10%, transparent);
-    border-color: color-mix(in srgb, var(--veil-brand) 25%, transparent);
-  }
-  .veil-disappear-custom-toggle.open {
-    background: color-mix(in srgb, var(--veil-brand) 14%, transparent);
-    border-color: color-mix(in srgb, var(--veil-brand) 30%, transparent);
-  }
-  .veil-disappear-custom-toggle span { flex: 1; }
-
-  .veil-custom-disappear-box {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px;
-    background: color-mix(in srgb, var(--veil-bg-surface) 70%, transparent);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    margin: 0 0 2px;
-  }
-  .veil-custom-disappear-inputs {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-  }
-  .veil-custom-num-input {
-    width: 62px;
-    padding: 5px 8px;
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border);
-    border-radius: var(--radius-md);
-    color: var(--veil-text-primary);
-    font-size: var(--text-sm);
-    font-family: var(--font-mono);
-    outline: none;
+    gap: var(--space-1);
     flex-shrink: 0;
   }
-  .veil-custom-num-input:focus {
-    border-color: var(--veil-brand);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--veil-brand) 20%, transparent);
-  }
 
-  /* Unit chip buttons */
-  .veil-custom-unit-btns {
-    display: flex;
-    gap: 3px;
-    flex: 1;
-    flex-wrap: wrap;
-  }
-  .veil-unit-chip {
-    flex: 1;
-    min-width: 0;
-    padding: 4px 2px;
-    background: color-mix(in srgb, var(--veil-bg-surface) 80%, transparent);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-sm);
-    color: var(--veil-text-muted);
+  .veil-gif-btn {
+    padding: 2px 8px;
+    border-radius: 6px;
     font-size: 11px;
-    font-weight: 600;
-    font-family: var(--font-mono);
+    font-weight: 700;
+    line-height: 1.6;
+    font-family: inherit;
+    border: 1px solid #252B36;
+    color: #9CA3AF;
+    background: transparent;
     cursor: pointer;
-    text-align: center;
-    transition: all var(--t-fast);
-    white-space: nowrap;
-  }
-  .veil-unit-chip:hover {
-    background: var(--veil-bg-overlay);
-    color: var(--veil-text-primary);
-    border-color: var(--veil-border);
-  }
-  .veil-unit-chip.active {
-    background: color-mix(in srgb, var(--veil-brand) 20%, transparent);
-    border-color: color-mix(in srgb, var(--veil-brand) 45%, transparent);
-    color: var(--veil-brand);
+    flex-shrink: 0;
+    transition: border-color var(--t-fast), color var(--t-fast);
   }
 
-  .veil-custom-preview {
-    min-height: 16px;
+  .veil-gif-btn:hover {
+    border-color: #10B981;
+    color: #10B981;
   }
-  .veil-custom-preview-label {
-    font-size: 11px;
-    color: hsl(38 96% 54%);
-    font-weight: 600;
-    font-family: var(--font-mono);
-  }
-
-  .veil-custom-apply-btn {
-    width: 100%;
-    font-size: 11px;
-    padding: 5px 8px;
-  }
-
 
   .veil-message-box-locked {
     display: flex;
@@ -1525,8 +1555,6 @@
     color: var(--veil-text-muted);
     font-size: var(--text-sm);
     user-select: none;
-    min-height: 48px;
-    box-sizing: border-box;
   }
 
   .veil-message-box-locked.timeout {
@@ -1539,27 +1567,23 @@
     font-weight: 500;
   }
 
-  /* ── Rich Character Counter ────────────────────────────────── */
+  /* ── Compact Character Counter Ring ────────────────────────── */
   .veil-char-counter {
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 28px;
-    padding: 0 8px 0 6px;
-    border-radius: var(--radius-full);
-    background: color-mix(in srgb, var(--veil-bg-overlay) 60%, transparent);
-    border: 1px solid var(--veil-border-subtle);
-    font-size: 11px;
-    font-weight: 600;
-    font-family: var(--font-mono);
-    color: var(--veil-text-muted);
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 50%;
+    background: transparent;
+    border: none;
     user-select: none;
     cursor: default;
-    transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
     animation: char-pop-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
     margin-right: 2px;
-    flex-shrink: 0;
   }
 
   .veil-char-tooltip {
@@ -1577,7 +1601,7 @@
     opacity: 0;
     visibility: hidden;
     transition: opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1), transform 0.18s cubic-bezier(0.16, 1, 0.3, 1), visibility 0.18s;
-    z-index: 1000;
+    z-index: var(--z-modal);
     display: flex;
     flex-direction: column;
     gap: 3px;
@@ -1674,52 +1698,20 @@
     stroke: var(--veil-brand);
   }
 
-  .veil-char-badge {
-    font-size: 10.5px;
-    font-weight: 600;
-    color: var(--veil-text-muted);
-    letter-spacing: -0.02em;
-  }
-
-  .veil-char-remaining {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-
   /* Counter stages */
   .veil-char-counter.normal .veil-ring-progress {
     stroke: var(--veil-brand);
   }
-  .veil-char-counter.normal:hover {
-    border-color: var(--veil-border);
-    color: var(--veil-text-primary);
-  }
 
-  .veil-char-counter.notice {
-    background: color-mix(in srgb, var(--veil-brand) 12%, transparent);
-    border-color: color-mix(in srgb, var(--veil-brand) 30%, transparent);
-    color: var(--veil-brand);
-  }
   .veil-char-counter.notice .veil-ring-progress {
     stroke: hsl(200 90% 55%);
   }
 
-  .veil-char-counter.warning {
-    background: color-mix(in srgb, hsl(45 95% 55%) 14%, transparent);
-    border-color: color-mix(in srgb, hsl(45 95% 55%) 40%, transparent);
-    color: hsl(45 95% 55%);
-    box-shadow: 0 0 10px hsl(45 95% 55% / 0.2);
-  }
   .veil-char-counter.warning .veil-ring-progress {
     stroke: hsl(45 95% 55%);
   }
 
   .veil-char-counter.critical {
-    background: color-mix(in srgb, hsl(0 84% 60%) 18%, transparent);
-    border-color: color-mix(in srgb, hsl(0 84% 60%) 50%, transparent);
-    color: hsl(0 84% 60%);
-    box-shadow: 0 0 12px hsl(0 84% 60% / 0.35);
     animation: char-pop-in 0.2s cubic-bezier(0.16, 1, 0.3, 1), char-pulse 1.2s infinite ease-in-out;
   }
   .veil-char-counter.critical .veil-ring-progress {
@@ -1727,8 +1719,8 @@
   }
 
   @keyframes char-pulse {
-    0%, 100% { transform: scale(1); box-shadow: 0 0 10px hsl(0 84% 60% / 0.3); }
-    50% { transform: scale(1.05); box-shadow: 0 0 16px hsl(0 84% 60% / 0.6); }
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.08); }
   }
 
   .veil-voice-recording-bar {
@@ -1736,13 +1728,11 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding: 0 10px;
+    padding: var(--space-2) var(--space-3);
     background: color-mix(in srgb, hsl(0 84% 60%) 12%, var(--veil-bg-surface));
     border: 1px solid color-mix(in srgb, hsl(0 84% 60%) 35%, transparent);
-    border-radius: var(--radius-lg);
-    min-height: 36px;
-    height: 36px;
-    box-sizing: border-box;
+    border-radius: var(--radius-xl);
+    min-height: 40px;
   }
   .veil-recording-pulse {
     width: 10px;
@@ -1777,7 +1767,7 @@
     background: var(--veil-brand);
     color: #fff;
     border: none;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-full);
     width: 32px;
     height: 32px;
     display: flex;
@@ -1797,10 +1787,13 @@
     justify-content: space-between;
     gap: var(--space-2);
     padding: 6px 10px;
-    background: var(--veil-bg-surface);
+    background: color-mix(in srgb, var(--veil-bg-elevated) 95%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
     border: 1px solid var(--veil-border);
     border-left: 3px solid var(--veil-brand);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
     animation: clp-slide-in 0.2s ease-out;
   }
 
@@ -1868,6 +1861,21 @@
     flex-shrink: 0;
   }
 
+  .veil-clp-toggle {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--veil-text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .veil-clp-toggle input[type="checkbox"] {
+    accent-color: var(--veil-brand);
+    cursor: pointer;
+  }
+
   .veil-clp-close {
     padding: 2px;
     color: var(--veil-text-muted);
@@ -1876,4 +1884,36 @@
   .veil-clp-close:hover {
     color: var(--veil-text-primary);
   }
+
+  .veil-mention-menu {
+    position: absolute;
+    left: 10px;
+    bottom: calc(100% + 6px);
+    width: min(320px, calc(100% - 20px));
+    max-height: 250px;
+    overflow-y: auto;
+    padding: 5px;
+    border-radius: 10px;
+    border: 1px solid #252b36;
+    background: #14181f;
+    box-shadow: 0 16px 40px rgba(0,0,0,.5);
+    z-index: var(--z-popover);
+  }
+  .veil-mention-item {
+    display: flex; align-items: center; gap: 8px; width: 100%;
+    padding: 5px 7px; border: 0; border-radius: 7px;
+    background: transparent; color: #d4d4d8; text-align: left; cursor: pointer;
+  }
+  .veil-mention-item.active { background: rgba(16,185,129,.12); }
+  .veil-mention-text { display: flex; flex-direction: column; min-width: 0; }
+  .veil-mention-text b { font-size: 12px; font-weight: 600; color: #f4f4f5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .veil-mention-text small { font-size: 10px; color: #71717a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .veil-mention-special {
+    width: 22px; height: 22px; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: rgba(245,158,11,.14); color: #fbbf24; font-weight: 700; font-size: 12px;
+  }
+  .veil-mention-dot { width: 6px; height: 6px; border-radius: 999px; background: #10b981; flex: 0 0 auto; }
+  .veil-mention-empty { padding: 14px; text-align: center; font-size: 11px; color: #71717a; }
+
 </style>

@@ -14,6 +14,8 @@ export type FriendStatus = 'friends' | 'pending_incoming' | 'pending_outgoing' |
 export type NotificationPreview = 'full' | 'sender' | 'none';
 /** Mirrors Rust `PresenceVisibility` (snake_case serde). */
 export type PresenceVisibility = 'everyone' | 'contacts_only' | 'nobody';
+/** Mirrors Rust `NoiseSuppressionMode` (snake_case serde). */
+export type NoiseSuppressionMode = 'off' | 'webrtc' | 'rnnoise' | 'deepfilternet3';
 
 export interface SpaceInfo {
   id: string;
@@ -27,6 +29,7 @@ export interface SpaceInfo {
   description?: string | null;
   /** Bir kez alınabilen özel kısa bağlantı (sahip belirler). */
   customLink?: string | null;
+  isPublic?: boolean;
 }
 
 export interface ChannelInfo {
@@ -68,9 +71,14 @@ export interface InviteInfo {
   id: string;
   code: string;
   spaceId: string;
+  creatorId: string;
+  creatorName: string | null;
   maxUses: number | null;
   usedCount: number;
+  uses: number;
   expiresAt: number | null;
+  createdAt: number;
+  url: string;
 }
 
 export interface MemberInfo {
@@ -80,6 +88,9 @@ export interface MemberInfo {
   avatarHash: string | null;
   roleIds: string[];
   onlineStatus: PresenceStatus;
+  /** Bot platform accounts carry a BOT badge. */
+  isBot?: boolean;
+  timeoutUntil?: number | null;
 }
 
 export interface BanInfo {
@@ -144,6 +155,10 @@ export interface MessageInfo {
   editedAt: number | null;
   createdAt: number;
   disappearsAt: number | null;
+  /** Bot platform payloads — optional, opaque here; normalized in `$lib/bots/api`. */
+  embed?: unknown;
+  components?: unknown;
+  authorIsBot?: boolean;
 }
 
 export interface VoiceJoinResponse {
@@ -199,7 +214,17 @@ export type NetworkProxyMode =
   | 'custom_socks'
   | 'custom_http'
   | 'wireguard'
-  | 'cloudflare_warp';
+  | 'cloudflare_warp'
+  | 'shadowsocks';
+
+export interface ShadowsocksSettings {
+  server: string;
+  port: number;
+  method: string;
+  password: string;
+  uri?: string | null;
+  localPort: number;
+}
 
 export interface NetworkPrivacySettings {
   mode: NetworkProxyMode;
@@ -209,6 +234,7 @@ export interface NetworkPrivacySettings {
   routeAppOnly: boolean;
   customProxyUrl?: string | null;
   wireguardProfile?: string | null;
+  shadowsocks?: ShadowsocksSettings | null;
   autoStartTor?: boolean;
   verifyExitNode?: boolean;
   torBridgeType?: string | null;
@@ -232,10 +258,9 @@ export interface AppSettings {
   linkPreviews: boolean;
   notificationPreview: NotificationPreview;
   telemetryEnabled: boolean;
-  localAiEnabled: boolean;
-  discordBridgeEnabled: boolean;
   /** Kayıt tarihi profilde görünsün mü? Açıkken herkes görür; kapalıyken yalnızca kendin. */
   showJoinDate: boolean;
+  showActivity: boolean;
   /** Ağ & Bağlantı Gizliliği (Tor / SOCKS5 / WireGuard) */
   networkPrivacy?: NetworkPrivacySettings;
   // Appearance
@@ -270,7 +295,9 @@ export interface AppSettings {
   inputVolume?: number;
   outputVolume?: number;
   noiseSuppression?: boolean;
+  noiseSuppressionMode?: NoiseSuppressionMode;
   echoCancellation?: boolean;
+  autoGainControl?: boolean;
   pushToTalk?: boolean;
   pushToTalkKey?: string | null;
   mirrorCamera?: boolean;
@@ -346,9 +373,15 @@ export const identityApi = {
   setBanner(path: string) {
     return invoke<string>('set_banner', { path });
   },
-  getAvatar(hash: string): Promise<string> {
+  getAvatar(hash: string, refresh = false): Promise<string> {
     if (!hash || typeof hash !== 'string' || !hash.trim()) {
       return Promise.reject(new Error('Empty avatar hash'));
+    }
+    // Cache-busting retry: drop both the resolved value and any in-flight call
+    // so the backend is asked again instead of replaying a bad result.
+    if (refresh) {
+      avatarCache.delete(hash);
+      avatarInFlight.delete(hash);
     }
     const cached = avatarCache.get(hash);
     if (cached) return Promise.resolve(cached);
@@ -419,6 +452,8 @@ export const messageApi = {
   send(input: {
     channelId: string;
     content: string;
+    /** Optimistic bubble id — shared with the local/server row for id-based reconciliation. */
+    messageId?: string | null;
     messageType?: string | null;
     replyToId?: string | null;
     disappearSeconds?: number | null;
@@ -487,25 +522,6 @@ export const voiceApi = {
   leave() {
     return invoke<void>('leave_voice_channel');
   },
-  sendCallInvite(input: { channelId: string; kind: 'audio' | 'video' }) {
-    return invoke<void>('send_call_invite', { input });
-  },
-  cancelCallInvite(input: { channelId: string; kind: 'audio' | 'video' }) {
-    return invoke<void>('cancel_call_invite', { input });
-  },
-  broadcastVoiceState(input: {
-    channel_id: string;
-    is_muted: boolean;
-    is_deafened: boolean;
-    is_camera_on: boolean;
-    is_screen_sharing: boolean;
-    is_speaking: boolean;
-  }) {
-    return invoke<void>('broadcast_voice_state', { input });
-  },
-  requestVoicePresence() {
-    return invoke<void>('request_voice_presence');
-  },
   getLivekitToken(input: { channelId: string }) {
     return invoke<VoiceJoinResponse>('get_livekit_token', { input });
   },
@@ -541,13 +557,7 @@ export const fileApi = {
     const bytesArray = input.bytes instanceof Uint8Array ? Array.from(input.bytes) : input.bytes;
     return invoke<FileInfo>('upload_bytes', { input: { bytes: bytesArray, channelId: input.channelId } });
   },
-  download(input: {
-    fileId: string;
-    destinationPath: string;
-    r2Key?: string | null;
-    contentKeyCiphertext?: string | null;
-    mimeTypeHint?: string | null;
-  }) {
+  download(input: { fileId: string; destinationPath: string }) {
     return invoke<string>('download_file', { input });
   },
   delete(fileId: string) {
@@ -556,18 +566,8 @@ export const fileApi = {
   getInfo(fileId: string) {
     return invoke<FileInfo>('get_file_info', { fileId });
   },
-  getDataUrl(
-    fileId: string,
-    r2Key?: string | null,
-    contentKeyCiphertext?: string | null,
-    mimeTypeHint?: string | null,
-  ) {
-    return invoke<string>('get_file_data_url', {
-      fileId,
-      r2Key: r2Key ?? null,
-      contentKeyCiphertext: contentKeyCiphertext ?? null,
-      mimeTypeHint: mimeTypeHint ?? null,
-    });
+  getDataUrl(fileId: string) {
+    return invoke<string>('get_file_data_url', { fileId });
   },
 };
 
@@ -585,6 +585,9 @@ export const settingsApi = {
   },
   setStartupBehavior(startOnLogin: boolean, minimizeToTray: boolean) {
     return invoke<void>('set_startup_behavior', { startOnLogin, minimizeToTray });
+  },
+  reconnectNetwork() {
+    return invoke<void>('network_reconnect');
   },
 };
 
@@ -637,7 +640,10 @@ export const spaceApi = {
   list() {
     return invoke<SpaceInfo[]>('spaces_list');
   },
-  create(input: { name: string; iconHash?: string | null }) {
+  banner(spaceId: string) {
+    return invoke<string | null>('space_banner', { spaceId });
+  },
+  create(input: { name: string; iconHash?: string | null; isPublic?: boolean }) {
     return invoke<SpaceInfo>('spaces_create', { input });
   },
   update(input: {
@@ -648,6 +654,7 @@ export const spaceApi = {
     clearIcon?: boolean;
     clearBanner?: boolean;
     description?: string | null;
+    isPublic?: boolean;
   }) {
     const payload = {
       ...input,
@@ -680,6 +687,20 @@ export const spaceApi = {
   leave(spaceId: string) {
     return invoke<void>('spaces_leave', { spaceId });
   },
+  listInvites(spaceId: string) {
+    return invoke<InviteInfo[]>('invites_list', { spaceId });
+  },
+  createInvite(input: {
+    spaceId: string;
+    maxUses?: number | null;
+    expiresInSeconds?: number | null;
+    expiresAt?: number | null;
+  }) {
+    return invoke<InviteInfo>('invites_create', { input });
+  },
+  revokeInvite(spaceId: string, code: string) {
+    return invoke<void>('invites_revoke', { spaceId, code });
+  },
 };
 
 export const channelApi = {
@@ -689,8 +710,11 @@ export const channelApi = {
   create(input: { spaceId: string; name: string; channelType: ChannelType; position?: number; e2ee?: boolean }) {
     return invoke<ChannelInfo>('channels_create', { input });
   },
-  update(input: { id: string; name?: string; position?: number }) {
+  update(input: { id: string; name?: string; position?: number; topic?: string; slowModeSeconds?: number; isNsfw?: boolean }) {
     return invoke<ChannelInfo>('channels_update', { input });
+  },
+  reorder(input: { spaceId: string; channelIds: string[] }) {
+    return invoke<ChannelInfo[]>('channels_reorder', { input });
   },
   delete(channelId: string) {
     return invoke<void>('channels_delete', { channelId });
@@ -722,8 +746,19 @@ export const roleApi = {
 };
 
 export const inviteApi = {
-  create(input: { spaceId: string; maxUses?: number | null; expiresAt?: number | null }) {
+  create(input: {
+    spaceId: string;
+    maxUses?: number | null;
+    expiresInSeconds?: number | null;
+    expiresAt?: number | null;
+  }) {
     return invoke<InviteInfo>('invites_create', { input });
+  },
+  list(spaceId: string) {
+    return invoke<InviteInfo[]>('invites_list', { spaceId });
+  },
+  revoke(spaceId: string, code: string) {
+    return invoke<void>('invites_revoke', { spaceId, code });
   },
   redeem(code: string) {
     return invoke<SpaceInfo>('invites_redeem', { code });
@@ -786,6 +821,9 @@ export const friendApi = {
 export const dmApi = {
   list() {
     return invoke<ChannelInfo[]>('dm_list');
+  },
+  members(channelId: string) {
+    return invoke<MemberInfo[]>('channel_members_list', { channelId });
   },
   open(userId: string) {
     return invoke<ChannelInfo>('dm_open', { input: { userId } });
@@ -854,22 +892,25 @@ export const gifApi = {
   },
 };
 
-// ── Local AI (Ollama, opt-in) ────────────────────────────────────────────────
-
-export const localAiApi = {
-  chat(input: { message: string; model?: string | null }) {
-    return invoke<string>('local_ai_chat', { input });
-  },
-  status() {
-    return invoke<{ available: boolean; model: string | null }>('local_ai_status');
-  },
-};
-
 // ── MLS group E2EE ───────────────────────────────────────────────────────────
 
 export interface MlsKeyPackage {
+  id?: string;
   keyPackage: string;
   signerPrivate: string;
+  storage?: Array<[string, string]>;
+}
+
+export interface MlsChannelStatus {
+  channelId: string;
+  ready: boolean;
+  pendingHandshake: boolean;
+  epoch: number;
+  memberCount: number;
+  addedMembers: number;
+  appliedCommits: number;
+  consumedWelcome: boolean;
+  statusMessage: string | null;
 }
 
 export const mlsApi = {
@@ -882,30 +923,33 @@ export const mlsApi = {
   addMember(input: { channelId: string; userId: string; keyPackage: string }) {
     return invoke<void>('mls_add_member', { input });
   },
-  consumeWelcome(input: { channelId: string; keyPackage: string; signerPrivate: string }) {
-    return invoke<void>('mls_consume_welcome', { input });
+  consumeWelcome(input: { channelId: string; keyPackage?: string; signerPrivate?: string; storage?: Array<[string, string]> }) {
+    return invoke<void>('mls_consume_welcome', {
+      input: {
+        channelId: input.channelId,
+        keyPackage: input.keyPackage ?? '',
+        signerPrivate: input.signerPrivate ?? '',
+        storage: input.storage,
+      },
+    });
   },
   callKey(channelId: string) {
     return invoke<string | null>('mls_call_key', { channelId });
   },
-};
-
-// ── Discord bridge (webhook, policy-compliant) ───────────────────────────────
-
-export interface WebhookInfo {
-  channelId: string;
-  maskedUrl: string;
-}
-
-export const discordApi = {
-  setWebhook(input: { channelId: string; webhookUrl: string }) {
-    return invoke<WebhookInfo>('discord_set_webhook', { input });
+  publishKeyPackages() {
+    return invoke<number>('mls_publish_key_packages');
   },
-  clearWebhook(channelId: string) {
-    return invoke<void>('discord_clear_webhook', { channelId });
+  syncChannel(channelId: string) {
+    return invoke<MlsChannelStatus>('mls_sync_channel', { channelId });
   },
-  getWebhook(channelId: string) {
-    return invoke<WebhookInfo | null>('discord_get_webhook', { channelId });
+  syncSpace(spaceId: string) {
+    return invoke<MlsChannelStatus[]>('mls_sync_space', { spaceId });
+  },
+  syncAll() {
+    return invoke<MlsChannelStatus[]>('mls_sync_all');
+  },
+  channelStatus(channelId: string) {
+    return invoke<MlsChannelStatus>('mls_channel_status', { channelId });
   },
 };
 
@@ -960,28 +1004,6 @@ export interface IpLeakResult {
   warp?: string | null;
   gateway?: string | null;
   rttMs: number;
-}
-
-export interface DohTestResult {
-  cloudflareOk: boolean;
-  googleOk: boolean;
-  latencyCloudflareMs: number;
-  latencyGoogleMs: number;
-  dohWorking: boolean;
-}
-
-export interface DohProviderMetric {
-  name: string;
-  endpoint: string;
-  isReachable: boolean;
-  latencyMs: number;
-}
-
-export interface MultiDohResult {
-  providers: DohProviderMetric[];
-  fastestProvider: string | null;
-  averageLatencyMs: number;
-  censorshipTamperDetected: boolean;
 }
 
 export interface PwnedCheckResponse {
@@ -1064,6 +1086,15 @@ export interface WireguardValidationResult {
   errorMessage: string | null;
 }
 
+export interface ShadowsocksParseResult {
+  isValid: boolean;
+  server: string;
+  port: number;
+  method: string;
+  password: string;
+  errorMessage: string | null;
+}
+
 export interface PrivacyEndpointInfo {
   id: string;
   name: string;
@@ -1083,12 +1114,6 @@ export const privacyToolsApi = {
   },
   checkIpLeak() {
     return invoke<IpLeakResult>('check_ip_leak');
-  },
-  checkDohStatus() {
-    return invoke<DohTestResult>('check_doh_status');
-  },
-  checkMultiDohStatus() {
-    return invoke<MultiDohResult>('check_multi_doh_status');
   },
   checkPasswordPwned(password: string) {
     return invoke<PwnedCheckResponse>('check_password_pwned', { password });
@@ -1122,6 +1147,12 @@ export const privacyToolsApi = {
   },
   validateWireguardProfile(profileText: string) {
     return invoke<WireguardValidationResult>('validate_wireguard_profile', { profileText });
+  },
+  probeLocalPort(host: string, port: number) {
+    return invoke<boolean>('probe_local_port', { host, port });
+  },
+  parseShadowsocksUri(uri: string) {
+    return invoke<ShadowsocksParseResult>('parse_shadowsocks_uri', { uri });
   },
   getPrivacyEndpointsAndRelays() {
     return invoke<PrivacyEndpointInfo[]>('get_privacy_endpoints_and_relays');

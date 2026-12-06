@@ -3,8 +3,6 @@
 //! Provides zero-knowledge, zero-auth privacy verification utilities:
 //! - Tor exit node detection
 //! - IP & ISP leak diagnostics (Cloudflare + ipify fallback)
-//! - Encrypted DNS-over-HTTPS (DoH) probes (Cloudflare + Google)
-//! - Multi-provider DoH benchmark (Cloudflare, Google, Quad9, AdGuard, Mullvad)
 //! - k-Anonymity password leak verification (HaveIBeenPwned API)
 //! - Malicious link scanner (Abuse.ch URLhaus)
 //! - Privacy-preserving link previews with SSRF filtering
@@ -12,6 +10,7 @@
 //! - Cryptographic clock skew detection (WorldTimeAPI)
 //! - Offline SVG QR code generator
 
+use base64::Engine;
 use ring::digest;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -44,16 +43,6 @@ pub struct IpLeakResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct DohTestResult {
-    pub cloudflare_ok: bool,
-    pub google_ok: bool,
-    pub latency_cloudflare_ms: u64,
-    pub latency_google_ms: u64,
-    pub doh_working: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct PwnedCheckResponse {
     pub is_pwned: bool,
     pub breach_count: u32,
@@ -79,24 +68,6 @@ pub struct ClockSkewResult {
     pub server_timestamp: i64,
     pub skew_seconds: i64,
     pub is_skewed: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DohProviderMetric {
-    pub name: String,
-    pub endpoint: String,
-    pub is_reachable: bool,
-    pub latency_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct MultiDohResult {
-    pub providers: Vec<DohProviderMetric>,
-    pub fastest_provider: Option<String>,
-    pub average_latency_ms: u64,
-    pub censorship_tamper_detected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -166,6 +137,17 @@ pub struct WireguardValidationResult {
     pub peer_public_key: Option<String>,
     pub allowed_ips: Option<String>,
     pub dns: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowsocksParseResult {
+    pub is_valid: bool,
+    pub server: String,
+    pub port: u16,
+    pub method: String,
+    pub password: String,
     pub error_message: Option<String>,
 }
 
@@ -442,84 +424,6 @@ pub async fn check_ip_leak() -> VeilResult<IpLeakResult> {
         warp: None,
         gateway: None,
         rtt_ms,
-    })
-}
-
-/// Test DNS-over-HTTPS (DoH) resolution against Cloudflare and Google DoH endpoints concurrently
-#[tauri::command]
-pub async fn check_doh_status() -> VeilResult<DohTestResult> {
-    let client = build_privacy_client(6)?;
-
-    let probe_cf = async {
-        let start = Instant::now();
-        let resp = client
-            .get("https://cloudflare-dns.com/dns-query?name=cloudflare.com&type=A")
-            .header("Accept", "application/dns-json")
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                let rtt = start.elapsed().as_millis() as u64;
-                #[derive(Deserialize)]
-                struct DnsResp {
-                    #[serde(rename = "Status")]
-                    status: u32,
-                    #[serde(rename = "Answer")]
-                    answer: Option<Vec<serde_json::Value>>,
-                }
-                if let Ok(d) = r.json::<DnsResp>().await {
-                    (d.status == 0 && d.answer.is_some(), rtt)
-                } else {
-                    (false, rtt)
-                }
-            }
-            _ => (false, 0),
-        }
-    };
-
-    let probe_google = async {
-        let start = Instant::now();
-        let resp = client
-            .get("https://dns.google/resolve?name=google.com&type=A")
-            .header("Accept", "application/json")
-            .send()
-            .await;
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                let rtt = start.elapsed().as_millis() as u64;
-                #[derive(Deserialize)]
-                struct DnsResp {
-                    #[serde(rename = "Status")]
-                    status: u32,
-                    #[serde(rename = "Answer")]
-                    answer: Option<Vec<serde_json::Value>>,
-                }
-                if let Ok(d) = r.json::<DnsResp>().await {
-                    (d.status == 0 && d.answer.is_some(), rtt)
-                } else {
-                    (false, rtt)
-                }
-            }
-            _ => (false, 0),
-        }
-    };
-
-    let ((cf_ok, cf_lat), (g_ok, g_lat)) = tokio::join!(probe_cf, probe_google);
-    let working = cf_ok || g_ok;
-
-    info!(
-        cloudflare_ok = cf_ok,
-        google_ok = g_ok,
-        doh_working = working,
-        "DoH diagnostic check completed"
-    );
-
-    Ok(DohTestResult {
-        cloudflare_ok: cf_ok,
-        google_ok: g_ok,
-        latency_cloudflare_ms: cf_lat,
-        latency_google_ms: g_lat,
-        doh_working: working,
     })
 }
 
@@ -805,76 +709,6 @@ pub async fn detect_clock_skew() -> VeilResult<ClockSkewResult> {
     );
 
     Ok(result)
-}
-
-/// Comprehensive multi-resolver DoH benchmark (Cloudflare, Google, Quad9, AdGuard, Mullvad)
-#[tauri::command]
-pub async fn check_multi_doh_status() -> VeilResult<MultiDohResult> {
-    let client = build_privacy_client(6)?;
-
-    let probe = |name: &'static str, url: &'static str, alt_url: Option<&'static str>| {
-        let client = client.clone();
-        async move {
-            let start = Instant::now();
-            let mut resp = client
-                .get(url)
-                .header("Accept", "application/dns-json, application/json, */*")
-                .send()
-                .await;
-
-            if resp.is_err() || !resp.as_ref().map(|r| r.status().is_success()).unwrap_or(false) {
-                if let Some(alt) = alt_url {
-                    resp = client
-                        .get(alt)
-                        .header("Accept", "application/dns-json, application/json, */*")
-                        .send()
-                        .await;
-                }
-            }
-
-            match resp {
-                Ok(r) if r.status().is_success() => {
-                    let lat = start.elapsed().as_millis() as u64;
-                    DohProviderMetric {
-                        name: name.into(),
-                        endpoint: url.into(),
-                        is_reachable: true,
-                        latency_ms: lat.max(1),
-                    }
-                }
-                _ => DohProviderMetric {
-                    name: name.into(),
-                    endpoint: url.into(),
-                    is_reachable: false,
-                    latency_ms: 0,
-                },
-            }
-        }
-    };
-
-    let p1 = probe("Cloudflare", "https://cloudflare-dns.com/dns-query?name=cloudflare.com&type=A", Some("https://1.1.1.1/dns-query?name=cloudflare.com&type=A"));
-    let p2 = probe("Google", "https://dns.google/resolve?name=google.com&type=A", Some("https://8.8.8.8/resolve?name=google.com&type=A"));
-    let p3 = probe("Quad9", "https://dns.quad9.net/dns-query?name=quad9.net&type=A", Some("https://9.9.9.9/dns-query?name=quad9.net&type=A"));
-    let p4 = probe("AdGuard", "https://dns.adguard-dns.com/dns-query?name=adguard.com&type=A", Some("https://94.140.14.14/dns-query?name=adguard.com&type=A"));
-    let p5 = probe("Mullvad", "https://doh.mullvad.net/dns-query?name=mullvad.net&type=A", Some("https://dns.mullvad.net/dns-query?name=mullvad.net&type=A"));
-
-    let (m1, m2, m3, m4, m5) = tokio::join!(p1, p2, p3, p4, p5);
-    let metrics = vec![m1, m2, m3, m4, m5];
-
-    let reachable: Vec<&DohProviderMetric> = metrics.iter().filter(|m| m.is_reachable).collect();
-    let total_latency: u64 = reachable.iter().map(|m| m.latency_ms).sum();
-    let count = reachable.len() as u64;
-    let avg = if count > 0 { total_latency / count } else { 0 };
-
-    let fastest = reachable.iter().min_by_key(|m| m.latency_ms).map(|m| m.name.clone());
-    let censorship_tamper_detected = reachable.len() < 2;
-
-    Ok(MultiDohResult {
-        providers: metrics,
-        fastest_provider: fastest,
-        average_latency_ms: avg,
-        censorship_tamper_detected,
-    })
 }
 
 /// Fetch privacy-preserving link rich preview with SSRF protection
@@ -1229,10 +1063,127 @@ pub(crate) fn parse_wireguard_conf(text: &str) -> WireguardValidationResult {
     }
 }
 
+/// Pre-flight probe: is a local proxy/tunnel port accepting connections?
+/// Used before switching the traffic mode so a dead tunnel can never lock the app.
+#[tauri::command]
+pub async fn probe_local_port(host: String, port: u16) -> bool {
+    use tokio::net::TcpStream;
+    use tokio::time::{timeout, Duration};
+
+    let target = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() };
+    let addr = format!("{}:{}", target, port);
+    matches!(timeout(Duration::from_millis(1500), TcpStream::connect(&addr)).await, Ok(Ok(_)))
+}
+
 /// Validate a WireGuard configuration profile
 #[tauri::command]
 pub fn validate_wireguard_profile(profile_text: String) -> WireguardValidationResult {
     parse_wireguard_conf(&profile_text)
+}
+
+/// Parse a Shadowsocks URI (`ss://`) into its connection fields.
+///
+/// Supported forms:
+///   ss://BASE64(method:password@host:port)
+///   ss://BASE64(method:password)@host:port
+///   ss://method:password@host:port
+/// Fragment (`#name`) and query (`?plugin=...`) parts are ignored.
+#[tauri::command]
+pub fn parse_shadowsocks_uri(uri: String) -> ShadowsocksParseResult {
+    let raw = uri.trim();
+    let stripped = raw.strip_prefix("ss://").unwrap_or(raw);
+    let without_fragment = stripped.split('#').next().unwrap_or("");
+    let without_query = without_fragment.split('?').next().unwrap_or("");
+
+    let invalid = |msg: &str| ShadowsocksParseResult {
+        is_valid: false,
+        server: String::new(),
+        port: 0,
+        method: String::new(),
+        password: String::new(),
+        error_message: Some(msg.to_string()),
+    };
+
+    if without_query.trim().is_empty() {
+        return invalid("Bir ss:// bağlantısı yapıştır.");
+    }
+
+    // Split into userinfo and host:port. IPv6 hosts use [..]:port.
+    let (userinfo, host_port) = if let Some((left, right)) = without_query.rsplit_once('@') {
+        (left.to_string(), right.to_string())
+    } else {
+        // Whole payload is base64 of method:password@host:port
+        let decoded = decode_base64_flexible(without_query).unwrap_or_else(|| without_query.to_string());
+        match decoded.rsplit_once('@') {
+            Some((u, h)) => (u.to_string(), h.to_string()),
+            None => return invalid("Bağlantı okunamadı. ss:// biçimini kontrol et."),
+        }
+    };
+
+    let userinfo = if let Some((method, password)) = userinfo.split_once(':') {
+        format!("{}:{}", method, password)
+    } else {
+        match decode_base64_flexible(&userinfo) {
+            Some(decoded) => decoded,
+            None => return invalid("Şifreleme yöntemi ve parola çözülemedi."),
+        }
+    };
+
+    let (method, password) = match userinfo.split_once(':') {
+        Some((m, p)) => (m.trim().to_string(), p.to_string()),
+        None => return invalid("Şifreleme yöntemi ve parola çözülemedi."),
+    };
+
+    let (server, port) = if host_port.starts_with('[') {
+        match host_port.rsplit_once("]:") {
+            Some((ipv6, port)) => (ipv6.trim_start_matches('[').to_string(), port.parse::<u16>().unwrap_or(0)),
+            None => return invalid("Sunucu adresi ve port okunamadı."),
+        }
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port)) => (host.to_string(), port.parse::<u16>().unwrap_or(0)),
+            None => return invalid("Sunucu adresi ve port okunamadı."),
+        }
+    };
+
+    if server.trim().is_empty() || port == 0 || method.is_empty() {
+        return invalid("Sunucu adresi, port veya yöntem eksik.");
+    }
+    if password.is_empty() {
+        return invalid("Parola boş olamaz.");
+    }
+
+    ShadowsocksParseResult {
+        is_valid: true,
+        server: server.trim().to_string(),
+        port,
+        method,
+        password,
+        error_message: None,
+    }
+}
+
+fn decode_base64_flexible(input: &str) -> Option<String> {
+    let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    let padded = {
+        let mut s = cleaned.clone();
+        while s.len() % 4 != 0 {
+            s.push('=');
+        }
+        s
+    };
+    let engines = [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::URL_SAFE,
+    ];
+    for engine in engines {
+        if let Ok(bytes) = engine.decode(padded.as_bytes()) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return Some(text);
+            }
+        }
+    }
+    None
 }
 
 /// Detect whether local Tor service or Tor Browser SOCKS port is listening
@@ -1359,42 +1310,6 @@ pub fn get_privacy_endpoints_and_relays() -> Vec<PrivacyEndpointInfo> {
             zero_log: true,
             dns_leak_protected: true,
             recommended: true,
-        },
-        PrivacyEndpointInfo {
-            id: "mullvad_doh".to_string(),
-            name: "Mullvad Encrypted DNS".to_string(),
-            category: "doh".to_string(),
-            description: "Sıfır log kayıtlı, reklam ve takipçi engelleyici DoH çözücüsü.".to_string(),
-            endpoint: "https://dns.mullvad.net/dns-query".to_string(),
-            default_port: 443,
-            free_tier: true,
-            zero_log: true,
-            dns_leak_protected: true,
-            recommended: true,
-        },
-        PrivacyEndpointInfo {
-            id: "quad9_doh".to_string(),
-            name: "Quad9 Strict DNS".to_string(),
-            category: "doh".to_string(),
-            description: "Zararlı yazılım ve sansür engelleme kalkanına sahip İsviçre merkezli DoH.".to_string(),
-            endpoint: "https://dns.quad9.net/dns-query".to_string(),
-            default_port: 443,
-            free_tier: true,
-            zero_log: true,
-            dns_leak_protected: true,
-            recommended: false,
-        },
-        PrivacyEndpointInfo {
-            id: "adguard_doh".to_string(),
-            name: "AdGuard Privacy DNS".to_string(),
-            category: "doh".to_string(),
-            description: "İz sürücüleri ve telemetri sunucularını engelleyen gizlilik odaklı DoH.".to_string(),
-            endpoint: "https://dns.adguard-dns.com/dns-query".to_string(),
-            default_port: 443,
-            free_tier: true,
-            zero_log: true,
-            dns_leak_protected: true,
-            recommended: false,
         },
     ]
 }
@@ -1649,7 +1564,28 @@ mod tests {
         let endpoints = get_privacy_endpoints_and_relays();
         assert!(!endpoints.is_empty());
         assert!(endpoints.iter().any(|e| e.category == "tor"));
-        assert!(endpoints.iter().any(|e| e.category == "doh"));
+        assert!(!endpoints.iter().any(|e| e.category == "doh"));
         assert!(endpoints.iter().any(|e| e.category == "warp"));
+    }
+
+    #[test]
+    fn test_parse_shadowsocks_uri_forms() {
+        let plain = parse_shadowsocks_uri("ss://aes-256-gcm:pass@1.2.3.4:8388#node".into());
+        assert!(plain.is_valid);
+        assert_eq!(plain.server, "1.2.3.4");
+        assert_eq!(plain.port, 8388);
+        assert_eq!(plain.method, "aes-256-gcm");
+        assert_eq!(plain.password, "pass");
+
+        let encoded = parse_shadowsocks_uri("ss://YWVzLTI1Ni1nY206cGFzcw==@1.2.3.4:8388".into());
+        assert!(encoded.is_valid);
+        assert_eq!(encoded.method, "aes-256-gcm");
+        assert_eq!(encoded.password, "pass");
+
+        let legacy = parse_shadowsocks_uri("ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg=".into());
+        assert!(legacy.is_valid);
+        assert_eq!(legacy.server, "1.2.3.4");
+
+        assert!(!parse_shadowsocks_uri("ss://nope".into()).is_valid);
     }
 }

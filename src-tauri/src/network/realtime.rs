@@ -1,23 +1,29 @@
 //! WebSocket realtime connection manager
 //!
 //! Speaks the Supabase Realtime protocol (Phoenix channels over WebSocket):
-//!   - joins `realtime:postgres_changes` for the `messages` table
+//!   - joins `realtime:postgres_changes` for messages/channels/spaces/DMs
 //!   - joins `realtime:presence` for presence fanout
 //!   - joins `realtime:broadcast` for typing events
 //!   - sends Phoenix heartbeats to keep the socket alive
 //!
-//! Incoming message rows are forwarded to the UI as Tauri events; the
-//! frontend pulls the ciphertext rows into the local store via sync_messages.
+//! Incoming rows are forwarded to the UI as Tauri events. INSERTs are pulled
+//! through `sync_messages`; UPDATEs are applied to the local DB here (edits,
+//! pins, reactions on rows the polling cursor never revisits) and pushed as
+//! `veilanon:realtime-message-update`; DELETEs/soft-deletes are tombstoned and
+//! pushed as `veilanon:realtime-message-delete`. Every (re)connect emits
+//! `veilanon:realtime-resync` so stores reload what the dead socket missed.
 //! Only ciphertext/metadata crosses this connection — never plaintext.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config;
+use crate::state::AppState;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::time::sleep;
 use tokio_tungstenite::connect_async_tls_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -30,6 +36,61 @@ const RECONNECT_MAX: Duration = Duration::from_secs(60);
 /// Shared topic for client→client broadcasts (typing, ephemeral signals).
 const BROADCAST_TOPIC: &str = "realtime:broadcast:veilanon";
 
+/// Every table whose row changes the message/space UI must react to.
+///
+/// One unfiltered `postgres_changes` subscription covers BOTH channel kinds:
+/// space channels (`channels.space_id NOT NULL`) and DMs / group DMs
+/// (`channels.space_id IS NULL`) all insert into `messages`, and DMs have no
+/// separate table or topic. Do not add a `space_id`/`channel_id` filter here —
+/// that is what made DM rows silently invisible to the other client.
+const REALTIME_TABLES: &[&str] = &[
+    "messages",
+    "channels",
+    "channel_members",
+    "spaces",
+    "memberships",
+    "friendships",
+    "roles",
+    "role_members",
+    "presence",
+    "users",
+    "mls_key_packages",
+    "mls_welcomes",
+    "mls_commits",
+];
+
+/// Topics joined on every (re)connect, in join order.
+const REALTIME_TOPICS: &[&str] = &[
+    "realtime:dev",
+    "realtime:postgres_changes",
+    "realtime:presence",
+    BROADCAST_TOPIC,
+];
+
+/// Monotonic Phoenix `ref` counter shared by every frame (joins, heartbeats,
+/// resubscribes) so a re-join can never collide with the initial join's ref.
+static NEXT_REF: AtomicU64 = AtomicU64::new(1);
+
+fn next_ref() -> String {
+    NEXT_REF.fetch_add(1, Ordering::Relaxed).to_string()
+}
+
+/// Why the app is asking the stores to reload (logged + sent to the UI).
+fn emit_resync(app: &AppHandle, reason: &str) {
+    let _ = app.emit(
+        "veilanon:realtime-resync",
+        json!({
+            "reason": reason,
+            "tables": REALTIME_TABLES,
+            "topics": ["postgres_changes", "presence", "broadcast"],
+        }),
+    );
+    info!(
+        "Realtime resync emitted (reason={}) — stores reload current data",
+        reason
+    );
+}
+
 #[derive(Clone)]
 pub struct RealtimeManager {
     ws_url: String,
@@ -40,6 +101,16 @@ pub struct RealtimeManager {
     /// User JWT for authenticated realtime connections.
     /// Without this, postgres_changes won't deliver row notifications (RLS requires auth.uid()).
     access_token: Arc<Mutex<Option<String>>>,
+    /// Signals that the next reconnect should happen immediately (e.g. after login/token refresh)
+    /// rather than waiting for exponential backoff.
+    immediate_reconnect: Arc<AtomicBool>,
+    /// Wakes the reconnect sleep loop immediately when `force_reconnect()` is called.
+    reconnect_notify: Arc<tokio::sync::Notify>,
+    /// Join attempts per topic on the current socket. Drives the re-subscribe
+    /// backoff when the server rejects or closes a channel.
+    join_attempts: Arc<Mutex<HashMap<String, u32>>>,
+    /// Number of sockets opened so far; >1 labels a resync as a reconnect.
+    sessions: Arc<AtomicU32>,
 }
 
 impl RealtimeManager {
@@ -62,37 +133,67 @@ impl RealtimeManager {
             connected: Arc::new(AtomicBool::new(false)),
             outbound: Arc::new(Mutex::new(None)),
             access_token: Arc::new(Mutex::new(None)),
+            immediate_reconnect: Arc::new(AtomicBool::new(false)),
+            reconnect_notify: Arc::new(tokio::sync::Notify::new()),
+            join_attempts: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(AtomicU32::new(0)),
         }
     }
 
     pub fn set_token(&self, token: Option<String>) {
         if let Ok(mut guard) = self.access_token.lock() {
-            *guard = token;
+            *guard = token.clone();
         }
-    }
-
-    /// Force the realtime WebSocket to drop and reconnect with the current token.
-    ///
-    /// Dropping the outbound sender causes `rx.recv()` in `run_once` to yield
-    /// `None`, which returns an error and causes the `run` loop to reconnect —
-    /// this time using the freshly-set JWT.
-    pub fn force_reconnect(&self) {
-        if let Ok(mut sender) = self.outbound.lock() {
-            if let Some(s) = sender.take() {
-                drop(s); // triggers disconnect → reconnect in run() loop
-                info!("Realtime force-reconnect: dropped outbound pipe");
+        // Push an inline Phoenix `access_token` frame to live channels so RLS stays
+        // authorized even before a full reconnect completes.
+        if let Some(ref jwt) = token {
+            if let Ok(guard) = self.outbound.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    for topic in ["realtime:postgres_changes", "realtime:presence", BROADCAST_TOPIC] {
+                        let _ = tx.send(WsMessage::Text(
+                            json!({
+                                "topic": topic,
+                                "event": "access_token",
+                                "payload": { "access_token": jwt },
+                                "ref": "tok"
+                            })
+                            .to_string(),
+                        ));
+                    }
+                }
             }
         }
     }
 
-    /// Publish a client-to-client broadcast (typing, ephemeral signals).
+    /// Force the realtime WebSocket to drop and reconnect immediately with the current token.
+    ///
+    /// Dropping the outbound sender causes `rx.recv()` in `run_once` to yield
+    /// `None`, which returns an error and causes the `run` loop to reconnect
+    /// without backoff — this time using the freshly-set JWT.
+    pub fn force_reconnect(&self) {
+        self.immediate_reconnect.store(true, Ordering::SeqCst);
+        if let Ok(mut sender) = self.outbound.lock() {
+            if let Some(s) = sender.take() {
+                drop(s); // triggers disconnect → immediate reconnect in run() loop
+                info!("Realtime force-reconnect: dropped outbound pipe");
+            }
+        }
+        self.reconnect_notify.notify_one();
+    }
+
+    /// Publish a client-to-client broadcast (typing, friend_request, ephemeral signals).
+    /// Wrapped in the Supabase Realtime broadcast envelope (`type: "broadcast"`, `event`, `payload`).
     /// No-op while disconnected — signals are ephemeral by design.
     pub fn broadcast(&self, payload: Value) {
         let msg = WsMessage::Text(
             json!({
                 "topic": BROADCAST_TOPIC,
                 "event": "broadcast",
-                "payload": payload,
+                "payload": {
+                    "type": "broadcast",
+                    "event": "veilanon_signal",
+                    "payload": payload,
+                },
                 "ref": "bcast"
             })
             .to_string(),
@@ -112,6 +213,193 @@ impl RealtimeManager {
     /// Whether a realtime endpoint is configured at all.
     pub fn is_configured(&self) -> bool {
         !self.ws_url.is_empty() && !self.apikey.is_empty()
+    }
+
+    /// Join payload for one topic. Kept in one place so the initial connect and
+    /// a re-subscribe always send the exact same subscription.
+    fn join_payload(topic: &str, token: Option<&str>) -> Option<Value> {
+        let mut payload = match topic {
+            "realtime:dev" => json!({}),
+            "realtime:postgres_changes" => json!({
+                "config": {
+                    "postgres_changes": REALTIME_TABLES
+                        .iter()
+                        .map(|table| json!({
+                            "event": "*",
+                            "schema": "public",
+                            "table": table,
+                        }))
+                        .collect::<Vec<Value>>(),
+                }
+            }),
+            "realtime:presence" => json!({"config": {"presence": {"key": "veilanon-device"}}}),
+            BROADCAST_TOPIC => json!({"config": {"broadcast": {"self": false, "ack": false}}}),
+            _ => return None,
+        };
+        if let Some(jwt) = token {
+            payload["access_token"] = json!(jwt);
+        }
+        Some(payload)
+    }
+
+    /// Log the real reason a channel join failed. Supabase/Phoenix can answer a
+    /// join with `status: "error"` and the reason under `response.reason`, or
+    /// accept the join while individual `postgres_changes` bindings carry an
+    /// `error` (e.g. an unpublished table). Both must be visible in the log.
+    /// Returns true when an embedded subscription error was found.
+    fn log_subscription_errors(&self, topic: &str, response: Option<&Value>) -> bool {
+        let Some(response) = response else { return false };
+        let mut had_error = false;
+        if let Some(reason) = response.get("reason").and_then(|v| v.as_str()) {
+            warn!(
+                "Realtime {} subscription rejected: reason={}",
+                topic, reason
+            );
+            had_error = true;
+        }
+        if let Some(entries) = response.get("postgres_changes").and_then(|v| v.as_array()) {
+            for entry in entries {
+                if let Some(err) = entry.get("error").filter(|v| !v.is_null()) {
+                    warn!(
+                        "Realtime {} subscription error for table {}: {}",
+                        topic,
+                        entry
+                            .get("table")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("<unknown>"),
+                        err
+                    );
+                    had_error = true;
+                }
+            }
+        }
+        had_error
+    }
+
+    /// Re-join one channel after the server rejected or closed it.
+    ///
+    /// A dropped join used to be invisible: the socket stayed "connected", no
+    /// row ever arrived again, and only a manual reset fixed it. Retries use a
+    /// short exponential backoff; after five failures a full socket reconnect is
+    /// forced (the token/session, not the subscription, is usually the culprit).
+    fn resubscribe(&self, topic: &str) {
+        let attempt = {
+            let mut guard = self
+                .join_attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let counter = guard.entry(topic.to_string()).or_insert(0);
+            *counter += 1;
+            *counter
+        };
+        if attempt > 5 {
+            warn!(
+                "Realtime {} still failing after {} attempts — forcing a full reconnect",
+                topic,
+                attempt - 1
+            );
+            self.force_reconnect();
+            return;
+        }
+        let token = self
+            .access_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(payload) = Self::join_payload(topic, token.as_deref()) else {
+            debug!("Realtime cannot re-subscribe unknown topic {}", topic);
+            return;
+        };
+        let topic = topic.to_string();
+        let outbound = self.outbound.clone();
+        let sessions = self.sessions.clone();
+        let session = sessions.load(Ordering::SeqCst);
+        let delay = Duration::from_millis(500 * (1u64 << (attempt - 1).min(3)));
+        tokio::spawn(async move {
+            sleep(delay).await;
+            // A reconnect opened a new socket in the meantime: the new session
+            // re-joins every topic itself, so this stale retry must not inject a
+            // duplicate join into it.
+            if sessions.load(Ordering::SeqCst) != session {
+                debug!("Realtime dropping stale re-subscribe for {}", topic);
+                return;
+            }
+            let Ok(guard) = outbound.lock() else { return };
+            let Some(tx) = guard.as_ref() else { return };
+            let frame = json!({
+                "topic": topic,
+                "event": "phx_join",
+                "payload": payload,
+                "ref": next_ref(),
+            });
+            if tx.send(WsMessage::Text(frame.to_string())).is_ok() {
+                info!("Realtime re-subscribed {} (attempt {})", topic, attempt);
+            }
+        });
+    }
+
+    /// Apply one `messages` row change off the socket loop (a DB write plus a
+    /// possible decrypt must never stall heartbeats/presence).
+    fn dispatch_message_change(
+        app: &AppHandle,
+        change_type: &'static str,
+        record: Value,
+        old_record: Value,
+    ) {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            match crate::commands::messages::apply_realtime_message_change(
+                &state,
+                change_type,
+                &record,
+                &old_record,
+            )
+            .await
+            {
+                Some(crate::commands::messages::RealtimeMessageChange::Deleted {
+                    channel_id,
+                    message_id,
+                    deleted_at,
+                }) => {
+                    let _ = app.emit(
+                        "veilanon:realtime-message-delete",
+                        json!({
+                            "change": "delete",
+                            "channelId": channel_id,
+                            "messageId": message_id,
+                            "deletedAt": deleted_at,
+                        }),
+                    );
+                    info!(
+                        "Realtime message deleted: {} (channel {})",
+                        message_id, channel_id
+                    );
+                }
+                Some(crate::commands::messages::RealtimeMessageChange::Upserted {
+                    channel_id,
+                    response,
+                }) => {
+                    if let Some(response) = response {
+                        let _ = app.emit(
+                            "veilanon:realtime-message-update",
+                            json!({
+                                "change": "update",
+                                "channelId": channel_id,
+                                "message": response,
+                            }),
+                        );
+                        info!(
+                            "Realtime message updated: {} (channel {})",
+                            response.id, channel_id
+                        );
+                    }
+                }
+                None => {}
+            }
+        });
     }
 
     /// Connect, join channels, pump messages, and reconnect with exponential
@@ -138,8 +426,20 @@ impl RealtimeManager {
             self.connected.store(false, Ordering::Relaxed);
             *self.outbound.lock().unwrap() = None;
             let _ = app.emit("veilanon:realtime-status", serde_json::json!({ "connected": false }));
-            sleep(backoff).await;
-            backoff = (backoff * 2).min(RECONNECT_MAX);
+            if self.immediate_reconnect.swap(false, Ordering::SeqCst) {
+                backoff = RECONNECT_BASE;
+                sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+            tokio::select! {
+                _ = sleep(backoff) => {
+                    backoff = (backoff * 2).min(RECONNECT_MAX);
+                }
+                _ = self.reconnect_notify.notified() => {
+                    self.immediate_reconnect.store(false, Ordering::SeqCst);
+                    backoff = RECONNECT_BASE;
+                }
+            }
         }
     }
 
@@ -181,74 +481,45 @@ impl RealtimeManager {
         };
         info!("Realtime connected");
 
-        // Phoenix handshake + channel joins.
-        let mut ref_counter: u32 = 0;
-        let mut next_ref = || {
-            ref_counter += 1;
-            ref_counter.to_string()
-        };
-
-        socket
-            .send(WsMessage::Text(
-                json!({"topic": "realtime:dev", "event": "phx_join", "payload": {}, "ref": next_ref()})
+        // Phoenix handshake + every channel join. Re-sent in full on every
+        // reconnect: a reconnected socket has no subscriptions at all, and a
+        // partial re-join is indistinguishable from a dead one.
+        self.join_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        for topic in REALTIME_TOPICS {
+            let Some(payload) = Self::join_payload(topic, token.as_deref()) else {
+                continue;
+            };
+            socket
+                .send(WsMessage::Text(
+                    json!({
+                        "topic": topic,
+                        "event": "phx_join",
+                        "payload": payload,
+                        "ref": next_ref()
+                    })
                     .to_string(),
-            ))
-            .await?;
-
-        let join_payload = json!({
-            "config": {
-                "postgres_changes": [
-                    {"event": "*", "schema": "public", "table": "messages"},
-                    {"event": "*", "schema": "public", "table": "friendships"},
-                    {"event": "*", "schema": "public", "table": "channels"},
-                    {"event": "*", "schema": "public", "table": "channel_members"},
-                    {"event": "*", "schema": "public", "table": "spaces"},
-                    {"event": "*", "schema": "public", "table": "memberships"},
-                    {"event": "*", "schema": "public", "table": "roles"},
-                    {"event": "*", "schema": "public", "table": "role_members"},
-                    {"event": "*", "schema": "public", "table": "presence"},
-                    {"event": "*", "schema": "public", "table": "users"}
-                ]
-            }
-        });
-        socket
-            .send(WsMessage::Text(
-                json!({
-                    "topic": "realtime:postgres_changes",
-                    "event": "phx_join",
-                    "payload": join_payload,
-                    "ref": next_ref()
-                })
-                .to_string(),
-            ))
-            .await?;
-
-        socket
-            .send(WsMessage::Text(
-                json!({
-                    "topic": "realtime:presence",
-                    "event": "phx_join",
-                    "payload": {"config": {"presence": {"key": "veilanon-device"}}},
-                    "ref": next_ref()
-                })
-                .to_string(),
-            ))
-            .await?;
-
-        socket
-            .send(WsMessage::Text(
-                json!({
-                    "topic": BROADCAST_TOPIC,
-                    "event": "phx_join",
-                    "payload": {"config": {"broadcast": {"self": false}}},
-                    "ref": next_ref()
-                })
-                .to_string(),
-            ))
-            .await?;
+                ))
+                .await?;
+        }
 
         self.connected.store(true, Ordering::Relaxed);
+        let session_no = self.sessions.fetch_add(1, Ordering::SeqCst) + 1;
+        let reason = if session_no > 1 { "reconnected" } else { "connected" };
+        info!(
+            "Realtime joined {} topic(s) (session {}, {} tables, reason={})",
+            REALTIME_TOPICS.len(),
+            session_no,
+            REALTIME_TABLES.len(),
+            reason
+        );
         let _ = app.emit("veilanon:realtime-status", serde_json::json!({ "connected": true }));
+        // Tell the stores to re-pull current data. Anything emitted while the
+        // socket was down (messages, channel/DM/space changes) is otherwise lost
+        // forever, because `postgres_changes` has no replay.
+        emit_resync(app, reason);
 
         // Split into sink + stream so outbound broadcasts and inbound frames
         // can be polled concurrently without fighting over the socket.
@@ -297,16 +568,132 @@ impl RealtimeManager {
         let topic = parsed.get("topic").and_then(|v| v.as_str()).unwrap_or("");
         let event = parsed.get("event").and_then(|v| v.as_str()).unwrap_or("");
 
+        // ── Channel join replies / failures ─────────────────────────────────
+        // A rejected join, a channel the server closed, or an "ok" reply whose
+        // individual `postgres_changes` binding failed all used to be invisible:
+        // the socket kept running with a half-dead subscription and no row ever
+        // arrived again. Log the real reason and re-subscribe.
+        if event == "phx_reply" {
+            let status = parsed
+                .pointer("/payload/status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let response = parsed.pointer("/payload/response");
+            if status == "error" {
+                let detail = response
+                    .cloned()
+                    .or_else(|| parsed.get("payload").cloned())
+                    .unwrap_or(Value::Null);
+                warn!(
+                    "Realtime {} join rejected (status=error): {}",
+                    topic, detail
+                );
+                self.resubscribe(topic);
+                if topic.starts_with("realtime:postgres_changes") {
+                    // The stores may have missed changes while the channel was
+                    // down; pull current state even though the re-join retries.
+                    emit_resync(app, "join-error");
+                }
+            } else if let Some(response) = response {
+                if topic == "realtime:postgres_changes" {
+                    // A join can report "ok" while fewer tables than requested
+                    // were bound (e.g. a table missing from the publication).
+                    // Surface that instead of believing the subscription is whole.
+                    if let Some(entries) =
+                        response.get("postgres_changes").and_then(|v| v.as_array())
+                    {
+                        if entries.len() < REALTIME_TABLES.len() {
+                            warn!(
+                                "Realtime postgres_changes joined with only {}/{} table subscription(s)",
+                                entries.len(),
+                                REALTIME_TABLES.len()
+                            );
+                        } else {
+                            info!(
+                                "Realtime postgres_changes joined: {} table subscription(s)",
+                                entries.len()
+                            );
+                        }
+                    }
+                }
+                if self.log_subscription_errors(topic, Some(response)) {
+                    self.resubscribe(topic);
+                    if topic.starts_with("realtime:postgres_changes") {
+                        emit_resync(app, "join-error");
+                    }
+                } else {
+                    self.join_attempts
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(topic);
+                }
+            }
+            return;
+        }
+
+        if event == "phx_error" || event == "phx_close" {
+            let detail = parsed.get("payload").cloned().unwrap_or(Value::Null);
+            warn!(
+                "Realtime channel {} {}: {} — re-subscribing",
+                topic, event, detail
+            );
+            if topic.starts_with("realtime:postgres_changes") {
+                emit_resync(app, "join-error");
+            }
+            self.resubscribe(topic);
+            return;
+        }
+
         if topic.starts_with("realtime:postgres_changes") {
-            let schema = parsed.pointer("/payload/data/schema").and_then(|v| v.as_str()).unwrap_or("");
-            let table = parsed.pointer("/payload/data/table").and_then(|v| v.as_str()).unwrap_or("");
-            let record = parsed.pointer("/payload/data/record").cloned();
+            let data = parsed
+                .pointer("/payload/data")
+                .or_else(|| parsed.get("payload"))
+                .unwrap_or(&Value::Null);
+            let schema = data.get("schema").and_then(|v| v.as_str()).unwrap_or("");
+            let table = data.get("table").and_then(|v| v.as_str()).unwrap_or("");
+            let change_type = data.get("type").and_then(|v| v.as_str()).unwrap_or(event);
+            let record = data
+                .get("record")
+                .cloned()
+                .filter(|v| !v.is_null() && v.as_object().map(|m| !m.is_empty()).unwrap_or(true));
+            let old_record = data
+                .get("old_record")
+                .cloned()
+                .filter(|v| !v.is_null() && v.as_object().map(|m| !m.is_empty()).unwrap_or(true));
             if schema != "public" {
                 return;
             }
             match table {
                 "messages" => {
-                    if let Some(rec) = record {
+                    // INSERT: hand the raw row to the store, which pulls it
+                    // through `sync_messages` (decrypt + cursor + notification).
+                    // UPDATE: apply it to the local DB and patch the UI in place
+                    // (edits/pins/reactions on rows the cursor will never revisit).
+                    // DELETE (and a soft-delete UPDATE): tombstone locally and tell
+                    // the UI to drop the bubble now.
+                    if change_type.eq_ignore_ascii_case("delete") {
+                        Self::dispatch_message_change(
+                            app,
+                            "DELETE",
+                            Value::Null,
+                            old_record.unwrap_or(Value::Null),
+                        );
+                    } else if change_type.eq_ignore_ascii_case("update") {
+                        match (record, old_record) {
+                            (Some(rec), old) => Self::dispatch_message_change(
+                                app,
+                                "UPDATE",
+                                rec,
+                                old.unwrap_or(Value::Null),
+                            ),
+                            // No record: only a payload big enough to name the
+                            // row and its channel, so ask the store to re-read it.
+                            (None, Some(old)) => {
+                                let _ = app.emit("veilanon:realtime-message", old);
+                            }
+                            (None, None) => {}
+                        }
+                    } else if let Some(rec) = record {
                         let _ = app.emit("veilanon:realtime-message", rec);
                         debug!("Realtime message row received");
                     }
@@ -324,22 +711,46 @@ impl RealtimeManager {
                     info!("Realtime user profile change received");
                 }
                 "friendships" => {
-                    let _ = app.emit("friends:changed", record.unwrap_or(Value::Null));
-                    info!("Realtime friendship change received");
+                    let _ = app.emit(
+                        "friends:changed",
+                        json!({
+                            "type": change_type,
+                            "record": record.unwrap_or(Value::Null),
+                            "oldRecord": old_record.unwrap_or(Value::Null),
+                        }),
+                    );
+                    info!("Realtime friendship {} received", change_type);
                 }
                 "channels" | "channel_members" => {
-                    let _ = app.emit("channels:changed", record.unwrap_or(Value::Null));
+                    let _ = app.emit("channels:changed", record.or(old_record).unwrap_or(Value::Null));
                     info!("Realtime channel change received");
                 }
                 "spaces" | "memberships" => {
-                    let _ = app.emit("spaces:changed", record.clone().unwrap_or(Value::Null));
-                    let _ = app.emit("members:changed", record.unwrap_or(Value::Null));
+                    let rec = record.or(old_record).unwrap_or(Value::Null);
+                    let _ = app.emit("spaces:changed", rec.clone());
+                    let _ = app.emit("members:changed", rec);
                     info!("Realtime space/membership change received");
                 }
                 "roles" | "role_members" => {
-                    let _ = app.emit("roles:changed", record.clone().unwrap_or(Value::Null));
-                    let _ = app.emit("members:changed", record.unwrap_or(Value::Null));
+                    let rec = record.or(old_record).unwrap_or(Value::Null);
+                    let _ = app.emit("roles:changed", rec.clone());
+                    let _ = app.emit("members:changed", rec);
                     info!("Realtime role change received");
+                }
+                "mls_welcomes" => {
+                    let rec = record.or(old_record).unwrap_or(Value::Null);
+                    let _ = app.emit("mls:welcome", rec);
+                    info!("Realtime MLS welcome {} received", change_type);
+                }
+                "mls_commits" => {
+                    let rec = record.or(old_record).unwrap_or(Value::Null);
+                    let _ = app.emit("mls:commit", rec);
+                    info!("Realtime MLS commit {} received", change_type);
+                }
+                "mls_key_packages" => {
+                    let rec = record.or(old_record).unwrap_or(Value::Null);
+                    let _ = app.emit("mls:key-package", rec);
+                    info!("Realtime MLS key package {} received", change_type);
                 }
                 _ => {
                     if let Some(rec) = record {

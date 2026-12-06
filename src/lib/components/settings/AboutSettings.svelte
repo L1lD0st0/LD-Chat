@@ -8,14 +8,14 @@
   import UpdateSettings from './UpdateSettings.svelte';
 
   const fallback: AboutInfo = {
-    appName: 'veilanon',
-    version: '0.0.1',
-    description: 'Gizlilik, hız ve özgürlük odaklı olarak geliştirilen açık kaynaklı uçtan uca şifreli masaüstü iletişim platformu.',
-    developer: 'aegisSoft',
-    developerUrl: 'https://www.aegissoft.com.tr/',
-    developerGithub: 'https://github.com/MrSpy00',
-    projectGithub: 'https://github.com/MrSpy00/veilanon',
-    supportUrl: 'https://buymeacoffee.com/aegissoft',
+    appName: 'LD Chat',
+    version: '0.1.0',
+    description: 'LD Chat, gizlilik ve hız odaklı uçtan uca şifreli masaüstü iletişim platformudur. AGPL-3.0 lisanslı veilanon açık kaynak çekirdeği üzerine LD Apps tarafından geliştirilmektedir.',
+    developer: 'LD Apps',
+    developerUrl: 'https://example.com',
+    developerGithub: '',
+    projectGithub: '',
+    supportUrl: '',
     license: 'AGPL-3.0',
     buildDate: '',
     rustVersion: '',
@@ -25,24 +25,17 @@
   let info = $state<AboutInfo>(fallback);
   let diagnostics = $state<Diagnostics | null>(null);
 
-  let diagTimer: ReturnType<typeof setInterval> | null = null;
-  async function refreshDiagnostics() {
+  onMount(async () => {
+    try {
+      info = { ...fallback, ...(await settingsApi.getAboutInfo()) };
+    } catch {
+      // Backend unavailable (browser preview) — fallback values stay.
+    }
     try {
       diagnostics = await diagnosticsApi.get();
     } catch {
-      diagnostics = null;
+      // Diagnostics are Tauri-only.
     }
-  }
-  onMount(() => {
-    void (async () => {
-      try {
-        info = { ...fallback, ...(await settingsApi.getAboutInfo()) };
-      } catch {
-      }
-      await refreshDiagnostics();
-    })();
-    diagTimer = setInterval(() => { void refreshDiagnostics(); }, 15000);
-    return () => { if (diagTimer) clearInterval(diagTimer); };
   });
 
   async function open(url: string) {
@@ -90,34 +83,26 @@
     [
       {
         icon: 'monitor' as IconName,
-        label: 'veilanon.com',
-        tag: 'Site',
-        url: 'https://veilanon.com',
+        label: 'example.com',
+        tag: 'LD Apps',
+        url: info.developerUrl || 'https://example.com',
       },
-      {
-        icon: 'monitor' as IconName,
-        label: info.developer || 'aegisSoft',
-        tag: 'Geliştirici',
-        url: info.developerUrl,
-      },
-      {
-        icon: 'user' as IconName,
-        label: githubName(info.developerGithub, 'MrSpy00'),
-        tag: 'GitHub',
-        url: info.developerGithub,
-      },
-      {
-        icon: 'users' as IconName,
-        label: githubName(info.projectGithub, 'veilanon'),
-        tag: 'GitHub',
-        url: info.projectGithub,
-      },
-      {
-        icon: 'chat' as IconName,
-        label: 'Buy Me a Coffee',
-        tag: 'Destek',
-        url: info.supportUrl,
-      },
+      ...(info.developerGithub
+        ? [{
+            icon: 'user' as IconName,
+            label: githubName(info.developerGithub, 'LD Apps'),
+            tag: 'GitHub',
+            url: info.developerGithub,
+          }]
+        : []),
+      ...(info.projectGithub
+        ? [{
+            icon: 'users' as IconName,
+            label: githubName(info.projectGithub, 'ld-chat'),
+            tag: 'GitHub',
+            url: info.projectGithub,
+          }]
+        : []),
     ].filter((l) => l.url),
   );
 
@@ -157,10 +142,10 @@
   const statusRows = $derived(
     diagnostics
       ? [
-          { label: 'Kontrol düzlemi (Supabase)', ok: diagnostics.supabaseConfigured, hint: !diagnostics.supabaseConfigured ? 'Yapılandırılmadı' : !diagnostics.supabaseReachable ? 'Bağlanıyor…' : 'Bağlı' },
-          { label: 'Ses/Görüntü (LiveKit)', ok: diagnostics.livekitConfigured, hint: diagnostics.livekitConfigured ? 'Bağlı' : 'Yapılandırılmadı' },
-          { label: 'Blob depolama (R2)', ok: diagnostics.r2Configured, hint: diagnostics.r2Configured ? 'Bağlı' : 'Yapılandırılmadı' },
-          { label: 'Gerçek zamanlı bağlantı', ok: diagnostics.realtimeConnected, hint: diagnostics.realtimeConnected ? 'Bağlı' : diagnostics.supabaseConfigured ? 'Bağlanıyor…' : 'Beklemede' },
+          { label: 'Kontrol düzlemi (Supabase)', ok: diagnostics.supabaseConfigured && diagnostics.supabaseReachable },
+          { label: 'Ses/Görüntü (LiveKit)', ok: diagnostics.livekitConfigured },
+          { label: 'Blob depolama (R2)', ok: diagnostics.r2Configured },
+          { label: 'Gerçek zamanlı bağlantı', ok: diagnostics.realtimeConnected },
         ]
       : [],
   );
@@ -171,10 +156,10 @@
 
   <div class="veil-about">
     <div class="veil-about-logo" aria-hidden="true">
-      <AppLogo size={84} radius={21} />
+      <AppLogo size={80} radius={14} />
     </div>
-    <h3 class="veil-about-name">{info.appName || 'veilanon'}</h3>
-    <p class="veil-about-version">v{info.version} — açık kaynak</p>
+    <h3 class="veil-about-name">{info.appName || 'LD Chat'}</h3>
+    <p class="veil-about-version">v{info.version} — AGPL-3.0</p>
 
     <p class="veil-about-text">{info.description}</p>
 
@@ -244,7 +229,7 @@
                 <span class="veil-diag-dot" class:ok={row.ok} aria-hidden="true"></span>
                 <span class="veil-diag-label">{row.label}</span>
               </div>
-              <span class="veil-diag-badge" class:ok={row.ok}>{row.ok ? 'Bağlı / Aktif' : (row.hint ?? 'Beklemede')}</span>
+              <span class="veil-diag-badge" class:ok={row.ok}>{row.ok ? 'Bağlı / Aktif' : 'Beklemede'}</span>
             </div>
           {/each}
         </div>
@@ -266,7 +251,7 @@
     {/if}
 
     <p class="veil-about-text veil-about-footer">
-      veilanon açık kaynak katkılarına, güvenlik denetimlerine ve topluluk desteğine açıktır.
+      LD Chat, AGPL-3.0 lisanslı açık kaynaklı veilanon çekirdeği temel alınarak LD Apps tarafından geliştirilmektedir.
     </p>
   </div>
 </section>

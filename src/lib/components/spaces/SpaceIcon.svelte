@@ -1,3 +1,7 @@
+<script lang="ts" module>
+  const spaceIconCache = new Map<string, string>();
+</script>
+
 <script lang="ts">
   import { identityApi } from '$lib/api/tauri';
 
@@ -27,9 +31,17 @@
       resolvedSrc = cleanHash;
       return;
     }
+    const cached = spaceIconCache.get(cleanHash);
+    if (cached) {
+      resolvedSrc = cached;
+      return;
+    }
     let cancelled = false;
     identityApi.getAvatar(cleanHash).then((dataUrl) => {
-      if (!cancelled && dataUrl) resolvedSrc = dataUrl;
+      if (!cancelled && dataUrl) {
+        spaceIconCache.set(cleanHash, dataUrl);
+        resolvedSrc = dataUrl;
+      }
     }).catch(() => {});
     return () => { cancelled = true; };
   });
@@ -38,9 +50,10 @@
 </script>
 
 <button
+  type="button"
   class="veil-space-icon {size === 'lg' ? 'veil-space-icon-lg' : ''}"
   class:active
-  title={name}
+  class:has-image={Boolean(resolvedSrc)}
   aria-label={ariaLabel || name}
   aria-pressed={active}
   onclick={onClick}
@@ -63,6 +76,7 @@
   .veil-space-icon-lg {
     width: 56px;
     height: 56px;
+    border-radius: 12px;
     font-size: var(--text-lg);
   }
   .veil-space-icon-initials {

@@ -4,6 +4,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Icon from '../ui/Icon.svelte';
 
   type ModalMode = 'create' | 'join';
@@ -11,6 +12,7 @@
 
   // Create state
   let name = $state('');
+  let isPublic = $state(true);
   let creating = $state(false);
   let error = $state<string | null>(null);
 
@@ -21,20 +23,11 @@
   let searching = $state(false);
 
   function formatError(err: unknown): string {
-    const msg = String(err).replace(/^Error:\s*/, '');
-    if (msg.includes('not authenticated') || msg.includes('Unauthenticated')) {
-      return 'Oturum bilgisi doğrulanamadı. Lütfen uygulamayı yeniden başlatın veya kimliğinizi açın.';
-    }
-    if (msg.includes('Space name must be')) {
+    const raw = String(err ?? '');
+    if (raw.includes('Space name must be')) {
       return 'Topluluk adı 1-64 karakter arasında olmalıdır.';
     }
-    if (msg.includes('PermissionDenied') || msg.includes('permission denied')) {
-      return 'Bu işlem için yetkiniz yok veya topluluktan yasaklandınız.';
-    }
-    if (msg.includes('Topluluk bulunamadı') || msg.includes('bağlantı geçersiz')) {
-      return 'Topluluk bulunamadı veya davet bağlantısı geçersiz.';
-    }
-    return msg;
+    return humanizeError(err, 'İşlem tamamlanamadı, lütfen tekrar dene.');
   }
 
   async function create() {
@@ -43,7 +36,7 @@
     creating = true;
     error = null;
     try {
-      const space = await spaceStore.createSpace(trimmed);
+      const space = await spaceStore.createSpace(trimmed, undefined, isPublic);
       toastStore.success('Topluluk oluşturuldu.');
       await spaceStore.loadSpaces();
       uiStore.navigate(space.id, null);
@@ -73,10 +66,24 @@
     joining = true;
     error = null;
     try {
-      const space = await spaceStore.joinPublic(trimmed);
+      let space: { id: string; name: string } | null = null;
+      try {
+        space = await invoke<{ id: string; name: string }>('invites_redeem', { code: trimmed });
+      } catch (inviteErr) {
+        const msg = formatError(inviteErr).toLowerCase();
+        if (
+          msg.includes('yasak') ||
+          msg.includes('ban') ||
+          msg.includes('süresi dolmuş') ||
+          msg.includes('kullanım limitine')
+        ) {
+          throw inviteErr;
+        }
+        space = await invoke<{ id: string; name: string }>('spaces_join_public', { spaceIdOrLink: trimmed });
+      }
+      await spaceStore.loadSpaces();
       toastStore.success(`${space.name} topluluğuna katıldın!`);
-      await spaceStore.loadChannels(space.id);
-      void uiStore.navigateSpace(space.id);
+      uiStore.navigate(space.id, null);
       uiStore.closeModal();
     } catch (err) {
       error = formatError(err);
@@ -138,6 +145,41 @@
         <span class="veil-form-desc">1-64 karakter arası. İsmi daha sonra değiştirebilirsin.</span>
       </div>
 
+      <div class="veil-form-group">
+        <span class="veil-form-label">Katılım ve Görünürlük</span>
+        <div class="ld-vis-grid" role="radiogroup" aria-label="Topluluk görünürlüğü">
+          <button
+            type="button"
+            class="ld-vis-option"
+            class:active={isPublic}
+            role="radio"
+            aria-checked={isPublic}
+            onclick={() => (isPublic = true)}
+          >
+            <div class="ld-vis-head">
+              <Icon name="globe" size={15} />
+              <span>Herkese Açık</span>
+            </div>
+            <span class="ld-vis-sub">Açık Topluluklar / Keşfet listesinde görünür ve aranabilir.</span>
+          </button>
+
+          <button
+            type="button"
+            class="ld-vis-option"
+            class:active={!isPublic}
+            role="radio"
+            aria-checked={!isPublic}
+            onclick={() => (isPublic = false)}
+          >
+            <div class="ld-vis-head">
+              <Icon name="lock" size={15} />
+              <span>Sadece Davetle</span>
+            </div>
+            <span class="ld-vis-sub">Açık topluluklarda görünmez; yalnızca davet linkiyle katılınır.</span>
+          </button>
+        </div>
+      </div>
+
       <div class="veil-modal-actions">
         <button class="btn btn-secondary" onclick={() => uiStore.closeModal()}>Vazgeç</button>
         <button class="btn btn-primary" onclick={create} disabled={name.trim().length < 2 || creating}>
@@ -159,7 +201,7 @@
             id="join-input"
             class="veil-input"
             bind:value={joinQuery}
-            placeholder="örn: https://veilanon.com/join/kod veya topluluk adı"
+            placeholder="örn: https://example.com/join/kod veya topluluk adı"
             autocomplete="off"
             oninput={() => searchSpaces()}
             onkeydown={(e) => { if (e.key === 'Enter') joinSpace(joinQuery); }}
@@ -373,6 +415,56 @@
     gap: var(--space-2);
     justify-content: flex-end;
     margin-top: var(--space-2);
+  }
+
+  .ld-vis-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .ld-vis-option {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--veil-bg-surface, #14181f);
+    border: 1px solid var(--veil-border, #222732);
+    color: var(--veil-text-secondary, #9ca3af);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .ld-vis-option:hover {
+    border-color: #363f4f;
+    color: var(--veil-text-primary, #f3f4f6);
+  }
+
+  .ld-vis-option.active {
+    background: #1a1f28;
+    border-color: var(--veil-brand, #10b981);
+    color: var(--veil-text-primary, #f3f4f6);
+  }
+
+  .ld-vis-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .ld-vis-option.active .ld-vis-head {
+    color: var(--veil-brand, #10b981);
+  }
+
+  .ld-vis-sub {
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--veil-text-muted, #6b7280);
   }
 
   .veil-alert-error {

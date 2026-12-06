@@ -1,5 +1,5 @@
 # ============================================================================
-# veilanon — Production .gitignore
+# LD Chat — Production .gitignore
 # Complete protection against secrets, environment files, build artifacts,
 # OS metadata, IDE configs, credentials, databases, and temporary state.
 # ============================================================================
@@ -15,6 +15,7 @@
 secrets/
 credentials/
 keys/
+.keys/
 *.secret
 *.token
 *.key
@@ -67,6 +68,8 @@ src-tauri/target/
 src-tauri/gen/schemas/
 target/
 release/
+releases/
+publish/
 ci-artifacts/
 
 # Binaries & Installers
@@ -177,5 +180,4 @@ supabase/.temp/
 .claude/
 .gemini/
 .antigravity/
-.commandcode/
 scratch/

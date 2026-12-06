@@ -1,7 +1,7 @@
 /**
  * veilanon deep-link ve web bağlantısı işleme motoru.
  *
- * Desteklenen URL biçimleri (hem `veilanon://` protokolü hem `https://veilanon.com` vb. alan adları):
+ * Desteklenen URL biçimleri (hem `veilanon://` protokolü hem `https://example.com` vb. alan adları):
  *   veilanon://invite/CODE veya /join/KOD veya /c/KOD → topluluk daveti / katılma
  *   veilanon://u/USERNAME veya /user/KULLANICI veya /profile/KULLANICI → kullanıcı profili
  *   veilanon://friend/USERNAME veya /friend-request/KULLANICI veya /add-friend/KULLANICI → arkadaşlık
@@ -28,14 +28,8 @@ export type DeepLinkAction =
   | { kind: 'unknown'; raw: string };
 
 const APP_DOMAINS = [
-  'veilanon.com',
-  'www.veilanon.com',
-  'veilanon.com.tr',
-  'www.veilanon.com.tr',
-  'veilanon.online',
-  'www.veilanon.online',
-  'veilanon.info',
-  'www.veilanon.info',
+  'example.com',
+  'www.example.com',
   'localhost',
   '127.0.0.1',
 ];
@@ -77,7 +71,7 @@ export function parseDeepLink(raw: string): DeepLinkAction {
   }
 
   const path = stripped
-    .replace(/^veilanon:\/\//i, '')
+    .replace(/^(?:ldchat|veilanon):\/\//i, '')
     .replace(/^\/+/, '')
     .split('?')[0];
 

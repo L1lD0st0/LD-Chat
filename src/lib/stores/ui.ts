@@ -49,7 +49,6 @@ interface UiState {
   customBgImage: string;
   customBgVideo: string;
   customBgOpacity: number;
-  customBgBrightness: number;
   messageBackdropBlur: number;
   bgPlaylist: BgPlaylistItem[];
   playlists: NamedPlaylist[];
@@ -60,7 +59,11 @@ interface UiState {
   activeChannelId: string | null;
   activeDmId: string | null;
   showMemberList: boolean;
+  showVoiceMemberList: boolean;
+  showDmProfile: boolean;
   showChannelList: boolean;
+  quickSwitcherOpen: boolean;
+  watchTogetherOpen: boolean;
   openModal: Modal;
   modalData: unknown;
   compactMode: boolean;
@@ -85,6 +88,7 @@ function restartTimedLoop(state: UiState) {
   if (!playlist || playlist.items.length <= 1) return;
   const intervalMs = Math.max(10000, (state.playbackIntervalSec || 30) * 1000);
   timedLoop = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
     try { uiStore.advancePlayback(); } catch {}
   }, intervalMs);
 }
@@ -94,17 +98,26 @@ function userBgKey(key: string, uid?: string | null): string {
   return id ? `${key}_${id}` : key;
 }
 
+function loadShowDmProfile(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const stored = localStorage.getItem('ldchat_show_dm_profile');
+    if (stored === 'true') return true;
+    if (stored === 'false') return false;
+  } catch { /* ignored */ }
+  return window.innerWidth >= 1100;
+}
+
 function createUiStore() {
   const { subscribe, set, update } = writable<UiState>({
     theme: 'dark',
-    presetThemeId: 'veil-origin',
+    presetThemeId: 'ld-obsidian',
     customThemeName: 'Kişisel Tema',
     customCss: '',
     customCssEnabled: false,
     customBgImage: '',
     customBgVideo: '',
     customBgOpacity: 0.26,
-    customBgBrightness: 1.0,
     messageBackdropBlur: 8,
     bgPlaylist: [],
     playlists: [],
@@ -115,7 +128,11 @@ function createUiStore() {
     activeChannelId: null,
     activeDmId: null,
     showMemberList: true,
+    showVoiceMemberList: true,
+    showDmProfile: loadShowDmProfile(),
     showChannelList: true,
+    quickSwitcherOpen: false,
+    watchTogetherOpen: false,
     openModal: null,
     modalData: null,
     compactMode: false,
@@ -207,7 +224,6 @@ function createUiStore() {
     applyCustomCssNode(state.customCss, state.customCssEnabled);
 
     document.documentElement.style.setProperty('--veil-msg-blur', `${state.messageBackdropBlur ?? 8}px`);
-    document.documentElement.style.setProperty('--veil-bg-brightness', `${state.customBgBrightness ?? 1.0}`);
     document.documentElement.setAttribute(
       'data-has-custom-bg',
       Boolean(state.customBgImage || state.customBgVideo) ? 'true' : 'false'
@@ -224,13 +240,12 @@ function createUiStore() {
         return;
       }
       const storedTheme = (localStorage.getItem(userBgKey('veilanon-theme', userId)) || localStorage.getItem('veilanon-theme') || 'dark') as Theme;
-      const storedPreset = localStorage.getItem(userBgKey('veilanon-preset', userId)) || localStorage.getItem('veilanon-preset') || 'veil-origin';
+      const storedPreset = localStorage.getItem(userBgKey('veilanon-preset', userId)) || localStorage.getItem('veilanon-preset') || 'ld-obsidian';
       const storedAccent = localStorage.getItem(userBgKey('veilanon-accent', userId)) || localStorage.getItem('veilanon-accent') || null;
       const storedAmoled = (localStorage.getItem(userBgKey('veilanon-amoled', userId)) || localStorage.getItem('veilanon-amoled')) === 'true';
       const storedImage = localStorage.getItem(userBgKey('veilanon-bg-image', userId)) || '';
       const storedVideo = localStorage.getItem(userBgKey('veilanon-bg-video', userId)) || '';
       const storedOpacity = parseFloat(localStorage.getItem(userBgKey('veilanon-bg-opacity', userId)) || '0.26');
-      const storedBrightness = parseFloat(localStorage.getItem(userBgKey('veilanon-bg-brightness', userId)) || '1.0');
       const storedBlur = parseFloat(localStorage.getItem(userBgKey('veilanon-msg-blur', userId)) || '8');
       
       let storedPlaylist: BgPlaylistItem[] = [];
@@ -258,7 +273,6 @@ function createUiStore() {
           customBgImage: storedImage,
           customBgVideo: storedVideo,
           customBgOpacity: isNaN(storedOpacity) ? 0.26 : storedOpacity,
-          customBgBrightness: isNaN(storedBrightness) ? 1.0 : Math.max(0.2, Math.min(2.5, storedBrightness)),
           messageBackdropBlur: isNaN(storedBlur) ? 8 : storedBlur,
           bgPlaylist: storedPlaylist,
           playlists,
@@ -280,7 +294,6 @@ function createUiStore() {
           customBgImage: '',
           customBgVideo: '',
           customBgOpacity: 0.26,
-          customBgBrightness: 1.0,
           messageBackdropBlur: 8,
           bgPlaylist: [],
         };
@@ -364,31 +377,18 @@ function createUiStore() {
       });
     },
 
-    setCustomBackground(image: string, video: string, opacity: number, brightness?: number) {
+    setCustomBackground(image: string, video: string, opacity: number) {
       const clampedOpacity = Math.max(0, Math.min(1.0, opacity));
-      const clampedBrightness = brightness !== undefined ? Math.max(0.2, Math.min(2.5, brightness)) : undefined;
       update(s => {
-        const next: UiState = {
+        const next = {
           ...s,
           customBgImage: image,
           customBgVideo: video,
           customBgOpacity: clampedOpacity,
-          customBgBrightness: clampedBrightness !== undefined ? clampedBrightness : (s.customBgBrightness ?? 1.0),
         };
         localStorage.setItem(userBgKey('veilanon-bg-image'), image);
         localStorage.setItem(userBgKey('veilanon-bg-video'), video);
         localStorage.setItem(userBgKey('veilanon-bg-opacity'), String(clampedOpacity));
-        if (clampedBrightness !== undefined) localStorage.setItem(userBgKey('veilanon-bg-brightness'), String(clampedBrightness));
-        refreshDomTheme(next);
-        return next;
-      });
-    },
-
-    setBgBrightness(brightness: number) {
-      const clamped = Math.max(0.2, Math.min(2.5, brightness));
-      update(s => {
-        const next = { ...s, customBgBrightness: clamped };
-        localStorage.setItem(userBgKey('veilanon-bg-brightness'), String(clamped));
         refreshDomTheme(next);
         return next;
       });
@@ -554,7 +554,6 @@ function createUiStore() {
         localStorage.removeItem(userBgKey('veilanon-bg-image'));
         localStorage.removeItem(userBgKey('veilanon-bg-video'));
         localStorage.removeItem(userBgKey('veilanon-bg-opacity'));
-        localStorage.removeItem(userBgKey('veilanon-bg-brightness'));
         localStorage.removeItem('veilanon-custom-theme-name');
         const next = {
           ...s,
@@ -564,7 +563,6 @@ function createUiStore() {
           customBgImage: '',
           customBgVideo: '',
           customBgOpacity: 0.26,
-          customBgBrightness: 1.0,
         };
         refreshDomTheme(next);
         return next;
@@ -573,13 +571,12 @@ function createUiStore() {
 
     initTheme() {
       const storedTheme = (localStorage.getItem('veilanon-theme') as Theme) || 'dark';
-      const storedPreset = localStorage.getItem('veilanon-preset') || 'veil-origin';
+      const storedPreset = localStorage.getItem('veilanon-preset') || 'ld-obsidian';
       const customCss = localStorage.getItem('veilanon-custom-css') || '';
       const customCssEnabled = localStorage.getItem('veilanon-custom-css-enabled') === 'true';
       const customBgImage = activeUserId ? (localStorage.getItem(userBgKey('veilanon-bg-image')) || '') : '';
       const customBgVideo = activeUserId ? (localStorage.getItem(userBgKey('veilanon-bg-video')) || '') : '';
       const storedOpacity = parseFloat(localStorage.getItem(userBgKey('veilanon-bg-opacity')) || '0.26');
-      const storedBrightness = parseFloat(localStorage.getItem(userBgKey('veilanon-bg-brightness')) || '1.0');
       const customThemeName = localStorage.getItem('veilanon-custom-theme-name') || 'Kişisel Tema';
       const { playlists, activeId } = loadNamedPlaylists(activeUserId);
       const restoredSettingsTab = localStorage.getItem('veilanon-settings-tab');
@@ -595,7 +592,6 @@ function createUiStore() {
           customBgImage,
           customBgVideo,
           customBgOpacity: isNaN(storedOpacity) ? 0.26 : storedOpacity,
-          customBgBrightness: isNaN(storedBrightness) ? 1.0 : Math.max(0.2, Math.min(2.5, storedBrightness)),
           playlists,
           activePlaylistId: activeId,
           bgPlaylist: playlists.find(p => p.id === activeId)?.items ?? [],
@@ -699,6 +695,47 @@ function createUiStore() {
 
     toggleMemberList() {
       update(s => ({ ...s, showMemberList: !s.showMemberList }));
+    },
+
+    toggleVoiceMemberList() {
+      update(s => ({ ...s, showVoiceMemberList: !s.showVoiceMemberList }));
+    },
+
+    setVoiceMemberList(open: boolean) {
+      update(s => ({ ...s, showVoiceMemberList: open }));
+    },
+
+    toggleWatchTogether() {
+      update(s => ({ ...s, watchTogetherOpen: !s.watchTogetherOpen }));
+    },
+
+    setWatchTogetherOpen(open: boolean) {
+      update(s => ({ ...s, watchTogetherOpen: open }));
+    },
+
+    toggleDmProfile() {
+      update(s => {
+        const next = !s.showDmProfile;
+        try { localStorage.setItem('ldchat_show_dm_profile', next ? 'true' : 'false'); } catch { /* ignored */ }
+        return { ...s, showDmProfile: next };
+      });
+    },
+
+    setDmProfile(open: boolean) {
+      try { localStorage.setItem('ldchat_show_dm_profile', open ? 'true' : 'false'); } catch { /* ignored */ }
+      update(s => ({ ...s, showDmProfile: open }));
+    },
+
+    openQuickSwitcher() {
+      update(s => ({ ...s, quickSwitcherOpen: true }));
+    },
+
+    closeQuickSwitcher() {
+      update(s => ({ ...s, quickSwitcherOpen: false }));
+    },
+
+    toggleQuickSwitcher() {
+      update(s => ({ ...s, quickSwitcherOpen: !s.quickSwitcherOpen }));
     },
 
     toggleChannelList() {

@@ -3,7 +3,7 @@
  * Applies presets, accent colors, AMOLED layers, and custom CSS nodes to the DOM.
  */
 
-import { getPresetById, type ThemeTokens } from '$lib/themes/presets';
+import { getPresetById, type ThemePreset, type ThemeTokens } from '$lib/themes/presets';
 import { sanitizeCss } from './css-sanitizer';
 
 export interface ThemeExportData {
@@ -16,7 +16,6 @@ export interface ThemeExportData {
   customBgImage: string;
   customBgVideo: string;
   customBgOpacity: number;
-  customBgBrightness?: number;
   accentColor?: string | null;
   exportedAt?: string;
 }
@@ -31,7 +30,6 @@ export interface SavedTheme {
   customBgImage: string;
   customBgVideo: string;
   customBgOpacity: number;
-  customBgBrightness?: number;
   savedAt: string;
 }
 
@@ -164,44 +162,44 @@ export function clearCustomCssNode() {
  */
 export function getStarterCssTemplate(): string {
   return `/* ============================================================
- * veilanon — Kişisel Tema CSS Şablonu
+ * LD Chat — Kişisel Tema CSS Şablonu
  * Tüm değişkenler :root bloğu içinde tanımlanmalıdır.
  * ============================================================ */
 
 :root {
   /* ── Vurgu (Brand) Renkleri ──────────────────────────────── */
-  --veil-brand:            #7c3aed;
-  --veil-brand-hover:      #8b5cf6;
-  --veil-brand-active:     #6d28d9;
-  --veil-brand-subtle:     rgba(124, 58, 237, 0.12);
-  --veil-brand-border:     rgba(124, 58, 237, 0.25);
+  --veil-brand:            #2589c8;
+  --veil-brand-hover:      #3299db;
+  --veil-brand-active:     #1c73ab;
+  --veil-brand-subtle:     rgba(56, 189, 248, 0.11);
+  --veil-brand-border:     rgba(143, 227, 245, 0.24);
   --veil-brand-foreground: #ffffff; /* Buton içi metin rengi (#fff veya #000) */
 
   /* ── Katmanlı Arka Planlar ──────────────────────────────── */
-  --veil-bg-void:          #0b0d13; /* En derin arka plan (pencere) */
-  --veil-bg-base:          #11141d; /* Ana gövde katmanı */
-  --veil-bg-elevated:      #171b26; /* Kartlar ve paneller */
-  --veil-bg-surface:       #1e2332; /* Giriş alanları (inputs) */
-  --veil-bg-overlay:       #262c3e; /* Hover durumları */
-  --veil-bg-raised:        #2f364c; /* Sağ tık menüleri */
+  --veil-bg-void:          #080c12; /* En derin arka plan (pencere) */
+  --veil-bg-base:          #0d121b; /* Ana gövde katmanı */
+  --veil-bg-elevated:      #121824; /* Kartlar ve paneller */
+  --veil-bg-surface:       #161f2e; /* Giriş alanları (inputs) */
+  --veil-bg-overlay:       #1d2738; /* Hover durumları */
+  --veil-bg-raised:        #232f44; /* Sağ tık menüleri */
 
   /* ── Tipografi & Metin Renkleri ─────────────────────────── */
-  --veil-text-primary:     #f1f5f9; /* Başlıklar ve ana metin */
-  --veil-text-secondary:   #94a3b8; /* İkincil açıklamalar */
-  --veil-text-muted:       #64748b; /* Pasif ve küçük etiketler */
-  --veil-text-disabled:    #475569; /* Devre dışı alanlar */
+  --veil-text-primary:     #e8eff7; /* Başlıklar ve ana metin */
+  --veil-text-secondary:   #9fb0c5; /* İkincil açıklamalar */
+  --veil-text-muted:       #697c94; /* Pasif ve küçük etiketler */
+  --veil-text-disabled:    #445368; /* Devre dışı alanlar */
 
   /* ── Kenarlıklar (Borders) ──────────────────────────────── */
-  --veil-border:           #242b3d;
-  --veil-border-subtle:    #191e2b;
-  --veil-border-focus:     #7c3aed;
+  --veil-border:           #223044;
+  --veil-border-subtle:    #172131;
+  --veil-border-focus:     #56bdf0;
 
   /* ── Navigasyon & Yan Panel ─────────────────────────────── */
-  --veil-sidebar-bg:       #090a0f;
-  --veil-channel-bg:       #0e1118;
+  --veil-sidebar-bg:       #080c12;
+  --veil-channel-bg:       #0b1018;
 
   /* ── Özel Efektler ──────────────────────────────────────── */
-  --veil-theme-glow:       rgba(124, 58, 237, 0.1);
+  --veil-theme-glow:       rgba(56, 189, 248, 0.06);
 }
 `;
 }
@@ -266,13 +264,12 @@ export function exportThemeJson(data: ThemeExportData): string {
     version: 1,
     id: data.id || `custom-theme-${Date.now()}`,
     name: data.name || 'Kişisel Tema',
-    presetThemeId: data.presetThemeId || 'veil-origin',
+    presetThemeId: data.presetThemeId || 'ld-obsidian',
     customCss: data.customCss || '',
     customCssEnabled: data.customCssEnabled ?? true,
     customBgImage: data.customBgImage || '',
     customBgVideo: data.customBgVideo || '',
     customBgOpacity: data.customBgOpacity ?? 0.26,
-    customBgBrightness: data.customBgBrightness ?? 1.0,
     accentColor: data.accentColor ?? null,
     exportedAt: new Date().toISOString(),
   };
@@ -297,13 +294,12 @@ export function importThemeJson(jsonStr: string): { data: ThemeExportData | null
       version: typeof parsed.version === 'number' ? parsed.version : 1,
       id: typeof parsed.id === 'string' ? parsed.id : `imported-${Date.now()}`,
       name: typeof parsed.name === 'string' ? parsed.name.slice(0, 50) : 'İçe Aktarılan Tema',
-      presetThemeId: typeof parsed.presetThemeId === 'string' ? parsed.presetThemeId : 'veil-origin',
+      presetThemeId: typeof parsed.presetThemeId === 'string' ? parsed.presetThemeId : 'ld-obsidian',
       customCss: sanitized.safe,
       customCssEnabled: parsed.customCssEnabled !== false,
       customBgImage: typeof parsed.customBgImage === 'string' ? parsed.customBgImage : '',
       customBgVideo: typeof parsed.customBgVideo === 'string' ? parsed.customBgVideo : '',
       customBgOpacity: typeof parsed.customBgOpacity === 'number' ? Math.max(0, Math.min(1.0, parsed.customBgOpacity)) : 0.26,
-      customBgBrightness: typeof parsed.customBgBrightness === 'number' ? Math.max(0.2, Math.min(2.5, parsed.customBgBrightness)) : 1.0,
       accentColor: typeof parsed.accentColor === 'string' ? parsed.accentColor : null,
     };
 

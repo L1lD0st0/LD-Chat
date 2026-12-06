@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{auth, crypto as crypto_cmd, discord, files, gifs, local_ai, logging, media, media_scrape, messages, mls, privacy_tools, settings, social, spaces, updater};
+use commands::{activity, auth, bots, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -38,13 +38,14 @@ pub fn run() {
     init_logging();
 
     tauri::Builder::default()
-        // ── Plugins ──────────────────────────────────────────────────────────
+        // â”€â”€ Plugins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
@@ -52,7 +53,7 @@ pub fn run() {
             Some(vec![]),
         ))
         .plugin(tauri_plugin_deep_link::init())
-        // Tek örnek: ikinci bir başlatmada (örn. `veilanon://` deep link) yeni
+        // Tek örnek: ikinci bir başlatmada (örn. `ldchat://` deep link) yeni
         // pencere açılmaz; pencere öne getirilir ve URL mevcut örneğe iletilir.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
@@ -61,34 +62,34 @@ pub fn run() {
                 let _ = window.set_focus();
             }
             for arg in argv {
-                if arg.starts_with("veilanon://") || arg.contains("veilanon.com") {
+                if arg.starts_with("ldchat://") || arg.starts_with("veilanon://") || arg.contains("veilanon.com") {
                     let _ = app.emit("deep-link://new-url", vec![arg.clone()]);
                     let _ = app.emit("plugin:deep-link|new-url", vec![arg]);
                     break;
                 }
             }
         }))
-        // ── Application State ─────────────────────────────────────────────────
+        // â”€â”€ Application State â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .setup(|app| {
             let app_state = AppState::new(app.handle().clone())?;
             app.manage(app_state);
-            info!("veilanon setup complete");
+            info!("LD Chat setup complete");
 
             // `register_all` Windows registry + Linux xdg-mime üzerinde
-            // `veilanon://`'yu OS handler olarak kaydeder; sadece `init()` yetmez.
+            // `ldchat://`'yu OS handler olarak kaydeder; sadece `init()` yetmez.
             #[cfg(any(windows, target_os = "linux"))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 if let Err(e) = app.deep_link().register_all() {
                     tracing::warn!(
-                        "veilanon: failed to register veilanon:// scheme at runtime: {e}"
+                        "LD Chat: failed to register ldchat:// scheme at runtime: {e}"
                     );
                 } else {
-                    info!("veilanon:// scheme registered for current user");
+                    info!("ldchat:// scheme registered for current user");
                 }
             }
 
-            // Şifreli secrets store (OS keychain korumalı) + bir kerelik .env migration'ı.
+            // Ã…Âifreli secrets store (OS keychain korumalÃ„Â±) + bir kerelik .env migration'Ã„Â±.
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -97,11 +98,11 @@ pub fn run() {
 
             // İlk örnek bir deep link URL'siyle başlatıldıysa (Windows/Linux'ta
             // CLI argümanı olarak gelir) arayüze ilet — frontend onOpenUrl ile
-            // yakalar. Kısa gecikme, WebView dinleyicisinin hazır olmasını
+            // yakalar. KÃ„Â±sa gecikme, WebView dinleyicisinin hazÃ„Â±r olmasÃ„Â±nÃ„Â±
             // garanti eder (event kaçarsa kullanıcı bağlantıyı yine de kopyalar).
             let mut first_url: Option<String> = None;
             for arg in std::env::args().skip(1) {
-                if arg.starts_with("veilanon://") || arg.contains("veilanon.com") {
+                if arg.starts_with("ldchat://") || arg.starts_with("veilanon://") || arg.contains("veilanon.com") {
                     first_url = Some(arg);
                     break;
                 }
@@ -133,8 +134,8 @@ pub fn run() {
 
                     // webview2-com-sys 0.38.2, ekran yakalama sabitlerini henüz
                     // üretmez (SDK 1.0.2792+); resmi CoreWebView2PermissionKind
-                    // numaraları kullanılır: 15=SCREEN_CAPTURE, 16=WITH_AUDIO,
-                    // 17=WITHOUT_AUDIO. Yeni SDK'larla eşleşir.
+                    // numaralarÃ„Â± kullanÃ„Â±lÃ„Â±r: 15=SCREEN_CAPTURE, 16=WITH_AUDIO,
+                    // 17=WITHOUT_AUDIO. Yeni SDK'larla eÃ…Å¸leÃ…Å¸ir.
                     const COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE: COREWEBVIEW2_PERMISSION_KIND =
                         COREWEBVIEW2_PERMISSION_KIND(15);
                     const COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE_WITH_AUDIO: COREWEBVIEW2_PERMISSION_KIND =
@@ -146,9 +147,9 @@ pub fn run() {
                         let controller = webview.controller();
                         unsafe {
                             if let Ok(core) = controller.CoreWebView2() {
-                                // Tarayıcı otomatik doldurma ("kaydedilmiş bilgiler")
+                                // TarayÃ„Â±cÃ„Â± otomatik doldurma ("kaydedilmiÃ…Å¸ bilgiler")
                                 // ve parola kaydı asla gösterilmez — uygulama kendi
-                                // kimlik akışını kullanır.
+                                // kimlik akÃ„Â±Ã…Å¸Ã„Â±nÃ„Â± kullanÃ„Â±r.
                                 if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
                                     if let Ok(profile) = core13.Profile() {
                                         if let Ok(p6) = profile.cast::<ICoreWebView2Profile6>() {
@@ -212,23 +213,28 @@ pub fn run() {
                     let Some(state) = flush_handle.try_state::<AppState>() else {
                         continue;
                     };
-                    let Some(device_id) = ({
+                    let Some((device_id, sender_id)) = ({
                         let identity = state.get_or_restore_identity().await;
-                        identity.as_ref().map(|i| i.device_id)
+                        identity.as_ref().map(|i| (i.device_id, i.id))
                     }) else {
                         continue;
                     };
-                    let (db, network) = {
-                        let db = state.db.read().await;
+                    // Snapshot the API client and drop the network read guard before
+                    // the HTTP loop: holding it would block token refresh
+                    // (`network.write()`) for the whole flush.
+                    let (db, api) = {
                         let network = state.network.read().await;
-                        (db, network)
+                        let api = network.api_snapshot();
+                        (state.db.read().await, api)
                     };
-                    // Lock order: identity → db → network (matches commands).
-                    let _ = network.flush_offline_queue(&db, device_id).await;
-                    drop(network);
+                    let _ = crate::network::NetworkManager::flush_offline_queue_with(
+                        api, &db, device_id, sender_id,
+                    )
+                    .await;
                     drop(db);
                     messages::purge_expired(&state).await;
                     messages::flush_pending_dm_messages(&state).await;
+                    messages::flush_pending_mls_messages(&state).await;
                 }
             });
 
@@ -250,32 +256,16 @@ pub fn run() {
                     let Some(state) = refresh_handle.try_state::<AppState>() else {
                         continue;
                     };
-                    let token = {
-                        let guard = state.supabase_refresh_token.read().await;
-                        guard.clone()
-                    };
-                    let Some(refresh_token) = token else { continue };
-                    let result = tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
-                        async {
-                            let network = state.network.read().await;
-                            network.api.refresh_access_token(&refresh_token).await
-                        },
+                    if state.supabase_refresh_token.read().await.is_none() {
+                        continue;
+                    }
+                    // Process-wide single-flight: never race a 401-driven refresh
+                    // for the same one-time refresh token.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(15),
+                        crate::commands::auth::force_refresh_supabase_session(&state),
                     )
                     .await;
-                    if let Ok(Ok(auth)) = result {
-                        let mut network = state.network.write().await;
-                        network.api.set_access_token(auth.access_token.clone());
-                        network.realtime.set_token(Some(auth.access_token));
-                        network.realtime.force_reconnect();
-                        drop(network);
-                        *state.supabase_refresh_token.write().await = Some(auth.refresh_token.clone());
-                        let db = state.db.read().await;
-                        let identity = state.get_or_restore_identity().await;
-                        if let Some(ref id) = identity {
-                            let _ = db.save_supabase_refresh_token(&id.id, &auth.refresh_token);
-                        }
-                    }
                 }
             });
 
@@ -305,23 +295,23 @@ pub fn run() {
                 }
             });
 
-            // ── System Tray Icon Setup (Tauri v2) ──────────────────────────────
+            // â”€â”€ System Tray Icon Setup (Tauri v2) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-            let show_item = MenuItemBuilder::with_id("show", "veilanon'ı Aç").build(app)?;
+            let show_item = MenuItemBuilder::with_id("show", "LD Chat'i Aç").build(app)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let status_online = MenuItemBuilder::with_id("status_online", "🟢 Çevrimiçi").build(app)?;
-            let status_away = MenuItemBuilder::with_id("status_away", "🟡 Boşta").build(app)?;
-            let status_dnd = MenuItemBuilder::with_id("status_dnd", "🔴 Rahatsız Etmeyin").build(app)?;
-            let status_invisible = MenuItemBuilder::with_id("status_invisible", "⚪ Görünmez").build(app)?;
+            let status_online = MenuItemBuilder::with_id("status_online", "Çevrimiçi").build(app)?;
+            let status_away = MenuItemBuilder::with_id("status_away", "Boşta").build(app)?;
+            let status_dnd = MenuItemBuilder::with_id("status_dnd", "Rahatsız Etmeyin").build(app)?;
+            let status_invisible = MenuItemBuilder::with_id("status_invisible", "Görünmez").build(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let mute_item = MenuItemBuilder::with_id("toggle_mute", "🎙 Mikrofonu Sustur / Aç").build(app)?;
-            let deafen_item = MenuItemBuilder::with_id("toggle_deafen", "🎧 Kulaklığı Kapat / Aç").build(app)?;
-            let leave_voice_item = MenuItemBuilder::with_id("leave_voice", "📞 Sesten Ayrıl").build(app)?;
-            let settings_item = MenuItemBuilder::with_id("settings", "⚙️ Ayarlar").build(app)?;
+            let mute_item = MenuItemBuilder::with_id("toggle_mute", "Mikrofonu Sustur / Aç").build(app)?;
+            let deafen_item = MenuItemBuilder::with_id("toggle_deafen", "Kulaklığı Kapat / Aç").build(app)?;
+            let leave_voice_item = MenuItemBuilder::with_id("leave_voice", "Sesten Ayrıl").build(app)?;
+            let settings_item = MenuItemBuilder::with_id("settings", "Ayarlar").build(app)?;
             let sep3 = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "❌ Çıkış").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "Çıkış").build(app)?;
 
             let tray_menu = MenuBuilder::new(app)
                 .item(&show_item)
@@ -339,12 +329,25 @@ pub fn run() {
                 .item(&quit_item)
                 .build()?;
 
+            // Kapatma (X) uygulamayı sonlandırmaz: pencere tepsiye küçülür.
+            // Gerçek çıkış yalnızca tepsi menüsündeki "Çıkış" ile olur.
+            if let Some(main_window) = app.get_webview_window("main") {
+                let window_for_close = main_window.clone();
+                main_window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = window_for_close.hide();
+                        let _ = window_for_close.app_handle().emit("window:hidden-to-tray", ());
+                    }
+                });
+            }
+
             let app_icon = app.default_window_icon().cloned().unwrap();
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app_icon)
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
-                .tooltip("veilanon")
+                .tooltip("LD Chat")
                 .on_menu_event(|app, event| {
                     match event.id().as_ref() {
                         "show" => {
@@ -384,7 +387,12 @@ pub fn run() {
                             let _ = app.emit("tray:open-settings", "account");
                         }
                         "quit" => {
-                            app.exit(0);
+                            let _ = app.emit("tray:leave-voice", ());
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                app_handle.exit(0);
+                            });
                         }
                         _ => {}
                     }
@@ -450,6 +458,7 @@ pub fn run() {
             messages::sync_messages,
             messages::edit_message,
             messages::delete_message,
+            messages::purge_channel_messages,
             messages::clear_channel_messages,
             messages::add_reaction,
             messages::remove_reaction,
@@ -458,6 +467,7 @@ pub fn run() {
             messages::mark_as_read,
             messages::get_pinned_messages,
             messages::search_messages,
+            // Media
             media::join_voice_channel,
             media::leave_voice_channel,
             media::get_livekit_token,
@@ -468,9 +478,7 @@ pub fn run() {
             media::toggle_mute,
             media::toggle_camera,
             media::broadcast_voice_state,
-            media::request_voice_presence,
-            media::send_call_invite,
-            media::cancel_call_invite,
+            media::broadcast_call_signal,
             media::read_image_as_base64,
             // Files
             files::upload_file,
@@ -483,6 +491,8 @@ pub fn run() {
             // Settings
             settings::get_settings,
             settings::update_settings,
+            settings::network_reconnect,
+            bots::bot_api_request,
             settings::get_about_info,
             settings::set_startup_behavior,
             settings::export_data,
@@ -501,15 +511,26 @@ pub fn run() {
             spaces::channels_list,
             spaces::channels_create,
             spaces::channels_update,
+            spaces::channels_reorder,
             spaces::channels_delete,
             spaces::roles_list,
             spaces::roles_create,
             spaces::roles_update,
             spaces::roles_delete,
             spaces::roles_reorder,
+            spaces::space_banner,
+            soundboard::soundboard_stats,
+            soundboard::soundboard_register_play,
+            soundboard::soundboard_toggle_favorite,
+            soundboard::soundboard_favorites,
+            soundboard::fetch_myinstants,
+            watch::resolve_watch_media,
+            auth::banner_public_url,
             spaces::channels_update_overrides,
             spaces::channels_get_overrides,
             spaces::invites_create,
+            spaces::invites_list,
+            spaces::invites_revoke,
             spaces::invites_redeem,
             spaces::members_list,
             spaces::members_update,
@@ -532,8 +553,11 @@ pub fn run() {
             social::dm_open,
             social::dm_list,
             social::group_dm_create,
+            social::channel_members_list,
             social::presence_update,
             social::typing_set,
+            activity::get_local_activity,
+            activity::broadcast_activity,
             social::get_user_profile,
             social::refresh_profile,
             social::resolve_username,
@@ -547,27 +571,23 @@ pub fn run() {
             // GIF search
             gifs::gif_search,
             gifs::gif_trending,
-            // Local AI (Ollama)
-            local_ai::local_ai_chat,
-            local_ai::local_ai_status,
             // MLS group E2EE
             mls::mls_init_channel,
             mls::mls_create_key_package,
             mls::mls_add_member,
             mls::mls_consume_welcome,
             mls::mls_call_key,
-            // Discord bridge (webhook)
-            discord::discord_set_webhook,
-            discord::discord_clear_webhook,
-            discord::discord_get_webhook,
+            mls::mls_publish_key_packages,
+            mls::mls_sync_channel,
+            mls::mls_sync_space,
+            mls::mls_sync_all,
+            mls::mls_channel_status,
             // In-app Updater
             updater::check_for_updates,
             updater::download_and_install_update,
             // Privacy Tools & Diagnostics
             privacy_tools::check_tor_status,
             privacy_tools::check_ip_leak,
-            privacy_tools::check_doh_status,
-            privacy_tools::check_multi_doh_status,
             privacy_tools::check_password_pwned,
             privacy_tools::scan_urlhaus,
             privacy_tools::fetch_link_preview,
@@ -579,26 +599,30 @@ pub fn run() {
             privacy_tools::detect_local_tor_services,
             privacy_tools::detect_system_vpn_services,
             privacy_tools::validate_wireguard_profile,
+            privacy_tools::probe_local_port,
+            privacy_tools::parse_shadowsocks_uri,
             privacy_tools::get_privacy_endpoints_and_relays,
             // Media Scrape
             media_scrape::scrape_url,
+            translate::translate_text,
+            media_cards::fetch_media_card,
         ])
         .run(tauri::generate_context!())
-        .expect("veilanon: fatal error while running application");
+        .expect("LD Chat: fatal error while running application");
 }
 
 /// Initialize tracing: console output plus a rolling daily file log in the
 /// app data directory. No PII, keys, tokens or plaintext content is logged.
 fn init_logging() {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "veilanon=debug,tauri=warn,tokio=warn".into());
+        .unwrap_or_else(|_| "ld_chat=debug,tauri=warn,tokio=warn".into());
     let log_dir = default_log_dir();
-    // Rolling daily file appender producing `veilanon.YYYY-MM-DD.log`; the file
+    // Rolling daily file appender producing `ld-chat.YYYY-MM-DD.log`; the file
     // layer must be ANSI-free so escape codes never corrupt the log file.
     if std::fs::create_dir_all(&log_dir).is_ok() {
         if let Ok(file_appender) = tracing_appender::rolling::RollingFileAppender::builder()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("veilanon")
+            .filename_prefix("ld-chat")
             .filename_suffix("log")
             .build(&log_dir)
         {
@@ -617,7 +641,7 @@ fn init_logging() {
             // Keep the non-blocking writer alive for the whole process lifetime.
             std::mem::forget(guard);
             info!(
-                "veilanon logging initialized — log file: {}/veilanon.YYYY-MM-DD.log",
+                "LD Chat logging initialized — log file: {}/ld-chat.YYYY-MM-DD.log",
                 log_dir.display()
             );
             return;
@@ -635,15 +659,18 @@ pub(crate) fn default_log_dir() -> std::path::PathBuf {
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
             return std::path::PathBuf::from(appdata)
-                .join("com.aegissoft.veilanon")
+                .join("com.ldchat.desktop")
                 .join("logs");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         return std::path::PathBuf::from(home)
             .join(".config")
-            .join("veilanon")
+            .join("ld-chat")
             .join("logs");
     }
     std::path::PathBuf::from("logs")
 }
+
+
+

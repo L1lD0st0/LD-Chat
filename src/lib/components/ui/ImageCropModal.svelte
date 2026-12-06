@@ -383,7 +383,7 @@
   .veil-crop-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 9999;
+    z-index: var(--z-modal);
     background: rgba(0, 0, 0, 0.78);
     backdrop-filter: blur(8px);
     display: flex;

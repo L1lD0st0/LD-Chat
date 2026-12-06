@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { mediaStore } from '$lib/stores/media';
   import Icon from '../ui/Icon.svelte';
 
@@ -6,21 +7,30 @@
   let showDetails = $state(false);
   let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const isE2ee = $derived(media.isE2ee);
+  function clearHoverTimer() {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+  }
 
   function onMouseEnter() {
-    if (hoverTimer) clearTimeout(hoverTimer);
+    clearHoverTimer();
     hoverTimer = setTimeout(() => {
       showDetails = true;
-    }, 100);
+    }, 140);
   }
 
   function onMouseLeave() {
-    if (hoverTimer) clearTimeout(hoverTimer);
+    clearHoverTimer();
     hoverTimer = setTimeout(() => {
       showDetails = false;
-    }, 250);
+    }, 220);
   }
+
+  onDestroy(() => {
+    clearHoverTimer();
+  });
 </script>
 
 <div
@@ -33,50 +43,48 @@
   <button
     type="button"
     class="veil-e2ee-badge"
-    class:is-e2ee={isE2ee}
     onclick={() => (showDetails = !showDetails)}
     aria-expanded={showDetails}
-    title="Görüşme güvenlik detayları için tıklayın veya üzerine gelin"
+    class:off={!media.isE2ee}
+    title={media.isE2ee ? 'Uçtan uca şifreli görüşme (E2EE)' : 'Medya şifrelemesi bu görüşmede etkin değil'}
   >
-    <span class="veil-e2ee-status-dot" class:is-e2ee={isE2ee} aria-hidden="true"></span>
-    <Icon name={isE2ee ? 'lock' : 'shield'} size={12} />
-    <span class="veil-e2ee-text">{isE2ee ? 'E2EE Korumalı' : 'TLS Güvenli'}</span>
-    <span class="veil-e2ee-help-icon" role="button" tabindex="0" onclick={(e) => { e.stopPropagation(); showDetails = !showDetails; }} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); showDetails = !showDetails; } }} title="Güvenlik detaylarını görmek için tıklayın — E2EE / TLS açıklaması">?</span>
+    <span class="veil-e2ee-lock" aria-hidden="true">
+      <Icon name={media.isE2ee ? 'lock' : 'unlock'} size={11} />
+    </span>
+    <span class="veil-e2ee-text">{media.isE2ee ? 'E2EE' : 'Şifresiz'}</span>
   </button>
 
   {#if showDetails}
     <div class="veil-e2ee-backdrop" onclick={() => (showDetails = false)} aria-hidden="true"></div>
-    <div class="veil-e2ee-popover" role="tooltip">
+    <div class="veil-e2ee-popover" class:off={!media.isE2ee} role="tooltip">
       <div class="veil-e2ee-pop-header">
-        <div class="veil-e2ee-icon-circle" class:is-e2ee={isE2ee}>
-          <Icon name={isE2ee ? 'lock' : 'shield'} size={14} />
+        <div class="veil-e2ee-icon-circle">
+          <Icon name={media.isE2ee ? 'lock' : 'unlock'} size={14} />
         </div>
         <div class="veil-e2ee-header-titles">
-          <div class="veil-e2ee-title">{isE2ee ? 'Uçtan Uca Şifreli Ses' : 'TLS Taşıma Koruması'}</div>
-          <div class="veil-e2ee-subtitle">{isE2ee ? 'Sıfır Bilgi (Zero-Knowledge)' : 'WebRTC DTLS / SRTP'}</div>
+          <div class="veil-e2ee-title">{media.isE2ee ? 'Uçtan Uca Şifreli Görüşme' : 'Medya Şifrelemesi Kapalı'}</div>
+          <div class="veil-e2ee-subtitle">{media.isE2ee ? 'Sıfır Bilgi (Zero-Knowledge)' : 'Yalnızca taşıma katmanı (DTLS-SRTP)'}</div>
         </div>
       </div>
 
       <p class="veil-e2ee-desc">
-        {#if isE2ee}
-          Bu ses odasındaki tüm medya akışları katılımcıların cihazlarında uçtan uca şifrelenir (E2EE). Sunucular dahi görüşmeleri dinleyemez.
-        {:else}
-          Bu görüşme istemci ile sunucu arasında DTLS-SRTP ile doğrudan şifrelenerek güvenle taşınır.
-        {/if}
+        {media.isE2ee
+          ? 'Bu görüşmedeki tüm ses, görüntü ve ekran akışları katılımcı cihazlarında uçtan uca şifrelenir.'
+          : 'Bu görüşmede uçtan uca medya şifrelemesi etkinleştirilemedi. Akışlar yalnızca taşıma katmanında (DTLS-SRTP) korunur.'}
       </p>
 
       <div class="veil-e2ee-specs">
         <div class="veil-e2ee-spec-row">
           <span>Protokol</span>
-          <span class="val">{isE2ee ? 'MLS E2EE' : 'WebRTC DTLS 1.3'}</span>
+          <span class="val">{media.isE2ee ? (media.e2eeScope || 'Uçtan Uca Şifreli') : 'Kapalı'}</span>
         </div>
         <div class="veil-e2ee-spec-row">
           <span>Şifreleme</span>
-          <span class="val">{isE2ee ? 'AES-256-GCM' : 'SRTP AES-128'}</span>
+          <span class="val">{media.isE2ee ? 'SFrame / AES-256-GCM' : '—'}</span>
         </div>
         <div class="veil-e2ee-spec-row">
           <span>Gecikme</span>
-          <span class="val">{media.latencyMs ?? 18} ms</span>
+          <span class="val">{media.latencyMs != null ? `${media.latencyMs} ms` : '—'}</span>
         </div>
       </div>
     </div>
@@ -88,109 +96,77 @@
     position: relative;
     display: inline-flex;
     align-items: center;
-    z-index: 100;
+    z-index: var(--z-popover);
+  }
+
+  .veil-e2ee-badge.off {
+    color: #f59e0b;
+    border-color: #3a2c14;
+    background: #171208;
   }
 
   .veil-e2ee-badge {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     padding: 3px 8px;
-    border-radius: var(--radius-full, 9999px);
-    border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.08));
-    background: color-mix(in srgb, var(--veil-bg-elevated, #1a1e2d) 92%, transparent);
-    backdrop-filter: blur(8px) saturate(1.2);
-    color: var(--veil-text-muted, #9aa0a6);
-    font-size: 10px;
-    font-weight: 600;
-    letter-spacing: 0.015em;
+    border-radius: 6px;
+    border: 1px solid #222732;
+    background: #14181f;
+    color: #9ca3af;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
     cursor: pointer;
-    transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
     user-select: none;
-    line-height: 1;
-    box-shadow: 0 1px 6px rgba(0,0,0,0.18);
+    line-height: 1.2;
   }
 
   .veil-e2ee-badge:hover {
-    background: var(--veil-bg-overlay, #2b2d31);
-    color: var(--veil-text-primary, #ffffff);
-    border-color: var(--veil-border, rgba(255, 255, 255, 0.15));
+    border-color: #323946;
+    background: #1a1f28;
+    color: #f3f4f6;
   }
 
-  .veil-e2ee-badge.is-e2ee {
-    border-color: rgba(35, 165, 89, 0.3);
-    color: #57f287;
-    background: rgba(35, 165, 89, 0.08);
+  .veil-e2ee-lock {
+    display: inline-flex;
+    align-items: center;
+    color: #10b981;
   }
 
-  .veil-e2ee-badge.is-e2ee:hover {
-    border-color: rgba(35, 165, 89, 0.5);
-    background: rgba(35, 165, 89, 0.16);
-  }
-
-  .veil-e2ee-status-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: #5865f2;
-    box-shadow: 0 0 4px rgba(88, 101, 242, 0.5);
-  }
-
-  .veil-e2ee-status-dot.is-e2ee {
-    background: #23c55e;
-    box-shadow: 0 0 5px rgba(35, 197, 94, 0.6);
+  .veil-e2ee-badge.off .veil-e2ee-lock,
+  .veil-e2ee-popover.off .veil-e2ee-icon-circle {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
   }
 
   .veil-e2ee-text {
-    font-size: 10px;
-    letter-spacing: 0.2px;
-  }
-
-  .veil-e2ee-help-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: rgba(255, 255, 255, 0.10);
-    color: var(--veil-text-muted, #8b8d94);
-    font-size: 9px;
-    font-weight: 700;
-    margin-left: 2px;
-    cursor: help;
-    transition: background 0.15s, color 0.15s;
-    border: 1px solid rgba(255,255,255,0.08);
-  }
-
-  .veil-e2ee-help-icon:hover,
-  .veil-e2ee-help-icon:focus-visible {
-    background: rgba(255, 255, 255, 0.2);
-    color: #fff;
-    outline: none;
+    font-size: 10.5px;
+    letter-spacing: 0.03em;
   }
 
   .veil-e2ee-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 105;
+    z-index: var(--z-popover);
   }
 
   .veil-e2ee-popover {
     position: absolute;
     top: calc(100% + 6px);
     left: 0;
-    width: 260px;
-    background: var(--veil-bg-elevated, #232428);
-    border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.12));
-    border-radius: var(--radius-lg, 10px);
+    width: 256px;
+    background: #14181f;
+    border: 1px solid #222732;
+    border-radius: 10px;
     padding: 10px 12px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-    z-index: 110;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+    z-index: var(--z-popover);
     display: flex;
     flex-direction: column;
     gap: 8px;
-    animation: veilPop 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+    animation: veilPop 0.14s cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   @keyframes veilPop {
@@ -207,18 +183,13 @@
   .veil-e2ee-icon-circle {
     width: 26px;
     height: 26px;
-    border-radius: 50%;
-    background: rgba(88, 101, 242, 0.15);
-    color: var(--veil-brand, #5865f2);
+    border-radius: 6px;
+    background: rgba(16, 185, 129, 0.12);
+    color: #10b981;
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-  }
-
-  .veil-e2ee-icon-circle.is-e2ee {
-    background: rgba(35, 165, 89, 0.15);
-    color: #57f287;
   }
 
   .veil-e2ee-header-titles {

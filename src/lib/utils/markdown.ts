@@ -31,7 +31,7 @@ function sanitizeUrl(url: string): string | null {
   const trimmed = url.trim();
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   if (/^www\./i.test(trimmed)) return `https://${trimmed}`;
-  // Bare domain pattern: e.g. "veilanon.com", "example.co.uk", "site.com.tr"
+  // Bare domain pattern: e.g. "example.com", "example.co.uk", "site.com.tr"
   // Matches any valid hostname with at least one dot and a TLD (2-63 chars for new gTLDs)
   if (/^[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)*\.[a-z]{2,63}(?:\/[^\s<>"'()\\\]]*)?$/i.test(trimmed)) return `https://${trimmed}`;
   return null;
@@ -48,6 +48,13 @@ interface Token {
  * Tokenize message content. Line-based for code blocks; inline regex for the rest.
  * Auto-links raw URLs and markdown-formatted links.
  */
+const COMMON_TLDS =
+  'com|net|org|io|dev|app|gg|tv|tr|co|me|shop|xyz|gov|edu|info|ai|uk|de|fr|ru|nl|ca|au|jp|br|es|it|pl|se|ch|be|at|dk|no|fi|cz|in|kr|tw|cc|to|ly|fm|gl|us|eu|pro|tech|online|site|store|cloud|space|live|news|blog';
+
+/**
+ * Tokenize inline markdown inside non-code-block text.
+ * Supports bold **x**, italic *x*, inline `code`, spoilers ||x||, links, images, and safe mentions.
+ */
 function tokenize(content: string): Token[] {
   const tokens: Token[] = [];
   // Split code blocks first so their contents are never re-processed.
@@ -57,9 +64,10 @@ function tokenize(content: string): Token[] {
       tokens.push({ type: 'inline_code', text: part });
       return;
     }
-    // Inline processing: markdown + raw URLs + bare domains (universal TLD detection)
-    const inlineRe =
-      /(\*\*([^*]+)\*\*)|(\*([^*]+)\*)|(`([^`]+)`)|(\|\|([^|]+)\|\|)|(@[A-Za-z0-9_]{2,32})|(!\[([^\]]*)\]\(([^)]+)\))|(\[([^\]]+)\]\(([^)]+)\))|(https?:\/\/[^\s<>"'()]+|www\.[^\s<>"'()]+|[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?)*\.[a-z]{2,63}(?:\/[^\s<>"'()]+)?)/gi;
+    const inlineRe = new RegExp(
+      `(\\*\\*([^*]+)\\*\\*)|(\\*([^*]+)\\*)|(\`([^\`]+)\`)|(\\|\\|([^|]+)\\|\\|)|((?:^|[\\s(])@[A-Za-z0-9_.-]{1,64})|(!\\[([^\\]]*)\\]\\(([^)]+)\\))|(\\[([^\\]]+)\\]\\(([^)]+)\\))|(https?:\\/\\/[^\\s<>"'()]+|www\\.[^\\s<>"'()]+|[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\\.(?:${COMMON_TLDS})(?::\\d{2,5})?(?:\\/[^\\s<>"'()]*)?)`,
+      'gi'
+    );
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = inlineRe.exec(part)) !== null) {
@@ -70,7 +78,19 @@ function tokenize(content: string): Token[] {
       else if (m[4] !== undefined) tokens.push({ type: 'italic', text: m[4] });
       else if (m[6] !== undefined) tokens.push({ type: 'inline_code', text: m[6] });
       else if (m[8] !== undefined) tokens.push({ type: 'spoiler', text: m[8] });
-      else if (m[9] !== undefined) tokens.push({ type: 'mention', text: m[9] });
+      else if (m[9] !== undefined) {
+        const rawMention = m[9];
+        const atIdx = rawMention.indexOf('@');
+        if (atIdx > 0) {
+          tokens.push({ type: 'text', text: rawMention.slice(0, atIdx) });
+        }
+        const trimmed = rawMention.slice(atIdx).replace(/[.-]+$/, '');
+        if (trimmed.length > 1) {
+          tokens.push({ type: 'mention', text: trimmed });
+        } else {
+          tokens.push({ type: 'text', text: rawMention.slice(atIdx) });
+        }
+      }
       else if (m[11] !== undefined) tokens.push({ type: 'image', text: m[10] ?? '', href: m[12], alt: m[11] });
       else if (m[14] !== undefined) tokens.push({ type: 'link', text: m[14], href: m[15] });
       else if (m[16] !== undefined) {
@@ -95,7 +115,7 @@ function renderToken(token: Token): string {
     case 'italic':
       return `<em>${text}</em>`;
     case 'inline_code': {
-      // Code block vs inline: multi-line → block container.
+      // Code block vs inline: multi-line → block container (keep literal newlines!).
       if (token.text.includes('\n')) {
         return `<pre class="veil-code-block">${escapeHtml(token.text.trim())}</pre>`;
       }
@@ -118,7 +138,7 @@ function renderToken(token: Token): string {
     case 'mention':
       return `<span class="veil-mention">${text}</span>`;
     case 'text':
-      return text;
+      return text.replace(/\n/g, '<br>');
   }
 }
 
@@ -131,8 +151,7 @@ export function renderMarkdown(content: string): string {
   let normalized = content.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   if (!normalized) return '';
   const tokens = tokenize(normalized);
-  const html = tokens.map(renderToken).join('');
-  return html.replace(/\n/g, '<br>');
+  return tokens.map(renderToken).join('');
 }
 
 /**

@@ -80,18 +80,26 @@ pub async fn update_settings(
     Ok(saved)
 }
 
+/// Re-establish the realtime WebSocket connection after a network/proxy change.
+#[tauri::command]
+pub async fn network_reconnect(state: State<'_, AppState>) -> Result<(), VeilError> {
+    let network = state.network.read().await;
+    network.realtime.force_reconnect();
+    Ok(())
+}
+
 /// Get about information for the About screen
 #[tauri::command]
 pub async fn get_about_info() -> Result<AboutInfo, VeilError> {
     Ok(AboutInfo {
-        app_name: "veilanon".into(),
+        app_name: "LD Chat".into(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        description: "veilanon, gizlilik, hız ve özgürlük odaklı olarak geliştirilen açık kaynaklı bir iletişim uygulamasıdır. Proje, aegisSoft tarafından geliştirilmiştir.".into(),
-        developer: "aegisSoft".into(),
-        developer_url: "https://www.aegissoft.com.tr/".into(),
-        developer_github: "https://github.com/MrSpy00".into(),
-        project_github: "https://github.com/MrSpy00/veilanon".into(),
-        support_url: "https://buymeacoffee.com/aegissoft".into(),
+        description: "LD Chat, gizlilik ve hız odaklı uçtan uca şifreli masaüstü iletişim platformudur. AGPL-3.0 lisanslı veilanon açık kaynak çekirdeği üzerine LD Apps tarafından geliştirilmektedir.".into(),
+        developer: "LD Apps".into(),
+        developer_url: "https://example.com".into(),
+        developer_github: String::new(),
+        project_github: String::new(),
+        support_url: String::new(),
         license: "AGPL-3.0".into(),
         build_date: option_env!("VEILANON_BUILD_DATE").unwrap_or("—").to_string(),
         rust_version: option_env!("RUSTC_VERSION").unwrap_or("stable").to_string(),
@@ -261,20 +269,27 @@ pub async fn clear_local_data(
         let mut db = state.db.write().await;
         db.force_close()?;
     }
-    let db_path = data_dir.join("veilanon.db");
+    let db_path = data_dir.join("ldchat.db");
     if db_path.exists() { std::fs::remove_file(&db_path)?; }
-    let wal_path = data_dir.join("veilanon.db-wal");
+    let wal_path = data_dir.join("ldchat.db-wal");
     if wal_path.exists() { std::fs::remove_file(&wal_path)?; }
-    let shm_path = data_dir.join("veilanon.db-shm");
+    let shm_path = data_dir.join("ldchat.db-shm");
     if shm_path.exists() { std::fs::remove_file(&shm_path)?; }
 
     // Delete settings.json
     let settings_path = data_dir.join("settings.json");
     if settings_path.exists() { std::fs::remove_file(&settings_path)?; }
 
-    // Delete logs directory recursively
+    // Delete logs & cached media directories recursively
     let logs_dir = data_dir.join("logs");
     if logs_dir.exists() { std::fs::remove_dir_all(&logs_dir)?; }
+    for sub in ["avatars", "banners", "blobs"] {
+        let dir = data_dir.join(sub);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    *state.supabase_refresh_token.write().await = None;
 
     // Keychain entries + salt — last: the point of no return
     state.keystore.delete_keys()?;

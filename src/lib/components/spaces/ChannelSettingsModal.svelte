@@ -3,6 +3,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { permissionsStore } from '$lib/stores/permissions';
   import {
     channelApi,
@@ -17,6 +18,8 @@
   import {
     ALL_PERMISSIONS,
     PERMISSION_CATEGORIES,
+    formatSlowmode,
+    type PermissionDef,
   } from '$lib/utils/permissions';
   import Icon, { type IconName } from '../ui/Icon.svelte';
   import Avatar from '../ui/Avatar.svelte';
@@ -40,7 +43,6 @@
   let topic = $state('');
   let channelType = $state<ChannelType>('text');
   let isNsfw = $state(false);
-  let isE2ee = $state(false);
   let slowModeSeconds = $state(0);
   let savingOverview = $state(false);
 
@@ -94,7 +96,6 @@
         topic = found.topic ?? '';
         channelType = found.channelType;
         isNsfw = found.isNsfw;
-        isE2ee = found.isE2ee;
         slowModeSeconds = found.slowModeSeconds ?? 0;
       }
       roles = rls;
@@ -208,13 +209,16 @@
         id: channelId,
         name: trimmed,
         position: channel?.position,
+        topic: topic.trim(),
+        slowModeSeconds,
+        isNsfw,
       });
       if (spaceId) {
         await spaceStore.loadChannels(spaceId);
       }
       toastStore.success('Kanal ayarları güncellendi.');
     } catch (err) {
-      toastStore.error(`Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Kanal ayarları güncellenemedi.'));
     } finally {
       savingOverview = false;
     }
@@ -231,7 +235,7 @@
       await permissionsStore.refresh(spaceId, channelId);
       toastStore.success('Kanal izinleri başarıyla kaydedildi.');
     } catch (err) {
-      toastStore.error(`İzinler kaydedilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Kanal izinleri kaydedilemedi.'));
     } finally {
       savingOverrides = false;
     }
@@ -252,7 +256,7 @@
       toastStore.success('Kanal silindi.');
       uiStore.closeModal();
     } catch (err) {
-      toastStore.error(`Silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Kanal silinemedi.'));
     }
   }
 
@@ -366,16 +370,6 @@
               <span class="toggle-desc">Bu kanala girerken 18 yaş doğrulama uyarısı gösterilir.</span>
             </div>
             <Toggle checked={isNsfw} disabled={!canManage} onChange={(v) => (isNsfw = v)} />
-          </div>
-
-          <div class="toggle-card">
-            <div class="toggle-info">
-              <span class="toggle-title">Uçtan Uca Şifreleme (MLS E2EE)</span>
-              <span class="toggle-desc">Mesajlar yalnızca yetkili üyelerin cihazlarında çözülür.</span>
-            </div>
-            <span class="badge-e2ee" class:active={isE2ee}>
-              {isE2ee ? 'Aktif' : 'Devre Dışı'}
-            </span>
           </div>
         </div>
       </div>
@@ -798,21 +792,6 @@
     color: var(--veil-text-muted);
   }
 
-  .badge-e2ee {
-    font-size: var(--text-xs);
-    padding: 3px 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-bg-surface);
-    color: var(--veil-text-muted);
-    font-weight: 600;
-  }
-
-  .badge-e2ee.active {
-    background: rgba(46, 204, 113, 0.15);
-    color: #2ecc71;
-    border: 1px solid rgba(46, 204, 113, 0.3);
-  }
-
   .pane-footer {
     display: flex;
     align-items: center;
@@ -863,7 +842,7 @@
     top: 38px;
     left: var(--space-2);
     right: var(--space-2);
-    z-index: 50;
+    z-index: var(--z-popover);
     background: var(--veil-bg-surface);
     border: 1px solid var(--veil-border);
     border-radius: var(--radius-md);

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Toggle from '../ui/Toggle.svelte';
   import VeilSelect from '../ui/VeilSelect.svelte';
   import Icon from '../ui/Icon.svelte';
   import type { IconName } from '$lib/types/icon';
@@ -7,15 +8,34 @@
   import BannerCropModal from '../ui/BannerCropModal.svelte';
   import ImageCropModal from '../ui/ImageCropModal.svelte';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { open } from '@tauri-apps/plugin-dialog';
-  import { channelApi, roleApi, memberApi, inviteApi, mlsApi, discordApi, spaceApi, type ChannelInfo, type RoleInfo, type MemberInfo, type InviteInfo, type BanInfo, type ChannelType } from '$lib/api/tauri';
-  import { streamerMode, maskInviteLink } from '$lib/stores/streamerMode';
+  import { channelApi, roleApi, memberApi, mlsApi, spaceApi, type ChannelInfo, type RoleInfo, type MemberInfo, type InviteInfo, type BanInfo, type ChannelType } from '$lib/api/tauri';
+  import { streamerMode, maskInviteLink, maskUserId } from '$lib/stores/streamerMode';
+  import { privacyShield, isShieldActive, isScreenShareActive } from '$lib/stores/privacyShield';
   import { permissionsStore } from '$lib/stores/permissions';
   import { authStore } from '$lib/stores/auth';
   import { copyText } from '$lib/utils/clipboard';
+  import {
+    BOT_PERMISSIONS,
+    botErrorMessage,
+    createBot,
+    inviteBot,
+    listCommands,
+    listMyBots,
+    listServerBots,
+    permissionLabels,
+    removeBot,
+    resetBotToken,
+    updateBotPermissions,
+    type BotCommand,
+    type InstalledBot,
+    type MyBot,
+  } from '$lib/bots/api';
 
   let cropSrc = $state<string | null>(null);
   let iconCropSrc = $state<string | null>(null);
@@ -32,12 +52,13 @@
   const canManageSpace = $derived(isOwner || perms.has('manage_space'));
   const canManageChannels = $derived(isOwner || perms.has('manage_channels'));
   const canManageRoles = $derived(isOwner || perms.has('manage_roles'));
+  const canManageInvites = $derived(isOwner || perms.isAdmin || perms.has('manage_invites') || perms.has('manage_space'));
   const canKick = $derived(isOwner || perms.has('kick_members'));
   const canBan = $derived(isOwner || perms.has('ban_members'));
   const canModerate = $derived(isOwner || perms.has('moderate_members'));
 
-  // Discord tarzı sekmeler: genel / kanallar / e2ee / roller / üyeler / davet / köprü
-  type SettingsTab = 'general' | 'channels' | 'e2ee' | 'roles' | 'members' | 'invites' | 'bridge';
+  // Discord tarzı sekmeler: genel / kanallar / e2ee / roller / üyeler / davet / botlar
+  type SettingsTab = 'general' | 'channels' | 'e2ee' | 'roles' | 'members' | 'invites' | 'bots';
   let tab = $state<SettingsTab>('general');
 
   const visibleTabs = $derived.by(() => {
@@ -45,14 +66,15 @@
     if (canManageChannels) list.push('channels', 'e2ee');
     if (canManageRoles) list.push('roles');
     list.push('members', 'invites');
-    if (isOwner) list.push('bridge');
+    if (canManageSpace) list.push('bots');
     return list;
   });
 
   const GROUPS: Array<{ label: string; ids: SettingsTab[] }> = [
     { label: 'TOPLULUK', ids: ['general', 'channels', 'e2ee'] },
     { label: 'KULLANICILAR & YETKİLER', ids: ['roles', 'members'] },
-    { label: 'BAĞLANTILAR', ids: ['invites', 'bridge'] },
+    { label: 'BAĞLANTILAR', ids: ['invites'] },
+    { label: 'ENTEGRASYONLAR', ids: ['bots'] },
   ];
 
   const visibleGroups = $derived.by(() => {
@@ -79,8 +101,8 @@
     { id: 'e2ee', label: 'E2EE Kanallar', icon: 'lock' },
     { id: 'roles', label: 'Roller', icon: 'shield' },
     { id: 'members', label: 'Üyeler', icon: 'users' },
-    { id: 'invites', label: 'Bağlantılar', icon: 'link' },
-    { id: 'bridge', label: 'Discord Köprüsü', icon: 'megaphone' },
+    { id: 'invites', label: 'Davetler', icon: 'link' },
+    { id: 'bots', label: 'Botlar & Entegrasyonlar', icon: 'cpu' },
   ];
 
   // Özel topluluk bağlantısı (bir kez alınabilir)
@@ -103,9 +125,9 @@
       const updated = await spaceApi.setCustomLink(spaceId, link);
       spaceStore.applySpace(updated);
       customLinkDraft = '';
-      toastStore.success('Özel bağlantın alındı: veilanon.com/join/' + link);
+      toastStore.success('Özel bağlantın alındı: ldchat://join/' + link);
     } catch (err) {
-      customLinkError = String(err).replace(/^Error:\s*/, '');
+      customLinkError = humanizeError(err, 'Özel bağlantı ayarlanamadı.');
     } finally {
       customLinkBusy = false;
     }
@@ -113,7 +135,7 @@
 
   async function copyCustomLink() {
     if (!customLinkValue) return;
-    await copyText(`https://veilanon.com/join/${customLinkValue}`);
+    await copyText(`ldchat://join/${customLinkValue}`);
     toastStore.success('Özel bağlantı kopyalandı.');
   }
 
@@ -146,7 +168,7 @@
       roleAssignFor = null;
       await reload();
     } catch (err) {
-      toastStore.error(`Roller kaydedilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Roller kaydedilemedi, lütfen tekrar dene.'));
     } finally {
       roleAssignBusy = false;
     }
@@ -163,21 +185,46 @@
       toastStore.success('Rol silindi.');
       await reload();
     } catch (err) {
-      toastStore.error(`Rol silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol silinemedi, lütfen tekrar dene.'));
     }
   }
 
   let channels = $state<ChannelInfo[]>([]);
   let roles = $state<RoleInfo[]>([]);
   let members = $state<MemberInfo[]>([]);
-  let invites = $state<InviteInfo | null>(null);
+  let activeInvites = $state<InviteInfo[]>([]);
   let bans = $state<BanInfo[]>([]);
   let loading = $state(true);
 
-  // New channel form
+  // Invite management state
+  const INVITE_EXPIRY_OPTIONS = [
+    { value: '1800', label: '30 dakika' },
+    { value: '3600', label: '1 saat' },
+    { value: '21600', label: '6 saat' },
+    { value: '43200', label: '12 saat' },
+    { value: '86400', label: '1 gün' },
+    { value: '604800', label: '7 gün' },
+    { value: '2592000', label: '30 gün' },
+    { value: '0', label: 'Süresiz (Asla)' },
+  ];
+  const INVITE_MAX_USES_OPTIONS = [
+    { value: '0', label: 'Sınırsız' },
+    { value: '1', label: '1 kullanım' },
+    { value: '5', label: '5 kullanım' },
+    { value: '10', label: '10 kullanım' },
+    { value: '25', label: '25 kullanım' },
+    { value: '50', label: '50 kullanım' },
+    { value: '100', label: '100 kullanım' },
+  ];
+  let inviteExpirySeconds = $state<string>('604800');
+  let inviteMaxUses = $state<string>('0');
+  let creatingInvite = $state(false);
+  let revokingInviteCode = $state<string | null>(null);
+  let copiedInviteCode = $state<string | null>(null);
+
+  // New channel form (all channels are always E2EE)
   let newChannelName = $state('');
   let newChannelType = $state<ChannelType>('text');
-  let newChannelE2ee = $state(false);
 
   // E2EE üye daveti
   let inviteChannelId = $state<string | null>(null);
@@ -188,12 +235,6 @@
   // Kendi E2EE anahtarı
   let myKeyPackage = $state<string | null>(null);
   let mySigner = $state<string | null>(null);
-
-  // Discord köprüsü
-  let bridgeChannelId = $state('');
-  let bridgeUrl = $state('');
-  let bridgeInfo = $state<{ channelId: string; maskedUrl: string } | null>(null);
-  let bridgeBusy = $state(false);
 
   const e2eeChannels = $derived(channels.filter(c => c.isE2ee));
 
@@ -227,7 +268,7 @@
       committedName = trimmed;
       toastStore.success('Topluluk adı güncellendi.');
     } catch (err) {
-      toastStore.error(`Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Topluluk adı güncellenemedi.'));
     } finally {
       savingName = false;
     }
@@ -244,7 +285,7 @@
       committedDesc = trimmed;
       toastStore.success('Açıklama güncellendi.');
     } catch (err) {
-      toastStore.error(`Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Açıklama güncellenemedi.'));
     } finally {
       savingDesc = false;
     }
@@ -325,7 +366,7 @@
     });
     if (!ok) return;
     try {
-      const updated = await spaceApi.update({ id: spaceId, iconHash: null });
+      const updated = await spaceApi.update({ id: spaceId, clearIcon: true });
       spaceStore.applySpace(updated);
       toastStore.success('İkon kaldırıldı.');
     } catch {
@@ -342,9 +383,10 @@
     });
     if (!ok) return;
     try {
-      const updated = await spaceApi.update({ id: spaceId, bannerHash: null });
+      // Explicit clear flag: a missing bannerHash means "keep", never "remove".
+      const updated = await spaceApi.update({ id: spaceId, clearBanner: true });
       if (space?.bannerHash) removeBannerCache(space.bannerHash);
-      spaceStore.applySpace(updated);
+      spaceStore.applySpace(updated, { clearBanner: true });
       toastStore.success('Banner kaldırıldı.');
     } catch {
       toastStore.error('Banner kaldırılamadı.');
@@ -360,6 +402,28 @@
     void fetchAll(id);
   });
 
+  $effect(() => {
+    const id = spaceId;
+    if (!id) return;
+    let active = true;
+    let unlisten: UnlistenFn | null = null;
+    listen<{ spaceId?: string }>('invites:changed', (event) => {
+      if (!active) return;
+      if (!event.payload?.spaceId || event.payload.spaceId === id) {
+        void reloadInvites();
+      }
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  });
+
   const ROLE_PERMISSIONS = [
     { id: 'manage_channels', label: 'Kanalları yönet' },
     { id: 'manage_roles', label: 'Rolleri yönet' },
@@ -373,21 +437,30 @@
 
   async function fetchAll(id: string) {
     try {
-      const [chs, rls, mbrs, bns] = await Promise.all([
+      const [chs, rls, mbrs, bns, invs] = await Promise.all([
         channelApi.list(id).catch(() => []),
         roleApi.list(id).catch(() => []),
         memberApi.list(id).catch(() => []),
         memberApi.listBans(id).catch(() => []),
+        spaceApi.listInvites(id).catch(() => []),
       ]);
       channels = chs;
       roles = rls;
       members = mbrs;
       bans = bns;
+      activeInvites = invs;
     } catch {
       toastStore.error('Topluluk bilgileri yüklenemedi.');
     } finally {
       loading = false;
     }
+  }
+
+  async function reloadInvites() {
+    if (!spaceId) return;
+    try {
+      activeInvites = await spaceApi.listInvites(spaceId);
+    } catch { /* keep previous */ }
   }
 
   async function reloadBans() {
@@ -405,10 +478,11 @@
     newRoles[index] = temp;
     roles = newRoles;
     try {
-      await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      const updated = await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      roles = updated;
       toastStore.success('Rol hiyerarşisi güncellendi.');
     } catch (err) {
-      toastStore.error(`Hiyerarşi güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol hiyerarşisi güncellenemedi.'));
       await reload();
     }
   }
@@ -421,10 +495,11 @@
     newRoles[index] = temp;
     roles = newRoles;
     try {
-      await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      const updated = await roleApi.reorder({ spaceId, roleIds: newRoles.map(r => r.id) });
+      roles = updated;
       toastStore.success('Rol hiyerarşisi güncellendi.');
     } catch (err) {
-      toastStore.error(`Hiyerarşi güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol hiyerarşisi güncellenemedi.'));
       await reload();
     }
   }
@@ -441,7 +516,7 @@
       toastStore.success('Üye atıldı.');
       await reload();
     } catch (err) {
-      toastStore.error(`Atılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye topluluktan atılamadı.'));
     }
   }
 
@@ -457,7 +532,7 @@
       toastStore.success('Üye yasaklandı.');
       await reload();
     } catch (err) {
-      toastStore.error(`Yasaklanamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye yasaklanamadı.'));
     }
   }
 
@@ -478,7 +553,7 @@
       await memberApi.timeout({ spaceId, userId: m.userId, until });
       toastStore.success(n === 0 ? 'Susturma kaldırıldı.' : `${n} dakikalık susturma uygulandı.`);
     } catch (err) {
-      toastStore.error(`Susturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye susturulamadı.'));
     }
   }
 
@@ -489,7 +564,7 @@
       toastStore.success('Yasak kaldırıldı.');
       await reloadBans();
     } catch (err) {
-      toastStore.error(`Kaldırılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Yasak kaldırılamadı.'));
     }
   }
 
@@ -509,7 +584,7 @@
       toastStore.success(`Topluluk sahipliği ${m.displayName || m.username} kullanıcısına devredildi.`);
       await reload();
     } catch (err) {
-      toastStore.error(`Sahiplik aktarılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Topluluk sahipliği aktarılamadı.'));
     }
   }
 
@@ -523,9 +598,8 @@
     const name = newChannelName.trim();
     if (!name || !spaceId) return;
     try {
-      await spaceStore.createChannel(spaceId, name, newChannelType, undefined, newChannelE2ee);
+      await spaceStore.createChannel(spaceId, name, newChannelType, undefined, true);
       newChannelName = '';
-      newChannelE2ee = false;
       toastStore.success('Kanal oluşturuldu.');
       await reload();
     } catch {
@@ -555,7 +629,7 @@
       myKeyPackage = null;
       mySigner = null;
     } catch (err) {
-      toastStore.error(String(err).replace(/^Error:\s*/, ''));
+      toastStore.error(humanizeError(err, 'Şifreli kanal anahtarı alınamadı.'));
     }
   }
 
@@ -573,45 +647,9 @@
       inviteMemberId = '';
       inviteChannelId = null;
     } catch (err) {
-      toastStore.error(String(err).replace(/^Error:\s*/, ''));
+      toastStore.error(humanizeError(err, 'Üye şifreli kanala eklenemedi.'));
     } finally {
       inviteBusy = false;
-    }
-  }
-
-  async function loadBridge() {
-    if (!bridgeChannelId) return;
-    bridgeInfo = null;
-    try {
-      bridgeInfo = await discordApi.getWebhook(bridgeChannelId);
-      if (bridgeInfo) bridgeUrl = '';
-    } catch {
-      bridgeInfo = null;
-    }
-  }
-
-  async function saveBridge() {
-    if (!bridgeChannelId || !bridgeUrl.trim() || bridgeBusy) return;
-    bridgeBusy = true;
-    try {
-      bridgeInfo = await discordApi.setWebhook({ channelId: bridgeChannelId, webhookUrl: bridgeUrl.trim() });
-      bridgeUrl = '';
-      toastStore.success('Discord köprüsü ayarlandı.');
-    } catch (err) {
-      toastStore.error(String(err).replace(/^Error:\s*/, ''));
-    } finally {
-      bridgeBusy = false;
-    }
-  }
-
-  async function clearBridge() {
-    if (!bridgeChannelId) return;
-    try {
-      await discordApi.clearWebhook(bridgeChannelId);
-      bridgeInfo = null;
-      toastStore.success('Discord köprüsü kaldırıldı.');
-    } catch {
-      toastStore.error('Köprü kaldırılamadı.');
     }
   }
 
@@ -630,28 +668,87 @@
     }
   }
 
+  function inviteUrl(inv: InviteInfo): string {
+    return inv.url || `ldchat://invite/${inv.code}`;
+  }
+
+  function formatInviteRemaining(expiresAt: number | null): string {
+    if (!expiresAt) return 'Süresiz';
+    const diffSec = expiresAt - Math.floor(Date.now() / 1000);
+    if (diffSec <= 0) return 'Süresi doldu';
+    const days = Math.floor(diffSec / 86400);
+    const hours = Math.floor((diffSec % 86400) / 3600);
+    const mins = Math.floor((diffSec % 3600) / 60);
+    if (days > 0) return hours > 0 ? `${days} gün ${hours} saat kaldı` : `${days} gün kaldı`;
+    if (hours > 0) return mins > 0 ? `${hours} saat ${mins} dk kaldı` : `${hours} saat kaldı`;
+    return `${Math.max(1, mins)} dakika kaldı`;
+  }
+
+  function formatInviteExpiryDate(expiresAt: number | null): string {
+    if (!expiresAt) return 'Süre sınırı yok';
+    return new Date(expiresAt * 1000).toLocaleString('tr-TR', { dateStyle: 'medium', timeStyle: 'short' });
+  }
+
+  function formatInviteUsage(inv: InviteInfo): string {
+    const used = inv.uses ?? inv.usedCount ?? 0;
+    return inv.maxUses && inv.maxUses > 0 ? `${used} / ${inv.maxUses}` : `${used} / ∞`;
+  }
+
+  function canRevokeInvite(inv: InviteInfo): boolean {
+    return canManageInvites || (Boolean(auth.identity?.id) && inv.creatorId === auth.identity?.id);
+  }
+
   async function createInvite() {
-    if (!spaceId) return;
+    if (!spaceId || creatingInvite) return;
+    creatingInvite = true;
     try {
-      invites = await inviteApi.create({ spaceId });
-      toastStore.success('Davet linki oluşturuldu.');
-    } catch {
-      toastStore.error('Davet oluşturulamadı.');
+      const secs = Number(inviteExpirySeconds);
+      const uses = Number(inviteMaxUses);
+      const created = await spaceApi.createInvite({
+        spaceId,
+        maxUses: uses > 0 ? uses : null,
+        expiresInSeconds: secs > 0 ? secs : null,
+      });
+      activeInvites = [created, ...activeInvites.filter(i => i.code !== created.code)];
+      toastStore.success('Yeni davet bağlantısı oluşturuldu.');
+    } catch (err) {
+      toastStore.error(humanizeError(err, 'Davet bağlantısı oluşturulamadı.'));
+    } finally {
+      creatingInvite = false;
     }
   }
 
-  const INVITE_BASE = 'https://veilanon.com/invite/';
+  async function copyInviteItem(inv: InviteInfo) {
+    await copyText(inviteUrl(inv));
+    copiedInviteCode = inv.code;
+    setTimeout(() => {
+      if (copiedInviteCode === inv.code) copiedInviteCode = null;
+    }, 1800);
+    toastStore.success('Davet bağlantısı kopyalandı.');
+  }
 
-  async function copyInvite() {
-    if (invites) {
-      await copyText(`${INVITE_BASE}${invites.code}`);
-      toastStore.success('Davet linki kopyalandı.');
+  async function revokeInviteItem(inv: InviteInfo) {
+    if (!spaceId || revokingInviteCode) return;
+    const ok = await uiStore.confirm(
+      `"${inv.code}" davet bağlantısını kalıcı olarak iptal etmek istiyor musun?`,
+      { title: 'Daveti Sil', confirmLabel: 'Sil', danger: true }
+    );
+    if (!ok) return;
+    revokingInviteCode = inv.code;
+    try {
+      await spaceApi.revokeInvite(spaceId, inv.code);
+      activeInvites = activeInvites.filter(i => i.code !== inv.code);
+      toastStore.success('Davet bağlantısı silindi.');
+    } catch (err) {
+      toastStore.error(humanizeError(err, 'Davet bağlantısı silinemedi.'));
+    } finally {
+      revokingInviteCode = null;
     }
   }
 
   async function copyServerLink() {
     if (!spaceId) return;
-    await copyText(`https://veilanon.com/server/${spaceId}`);
+    await copyText(`ldchat://server/${spaceId}`);
     toastStore.success('Topluluk bağlantısı kopyalandı.');
   }
 
@@ -669,7 +766,7 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluk silindi.');
       } catch (err) {
-        toastStore.error(`Silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluk silinemedi.'));
       }
     } else {
       const ok = await uiStore.confirm(
@@ -683,11 +780,286 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluktan ayrıldın.');
       } catch (err) {
-        toastStore.error(`Ayrılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluktan ayrılınamadı.'));
       }
     }
   }
+
+  // ── Botlar & Entegrasyonlar ─────────────────────────────────────────────
+  let installedBots = $state<InstalledBot[]>([]);
+  let botsLoading = $state(false);
+  let botsError = $state<string | null>(null);
+  let botBusyId = $state<string | null>(null);
+  let botPermEditId = $state<string | null>(null);
+  let botPermDraft = $state(0);
+
+  let botNameDraft = $state('');
+  let botDescDraft = $state('');
+  let botCreating = $state(false);
+  let botToken = $state<string | null>(null);
+  let botTokenVisible = $state(false);
+
+  let myBots = $state<MyBot[]>([]);
+  let myBotsLoading = $state(false);
+  let myBotsError = $state(false);
+  let inviteBotId = $state('');
+  let inviteMask = $state(0);
+  let botInviteBusy = $state(false);
+
+  // Sunucu ID'si + bot ID ile ekleme + kayıtlı komutlar
+  let serverIdCopied = $state(false);
+  let pasteBotId = $state('');
+  let pasteMask = $state(0);
+  let pasteInviteBusy = $state(false);
+  let botCommands = $state<BotCommand[]>([]);
+  let commandsLoading = $state(false);
+  let commandsError = $state<string | null>(null);
+  let commandsFor = $state<string | null>(null);
+
+  const BOT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  async function copyServerId() {
+    if (!spaceId) return;
+    if (!(await copyText(spaceId))) {
+      toastStore.error('Sunucu ID kopyalanamadı.');
+      return;
+    }
+    serverIdCopied = true;
+    setTimeout(() => (serverIdCopied = false), 1600);
+    toastStore.success('Sunucu ID kopyalandı.');
+  }
+
+  async function loadBotCommands(targetSpaceId: string) {
+    commandsLoading = true;
+    commandsError = null;
+    try {
+      botCommands = await listCommands(targetSpaceId, { force: true });
+    } catch (err) {
+      botCommands = [];
+      commandsError = botErrorMessage(err);
+    } finally {
+      commandsLoading = false;
+    }
+  }
+
+  function commandsOf(botId: string): BotCommand[] {
+    return botCommands.filter((command) => command.botUserId === botId);
+  }
+
+  function toggleBotCommands(botId: string) {
+    commandsFor = commandsFor === botId ? null : botId;
+  }
+
+  async function inviteByPastedId() {
+    if (!spaceId || pasteInviteBusy) return;
+    const botId = pasteBotId.trim();
+    if (!BOT_ID_RE.test(botId)) {
+      toastStore.error('Geçerli bir bot ID gir (UUID).');
+      return;
+    }
+    pasteInviteBusy = true;
+    try {
+      await inviteBot(spaceId, botId, pasteMask);
+      installedBots = [
+        ...installedBots.filter((entry) => entry.id !== botId),
+        { id: botId, name: 'Bot', description: null, permissions: pasteMask, isLocal: true },
+      ];
+      pasteBotId = '';
+      toastStore.success('Bot sunucuya eklendi.');
+      void loadBotCommands(spaceId);
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      pasteInviteBusy = false;
+    }
+  }
+
+  async function loadInstalledBots(targetSpaceId: string) {
+    botsLoading = true;
+    botsError = null;
+    try {
+      installedBots = await listServerBots(targetSpaceId);
+    } catch (err) {
+      installedBots = [];
+      botsError = botErrorMessage(err);
+    } finally {
+      botsLoading = false;
+    }
+  }
+
+  async function loadOwnBots() {
+    myBotsLoading = true;
+    myBotsError = false;
+    try {
+      myBots = await listMyBots();
+      if (!inviteBotId && myBots.length > 0) inviteBotId = myBots[0].id;
+    } catch {
+      myBots = [];
+      myBotsError = true;
+    } finally {
+      myBotsLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (tab !== 'bots' || !spaceId) return;
+    void loadInstalledBots(spaceId);
+    void loadOwnBots();
+    void loadBotCommands(spaceId);
+  });
+
+  function toggleMask(mask: number, bit: number): number {
+    return (mask ^ bit) >>> 0;
+  }
+
+  /** Son API çağrısına göre durum noktası: 5 dk içinde = canlı. */
+  function botStatus(bot: InstalledBot): { className: string; label: string } {
+    if (!bot.lastUsedAt) return { className: 'offline', label: 'hiç bağlanmadı' };
+    const date = new Date(bot.lastUsedAt);
+    if (Number.isNaN(date.getTime())) return { className: 'offline', label: 'hiç bağlanmadı' };
+    const fresh = Date.now() - date.getTime() < 5 * 60 * 1000;
+    return { className: fresh ? 'online' : 'idle', label: `son görülme ${date.toLocaleString('tr-TR')}` };
+  }
+
+  function openBotPermissions(bot: InstalledBot) {
+    if (botPermEditId === bot.id) {
+      botPermEditId = null;
+      return;
+    }
+    botPermEditId = bot.id;
+    botPermDraft = bot.permissions ?? 0;
+  }
+
+  async function saveBotPermissions(bot: InstalledBot) {
+    if (!spaceId) return;
+    botBusyId = bot.id;
+    try {
+      // Dedicated route: updates the row without ever creating one.
+      const result = await updateBotPermissions(spaceId, bot.id, botPermDraft);
+      installedBots = installedBots.map((entry) =>
+        entry.id === bot.id ? { ...entry, permissions: result.permissions } : entry,
+      );
+      botPermEditId = null;
+      toastStore.success('Bot izinleri kaydedildi.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botBusyId = null;
+    }
+  }
+
+  async function removeInstalledBot(bot: InstalledBot) {
+    if (!spaceId) return;
+    const ok = await uiStore.confirm(
+      `"${bot.name}" botunu sunucudan çıkarmak istediğine emin misin?`,
+      { title: 'Sunucudan Çıkar', confirmLabel: 'Çıkar', danger: true },
+    );
+    if (!ok) return;
+    botBusyId = bot.id;
+    try {
+      await removeBot(spaceId, bot.id);
+      installedBots = installedBots.filter((entry) => entry.id !== bot.id);
+      if (commandsFor === bot.id) commandsFor = null;
+      toastStore.success('Bot sunucudan çıkarıldı.');
+      void loadBotCommands(spaceId);
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botBusyId = null;
+    }
+  }
+
+  async function createBotForUser() {
+    const name = botNameDraft.trim();
+    if (!name || botCreating) return;
+    botCreating = true;
+    botToken = null;
+    botTokenVisible = false;
+    try {
+      const created = await createBot({ name, description: botDescDraft });
+      botToken = created.token;
+      myBots = [created.bot, ...myBots.filter((entry) => entry.id !== created.bot.id)];
+      if (!inviteBotId && created.bot.id) inviteBotId = created.bot.id;
+      botNameDraft = '';
+      botDescDraft = '';
+      toastStore.success('Bot oluşturuldu.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botCreating = false;
+    }
+  }
+
+  async function copyBotToken() {
+    if (!botToken) return;
+    const ok = await copyText(botToken);
+    if (ok) toastStore.success('Token kopyalandı.');
+    else toastStore.error('Token kopyalanamadı.');
+  }
+
+  async function inviteSelectedBot() {
+    if (!spaceId || !inviteBotId || botInviteBusy) return;
+    botInviteBusy = true;
+    const known = myBots.find((entry) => entry.id === inviteBotId);
+    try {
+      await inviteBot(spaceId, inviteBotId, inviteMask, {
+        name: known?.displayName || known?.username,
+        description: known?.description,
+      });
+      installedBots = [
+        ...installedBots.filter((entry) => entry.id !== inviteBotId),
+        {
+          id: inviteBotId,
+          name: known?.displayName || known?.username || 'Bot',
+          description: known?.description ?? null,
+          permissions: inviteMask,
+          isLocal: true,
+        },
+      ];
+      toastStore.success('Bot sunucuya eklendi.');
+      void loadBotCommands(spaceId);
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botInviteBusy = false;
+    }
+  }
+
+  async function resetSelectedBotToken() {
+    if (!inviteBotId || botBusyId) return;
+    const ok = await uiStore.confirm(
+      'Token yenilenince botun mevcut tokenı geçersiz olur. Devam et?',
+      { title: 'Token Yenile', confirmLabel: 'Yenile', danger: true },
+    );
+    if (!ok) return;
+    botBusyId = inviteBotId;
+    try {
+      const result = await resetBotToken(inviteBotId);
+      botToken = result.token;
+      botTokenVisible = false;
+      toastStore.success('Yeni token oluşturuldu.');
+    } catch (err) {
+      toastStore.error(botErrorMessage(err));
+    } finally {
+      botBusyId = null;
+    }
+  }
 </script>
+
+{#snippet permissionPicker(mask: number, onToggle: (bit: number) => void)}
+  <div class="veil-bot-perms">
+    {#each BOT_PERMISSIONS as permission (permission.key)}
+      <label class="veil-bot-perm">
+        <input
+          type="checkbox"
+          checked={(mask & permission.bit) !== 0}
+          onchange={() => onToggle(permission.bit)}
+        />
+        <span>{permission.label}</span>
+      </label>
+    {/each}
+  </div>
+{/snippet}
 
 {#if !space}
   <p class="veil-empty-inline">Topluluk bulunamadı.</p>
@@ -884,19 +1256,6 @@
               />
               <button class="btn btn-primary btn-sm" onclick={createChannel} disabled={!newChannelName.trim()}>Ekle</button>
             </div>
-            <label class="veil-e2ee-toggle">
-              <input
-                type="checkbox"
-                checked={newChannelE2ee}
-                onchange={(e) => (newChannelE2ee = (e.currentTarget as HTMLInputElement).checked)}
-              />
-              <span>Uçtan uca şifreli kanal (MLS)</span>
-            </label>
-            {#if newChannelE2ee}
-              <p class="veil-settings-row-desc veil-note">
-                E2EE kanallarda mesaj içeriği yalnızca üye cihazlarında çözülür; sunucu yalnızca şifreli veri saklar.
-              </p>
-            {/if}
           {/if}
         </div>
       {/if}
@@ -914,7 +1273,7 @@
                     {ch.name}
                   </div>
                   <div class="veil-settings-row-desc">
-                    {ch.channelType === 'voice' ? 'Ses kanalı' : 'Metin kanalı'} · MLS E2EE
+                    {ch.channelType === 'voice' ? 'Ses kanalı' : 'Metin kanalı'} · Uçtan uca şifreli
                   </div>
                 </div>
                 <div class="veil-e2ee-actions">
@@ -967,7 +1326,7 @@
             {/each}
           </div>
         {:else}
-          <p class="veil-empty-inline">Henüz E2EE kanal yok. Kanallar sekmesinden "Uçtan uca şifreli" seçerek oluşturabilirsin.</p>
+          <p class="veil-empty-inline">Henüz şifreli kanal yok. Yeni oluşturulan tüm kanallar otomatik olarak uçtan uca şifrelenir.</p>
         {/if}
       {/if}
 
@@ -1027,7 +1386,7 @@
                       <span class="veil-role-dot" style="background:{role.color};" aria-hidden="true"></span>
                     {/if}
                     <span class="role-name-text">{role.name}</span>
-                    <span class="role-rank-badge">#{roles.length - index}</span>
+                    <span class="role-rank-badge">#{index + 1}</span>
                     {#if role.permissions.includes('administrator')}
                       <span class="role-admin-badge" title="Tüm izinlere koşulsuz sahip">Yönetici</span>
                     {/if}
@@ -1148,19 +1507,126 @@
         {/if}
       {/if}
 
-      <!-- ── DAVET & BAĞLANTI ──────────────────────────────────── -->
+      <!-- ── DAVETLER ──────────────────────────────────────────── -->
       {#if tab === 'invites'}
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-header-row">
+            <div>
+              <div class="veil-settings-group-label">Aktif Davet Bağlantıları ({activeInvites.length})</div>
+              <p class="veil-settings-row-desc" style="margin-top:2px;">
+                Süreli veya kullanım limitli davet linkleri oluştur, aktif linkleri yönet ve istemediklerini sil.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              title="Davet listesini yenile"
+              onclick={reloadInvites}
+            >
+              <Icon name="refresh-cw" size={13} />
+              Yenile
+            </button>
+          </div>
+
+          <!-- Yeni Davet Bağlantısı Oluştur -->
+          <div class="veil-invite-create-card">
+            <div class="veil-invite-create-grid">
+              <VeilSelect
+                label="Geçerlilik Süresi (Deaktif Olma)"
+                options={INVITE_EXPIRY_OPTIONS}
+                value={inviteExpirySeconds}
+                onChange={(v) => (inviteExpirySeconds = v)}
+              />
+              <VeilSelect
+                label="Kullanım Limiti"
+                options={INVITE_MAX_USES_OPTIONS}
+                value={inviteMaxUses}
+                onChange={(v) => (inviteMaxUses = v)}
+              />
+            </div>
+            <div class="veil-invite-create-actions">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                onclick={createInvite}
+                disabled={creatingInvite}
+              >
+                <Icon name="plus" size={14} />
+                {creatingInvite ? 'Oluşturuluyor…' : 'Yeni Davet Bağlantısı Oluştur'}
+              </button>
+            </div>
+          </div>
+
+          <!-- Aktif Davetler Listesi -->
+          {#if activeInvites.length === 0}
+            <p class="veil-empty-inline">Henüz aktif davet bağlantısı yok. Yukarıdan süre seçip yeni bir davet linki oluşturabilirsin.</p>
+          {:else}
+            <div class="veil-active-invites-list">
+              {#each activeInvites as inv (inv.code)}
+                <div class="veil-settings-row veil-invite-item-row">
+                  <div class="veil-settings-row-info">
+                    <div class="veil-invite-item-code-row">
+                      <code class="veil-invite-item-url" data-streamer-mask="invite" data-auto-protect="secret">
+                        {$streamerMode.enabled && $streamerMode.hideInviteLinks ? maskInviteLink(inv.code) : inviteUrl(inv)}
+                      </code>
+                    </div>
+                    <div class="veil-settings-row-desc veil-invite-item-meta">
+                      <span title={formatInviteExpiryDate(inv.expiresAt)}>
+                        <Icon name="clock" size={11} />
+                        {formatInviteRemaining(inv.expiresAt)}
+                      </span>
+                      <span>·</span>
+                      <span>
+                        <Icon name="users" size={11} />
+                        Kullanım: {formatInviteUsage(inv)}
+                      </span>
+                      {#if inv.creatorName}
+                        <span>·</span>
+                        <span>Oluşturan: {inv.creatorName}</span>
+                      {/if}
+                    </div>
+                  </div>
+                  <div class="veil-member-actions">
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      title="Davet linkini kopyala"
+                      onclick={() => copyInviteItem(inv)}
+                    >
+                      <Icon name={copiedInviteCode === inv.code ? 'check' : 'copy'} size={13} />
+                      {copiedInviteCode === inv.code ? 'Kopyalandı' : 'Kopyala'}
+                    </button>
+                    {#if canRevokeInvite(inv)}
+                      <button
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        title="Davet linkini sil / iptal et"
+                        aria-label="{inv.code} davetini sil"
+                        disabled={revokingInviteCode === inv.code}
+                        onclick={() => revokeInviteItem(inv)}
+                      >
+                        <Icon name="trash" size={13} />
+                        Sil
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
         <div class="veil-settings-group">
           <div class="veil-settings-group-label">Özel Topluluk Bağlantısı</div>
           <p class="veil-settings-row-desc veil-note">
-            Topluluğun için kısa ve akılda kalıcı bir bağlantı al: <code>veilanon.com/join/<b>adın</b></code>.
+            Topluluğun için kısa ve akılda kalıcı bir bağlantı al: <code>ldchat://join/<b>adın</b></code>.
             Bu bağlantı <strong>yalnızca bir kez alınabilir</strong> ve sonradan değiştirilemez ya da iptal edilemez —
             paylaşan herkes bu bağlantıyla topluluğa katılabilir.
           </p>
           {#if customLinkValue}
             <div class="veil-invite-code" aria-label="Özel topluluk bağlantısı">
               <code data-streamer-mask="invite" data-auto-protect="secret">
-                {$streamerMode.enabled && $streamerMode.hideInviteLinks ? maskInviteLink(customLinkValue) : `veilanon.com/join/${customLinkValue}`}
+                {$streamerMode.enabled && $streamerMode.hideInviteLinks ? maskInviteLink(customLinkValue) : `ldchat://join/${customLinkValue}`}
               </code>
               <button class="btn btn-secondary btn-sm" onclick={copyCustomLink} title="Bağlantıyı kopyala">
                 <Icon name="copy" size={13} />
@@ -1188,82 +1654,258 @@
               <p class="veil-form-error" role="alert">{customLinkError}</p>
             {/if}
             <p class="veil-settings-row-desc veil-note">
-              Bağlantıyı almazsan davetlerde standart (rastgele kodlu) bağlantı kullanılır — aşağıdan oluşturabilirsin.
+              Özel bağlantı almadan da yukarıdaki süreli davet bağlantılarını sınırsızca yönetebilirsin.
             </p>
           {:else}
-            <p class="veil-settings-row-desc">Bu topluluk sahibi özel bağlantı almamış. Davet linkiyle katılabilirsin.</p>
+            <p class="veil-settings-row-desc">Bu topluluk sahibi özel bağlantı almamış. Yukarıdaki davet linkleriyle katılınabilir.</p>
           {/if}
-        </div>
 
-        <div class="veil-settings-group">
-          <div class="veil-settings-group-label">Davet Linki</div>
-          {#if invites}
-            <div class="veil-invite-code" aria-label="Davet linki">
-              <code data-streamer-mask="invite" data-auto-protect="secret">
-                {$streamerMode.enabled && $streamerMode.hideInviteLinks ? maskInviteLink(invites.code) : `${INVITE_BASE}${invites.code}`}
-              </code>
-              <button class="btn btn-secondary btn-sm" onclick={copyInvite} title="Linki kopyala">
-                <Icon name="copy" size={13} />
-                Kopyala
-              </button>
-            </div>
-            <p class="veil-settings-row-desc veil-note">Bu linki paylaşan herkes topluluğa katılabilir.</p>
-          {:else}
-            <button class="btn btn-secondary btn-sm" onclick={createInvite}>Davet linki oluştur</button>
-          {/if}
           <div class="veil-server-link">
-            <button class="btn btn-secondary btn-sm" onclick={copyServerLink} title="veilanon://server/... bağlantısını kopyala">
+            <button class="btn btn-secondary btn-sm" onclick={copyServerLink} title="ldchat://server/... bağlantısını kopyala">
               <Icon name="link" size={13} />
               Topluluk bağlantısını kopyala
             </button>
-            <span class="veil-settings-row-desc">Yüklü veilanon'da bu topluluğu doğrudan açar.</span>
+            <span class="veil-settings-row-desc">Yüklü LD Chat'te bu topluluğu doğrudan açar.</span>
           </div>
         </div>
       {/if}
 
-      <!-- ── DISCORD KÖPRÜSÜ ───────────────────────────────────── -->
-      {#if tab === 'bridge'}
+      <!-- ── BOTLAR & ENTEGRASYONLAR ───────────────────────────── -->
+      {#if tab === 'bots'}
         <div class="veil-settings-group">
-          <div class="veil-settings-group-label">Discord Köprüsü</div>
-          <p class="veil-settings-row-desc veil-note">
-            Köprü, Discord webhook'uyla mesajlarını dışarı yansıtır. Köprüden geçen mesajlar
-            Discord tarafında E2EE korumasına SAHİP DEĞİLDİR ve "[köprü]" etiketiyle gönderilir.
-          </p>
-          <div class="veil-bridge-row">
-            <VeilSelect
-              options={channels.filter(c => c.channelType === 'text' || c.channelType === 'announcement' || c.channelType === 'forum').map(c => ({ value: c.id, label: `# ${c.name}` }))}
-              value={bridgeChannelId}
-              label="Kanal"
-              onChange={(v) => { bridgeChannelId = v; void loadBridge(); }}
-            />
+          <div class="veil-settings-group-label">Sunucu ID</div>
+          <div class="veil-bot-id-row">
+            <code class="veil-bot-id">{spaceId ?? '—'}</code>
+            <button class="btn btn-secondary btn-sm" onclick={copyServerId} disabled={!spaceId}>
+              <Icon name="copy" size={13} />
+              <span>{serverIdCopied ? 'Kopyalandı ✓' : 'Kopyala'}</span>
+            </button>
           </div>
-          {#if bridgeChannelId}
-            {#if bridgeInfo}
-              <div class="veil-bridge-status">
-                <span class="veil-ai-ok">
-                  <span class="veil-ai-dot" aria-hidden="true"></span>
-                  Köprü aktif: {bridgeInfo.maskedUrl}
-                </span>
-                <button class="btn btn-secondary btn-sm" onclick={clearBridge}>Kaldır</button>
-              </div>
-            {:else}
-              <div class="veil-bridge-row">
-                <input
-                  class="veil-input"
-                  data-auto-protect="secret"
-                  bind:value={bridgeUrl}
-                  placeholder="https://discord.com/api/webhooks/…"
-                  aria-label="Discord webhook URL"
-                  autocomplete="off"
-                  spellcheck={false}
-                />
-                <button class="btn btn-primary btn-sm" onclick={saveBridge} disabled={!bridgeUrl.trim() || bridgeBusy}>
-                  {bridgeBusy ? 'Kaydediliyor…' : 'Bağla'}
-                </button>
-              </div>
-            {/if}
+          <p class="veil-settings-row-desc">Bot panellerinde ve API yanıtlarında bu ID görünür.</p>
+        </div>
+
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Kurulu Botlar</div>
+          {#if botsLoading && installedBots.length === 0}
+            <div class="veil-bot-loading">
+              <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+              Botlar yükleniyor…
+            </div>
+          {:else if installedBots.length === 0}
+            <p class="veil-settings-row-desc">
+              {botsError ?? 'Bu sunucuda kurulu bot yok. Aşağıdan bir bot oluşturup ekleyebilirsin.'}
+            </p>
+          {:else}
+            <div class="veil-bot-list">
+              {#each installedBots as bot (bot.id)}
+                {@const status = botStatus(bot)}
+                {@const botCommandsForBot = commandsOf(bot.id)}
+                <div class="veil-bot-card">
+                  <div class="veil-bot-card-head">
+                    <div class="veil-bot-avatar" aria-hidden="true">{bot.name.slice(0, 1).toUpperCase() || 'B'}</div>
+                    <div class="veil-bot-card-info">
+                      <div class="veil-bot-card-name">
+                        {bot.name}
+                        <span class="veil-bot-badge">BOT</span>
+                        <span class="veil-bot-dot {status.className}" title={status.label} aria-hidden="true"></span>
+                      </div>
+                      <div class="veil-bot-card-meta">
+                        <span>{status.label}</span>
+                        <span>·</span>
+                        <span>{commandsLoading ? 'komutlar yükleniyor…' : `${botCommandsForBot.length} kayıtlı komut`}</span>
+                      </div>
+                      {#if bot.description}
+                        <p class="veil-bot-card-desc">{bot.description}</p>
+                      {/if}
+                      <div class="veil-bot-chips">
+                        {#if bot.permissions === null}
+                          <span class="veil-bot-chip unknown">İzinler bilinmiyor</span>
+                        {:else if permissionLabels(bot.permissions).length === 0}
+                          <span class="veil-bot-chip unknown">İzin yok</span>
+                        {:else}
+                          {#each permissionLabels(bot.permissions) as label (label)}
+                            <span class="veil-bot-chip">{label}</span>
+                          {/each}
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="veil-bot-card-actions">
+                      <button
+                        class="btn btn-secondary btn-sm"
+                        onclick={() => openBotPermissions(bot)}
+                        disabled={botBusyId === bot.id}
+                      >İzinleri Düzenle</button>
+                      <button
+                        class="btn btn-ghost btn-sm"
+                        onclick={() => toggleBotCommands(bot.id)}
+                        aria-expanded={commandsFor === bot.id}
+                      >
+                        Kayıtlı Komutlar ({botCommandsForBot.length})
+                        <Icon name={commandsFor === bot.id ? 'chevron-up' : 'chevron-down'} size={13} />
+                      </button>
+                      <button
+                        class="btn btn-danger btn-sm"
+                        onclick={() => removeInstalledBot(bot)}
+                        disabled={botBusyId === bot.id}
+                      >Sunucudan Çıkar</button>
+                    </div>
+                  </div>
+                  {#if commandsFor === bot.id}
+                    <div class="veil-bot-commands">
+                      {#if commandsLoading}
+                        <div class="veil-bot-loading">
+                          <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+                          Komutlar yükleniyor…
+                        </div>
+                      {:else if botCommandsForBot.length === 0}
+                        <p class="veil-settings-row-desc">
+                          {commandsError ?? 'Bu bot henüz komut kaydetmedi (PUT /bot/commands).'}
+                        </p>
+                      {:else}
+                        <ul>
+                          {#each botCommandsForBot as command (command.id)}
+                            <li>
+                              <code>/{command.name}{command.optionsHint ? ` ${command.optionsHint}` : ''}</code>
+                              <span>{command.description || 'Açıklama yok.'}</span>
+                            </li>
+                          {/each}
+                        </ul>
+                      {/if}
+                    </div>
+                  {/if}
+                  {#if botPermEditId === bot.id}
+                    <div class="veil-bot-perm-panel">
+                      {@render permissionPicker(botPermDraft, (bit) => (botPermDraft = toggleMask(botPermDraft, bit)))}
+                      <div class="veil-bot-perm-actions">
+                        <button class="btn btn-ghost btn-sm" onclick={() => (botPermEditId = null)}>Vazgeç</button>
+                        <button
+                          class="btn btn-primary btn-sm"
+                          onclick={() => saveBotPermissions(bot)}
+                          disabled={botBusyId === bot.id}
+                        >İzinleri Kaydet</button>
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if botsError && installedBots.length > 0}
+            <p class="veil-form-error" role="alert">{botsError}</p>
           {/if}
         </div>
+
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Yeni Bot Oluştur</div>
+          <p class="veil-settings-row-desc">
+            Bot için bir ad ve açıklama gir. Oluşturduğunda token yalnızca bir kez gösterilir.
+          </p>
+          <div class="veil-bot-form">
+            <input
+              class="veil-input"
+              bind:value={botNameDraft}
+              maxlength={64}
+              placeholder="Bot adı"
+              aria-label="Bot adı"
+              autocomplete="off"
+            />
+            <input
+              class="veil-input"
+              bind:value={botDescDraft}
+              maxlength={200}
+              placeholder="Açıklama (isteğe bağlı)"
+              aria-label="Bot açıklaması"
+              autocomplete="off"
+            />
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={createBotForUser}
+              disabled={botCreating || !botNameDraft.trim()}
+            >{botCreating ? 'Oluşturuluyor…' : 'Bot Oluştur'}</button>
+          </div>
+        </div>
+
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Bot ID ile Ekle</div>
+          <p class="veil-settings-row-desc">
+            Başka biri tarafından oluşturulmuş bir botu, ID'sini yapıştırarak ekle.
+          </p>
+          <div class="veil-bot-form">
+            <input
+              class="veil-input veil-mono-input"
+              bind:value={pasteBotId}
+              placeholder="00000000-0000-0000-0000-000000000000"
+              aria-label="Eklenecek bot ID"
+              autocomplete="off"
+              spellcheck={false}
+            />
+            <button
+              class="btn btn-primary btn-sm"
+              onclick={() => void inviteByPastedId()}
+              disabled={pasteInviteBusy || !pasteBotId.trim()}
+            >{pasteInviteBusy ? 'Ekleniyor…' : 'Ekle'}</button>
+          </div>
+          {@render permissionPicker(pasteMask, (bit) => (pasteMask = toggleMask(pasteMask, bit)))}
+        </div>
+
+        <div class="veil-settings-group">
+          <div class="veil-settings-group-label">Sunucuya Bot Ekle</div>
+          {#if myBotsLoading && myBots.length === 0}
+            <div class="veil-bot-loading">
+              <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+              Botların yükleniyor…
+            </div>
+          {:else if myBotsError}
+            <p class="veil-settings-row-desc">Botların alınamadı. Bot servisi şu an kullanılamıyor olabilir.</p>
+          {:else if myBots.length === 0}
+            <p class="veil-settings-row-desc">Henüz botun yok. Yukarıdan bir bot oluştur.</p>
+          {:else}
+            <div class="veil-bot-form">
+              <select class="veil-input" bind:value={inviteBotId} aria-label="Eklenecek bot">
+                {#each myBots as bot (bot.id)}
+                  <option value={bot.id}>{bot.displayName || bot.username || 'Bot'}</option>
+                {/each}
+              </select>
+              <button
+                class="btn btn-primary btn-sm"
+                onclick={inviteSelectedBot}
+                disabled={botInviteBusy || !inviteBotId}
+              >{botInviteBusy ? 'Ekleniyor…' : 'Sunucuya Ekle'}</button>
+              <button
+                class="btn btn-ghost btn-sm"
+                onclick={resetSelectedBotToken}
+                disabled={!inviteBotId || Boolean(botBusyId)}
+                title="Yeni token üret (eski token geçersiz olur)"
+              >Token Yenile</button>
+            </div>
+            {@render permissionPicker(inviteMask, (bit) => (inviteMask = toggleMask(inviteMask, bit)))}
+          {/if}
+        </div>
+
+        {#if botToken}
+          <div class="veil-settings-group">
+            <div class="veil-settings-group-label">Bot Tokenı</div>
+            <div class="veil-bot-token">
+              <div class="veil-bot-token-warn">
+                <Icon name="shield" size={13} />
+                Bu token bir daha gösterilmeyecek
+              </div>
+              <div class="veil-bot-token-row">
+                <input
+                  class="veil-input veil-mono-input"
+                  readonly
+                  value={botTokenVisible ? botToken : '•'.repeat(32)}
+                  aria-label="Bot token"
+                  spellcheck={false}
+                />
+                <button class="btn btn-secondary btn-sm" onclick={() => (botTokenVisible = !botTokenVisible)}>
+                  {botTokenVisible ? 'Gizle' : 'Göster'}
+                </button>
+                <button class="btn btn-secondary btn-sm" onclick={copyBotToken}>Kopyala</button>
+              </div>
+            </div>
+          </div>
+        {/if}
       {/if}
     {/if}
     </div>
@@ -1365,16 +2007,61 @@
     user-select: text;
     word-break: break-all;
   }
-  .veil-e2ee-toggle {
+  .veil-invite-create-card {
+    padding: var(--space-3) var(--space-4);
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border-subtle);
+    border-radius: var(--radius-lg);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-3);
+  }
+  .veil-invite-create-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-3);
+  }
+  .veil-invite-create-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .veil-active-invites-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .veil-invite-item-row {
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .veil-invite-item-code-row {
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    margin-top: var(--space-3);
-    font-size: var(--text-sm);
-    color: var(--veil-text-secondary);
-    cursor: pointer;
+    min-width: 0;
   }
-  .veil-e2ee-toggle input { accent-color: var(--veil-brand); }
+  .veil-invite-item-url {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    font-weight: 700;
+    color: var(--veil-brand);
+    letter-spacing: 0.04em;
+    user-select: text;
+    word-break: break-all;
+  }
+  .veil-invite-item-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+  .veil-invite-item-meta span {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
   .veil-e2ee-row { flex-wrap: wrap; }
   .veil-e2ee-actions { display: flex; gap: var(--space-1); flex-wrap: wrap; }
   .veil-e2ee-invite {
@@ -1406,27 +2093,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .veil-bridge-row { display: flex; gap: var(--space-2); align-items: flex-end; margin-top: var(--space-2); }
-  .veil-bridge-row .veil-input { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: var(--text-xs); }
-  .veil-bridge-status {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-    margin-top: var(--space-2);
-    padding: var(--space-2) var(--space-3);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-  }
-  .veil-ai-ok { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--veil-success); font-size: var(--text-sm); }
-  .veil-ai-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: var(--radius-full);
-    background: var(--veil-success);
-    display: inline-block;
   }
   .veil-member-row { flex-wrap: wrap; }
   .veil-member-actions { display: flex; gap: var(--space-1); flex-shrink: 0; }
@@ -1472,7 +2138,7 @@
     align-items: flex-end;
     gap: var(--space-4);
     padding: var(--space-4) var(--space-5);
-    z-index: 2;
+    z-index: var(--z-base);
   }
   .veil-space-hero-overlay :global(.veil-avatar) {
     border: 3px solid rgba(255, 255, 255, 0.25);
@@ -1616,7 +2282,7 @@
   /* Rol atama paneli (üye satırından açılır) */
   .veil-role-assign {
     position: fixed;
-    z-index: 1200;
+    z-index: var(--z-modal);
     right: var(--space-5);
     bottom: var(--space-5);
     width: 320px;
@@ -1714,5 +2380,236 @@
     color: #ffffff;
     text-transform: uppercase;
     margin-left: var(--space-1);
+  }
+
+  /* ── Botlar & Entegrasyonlar ─────────────────────────────────── */
+  .veil-bot-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+  .veil-bot-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-radius: 10px;
+  }
+  .veil-bot-card-head {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+  }
+  .veil-bot-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 15px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .veil-bot-card-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .veil-bot-card-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--veil-text-primary);
+  }
+  .veil-bot-card-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--veil-text-muted);
+    line-height: 1.4;
+  }
+  .veil-bot-card-actions {
+    display: flex;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .veil-bot-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
+  }
+  .veil-bot-chip {
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #1C212B;
+    border: 1px solid #252B36;
+    font-size: 11px;
+    color: #D1D5DB;
+  }
+  .veil-bot-chip.unknown {
+    color: #9CA3AF;
+    font-style: italic;
+  }
+  .veil-bot-perm-panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    padding-top: var(--space-3);
+    border-top: 1px solid #252B36;
+  }
+  .veil-bot-perms {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 12px;
+  }
+  .veil-bot-perm {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--veil-text-secondary);
+    cursor: pointer;
+  }
+  .veil-bot-perm input { accent-color: #10B981; }
+  .veil-bot-perm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--space-2);
+  }
+  .veil-bot-form {
+    display: flex;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: var(--space-2);
+  }
+  .veil-bot-form .veil-input {
+    flex: 1;
+    min-width: 160px;
+  }
+  .veil-bot-form select.veil-input { max-width: 280px; }
+  .veil-bot-token {
+    margin-top: var(--space-3);
+    padding: var(--space-3);
+    background: var(--veil-bg-void);
+    border: 1px solid #10B981;
+    border-radius: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+  .veil-bot-token-warn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #10B981;
+  }
+  .veil-bot-token-row {
+    display: flex;
+    gap: var(--space-2);
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .veil-bot-token-row .veil-input {
+    flex: 1;
+    min-width: 180px;
+  }
+  .veil-bot-loading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: var(--space-3) 0;
+    font-size: 12.5px;
+    color: var(--veil-text-muted);
+  }
+  .veil-bot-id-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+    margin-top: var(--space-2);
+  }
+  .veil-bot-id {
+    flex: 1;
+    min-width: 200px;
+    padding: 7px 10px;
+    background: #0B0D11;
+    border: 1px solid #1E2430;
+    border-radius: 8px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #D1D5DB;
+    word-break: break-all;
+  }
+  .veil-bot-card-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--veil-text-muted);
+    flex-wrap: wrap;
+  }
+  .veil-bot-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #4B5563;
+  }
+  .veil-bot-dot.online { background: #10B981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16); }
+  .veil-bot-dot.idle { background: #F59E0B; }
+  .veil-bot-dot.offline { background: #4B5563; }
+  .veil-bot-commands {
+    padding: var(--space-3);
+    background: #0B0D11;
+    border: 1px solid #1E2430;
+    border-radius: 8px;
+  }
+  .veil-bot-commands ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .veil-bot-commands li {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--veil-text-muted);
+  }
+  .veil-bot-commands code {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: #A7F3D0;
   }
 </style>

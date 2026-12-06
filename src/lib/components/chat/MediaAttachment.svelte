@@ -3,6 +3,7 @@
   import { fileApi } from '$lib/api/tauri';
   import { save } from '@tauri-apps/plugin-dialog';
   import { toastStore } from '$lib/stores/notifications';
+  import { privacySettingsStore } from '$lib/stores/privacySettings';
   import Icon from '../ui/Icon.svelte';
   import LightboxModal from '../ui/LightboxModal.svelte';
 
@@ -19,8 +20,11 @@
 
   let dataUrl = $state<string | null>(null);
   let blobUrl = $state<string | null>(null);
-  let loading = $state(true);
+  let loading = $state(false);
   let error = $state(false);
+  let manualLoadRequested = $state(false);
+  let loadStarted = false;
+  let unmounted = false;
   let lightboxOpen = $state(false);
   let downloading = $state(false);
 
@@ -213,58 +217,45 @@
     }
   }
 
-  let currentAttempt = $state(1);
-
-  async function loadMedia(isRetry = false) {
-    if (isRetry) {
-      loading = true;
-      error = false;
-      // Eski blob URL'yi temizle
-      if (blobUrl) {
-        URL.revokeObjectURL(blobUrl);
-        blobUrl = null;
-      }
-    }
-    const maxAttempts = 6;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      currentAttempt = attempt;
-      try {
-        const url = await fileApi.getDataUrl(
-          attachment.fileId,
-          attachment.r2Key,
-          attachment.contentKeyCiphertext,
-          attachment.mimeTypeHint,
-        );
-        if (url) {
+  function startLoadAttachment() {
+    if (loadStarted || unmounted || !attachment.fileId) return;
+    loadStarted = true;
+    loading = true;
+    error = false;
+    fileApi.getDataUrl(attachment.fileId)
+      .then((url) => {
+        if (!unmounted && url) {
           dataUrl = url;
           loading = false;
-          error = false;
-          // Blob URL oluştur — video/audio oynatma için gerekli
           const blob = createBlobFromDataUrl(url);
           if (blob) {
-            // Eski blob URL'yi temizle
-            if (blobUrl) URL.revokeObjectURL(blobUrl);
             blobUrl = URL.createObjectURL(blob);
           }
           if (mime === 'audio' || url.startsWith('data:audio/') || attachment.mimeTypeHint?.startsWith('audio/')) {
             void decodeAudioDurationAndPeaks(url);
           }
-          return;
+        } else if (!unmounted) {
+          loading = false;
         }
-      } catch {
-        if (attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, Math.min(800, 200 * attempt)));
+      })
+      .catch(() => {
+        if (!unmounted) {
+          error = true;
+          loading = false;
         }
-      }
-    }
-    error = true;
-    loading = false;
+      });
   }
 
-  onMount(() => {
-    void loadMedia();
+  $effect(() => {
+    const shouldAuto = $privacySettingsStore.loaded && $privacySettingsStore.autoDownloadMedia;
+    if ((shouldAuto || manualLoadRequested) && !loadStarted) {
+      startLoadAttachment();
+    }
+  });
 
+  onMount(() => {
     return () => {
+      unmounted = true;
       if (blobUrl) {
         URL.revokeObjectURL(blobUrl);
         blobUrl = null;
@@ -457,13 +448,7 @@
     if (!dest) return;
     downloading = true;
     try {
-      await fileApi.download({
-        fileId: attachment.fileId,
-        destinationPath: dest,
-        r2Key: attachment.r2Key,
-        contentKeyCiphertext: attachment.contentKeyCiphertext,
-        mimeTypeHint: attachment.mimeTypeHint,
-      });
+      await fileApi.download({ fileId: attachment.fileId, destinationPath: dest });
       toastStore.success('Dosya başarıyla indirildi.');
     } catch {
       toastStore.error('Dosya indirilemedi.');
@@ -474,35 +459,43 @@
 </script>
 
 <div class="veil-media-attachment">
-  {#if loading}
+  {#if loading || (!$privacySettingsStore.loaded && !manualLoadRequested)}
     <div class="veil-media-skeleton">
       <div class="veil-spinner veil-spinner-sm"></div>
-      <span>{currentAttempt > 1 ? `Dosya şifresi çözülüyor… (${currentAttempt}/6)` : 'Dosya şifresi çözülüyor…'}</span>
+      <span>Dosya şifresi çözülüyor…</span>
     </div>
-  {:else if error || !dataUrl || !attachment.fileId}
-    <!-- Download / file fallback card with retry -->
-    <div class="veil-file-card" class:error-card={error}>
-      <div class="veil-file-icon" style="background: color-mix(in srgb, {fileTypeConfig.color} 15%, transparent); color: {fileTypeConfig.color}; border: 1px solid color-mix(in srgb, {fileTypeConfig.color} 25%, transparent);">
-        <Icon name={fileTypeConfig.icon} size={22} />
+  {:else if !dataUrl && !error && !manualLoadRequested && $privacySettingsStore.loaded && !$privacySettingsStore.autoDownloadMedia}
+    <div class="veil-file-card">
+      <div class="veil-file-icon" style="color: {fileTypeConfig.color};">
+        <Icon name="lock" size={20} />
       </div>
       <div class="veil-file-info">
-        <span class="veil-file-name" title={displayFileName}>{displayFileName}</span>
-        <div class="veil-file-meta">
-          <span class="veil-file-type-badge" style="color: {fileTypeConfig.color};">{error ? 'Yüklenemedi' : fileTypeConfig.label}</span>
-          <span class="veil-file-size">{formatBytes(attachment.sizeBytes)}</span>
-        </div>
+        <span class="veil-file-name">{displayFileName}</span>
+        <span class="veil-file-size">{formatBytes(attachment.sizeBytes)} · Otomatik indirme kapalı</span>
       </div>
-      {#if error}
-        <button class="veil-file-dl-btn veil-retry-btn" onclick={() => void loadMedia(true)} title="Yeniden dene">
-          <Icon name="refresh-cw" size={14} />
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="btn btn-primary btn-sm" type="button" onclick={() => { manualLoadRequested = true; }}>
+          Önizle
         </button>
-      {/if}
-      <button class="veil-file-dl-btn" onclick={handleDownload} disabled={downloading} title="İndir">
-        {#if downloading}
-          <div class="veil-spinner" style="width:14px;height:14px;border-width:2px;"></div>
-        {:else}
-          <Icon name="download" size={16} />
-        {/if}
+        <button class="btn btn-secondary btn-sm" type="button" onclick={handleDownload} disabled={downloading}>
+          <Icon name="download" size={14} />
+          {downloading ? 'İndiriliyor…' : 'İndir'}
+        </button>
+      </div>
+    </div>
+  {:else if error || !dataUrl || !attachment.fileId || attachment.sizeBytes === 0}
+    <!-- Error / download fallback card -->
+    <div class="veil-file-card">
+      <div class="veil-file-icon" style="color: {fileTypeConfig.color};">
+        <Icon name="lock" size={20} />
+      </div>
+      <div class="veil-file-info">
+        <span class="veil-file-name">{displayFileName}</span>
+        <span class="veil-file-size">{formatBytes(attachment.sizeBytes)}</span>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick={handleDownload} disabled={downloading}>
+        <Icon name="download" size={14} />
+        {downloading ? 'İndiriliyor…' : 'İndir'}
       </button>
     </div>
   {:else if mime === 'image'}
@@ -553,7 +546,6 @@
         src={mediaSourceUrl}
         class="veil-inline-video"
         preload="metadata"
-        playsinline
         muted={videoMuted}
         onplay={() => { videoPlaying = true; }}
         onpause={() => { videoPlaying = false; }}
@@ -895,7 +887,7 @@
     border: none !important;
     position: fixed !important;
     inset: 0 !important;
-    z-index: 99999 !important;
+    z-index: var(--z-toast) !important;
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
@@ -944,7 +936,7 @@
     justify-content: center;
     cursor: pointer;
     transition: transform 0.15s, background 0.15s;
-    z-index: 2;
+    z-index: var(--z-base);
   }
   .veil-video-center-play:hover {
     transform: translate(-50%, -50%) scale(1.08);
@@ -959,7 +951,7 @@
     padding: 20px 10px 8px;
     opacity: 0;
     transition: opacity 0.22s;
-    z-index: 3;
+    z-index: var(--z-base);
   }
   .veil-video-custom-wrap.controls-visible .veil-video-controls,
   .veil-video-custom-wrap:hover .veil-video-controls {
@@ -1030,12 +1022,11 @@
   .veil-vc-volume { position: relative; display: flex; align-items: center; }
   .veil-vc-vol-pop {
     position: absolute;
-    right: calc(100% + 8px);
-    left: auto;
+    left: calc(100% + 8px);
     top: 50%;
     bottom: auto;
     transform: translateY(-50%) translateX(6px) scale(0.97);
-    transform-origin: right center;
+    transform-origin: left center;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -1051,28 +1042,25 @@
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.15s ease 0.12s, transform 0.15s cubic-bezier(0.22, 1, 0.36, 1) 0.12s;
-    z-index: 20;
+    z-index: var(--z-header);
   }
   .veil-vc-vol-pop::after {
     content: '';
     position: absolute;
-    right: -5px;
-    left: auto;
+    left: -5px;
     top: 50%;
     transform: translateY(-50%) rotate(45deg);
     width: 10px;
     height: 10px;
     background: rgba(14, 16, 26, 0.96);
-    border-top: 1px solid rgba(255,255,255,0.12);
-    border-right: 1px solid rgba(255,255,255,0.12);
-    border-left: none;
-    border-radius: 0 2px 0 0;
+    border-left: 1px solid rgba(255,255,255,0.12);
+    border-bottom: 1px solid rgba(255,255,255,0.12);
+    border-radius: 0 0 0 2px;
   }
   .veil-vc-vol-pop::before {
     content: '';
     position: absolute;
-    right: -24px;
-    left: auto;
+    left: -24px;
     top: -12px;
     bottom: -12px;
     width: 28px;

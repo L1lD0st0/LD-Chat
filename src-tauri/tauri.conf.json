@@ -1,76 +1,88 @@
 {
-  "$schema": "https://schema.tauri.app/config/2",
-  "productName": "veilanon",
-  "version": "0.0.1",
-  "identifier": "com.aegissoft.veilanon",
-  "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../build"
-  },
-  "app": {
-    "windows": [
-      {
-        "title": "veilanon",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 900,
-        "minHeight": 600,
-        "decorations": true,
-        "transparent": false,
-        "resizable": true,
-        "center": true,
-        "additionalBrowserArgs": "--auto-select-desktop-capture-source=Entire screen --auto-accept-this-tab-capture"
-      }
-    ],
-    "security": {
-      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' 'unsafe-eval' https://cdn.jsdelivr.net https://unpkg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; connect-src 'self' wss: https: blob: data: https://cdn.jsdelivr.net https://unpkg.com https://storage.googleapis.com; worker-src 'self' blob: https://cdn.jsdelivr.net https://unpkg.com; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
-    }
-  },
-  "bundle": {
-    "active": true,
-    "targets": "all",
-    "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
-    ],
-    "category": "SocialNetworking",
-    "copyright": "Copyright © 2026 aegisSoft",
-    "longDescription": "veilanon is a privacy-first, open-source desktop communication platform with end-to-end encryption.",
-    "shortDescription": "Privacy-first communication",
-    "publisher": "aegisSoft",
-    "homepage": "https://github.com/MrSpy00/veilanon",
-    "windows": {
-      "certificateThumbprint": null,
-      "digestAlgorithm": "sha256",
-      "timestampUrl": "",
-      "nsis": {
-        "installMode": "currentUser",
-        "displayLanguageSelector": true,
-        "languages": ["English", "Turkish"],
-        "startMenuFolder": "veilanon",
-        "compression": "lzma",
-        "template": "installer/installer.nsi",
-        "headerImage": "installer/header.bmp",
-        "sidebarImage": "installer/sidebar.bmp",
-        "installerIcon": "icons/icon.ico"
-      }
-    }
-  },
-  "plugins": {
-    "deep-link": {
-      "desktop": {
-        "schemes": ["veilanon"]
-      }
-    },
-    "updater": {
-      "active": false,
-      "pubkey": "",
-      "endpoints": ["https://github.com/MrSpy00/veilanon/releases/latest/download/latest.json"]
-    }
-  }
+    "$schema":  "https://schema.tauri.app/config/2",
+    "productName":  "LD Chat",
+    "version":  "0.1.37",
+    "identifier":  "com.ldchat.desktop",
+    "build":  {
+                  "beforeDevCommand":  "npm run dev",
+                  "devUrl":  "http://localhost:1420",
+                  "beforeBuildCommand":  "npm run build",
+                  "frontendDist":  "../build"
+              },
+    "app":  {
+                "windows":  [
+                                {
+                                    "title":  "LD Chat",
+                                    "width":  1280,
+                                    "height":  800,
+                                    "minWidth":  900,
+                                    "minHeight":  600,
+                                    "decorations":  false,
+                                    "transparent":  false,
+                                    "resizable":  true,
+                                    "center":  true,
+                                    "additionalBrowserArgs":  "--auto-select-desktop-capture-source=Entire screen --auto-accept-this-tab-capture"
+                                }
+                            ],
+                "security":  {
+                                 "csp":  "default-src \u0027self\u0027; script-src \u0027self\u0027 \u0027unsafe-inline\u0027 \u0027wasm-unsafe-eval\u0027 \u0027unsafe-eval\u0027 https://cdn.jsdelivr.net https://unpkg.com; style-src \u0027self\u0027 \u0027unsafe-inline\u0027; img-src \u0027self\u0027 data: blob: https:; media-src \u0027self\u0027 blob: https:; connect-src \u0027self\u0027 wss: https: blob: data: https://cdn.jsdelivr.net https://unpkg.com https://storage.googleapis.com; worker-src \u0027self\u0027 blob: https://cdn.jsdelivr.net https://unpkg.com; frame-src \u0027self\u0027; object-src \u0027none\u0027; base-uri \u0027self\u0027; form-action \u0027self\u0027"
+                             }
+            },
+    "bundle":  {
+                   "active":  true,
+                   "createUpdaterArtifacts":  false,
+                   "targets":  "all",
+                   "icon":  [
+                                "icons/32x32.png",
+                                "icons/128x128.png",
+                                "icons/128x128@2x.png",
+                                "icons/icon.icns",
+                                "icons/icon.ico",
+                                "icons/icon.png",
+                                "icons/64x64.png"
+                            ],
+                   "category":  "SocialNetworking",
+                   "copyright":  "Copyright Â© 2026 LD Apps (AGPL-3.0, based on veilanon)",
+                   "longDescription":  "LD Chat, uÃ§tan uca ÅŸifreli, gizlilik odaklÄ± ve yÃ¼ksek performanslÄ± masaÃ¼stÃ¼ iletiÅŸim platformudur.",
+                   "shortDescription":  "Gizlilik Ã¶ncelikli masaÃ¼stÃ¼ iletiÅŸim platformu",
+                   "publisher":  "LD Apps",
+                   "homepage":  "https://github.com/L1lD0st0/LD-Chat",
+                   "windows":  {
+                                   "certificateThumbprint":  null,
+                                   "digestAlgorithm":  "sha256",
+                                   "timestampUrl":  "",
+                                   "nsis":  {
+                                                "installMode":  "currentUser",
+                                                "displayLanguageSelector":  false,
+                                                "languages":  [
+                                                                  "English",
+                                                                  "Turkish"
+                                                              ],
+                                                "startMenuFolder":  "LD Chat",
+                                                "compression":  "lzma",
+                                                "template":  "installer/installer.nsi",
+                                                "headerImage":  "installer/header.bmp",
+                                                "sidebarImage":  "installer/sidebar.bmp",
+                                                "installerIcon":  "icons/icon.ico"
+                                            }
+                               }
+               },
+    "plugins":  {
+                    "deep-link":  {
+                                      "desktop":  {
+                                                      "schemes":  [
+                                                                      "ldchat"
+                                                                  ]
+                                                  }
+                                  },
+                    "updater":  {
+                                    "pubkey":  "",
+                                    "endpoints":  [
+
+                                                  ],
+                                    "windows":  {
+                                                    "installMode":  "quiet"
+                                                }
+                                }
+                }
 }

@@ -85,7 +85,7 @@
 {/if}
 
 <style>
-  .veil-confirm-overlay { z-index: 2000; }
+  .veil-confirm-overlay { z-index: var(--z-modal); }
   .veil-confirm {
     max-width: 400px;
     padding: var(--space-6);

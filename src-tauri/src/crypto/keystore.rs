@@ -31,7 +31,7 @@ use crate::error::{VeilError, VeilResult};
 use crate::crypto::{derive_key_from_passphrase, encrypt_aes_gcm, decrypt_aes_gcm, random_bytes};
 use zeroize::Zeroize;
 
-const SERVICE_NAME: &str = "com.aegissoft.veilanon";
+const SERVICE_NAME: &str = "com.ldchat.desktop";
 const IDENTITY_KEY_ENTRY: &str = "identity_keys";
 const AUTO_UNLOCK_ENTRY: &str = "auto_unlock_passphrase";
 const SALT_FILE: &str = "kdf_salt.bin";
@@ -151,7 +151,7 @@ pub fn parse_recovery_code(code: &str) -> VeilResult<Vec<u8>> {
     }
 
     // 3. Try raw ASCII / UTF-8 if length is exactly 24 bytes
-    if without_prefix.len() == 24 {
+    if without_prefix.as_bytes().len() == 24 {
         return Ok(without_prefix.as_bytes().to_vec());
     }
 

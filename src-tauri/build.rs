@@ -71,20 +71,83 @@ fn main() {
         );
     }
 
-    tauri_build::build()
+    tauri_build::build();
+
+    embed_test_comctl32_manifest();
 }
+
+/// Windows/GNU test harnesses link against the system `comctl32.dll` v5, which
+/// does not export `TaskDialogIndirect` (imported by the Tauri/windows stack).
+/// The app binary gets a v6 manifest from the Tauri build; unit-test binaries do
+/// not, and die at load time with STATUS_ENTRYPOINT_NOT_FOUND. Embed a minimal
+/// v6 activation-context manifest into test targets only.
+#[cfg(windows)]
+fn embed_test_comctl32_manifest() {
+    use std::process::Command;
+
+    let Ok(out_dir) = std::env::var("OUT_DIR") else {
+        return;
+    };
+    // MSVC builds receive their manifest from tauri-build; only the GNU
+    // toolchain test binaries need this explicit comctl32 v6 context.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if !target.contains("windows-gnu") {
+        return;
+    }
+    let out_dir = std::path::PathBuf::from(out_dir);
+    let manifest_path = out_dir.join("test-comctl32.manifest");
+    let rc_path = out_dir.join("test-comctl32.rc");
+    let obj_path = out_dir.join("test-comctl32.res.o");
+
+    let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
+
+    // Best-effort: builds without windres (MSVC toolchain) simply skip this.
+    if Command::new("windres").arg("--version").output().is_err() {
+        return;
+    }
+    if std::fs::write(&manifest_path, manifest).is_err() {
+        return;
+    }
+    let rc = format!(
+        "1 24 \"{}\"\n",
+        manifest_path.display().to_string().replace('\\', "/")
+    );
+    if std::fs::write(&rc_path, rc).is_err() {
+        return;
+    }
+    let compiled = Command::new("windres")
+        .arg(&rc_path)
+        .arg("-O")
+        .arg("coff")
+        .arg("-o")
+        .arg(&obj_path)
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if compiled {
+        println!("cargo:rustc-link-arg={}", obj_path.display());
+    }
+}
+
+#[cfg(not(windows))]
+fn embed_test_comctl32_manifest() {}
 
 const EMBEDDABLE_KEYS: &[&str] = &[
     "VEILANON_SUPABASE_URL",
     "VEILANON_SUPABASE_ANON_KEY",
     "VEILANON_LIVEKIT_URL",
-    "VEILANON_LIVEKIT_API_KEY",
-    "VEILANON_LIVEKIT_API_SECRET",
     "VEILANON_R2_ACCOUNT_ID",
     "VEILANON_R2_BUCKET",
     "VEILANON_UPSTASH_REDIS_REST_URL",
     "VEILANON_QDRANT_URL",
-    "VEILANON_OLLAMA_URL",
     "VEILANON_TENOR_API_KEY",
     "VEILANON_GIPHY_API_KEY",
 ];
@@ -96,8 +159,6 @@ const SECRET_KEYS: &[&str] = &[
     "VEILANON_SENTRY_DSN",
     "VEILANON_UPSTASH_REDIS_REST_TOKEN",
     "VEILANON_QDRANT_API_KEY",
-    "VEILANON_DISCORD_CLIENT_ID",
-    "VEILANON_DISCORD_CLIENT_SECRET",
 ];
 
 const OBF_KEY: &[u8] = b"vEiLaNoN_sEcUrE_sTrInG_mAsK_2026_xOr";
@@ -127,13 +188,10 @@ fn canonical_embed_key(raw_key: &str) -> Option<&'static str> {
         "VEILANON_SUPABASE_URL" | "SUPABASE_URL" | "NEXT_PUBLIC_SUPABASE_URL" | "PUBLIC_SUPABASE_URL" | "VITE_SUPABASE_URL" => Some("VEILANON_SUPABASE_URL"),
         "VEILANON_SUPABASE_ANON_KEY" | "SUPABASE_ANON_KEY" | "SUPABASE_KEY" | "NEXT_PUBLIC_SUPABASE_ANON_KEY" | "PUBLIC_SUPABASE_ANON_KEY" | "VITE_SUPABASE_ANON_KEY" => Some("VEILANON_SUPABASE_ANON_KEY"),
         "VEILANON_LIVEKIT_URL" | "LIVEKIT_URL" | "PUBLIC_LIVEKIT_URL" | "NEXT_PUBLIC_LIVEKIT_URL" | "TAURI_LIVEKIT_URL" | "VITE_LIVEKIT_URL" => Some("VEILANON_LIVEKIT_URL"),
-        "VEILANON_LIVEKIT_API_KEY" | "LIVEKIT_API_KEY" | "LIVEKIT_KEY" | "PUBLIC_LIVEKIT_API_KEY" | "VITE_LIVEKIT_API_KEY" => Some("VEILANON_LIVEKIT_API_KEY"),
-        "VEILANON_LIVEKIT_API_SECRET" | "LIVEKIT_API_SECRET" | "LIVEKIT_SECRET" | "LIVEKIT_SECRET_KEY" | "VEILANON_LIVEKIT_SECRET" => Some("VEILANON_LIVEKIT_API_SECRET"),
         "VEILANON_R2_ACCOUNT_ID" | "R2_ACCOUNT_ID" | "CLOUDFLARE_ACCOUNT_ID" | "ACCOUNT_ID" => Some("VEILANON_R2_ACCOUNT_ID"),
         "VEILANON_R2_BUCKET" | "R2_BUCKET" | "R2_BUCKET_NAME" | "BUCKET_NAME" => Some("VEILANON_R2_BUCKET"),
         "VEILANON_UPSTASH_REDIS_REST_URL" | "UPSTASH_REDIS_REST_URL" | "REDIS_URL" => Some("VEILANON_UPSTASH_REDIS_REST_URL"),
         "VEILANON_QDRANT_URL" | "QDRANT_URL" => Some("VEILANON_QDRANT_URL"),
-        "VEILANON_OLLAMA_URL" | "OLLAMA_URL" => Some("VEILANON_OLLAMA_URL"),
         "VEILANON_TENOR_API_KEY" | "TENOR_API_KEY" => Some("VEILANON_TENOR_API_KEY"),
         "VEILANON_GIPHY_API_KEY" | "GIPHY_API_KEY" => Some("VEILANON_GIPHY_API_KEY"),
         _ => None,

@@ -6,7 +6,7 @@
   const typingUsers = $derived(store.typingUsers[channelId] ?? []);
 </script>
 
-<div class="veil-typing" class:active={typingUsers.length > 0} aria-live="polite" aria-atomic="true">
+<div class="veil-typing" aria-live="polite" aria-atomic="true">
   {#if typingUsers.length > 0}
     <div class="veil-typing-dots" aria-hidden="true">
       <span></span><span></span><span></span>

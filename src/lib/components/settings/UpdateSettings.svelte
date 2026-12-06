@@ -1,98 +1,58 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { openUrl } from '@tauri-apps/plugin-opener';
-  import { updaterApi, settingsApi, type UpdateCheckResult, type AppSettings } from '$lib/api/tauri';
+  import { settingsApi, type AppSettings } from '$lib/api/tauri';
+  import { updaterStore } from '$lib/stores/updater';
   import { toastStore } from '$lib/stores/notifications';
   import Icon from '$lib/components/ui/Icon.svelte';
   import Toggle from '$lib/components/ui/Toggle.svelte';
 
-  let checking = $state(false);
-  let installing = $state(false);
-  let result = $state<UpdateCheckResult | null>(null);
-  let error = $state<string | null>(null);
   let settings = $state<AppSettings | null>(null);
+  const updater = $derived($updaterStore);
+  const checking = $derived(updater.status === 'checking');
+  const installing = $derived(
+    updater.status === 'downloading' ||
+    updater.status === 'installing' ||
+    updater.status === 'ready'
+  );
 
   onMount(async () => {
+    await updaterStore.initVersion();
     try {
       settings = await settingsApi.get();
-      // Auto check on load
-      await check();
-    } catch { /* ignored */ }
+    } catch { /* ignored in browser preview */ }
+    if (updater.status === 'idle') {
+      await updaterStore.checkForUpdates(true);
+    }
   });
 
   async function check() {
-    checking = true;
-    error = null;
-    try {
-      result = await updaterApi.check();
-      if (result.updateAvailable && result.currentVersion !== result.latestVersion) {
-        toastStore.info(`Yeni sürüm mevcut: v${result.latestVersion}`);
-      }
-    } catch (err) {
-      error = String(err).replace(/^Error:\s*/, '');
-    } finally {
-      checking = false;
-    }
-  }
-
-  async function installUpdate() {
-    if (!result || !result.downloadUrl || !result.assetName || installing) return;
-    installing = true;
-    try {
-      toastStore.info('Güncelleme indiriliyor ve kuruluyor… Uygulama yeniden başlayacak.');
-      await updaterApi.downloadAndInstall(result.downloadUrl, result.assetName);
-    } catch (err) {
-      installing = false;
-      toastStore.error(`Güncelleme başarısız: ${String(err).replace(/^Error:\s*/, '')}`);
-    }
-  }
-
-  async function downloadManually() {
-    if (!result?.downloadUrl) return;
-    try {
-      await openUrl(result.downloadUrl);
-    } catch {
-      window.open(result.downloadUrl, '_blank');
+    const info = await updaterStore.checkForUpdates(false);
+    if (!info && $updaterStore.status === 'uptodate') {
+      toastStore.success('LD Chat güncel.');
     }
   }
 
   async function toggleAutoCheck(enabled: boolean) {
+    updaterStore.setAutoCheck(enabled);
     if (!settings) return;
     try {
       settings = await settingsApi.update({ ...settings, autoUpdateCheck: enabled });
-      toastStore.success('Güncelleme tercihi kaydedildi.');
+      toastStore.success(enabled ? 'Otomatik güncelleme denetimi açık.' : 'Otomatik güncelleme denetimi kapalı.');
     } catch {
       toastStore.error('Tercih kaydedilemedi.');
     }
   }
 
+  const lastCheckedLabel = $derived(
+    updater.lastCheckedAt
+      ? new Date(updater.lastCheckedAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })
+      : null
+  );
+
   function formatBytes(bytes?: number | null): string {
-    if (!bytes) return '';
+    if (!bytes || bytes <= 0) return '0 B';
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  function escapeHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-
-  // Tiny local release-notes formatter: blank lines -> <p>, bullet lines -> <ul><li>,
-  // `inline code` -> <code>, single newlines -> <br>. Input is HTML-escaped first.
-  function formatReleaseNotes(raw?: string | null): string {
-    if (!raw) return '';
-    const esc = escapeHtml(raw);
-    const blocks = esc.split(/\n\s*\n/).filter((b) => b.trim() !== '');
-    return blocks
-      .map((block) => {
-        const lines = block.split('\n');
-        if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
-          const items = lines.map((l) => l.replace(/^\s*[-*]\s+/, '')).join('</li><li>');
-          return `<ul><li>${items}</li></ul>`;
-        }
-        return `<p>${lines.join('<br>')}</p>`;
-      })
-      .join('')
-      .replace(/`([^`]+)`/g, '<code>$1</code>');
   }
 </script>
 
@@ -100,10 +60,10 @@
   <div class="veil-updater-header">
     <div class="veil-updater-info">
       <div class="veil-updater-version-tag">
-        Mevcut Sürüm: <strong>v{result?.currentVersion || '0.0.1'}</strong>
+        Mevcut Sürüm: <strong>v{updater.currentVersion}</strong>
       </div>
       <div class="veil-updater-plat-tag">
-        Platform: {result?.platform || 'windows-x86_64'}
+        OTA Kanalı: example.com · İmzalı güncelleme{lastCheckedLabel ? ` · Son denetim ${lastCheckedLabel}` : ''}
       </div>
     </div>
 
@@ -116,118 +76,104 @@
   {#if checking}
     <div class="veil-updater-loading">
       <div class="veil-spinner veil-spinner-sm"></div>
-      <span>GitHub Releases üzerinden en son sürüm denetleniyor…</span>
+      <span>Güncelleme sunucusundan en son sürüm denetleniyor…</span>
     </div>
-  {:else if error}
+  {:else if updater.status === 'error'}
     <div class="veil-updater-error">
       <Icon name="warning" size={16} />
-      <span>{error}</span>
+      <span>{updater.errorMessage || 'Güncelleme sunucusuna ulaşılamadı.'}</span>
+      <button class="btn btn-secondary btn-sm" onclick={check} disabled={checking}>
+        Tekrar Dene
+      </button>
     </div>
-  {:else if result}
-    {#if result.updateAvailable}
-      <div class="veil-updater-banner available">
-        <div class="veil-updater-badge">
-          {result.isSameVersionNewerBuild ? 'YENİ DERLEME MEVCUT' : 'YENİ SÜRÜM MEVCUT'}
-        </div>
-        <h4 class="veil-updater-rel-title">
-          {result.releaseName || `veilanon v${result.latestVersion}`}
-        </h4>
-        <div class="veil-updater-meta-row">
-          <span>Yayınlanma: {result.publishedAt ? new Date(result.publishedAt).toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', year: 'numeric' }) : 'Son Sürüm'}</span>
-          <span>·</span>
-          <span>Hedef: {result.platform}</span>
-          {#if result.detectionMethod && result.detectionMethod !== 'none'}
-            <span>·</span>
-            <span class="veil-method-tag">{result.detectionMethod} ile doğrulandı</span>
-          {/if}
-        </div>
+  {:else if updater.status === 'ready'}
+    <div class="veil-updater-banner uptodate">
+      <Icon name="download" size={20} />
+      <div class="veil-updater-uptodate-body">
+        <strong>Güncelleme kuruldu</strong>
+        <p>Yeni sürümü kullanmak için LD Chat'i yeniden başlat.</p>
+        <button class="btn btn-primary btn-sm" onclick={() => updaterStore.restartNow()}>
+          Yeniden Başlat
+        </button>
+      </div>
+    </div>
+  {:else if updater.updateInfo}
+    <div class="veil-updater-banner available">
+      <div class="veil-updater-badge">YENİ SÜRÜM MEVCUT</div>
+      <h4 class="veil-updater-rel-title">
+        LD Chat v{updater.updateInfo.version}
+      </h4>
+      <div class="veil-updater-meta-row">
+        <span>
+          Yayınlanma: {updater.updateInfo.date
+            ? new Date(updater.updateInfo.date).toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', year: 'numeric' })
+            : 'Son Sürüm'}
+        </span>
+        <span>·</span>
+        <span class="veil-method-tag">minisign doğrulamalı</span>
+      </div>
 
-        {#if result.releaseNotes}
-          <div class="veil-updater-notes">
-            <div class="veil-notes-label">Yenilikler & Değişiklikler:</div>
-            <div class="veil-notes-content">{@html formatReleaseNotes(result.releaseNotes)}</div>
+      {#if updater.updateInfo.body}
+        <div class="veil-updater-notes">
+          <div class="veil-notes-label">Sürüm Notları:</div>
+          <div class="veil-notes-content">{updater.updateInfo.body}</div>
+        </div>
+      {/if}
+
+      {#if updater.status === 'downloading'}
+        <div class="veil-updater-progress">
+          <div class="veil-updater-progress-meta">
+            <span>İndiriliyor…</span>
+            <span>{formatBytes(updater.progress.downloadedBytes)} / {formatBytes(updater.progress.totalBytes)} ({updater.progress.percentage}%)</span>
           </div>
-        {/if}
+          <div class="veil-updater-progress-track">
+            <div class="veil-updater-progress-fill" style:width="{updater.progress.percentage}%"></div>
+          </div>
+        </div>
+      {:else if updater.status === 'installing'}
+        <div class="veil-updater-loading">
+          <div class="veil-spinner veil-spinner-sm"></div>
+          <span>Güncelleme uygulanıyor…</span>
+        </div>
+      {/if}
 
-        <div class="veil-updater-actions">
-          <button
-            class="btn btn-primary"
-            onclick={installUpdate}
-            disabled={installing || !result.downloadUrl}
-          >
-            <Icon name="sparkle" size={16} />
-            <span>{installing ? 'İndiriliyor ve Kuruluyor…' : 'Otomatik Güncelle & Yeniden Başlat'}</span>
+      <div class="veil-updater-actions">
+        <button
+          class="btn btn-primary"
+          onclick={() => updaterStore.startInstall()}
+          disabled={installing}
+        >
+          <Icon name="download" size={15} />
+          <span>{installing ? 'İndiriliyor ve Kuruluyor…' : 'Güncelle ve Kur'}</span>
+        </button>
+
+        <button
+          class="btn btn-secondary"
+          onclick={() => updaterStore.openModal()}
+          disabled={installing}
+        >
+          <span>Detaylar</span>
+        </button>
+
+        {#if updater.skippedVersion === updater.updateInfo.version}
+          <button class="btn btn-ghost btn-sm" onclick={() => updaterStore.clearSkip()}>
+            Atlamayı geri al
           </button>
-
-          {#if result.downloadUrl}
-            <button class="btn btn-secondary" onclick={downloadManually} disabled={installing}>
-              <Icon name="download" size={16} />
-              <span>Manuel İndir ({formatBytes(result.assetSize)})</span>
-            </button>
-          {/if}
-        </div>
+        {:else}
+          <button class="btn btn-ghost btn-sm" onclick={() => updaterStore.skipVersion()}>
+            Bu sürümü atla
+          </button>
+        {/if}
       </div>
-    {:else}
-      <div class="veil-updater-banner uptodate">
-        <Icon name="check" size={20} />
-        <div class="veil-updater-uptodate-body">
-          <strong>veilanon güncel!</strong>
-          <div class="veil-uptodate-status-row">
-            <p>{result.statusMessage}</p>
-            {#if result.detectionMethod === 'commit'}
-              <span class="veil-method-tag">commit farkı ile doğrulandı</span>
-            {/if}
-          </div>
-          {#if result.publishedAt}
-            <span class="veil-updater-rel-date">
-              Son sürüm tarihi: {new Date(result.publishedAt).toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-            </span>
-          {/if}
-
-          {#if result.releaseNotes}
-            <div class="veil-updater-notes" style="margin-top: var(--space-2);">
-              <div class="veil-notes-label">Mevcut Sürüm Yenilikleri:</div>
-              <div class="veil-notes-content">{@html formatReleaseNotes(result.releaseNotes)}</div>
-            </div>
-          {/if}
-
-          {#if result.downloadUrl}
-            <div class="veil-updater-reinstall-row">
-              <button
-                class="btn btn-secondary btn-xs"
-                onclick={installUpdate}
-                disabled={installing}
-                title="Aynı sürümün en son derlemesini indirip mevcut uygulamanın üzerine yazar ve yeniden başlatır"
-              >
-                <Icon name="sparkle" size={12} />
-                <span>{installing ? 'Yükleniyor…' : 'Son Derlemeyi Yeniden Kur / Onar'}</span>
-              </button>
-            </div>
-          {/if}
-        </div>
+    </div>
+  {:else if updater.status === 'uptodate'}
+    <div class="veil-updater-banner uptodate">
+      <Icon name="check" size={20} />
+      <div class="veil-updater-uptodate-body">
+        <strong>LD Chat güncel!</strong>
+        <p>Kullandığınız sürüm (v{updater.currentVersion}) en güncel sürümle eşleşiyor.</p>
       </div>
-    {/if}
-
-    {#if result.allAssets && result.allAssets.length > 0}
-      <div class="veil-all-assets-section">
-        <div class="veil-notes-label">Tüm Platform Kurulum Paketleri ({result.allAssets.length}):</div>
-        <div class="veil-assets-grid">
-          {#each result.allAssets as asset (asset.name)}
-            <a
-              class="veil-asset-pill"
-              href={asset.downloadUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Doğrudan İndir: {asset.name}"
-            >
-              <Icon name="download" size={12} />
-              <span class="veil-asset-name">{asset.name}</span>
-              <span class="veil-asset-size">{formatBytes(asset.size)}</span>
-            </a>
-          {/each}
-        </div>
-      </div>
-    {/if}
+    </div>
   {/if}
 
   {#if settings}
@@ -235,7 +181,7 @@
       <div class="veil-settings-row-info">
         <div class="veil-settings-row-label">Açılışta otomatik güncelleme denetimi</div>
         <div class="veil-settings-row-desc">
-          Uygulama her açıldığında yeni sürüm olup olmadığını sessizce kontrol et.
+          Uygulama açıldığında ve 6 saatte bir arka planda kontrol eder; yeni sürüm varsa <strong>sessizce indirip kurar</strong> (hiçbir kurulum penceresi açılmaz). Sesli görüşmedeysen yeniden başlatmayı görüşme bitene kadar bekletir.
         </div>
       </div>
       <Toggle
@@ -284,7 +230,7 @@
     display: flex;
     align-items: center;
     gap: var(--space-3);
-    padding: var(--space-4);
+    padding: var(--space-3) var(--space-4);
     background: var(--veil-bg-surface);
     border-radius: var(--radius-lg);
     font-size: var(--text-sm);
@@ -332,7 +278,7 @@
     align-self: flex-start;
     padding: 2px 8px;
     background: var(--veil-brand);
-    color: #fff;
+    color: var(--veil-brand-foreground);
     border-radius: var(--radius-full);
     font-size: 10px;
     font-weight: 800;
@@ -343,6 +289,13 @@
     font-weight: 700;
     color: var(--veil-text-primary);
     margin: 0;
+  }
+  .veil-updater-meta-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-xs);
+    color: var(--veil-text-muted);
   }
   .veil-updater-notes {
     background: var(--veil-bg-void);
@@ -365,48 +318,46 @@
     font-family: var(--font-sans);
     line-height: var(--leading-relaxed);
     color: var(--veil-text-secondary);
+    white-space: pre-wrap;
     word-break: break-word;
     margin: 0;
-  }
-  .veil-notes-content :global(p) {
-    margin: 0 0 var(--space-1);
-  }
-  .veil-notes-content :global(p:last-child) {
-    margin-bottom: 0;
-  }
-  .veil-notes-content :global(ul) {
-    margin: 0;
-    padding-left: var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .veil-notes-content :global(code) {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    background: var(--veil-bg-overlay);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-sm);
-    padding: 0 4px;
-    color: var(--veil-text-primary);
   }
   .veil-method-tag {
     display: inline-flex;
     align-items: center;
-    align-self: center;
     padding: 1px 8px;
     background: var(--veil-brand-subtle);
-    color: var(--veil-brand);
+    color: #8fe3f5;
     border-radius: var(--radius-full);
     font-size: 10px;
     font-weight: 700;
     white-space: nowrap;
   }
-  .veil-uptodate-status-row {
+  .veil-updater-progress {
     display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .veil-updater-progress-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: var(--text-xs);
+    color: var(--veil-text-secondary);
+    font-family: var(--font-mono);
+  }
+  .veil-updater-progress-track {
+    height: 7px;
+    width: 100%;
+    border-radius: var(--radius-full);
+    background: var(--veil-bg-void);
+    border: 1px solid var(--veil-border-subtle);
+    overflow: hidden;
+  }
+  .veil-updater-progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--veil-brand), #67c7e8);
+    border-radius: var(--radius-full);
+    transition: width 0.15s ease-out;
   }
   .veil-updater-actions {
     display: flex;
@@ -430,65 +381,5 @@
     flex-direction: column;
     gap: 4px;
     flex: 1;
-  }
-  .veil-updater-rel-date {
-    font-size: 11px;
-    color: var(--veil-text-muted);
-  }
-  .veil-updater-reinstall-row {
-    margin-top: var(--space-2);
-  }
-  .veil-all-assets-section {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-3) var(--space-4);
-    background: var(--veil-bg-surface);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-  }
-  .veil-assets-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    max-height: 180px;
-    overflow-y: auto;
-  }
-  .veil-asset-pill {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    border-radius: var(--radius-md);
-    background: var(--veil-bg-base);
-    color: var(--veil-text-primary);
-    text-decoration: none;
-    font-size: var(--text-xs);
-    font-family: var(--font-mono);
-    border: 1px solid var(--veil-border-subtle);
-    transition: all var(--t-fast);
-  }
-  .veil-asset-pill:hover {
-    background: var(--veil-bg-overlay);
-    border-color: var(--veil-brand);
-    color: var(--veil-brand);
-  }
-  .veil-asset-name {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .veil-asset-size {
-    color: var(--veil-text-muted);
-    font-size: 10px;
-    flex-shrink: 0;
-  }
-  .veil-updater-meta-row {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
   }
 </style>

@@ -6,10 +6,20 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { get } from 'svelte/store';
 import { toastStore } from './notifications';
+import { humanizeError } from '$lib/utils/humanizeError';
 import { spaceStore } from './spaces';
 import { uiStore } from './ui';
 import { authStore } from './auth';
-import { friendsStore } from './friends';
+import { isMentionForMe } from '$lib/utils/mentions';
+import { mlsApi } from '$lib/api/tauri';
+import {
+  BotApiError,
+  botErrorMessage,
+  dispatchBotCommand,
+  listCommands,
+  parseSlashCommand,
+  type BotCommand,
+} from '$lib/bots/api';
 
 export interface Message {
   id: string;
@@ -17,7 +27,7 @@ export interface Message {
   senderId: string;
   content: string | null;
   messageType: string;
-  status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed' | 'queued';
+  status: 'sending' | 'sent' | 'delivered' | 'read' | 'failed' | 'queued' | 'waiting_key' | 'locked';
   replyToId: string | null;
   pinned: boolean;
   reactions: Array<{ emoji: string; userIds: string[]; count: number }>;
@@ -28,9 +38,16 @@ export interface Message {
   disappearsAt: number | null;
   // Local ephemeral state
   isOwn?: boolean;
+  /** Real rejection reason for a failed send, shown in the retry tooltip. */
+  sendError?: string | null;
   senderName?: string;
   senderAvatarHash?: string | null;
   senderRoleColor?: string | null;
+  // Bot platform payloads (optional; opaque, normalized in `$lib/bots/api`)
+  embed?: unknown;
+  components?: unknown;
+  authorIsBot?: boolean;
+  isBot?: boolean;
 }
 
 export interface TypingUser {
@@ -38,80 +55,39 @@ export interface TypingUser {
   name: string;
 }
 
-export interface IncomingCallInfo {
-  channelId: string;
-  kind: 'audio' | 'video';
-  callerId: string;
-  callerName: string;
-  avatarHash?: string | null;
-}
-
-export const incomingCall = writable<IncomingCallInfo | null>(null);
-
-/** Ringing lifecycle: auto-dismiss after 45s if nobody answers/cancels. */
-let incomingRingTimer: ReturnType<typeof setTimeout> | null = null;
-
-const RING_TIMEOUT_MS = 45_000;
-
-function showIncomingCall(info: IncomingCallInfo) {
-  if (incomingRingTimer) clearTimeout(incomingRingTimer);
-  incomingCall.set(info);
-  void toastStore.notifyIncomingCall({
-    callerName: info.callerName,
-    kind: info.kind,
-  });
-  incomingRingTimer = setTimeout(() => {
-    incomingCall.set(null);
-    incomingRingTimer = null;
-  }, RING_TIMEOUT_MS);
-}
-
-function dismissIncomingCall() {
-  if (incomingRingTimer) clearTimeout(incomingRingTimer);
-  incomingRingTimer = null;
-  incomingCall.set(null);
-}
-
-/** Accept the incoming call: navigate to its DM channel and join voice/video. */
-export async function acceptIncomingCall(): Promise<void> {
-  const info = get(incomingCall);
-  dismissIncomingCall();
-  if (!info) return;
-  try {
-    uiStore.navigateDm(info.channelId);
-    const { mediaStore } = await import('./media');
-    await mediaStore.joinVoice(info.channelId, info.kind === 'video');
-    if (info.kind === 'video') {
-      await mediaStore.toggleCamera().catch(() => {});
-    }
-  } catch {
-    toastStore.error('Aramaya katılamadın.');
-  }
-}
-
-/** Decline the incoming call — just closes the ring locally. */
-export function declineIncomingCall(): void {
-  dismissIncomingCall();
-}
-
 export interface MessageState {
   byChannel: Record<string, Message[]>;
   loading: Record<string, boolean>;
   hasMore: Record<string, boolean>;
   typingUsers: Record<string, TypingUser[]>;
+  mlsPending: Record<string, string | null>;
+}
+
+/** `veilanon:realtime-resync` — the socket (re)connected and every change
+ *  emitted while it was down was lost (postgres_changes has no replay). */
+interface RealtimeResyncPayload {
+  reason?: string;
+}
+
+/** `veilanon:realtime-message-update` — one row changed (edit/pin/reaction).
+ *  Already persisted by Rust; `content` is null for metadata-only changes. */
+interface RealtimeMessageUpdatePayload {
+  change?: string;
+  channelId?: string;
+  message?: Partial<Message> & { id?: string; channelId?: string };
+}
+
+/** `veilanon:realtime-message-delete` — the row was tombstoned (soft delete on
+ *  the server or a hard DELETE seen through `old_record`). */
+interface RealtimeMessageDeletePayload {
+  change?: string;
+  channelId?: string;
+  messageId?: string;
+  deletedAt?: number | null;
 }
 
 const CACHE_KEY_PREFIX = 'veilanon_msg_cache_';
 const MAX_CACHED_MESSAGES_PER_CHANNEL = 100;
-
-// ── Server-time sync for disappearing messages ──
-// Both clients MUST compute the same remaining time. We use a weighted
-// moving average of the server-local offset, but clamp aggressively so
-// Precise server UTC seconds provider
-export function getServerNowSec(): number {
-  return Math.floor(Date.now() / 1000);
-}
-let purgeInFlight = false;
 
 function saveChannelCache(channelId: string, msgs: Message[]) {
   if (typeof window === 'undefined' || !channelId) return;
@@ -119,6 +95,147 @@ function saveChannelCache(channelId: string, msgs: Message[]) {
     const toSave = msgs.slice(-MAX_CACHED_MESSAGES_PER_CHANNEL);
     localStorage.setItem(`${CACHE_KEY_PREFIX}${channelId}`, JSON.stringify(toSave));
   } catch { /* quota full or private mode */ }
+}
+
+/** One-line, length-capped reason from a send failure for the retry tooltip. */
+function shortSendError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw
+    .replace(/^Error:\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+}
+
+/** How long a send may take before the bubble is marked "slow". The backend
+ *  caps its stages at ~20–30 s (8–12 s MLS + 12 s HTTP + repair), so this is a
+ *  HINT only: it must never finalize the send as failed and must never make the
+ *  composer restore a stale draft. The real outcome arrives over IPC or via
+ *  `veilanon:message-status`. */
+const SLOW_SEND_HINT_MS = 15_000;
+
+/** Statuses that exist only locally and must never be dropped by a server merge. */
+const LOCAL_UNCONFIRMED_STATUSES: ReadonlySet<Message['status']> = new Set([
+  'sending',
+  'failed',
+  'queued',
+  'waiting_key',
+]);
+
+/** Commands whose server side must purge messages (mirrors bot-api). */
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); }
+    );
+  });
+}
+
+function isMlsPendingError(err: unknown): boolean {
+  const text = String(err instanceof Error ? err.message : err);
+  return text.includes('el sıkışması bekleniyor') || text.includes('MLS_PENDING');
+}
+
+/**
+ * Merge server rows into a local list without ever dropping local-only rows
+ * (`sending` / `failed` / `queued` / `waiting_key`).
+ *
+ * - Rows are matched by id first (the optimistic temp id is now sent to Rust,
+ *   so the server row comes back with the same id).
+ * - Legacy/foreign rows fall back to a sender+content+time heuristic, limited
+ *   to unconfirmed local rows and a 60 s window.
+ * - With `keepAllLocal` (sync / older-page loads) every local row survives;
+ *   without it (first page) only still-unconfirmed local rows are kept.
+ */
+function mergeMessages(
+  local: Message[],
+  incoming: Message[],
+  opts: { keepAllLocal?: boolean; currentUserId?: string | null; reconcileWindowSeconds?: number } = {}
+): Message[] {
+  const { keepAllLocal = false, currentUserId = null, reconcileWindowSeconds = 60 } = opts;
+  const usedLocalIds = new Set<string>();
+  const incomingIds = new Set<string>();
+  const localById = new Map<string, Message>(local.map((m) => [m.id, m]));
+  const merged: Message[] = [];
+
+  const isSameAuthor = (candidate: Message): boolean =>
+    candidate.isOwn === true ||
+    candidate.senderId === 'self' ||
+    (!!currentUserId && candidate.senderId === currentUserId);
+
+  for (const remote of incoming) {
+    incomingIds.add(remote.id);
+    let base = localById.get(remote.id);
+    if (base) {
+      usedLocalIds.add(base.id);
+    } else {
+      // Legacy fallback: reconcile an optimistic row that has no shared id yet.
+      let best: Message | undefined;
+      let bestDelta = Number.POSITIVE_INFINITY;
+      for (const candidate of local) {
+        if (usedLocalIds.has(candidate.id)) continue;
+        if (!LOCAL_UNCONFIRMED_STATUSES.has(candidate.status)) continue;
+        if (!isSameAuthor(candidate)) continue;
+        // Do not "confirm" a bubble with a row the server could not decrypt.
+        if (remote.status === 'locked') continue;
+        if ((candidate.content ?? '') !== (remote.content ?? '')) continue;
+        const delta = Math.abs((candidate.createdAt || 0) - (remote.createdAt || 0));
+        if (delta <= reconcileWindowSeconds && delta < bestDelta) {
+          best = candidate;
+          bestDelta = delta;
+        }
+      }
+      if (best) {
+        base = best;
+        usedLocalIds.add(best.id);
+      }
+    }
+
+    // A failed local send must stay failed and retryable. A locked/waiting_key
+    // server placeholder for the same id (the "ghost" bug) must not replace it.
+    const keepLocalFailure =
+      base?.status === 'failed' &&
+      (remote.status === 'locked' || remote.status === 'waiting_key');
+    // Bots are plaintext by design: a bot row must never be downgraded to
+    // locked/waiting_key, and its text lives in `content` (never ciphertext).
+    const botRow =
+      remote.authorIsBot === true ||
+      remote.isBot === true ||
+      base?.authorIsBot === true ||
+      base?.isBot === true;
+    const keepBotPlaintext =
+      botRow && (remote.status === 'locked' || remote.status === 'waiting_key');
+    merged.push({
+      ...(base ?? {}),
+      ...remote,
+      content: keepLocalFailure
+        ? (base?.content ?? remote.content ?? null)
+        : (remote.content ?? base?.content ?? null),
+      attachments: remote.attachments && remote.attachments.length > 0
+        ? remote.attachments
+        : (base?.attachments ?? []),
+      isOwn: base?.isOwn ?? (remote.senderId === 'self' || (!!currentUserId && remote.senderId === currentUserId)),
+      sendError: keepLocalFailure ? (base?.sendError ?? null) : null,
+      status: keepLocalFailure ? 'failed' : (keepBotPlaintext ? 'sent' : remote.status),
+      authorIsBot: botRow,
+      createdAt: remote.createdAt || base?.createdAt || 0,
+    });
+  }
+
+  for (const candidate of local) {
+    if (incomingIds.has(candidate.id) || usedLocalIds.has(candidate.id)) continue;
+    if (!keepAllLocal && !LOCAL_UNCONFIRMED_STATUSES.has(candidate.status)) continue;
+    merged.push(candidate);
+  }
+
+  merged.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  // Deduplicate by id, keeping the later (merged) entry.
+  const byId = new Map<string, Message>();
+  for (const m of merged) byId.set(m.id, m);
+  return [...byId.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
 }
 
 function loadChannelCache(channelId: string): Message[] {
@@ -133,157 +250,217 @@ function loadChannelCache(channelId: string): Message[] {
   return [];
 }
 
+/**
+ * Server (space) that owns a channel, from the in-memory stores. DM and group-DM
+ * channels have no server, so they never dispatch slash commands.
+ */
+function serverIdForChannel(channelId: string): string | null {
+  const spaces = get(spaceStore);
+  for (const spaceId of Object.keys(spaces.channelsBySpace)) {
+    if (spaces.channelsBySpace[spaceId].some((channel) => channel.id === channelId)) {
+      return spaceId;
+    }
+  }
+  const ui = get(uiStore);
+  if (ui.activeChannelId === channelId && ui.activeSpaceId) return ui.activeSpaceId;
+  return null;
+}
+
+/**
+ * A `/command` is E2EE, so the server never sees it. This parses the command
+ * before sending and calls `POST /bot-command`; a recognized command is never
+ * stored as a raw chat message. Returns true when the slash command belongs to
+ * an installed bot (whether delivery succeeded or not), false for normal text.
+ */
+async function dispatchSlashCommand(channelId: string, content: string): Promise<boolean> {
+  if (!content.trim().startsWith('/')) return false;
+  const serverId = serverIdForChannel(channelId);
+  if (!serverId) return false;
+
+  let commands: BotCommand[] = [];
+  try {
+    commands = await listCommands(serverId);
+  } catch {
+    // Bot service unreachable: keep the text as ordinary chat and let the
+    // user retry when the service is back.
+    return false;
+  }
+
+  let parsed = parseSlashCommand(content, commands);
+  if (!parsed && commands.length > 0) {
+    // The session cache can predate a bot install / command registration.
+    try {
+      commands = await listCommands(serverId, { force: true });
+      parsed = parseSlashCommand(content, commands);
+    } catch { /* keep parsed === null */ }
+  }
+  if (!parsed) return false;
+
+  const notice = (text: string, ttlMs = 6000) =>
+    messageStore.addLocalNotice(channelId, text, ttlMs);
+
+  try {
+    const delivery = await dispatchBotCommand({
+      serverId,
+      channelId,
+      command: parsed.command,
+      args: parsed.args,
+    });
+    if (delivery.delivered === 0) {
+      const detail = `/${parsed.command} komutunu işleyen bir bot yok.`;
+      toastStore.info(detail);
+      notice(`Komut iletilemedi: ${detail}`, 10_000);
+    } else {
+      notice(`/${parsed.command} LD Bot'a iletildi. Yanıt bekleniyor…`, 5000);
+      toastStore.success(`/${parsed.command} LD Bot'a iletildi.`);
+    }
+  } catch (err) {
+    const detail =
+      err instanceof BotApiError
+        ? botErrorMessage(err)
+        : humanizeError(err, 'Komut iletilemedi.');
+    toastStore.error(detail);
+    notice(detail, 10_000);
+    console.warn('[messages] bot komutu gönderilemedi:', err);
+  }
+  return true;
+}
+
 function createMessageStore() {
   const { subscribe, update } = writable<MessageState>({
     byChannel: {},
     loading: {},
     hasMore: {},
     typingUsers: {},
+    mlsPending: {},
   });
 
   let realtimeUnlisten: (() => void) | null = null;
   let broadcastUnlisten: (() => void) | null = null;
+  let resyncUnlisten: (() => void) | null = null;
+  let messageUpdateUnlisten: (() => void) | null = null;
+  let messageDeleteUnlisten: (() => void) | null = null;
+  let mlsSessionUnlisten: (() => void) | null = null;
+  let mlsPendingUnlisten: (() => void) | null = null;
+  let dmKeyReadyUnlisten: (() => void) | null = null;
+  let keyWaitingUnlisten: (() => void) | null = null;
+  let messageFailedUnlisten: (() => void) | null = null;
+  let messageStatusUnlisten: (() => void) | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let dmSyncTimer: ReturnType<typeof setInterval> | null = null;
   const typingTimers: Record<string, ReturnType<typeof setTimeout>> = {};
+  const mlsSyncInFlight = new Map<string, Promise<void>>();
+  /** One in-flight `syncChannel` per channel (poll + realtime + loadMessages). */
+  const syncInFlight = new Map<string, Promise<void>>();
+  /** One in-flight `loadMessages` per channel+page: ChatView can call it twice
+   *  (mount effect + onMount), and racing two IPC loads merged stale pages. */
+  const loadInFlight = new Map<string, Promise<void>>();
 
-  function handleCallSignal(payload: Record<string, unknown> | null | undefined) {
-    const actual = ((payload?.payload || payload) as Record<string, unknown>) || {};
-    const type = actual.type as string;
-    if (type !== 'call_invite' && type !== 'call_cancel') return;
-
-    let selfId: string | null = null;
-    try {
-      selfId = get(authStore).identity?.id ?? null;
-    } catch { /* ignored */ }
-
-    if (type === 'call_cancel') {
-      const current = get(incomingCall);
-      if (current && (actual.caller_id === current.callerId)) {
-        dismissIncomingCall();
-      }
-      return;
+  // ── Admin /clear ────────────────────────────────────────────────────────
+  // Runs through the permission-gated Rust purge command: no bot dependency and
+  // no normal chat message is posted for the command itself.
+  function parseClearCommand(text: string): { count: number } | null {
+    const match = text.trim().match(/^\/clear(?:\s+(all|hepsi|tümü|tumu|\*|\d{1,7}))?$/i);
+    if (!match) return null;
+    const arg = (match[1] ?? '').toLowerCase();
+    if (!arg) return { count: 100 };
+    if (arg === 'all' || arg === 'hepsi' || arg === 'tümü' || arg === 'tumu' || arg === '*') {
+      return { count: 0 };
     }
+    return { count: Math.max(1, Math.min(1_000_000, Number(arg))) };
+  }
 
-    const callerId = actual.caller_id as string;
-    if (!callerId || !selfId || callerId === selfId) return;
+  // ── Notification hygiene ────────────────────────────────────────────────
+  // Only genuine realtime arrivals may notify. Sync/backfill/reconcile passes
+  // are silent, each message id notifies at most once, and bursts are damped.
+  const notifiedMessageIds = new Set<string>();
+  const NOTIFIED_ID_LIMIT = 2000;
+  const CHANNEL_NOTIFY_COOLDOWN_MS = 2000;
+  const GLOBAL_NOTIFY_COOLDOWN_MS = 1500;
+  const NOTIFY_MAX_AGE_SECONDS = 30;
+  const lastNotifyByChannel = new Map<string, number>();
+  let lastGlobalNotifyAt = 0;
 
-    const channelId = actual.channel_id as string;
-    if (!channelId) return;
+  function markNotified(id: string) {
+    if (!id) return;
+    notifiedMessageIds.add(id);
+    if (notifiedMessageIds.size > NOTIFIED_ID_LIMIT) {
+      const first = notifiedMessageIds.values().next().value as string | undefined;
+      if (first) notifiedMessageIds.delete(first);
+    }
+  }
 
-    // Only show ringing notification if this call is meant for this user (DM / peer)
+  function canNotifyMessage(message: Message, channelId: string): boolean {
+    if (!message.id || notifiedMessageIds.has(message.id)) return false;
+    const createdSec = Number(message.createdAt || 0);
+    const nowSec = Date.now() / 1000;
+    if (!createdSec || nowSec - createdSec > NOTIFY_MAX_AGE_SECONDS) return false;
+    const now = Date.now();
+    if (now - lastGlobalNotifyAt < GLOBAL_NOTIFY_COOLDOWN_MS) return false;
+    const lastChannel = lastNotifyByChannel.get(channelId) ?? 0;
+    if (now - lastChannel < CHANNEL_NOTIFY_COOLDOWN_MS) return false;
+    return true;
+  }
+
+  function recordNotify(channelId: string) {
+    const now = Date.now();
+    lastGlobalNotifyAt = now;
+    lastNotifyByChannel.set(channelId, now);
+  }
+
+  function isGroupMlsChannel(channelId: string): boolean {
     try {
       const spaces = get(spaceStore);
-      const isMyDm = spaces.dmChannels.some((d) => d.id === channelId || d.peerId === callerId);
-      if (!isMyDm) return;
-    } catch { /* best effort */ }
+      const dm = spaces.dmChannels.find(d => d.id === channelId);
+      if (dm) return dm.channelType === 'group_dm';
+      for (const list of Object.values(spaces.channelsBySpace)) {
+        const ch = list.find(c => c.id === channelId);
+        if (ch) return ch.channelType !== 'category';
+      }
+    } catch { /* ignore */ }
+    return true;
+  }
 
-    const kind = actual.kind === 'video' ? 'video' : 'audio';
-    const callerName =
-      (actual.caller_name as string) ||
-      (actual.caller_username as string) ||
-      'Kullanıcı';
-
-    showIncomingCall({
-      channelId,
-      kind,
-      callerId,
-      callerName,
-      avatarHash: (actual.avatar_hash as string) ?? null,
+  function setMlsPendingState(channelId: string, message: string | null) {
+    update(s => {
+      if ((s.mlsPending[channelId] ?? null) === message) return s;
+      return {
+        ...s,
+        mlsPending: { ...s.mlsPending, [channelId]: message },
+      };
     });
   }
 
-  function handleBroadcast(payload: Record<string, unknown>, selfStore: { syncChannel: (chId: string) => Promise<void> }) {
+  async function ensureChannelMlsSynced(channelId: string): Promise<void> {
+    if (!channelId || !isGroupMlsChannel(channelId)) return;
+    const existing = mlsSyncInFlight.get(channelId);
+    if (existing) return existing;
+    const promise = mlsApi
+      .syncChannel(channelId)
+      .then((status) => {
+        if (status.pendingHandshake && !status.ready) {
+          setMlsPendingState(
+            channelId,
+            status.statusMessage ||
+              'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda kanal otomatik olarak açılacak.'
+          );
+        } else {
+          setMlsPendingState(channelId, null);
+        }
+      })
+      .catch(() => {
+        // Offline or transient error — keep previous UI state cleanly.
+      })
+      .finally(() => {
+        mlsSyncInFlight.delete(channelId);
+      });
+    mlsSyncInFlight.set(channelId, promise);
+    return promise;
+  }
+
+  function handleBroadcast(payload: Record<string, unknown>) {
     const actual = ((payload?.payload || payload) as Record<string, unknown>) || {};
-    const type = actual.type as string;
-
-    if (
-      type === 'new_message' ||
-      type === 'message_updated' ||
-      type === 'message_deleted' ||
-      type === 'messages_cleared' ||
-      type === 'reaction_added' ||
-      type === 'reaction_removed' ||
-      type === 'message_pinned' ||
-      type === 'message_unpinned'
-    ) {
-      const channelId = actual.channel_id as string;
-      if (channelId) {
-        void selfStore.syncChannel(channelId);
-      }
-      try {
-        void spaceStore.refreshDms();
-      } catch { /* best effort */ }
-      return;
-    }
-
-    if (
-      type === 'profile_updated' ||
-      type === 'avatar_updated' ||
-      type === 'banner_updated' ||
-      type === 'custom_status_updated' ||
-      type === 'user_updated'
-    ) {
-      const targetUserId = (actual.user_id || actual.id) as string | undefined;
-      try {
-        const auth = get(authStore);
-        if (auth.identity && targetUserId === auth.identity.id) {
-          void authStore.refreshRemoteProfile();
-        }
-      } catch { /* best effort */ }
-      try {
-        void spaceStore.loadSpaces();
-        void spaceStore.loadDms();
-        void friendsStore.load();
-      } catch { /* best effort */ }
-      return;
-    }
-
-    if (type === 'space_updated' || type === 'space_created' || type === 'space_deleted') {
-      try {
-        void spaceStore.loadSpaces();
-        const spaceId = actual.space_id as string;
-        if (spaceId) {
-          void spaceStore.loadChannels(spaceId);
-        }
-      } catch { /* best effort */ }
-      return;
-    }
-
-    if (type === 'channel_created' || type === 'channel_updated' || type === 'channel_deleted') {
-      try {
-        const spaceId = actual.space_id as string;
-        if (spaceId) {
-          void spaceStore.loadChannels(spaceId);
-        }
-        void spaceStore.loadDms();
-      } catch { /* best effort */ }
-      return;
-    }
-
-    if (
-      type === 'friend_request' ||
-      type === 'friend_accepted' ||
-      type === 'friend_rejected' ||
-      type === 'friend_cancelled' ||
-      type === 'friend_removed'
-    ) {
-      try {
-        void friendsStore.load();
-        void spaceStore.loadDms();
-      } catch { /* best effort */ }
-      return;
-    }
-
-    if (type === 'presence') {
-      try {
-        void spaceStore.loadDms();
-        void friendsStore.load();
-      } catch { /* best effort */ }
-      return;
-    }
-
-    if (type !== 'typing') return;
+    if (actual.type !== 'typing') return;
     const channelId = actual.channel_id as string;
     const userId = actual.user_id as string;
     const isTyping = actual.is_typing as boolean;
@@ -340,40 +517,200 @@ function createMessageStore() {
     /** Wire the Supabase realtime bridge + polling fallback (Tauri only).
      *  `activeChannel` returns the currently open channel (if any). */
     async initRealtime(activeChannel: () => string | null) {
-      if (realtimeUnlisten || !('__TAURI_INTERNALS__' in window)) return;
-      try {
-        realtimeUnlisten = await listen<{ channel_id?: string; id?: string }>(
-          'veilanon:realtime-message',
-          (event) => {
-            const channelId = event.payload?.channel_id;
-            if (!channelId) return;
-            void this.syncChannel(channelId);
-          }
-        );
-      } catch {
-        // Realtime unavailable (browser preview / no backend) — degrade to polling.
+      if (!('__TAURI_INTERNALS__' in window)) return;
+      // Every listener is installed independently: a partial/failed first init
+      // (or a socket that connected late) must not permanently leave the
+      // delete/update listeners unbound, because those are the only fast path
+      // that removes a `/clear`-ed bubble.
+      // App start / login: create the MLS group for E2EE channels we own and
+      // consume any Welcome waiting for us, so sending never starts from
+      // "handshake pending" when the group could exist already.
+      void mlsApi.syncAll().catch(() => { /* offline: channel open syncs again */ });
+      if (!realtimeUnlisten) {
+        try {
+          realtimeUnlisten = await listen<{ channel_id?: string; id?: string }>(
+            'veilanon:realtime-message',
+            (event) => {
+              const channelId = event.payload?.channel_id;
+              if (!channelId) return;
+              // Realtime INSERT is the only path allowed to notify.
+              void this.syncChannel(channelId, { allowNotify: true });
+            }
+          );
+        } catch {
+          // Realtime unavailable (browser preview / no backend) — degrade to polling.
+        }
       }
-      try {
-        broadcastUnlisten = await listen<Record<string, unknown>>(
-          'veilanon:broadcast',
-          (event) => {
-            handleBroadcast(event.payload, this);
-            handleCallSignal(event.payload);
-          }
-        );
-      } catch {
-        // Broadcasts are ephemeral; skipping them is safe.
+      if (!resyncUnlisten) {
+        try {
+          // The socket reconnected (or a channel was re-joined): nothing emitted
+          // while it was down is replayed, so reload current data and drop any
+          // sync/load marker left over from the dead connection before re-running
+          // the cursor sync.
+          resyncUnlisten = await listen<RealtimeResyncPayload>(
+            'veilanon:realtime-resync',
+            (event) => {
+              this.handleRealtimeResync(activeChannel, event.payload?.reason);
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!messageUpdateUnlisten) {
+        try {
+          // A row changed that the polling cursor will never re-read (edits,
+          // pins, reactions on older messages): Rust already merged it locally,
+          // patch the in-memory bubble so it updates without waiting for a poll.
+          messageUpdateUnlisten = await listen<RealtimeMessageUpdatePayload>(
+            'veilanon:realtime-message-update',
+            (event) => {
+              const payload = event.payload;
+              const row = payload?.message;
+              const channelId = payload?.channelId ?? row?.channelId;
+              const messageId = row?.id;
+              if (!channelId || !messageId || !row) return;
+              const applied = this.applyRealtimeMessageRow(channelId, messageId, row);
+              // The row landed in the local DB but was not in this list (message
+              // older than the loaded page, or an insert we never synced): pull
+              // the channel through the cursor sync so it materialises.
+              if (!applied) void this.syncChannel(channelId);
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!messageDeleteUnlisten) {
+        try {
+          // A message was deleted (or soft-deleted) on another client: hide the
+          // bubble immediately instead of waiting for the reconcile window.
+          messageDeleteUnlisten = await listen<RealtimeMessageDeletePayload>(
+            'veilanon:realtime-message-delete',
+            (event) => {
+              const { channelId, messageId, deletedAt } = event.payload ?? {};
+              if (!channelId || !messageId) return;
+              this.applyRealtimeDeleted(
+                channelId,
+                messageId,
+                deletedAt ?? Math.floor(Date.now() / 1000)
+              );
+              // If the bubble was not loaded yet, the periodic sync (which now
+              // always reconciles tombstones) materialises the removal.
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!broadcastUnlisten) {
+        try {
+          broadcastUnlisten = await listen<Record<string, unknown>>(
+            'veilanon:broadcast',
+            (event) => handleBroadcast(event.payload)
+          );
+        } catch {
+          // Broadcasts are ephemeral; skipping them is safe.
+        }
+      }
+      if (!mlsSessionUnlisten) {
+        try {
+          mlsSessionUnlisten = await listen<{ channelId?: string; ready?: boolean; consumedWelcome?: boolean }>(
+            'mls:session-updated',
+            (event) => {
+              const channelId = event.payload?.channelId;
+              if (!channelId) return;
+              const wasPending = Boolean(get({ subscribe }).mlsPending[channelId]);
+              setMlsPendingState(channelId, null);
+              if (wasPending || activeChannel() === channelId) {
+                if (wasPending && event.payload?.consumedWelcome) {
+                  toastStore.success('Şifreli kanal oturumu hazır.');
+                }
+                void this.loadMessages(channelId);
+              }
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!mlsPendingUnlisten) {
+        try {
+          mlsPendingUnlisten = await listen<{ channelId?: string; message?: string }>(
+            'mls:handshake-pending',
+            (event) => {
+              const channelId = event.payload?.channelId;
+              if (!channelId) return;
+              setMlsPendingState(
+                channelId,
+                event.payload?.message ||
+                  'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda kanal otomatik olarak açılacak.'
+              );
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!dmKeyReadyUnlisten) {
+        try {
+          // The backend just established a DM ratchet session (peer key arrived):
+          // pending messages flush on their own, and "locked"/waiting rows here can
+          // be retried immediately.
+          dmKeyReadyUnlisten = await listen<{ channelId?: string }>(
+            'veilanon:dm-key-ready',
+            (event) => {
+              const channelId = event.payload?.channelId;
+              if (!channelId) return;
+              const ui = get(uiStore);
+              const isActive = ui.activeChannelId === channelId || ui.activeDmId === channelId;
+              void this.syncChannel(channelId);
+              if (isActive) void this.loadMessages(channelId);
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!keyWaitingUnlisten) {
+        try {
+          keyWaitingUnlisten = await listen<{ channelId?: string; messageId?: string }>(
+            'veilanon:message-key-waiting',
+            (event) => {
+              const { channelId, messageId } = event.payload ?? {};
+              if (channelId && messageId) {
+                this.patchMessage(channelId, messageId, { status: 'waiting_key' });
+              }
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!messageFailedUnlisten) {
+        try {
+          messageFailedUnlisten = await listen<{ channelId?: string; messageId?: string; error?: string }>(
+            'veilanon:message-failed',
+            (event) => {
+              const { channelId, messageId, error } = event.payload ?? {};
+              if (channelId && messageId) {
+                const sendError = error ? shortSendError(error) : null;
+                this.patchMessage(channelId, messageId, { status: 'failed', sendError });
+              }
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!messageStatusUnlisten) {
+        try {
+          // Backend confirmed a send after the UI watchdog already gave up:
+          // reconcile the same bubble by id instead of leaving it failed.
+          messageStatusUnlisten = await listen<{ channelId?: string; messageId?: string; status?: Message['status'] }>(
+            'veilanon:message-status',
+            (event) => {
+              const { channelId, messageId, status } = event.payload ?? {};
+              if (channelId && messageId && status) {
+                this.patchMessage(channelId, messageId, { status, sendError: null });
+              }
+            }
+          );
+        } catch { /* ignored */ }
       }
       if (!pollTimer) {
         pollTimer = setInterval(() => {
           try {
             const channelId = activeChannel();
             if (channelId) void this.syncChannel(channelId);
-            this.purgeExpiredLocal();
           } catch {
             // activeChannel() threw — safe to ignore, next tick retries.
           }
-        }, 1500);
+        }, 5000);
       }
       if (!dmSyncTimer) {
         dmSyncTimer = setInterval(() => {
@@ -382,50 +719,35 @@ function createMessageStore() {
           } catch {
             // DM refresh failed — next tick retries.
           }
-        }, 3000);
+        }, 8000);
       }
     },
 
-    purgeExpiredLocal() {
-      if (purgeInFlight) return;
-      purgeInFlight = true;
-      try {
-        const nowSec = getServerNowSec();
-        const expiryThreshold = nowSec;
-        const purgedIds: Set<string> = (typeof window !== 'undefined'
-          ? ((window as any).__veilPurgedIds ??= new Set<string>())
-          : new Set<string>());
-        update(s => {
-          let changed = false;
-          const newByChannel: Record<string, Message[]> = {};
-          for (const chId in s.byChannel) {
-            const toDelete: string[] = [];
-            const filtered = s.byChannel[chId].filter(m => {
-              if (!m.disappearsAt || m.disappearsAt > expiryThreshold) return true;
-              if (purgedIds.has(m.id)) return false;
-              purgedIds.add(m.id);
-              toDelete.push(m.id);
-              return false;
-            });
-            if (toDelete.length > 0) {
-              changed = true;
-              saveChannelCache(chId, filtered);
-              for (const msgId of toDelete) {
-                void invoke('delete_message', { messageId: msgId }).catch(() => {});
-              }
-            }
-            newByChannel[chId] = filtered;
-          }
-          if (!changed) return s;
-          return { ...s, byChannel: newByChannel };
-        });
-      } finally {
-        purgeInFlight = false;
+    /** Merge remote rows for a channel into the local store.
+     *  Coalesced per channel: the 5 s poll, realtime events and loadMessages can
+     *  all race into here, and overlapping IPC bursts were a major source of UI
+     *  stalls. One in-flight sync per channel is enough. */
+    async syncChannel(channelId: string, options: { allowNotify?: boolean } = {}): Promise<void> {
+      const allowNotify = options.allowNotify === true;
+      const existing = syncInFlight.get(channelId);
+      if (existing) {
+        if (allowNotify) {
+          // A realtime INSERT arrived while a silent sync was in flight; run one
+          // follow-up pass that is allowed to notify instead of dropping it.
+          return existing.then(async () => { await this.syncChannel(channelId, { allowNotify: true }); });
+        }
+        return existing;
       }
+      const run = this.syncChannelOnce(channelId, allowNotify).finally(() => {
+        // Only drop our own marker: a realtime resync may have cleared the map
+        // and a newer sync may already own this channel.
+        if (syncInFlight.get(channelId) === run) syncInFlight.delete(channelId);
+      });
+      syncInFlight.set(channelId, run);
+      return run;
     },
 
-    /** Merge remote rows for a channel into the local store. */
-    async syncChannel(channelId: string) {
+    async syncChannelOnce(channelId: string, allowNotify = false) {
       try {
         const fresh = await invoke<Message[]>('sync_messages', { channelId });
         if (!fresh.length) return;
@@ -441,95 +763,84 @@ function createMessageStore() {
           currentUsername = auth.identity?.username?.toLowerCase() ?? null;
         } catch { /* ignored */ }
 
-        let hasChanges = false;
-        const merged = [...existing];
-        const incomingForNotify: Message[] = [];
+        // Never notify for own rows (including optimistic ones reconciled by id
+        // or by the content heuristic).
+        const incomingForNotify = fresh.filter((m) => {
+          if (known.has(m.id)) return false;
+          if (m.senderId === 'self' || (!!currentUserId && m.senderId === currentUserId)) return false;
+          const reconcilesLocal = existing.some(
+            (x) =>
+              LOCAL_UNCONFIRMED_STATUSES.has(x.status) &&
+              (x.isOwn === true || x.senderId === 'self' || x.senderId === currentUserId) &&
+              (x.content ?? '') === (m.content ?? '') &&
+              Math.abs((x.createdAt || 0) - (m.createdAt || 0)) <= 60
+          );
+          return !reconcilesLocal;
+        });
 
-        const nowSec = Math.floor(getServerNowSec());
-        for (const m of fresh) {
-          if (m.disappearsAt && m.disappearsAt <= nowSec) {
-            continue;
-          }
-          const prev = known.get(m.id);
-          if (!prev) {
-            // Check if there is an optimistic sending message with the same content and sender from the last 15 seconds
-            const optIdx = merged.findIndex(
-              (x) =>
-                x.status === 'sending' &&
-                x.senderId === (currentUserId || 'self') &&
-                x.content === m.content &&
-                Math.abs((x.createdAt || 0) - (m.createdAt || 0)) < 15
-            );
-            if (optIdx !== -1) {
-              // Reconcile optimistic item with confirmed remote message
-              merged[optIdx] = {
-                ...m,
-                attachments: (m.attachments && m.attachments.length > 0) ? m.attachments : merged[optIdx].attachments,
-                isOwn: true,
-              };
-              known.set(m.id, merged[optIdx]);
-              hasChanges = true;
-            } else {
-              merged.push(m);
-              known.set(m.id, m);
-              hasChanges = true;
-              if (m.senderId !== 'self' && (!currentUserId || m.senderId !== currentUserId)) {
-                incomingForNotify.push(m);
-              }
-            }
+        const merged = mergeMessages(existing, fresh, {
+          keepAllLocal: true,
+          currentUserId,
+        });
+
+        // `sync_messages` returns tombstones as rows with `deletedAt`; apply
+        // them explicitly as well as through the merge so a bubble is removed
+        // even if a future merge tweak drops the field. MessageList filters
+        // anything with `deletedAt`.
+        for (const row of fresh) {
+          if (!row.deletedAt) continue;
+          const idx = merged.findIndex((m) => m.id === row.id);
+          if (idx >= 0) {
+            merged[idx] = { ...merged[idx], deletedAt: row.deletedAt, authorIsBot: merged[idx].authorIsBot ?? row.authorIsBot };
           } else {
-            const hasContentUpdate = m.content !== null && m.content !== undefined && m.content !== prev.content;
-            const hasOtherUpdate =
-              prev.reactions?.length !== m.reactions?.length ||
-              prev.pinned !== m.pinned ||
-              prev.status !== m.status ||
-              prev.editedAt !== m.editedAt ||
-              prev.deletedAt !== m.deletedAt;
-
-            if (hasContentUpdate || hasOtherUpdate) {
-              const idx = merged.findIndex(x => x.id === m.id);
-              if (idx !== -1) {
-                merged[idx] = {
-                  ...prev,
-                  ...m,
-                  // Preserve existing decrypted content if remote row returned null
-                  content: (m.content !== null && m.content !== undefined) ? m.content : prev.content,
-                  attachments: (m.attachments && m.attachments.length > 0) ? m.attachments : prev.attachments,
-                  isOwn: prev.isOwn ?? (m.senderId === currentUserId || m.senderId === 'self'),
-                };
-                hasChanges = true;
-              }
-            }
+            merged.push({ ...row, status: 'sent' });
           }
         }
 
-        const activeMerged = merged.filter(m => !m.disappearsAt || m.disappearsAt > nowSec);
-        if (activeMerged.length !== merged.length) {
-          hasChanges = true;
-        }
+        const changed =
+          merged.length !== existing.length ||
+          merged.some((m, i) => {
+            const prev = existing[i];
+            return (
+              !prev ||
+              prev.id !== m.id ||
+              prev.status !== m.status ||
+              prev.content !== m.content ||
+              prev.pinned !== m.pinned ||
+              prev.editedAt !== m.editedAt ||
+              prev.deletedAt !== m.deletedAt ||
+              JSON.stringify(prev.reactions ?? []) !== JSON.stringify(m.reactions ?? []) ||
+              JSON.stringify(prev.attachments ?? []) !== JSON.stringify(m.attachments ?? []) ||
+              JSON.stringify(prev.embed ?? null) !== JSON.stringify(m.embed ?? null) ||
+              JSON.stringify(prev.components ?? null) !== JSON.stringify(m.components ?? null)
+            );
+          });
+        if (!changed) return;
 
-        if (!hasChanges) return;
-
-        activeMerged.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-
-        saveChannelCache(channelId, activeMerged);
+        saveChannelCache(channelId, merged);
 
         update(s => ({
           ...s,
           byChannel: {
             ...s.byChannel,
-            [channelId]: activeMerged,
+            [channelId]: merged,
           },
         }));
 
-        // Notification and unread badge dispatch
+        // Notification and unread badge dispatch. Silent sync/backfill/reconcile
+        // passes (`allowNotify === false`) never reach the toast/OS/SFX layer.
+        if (!allowNotify) return;
+
         const ui = get(uiStore);
         const isCurrentActiveChannel = (ui.activeChannelId === channelId || ui.activeDmId === channelId);
-        const isDocumentFocused = typeof document !== 'undefined' ? document.hasFocus() : true;
+        const windowFocused = typeof document === 'undefined' ? true : document.hasFocus();
+        const suppressDesktop = isCurrentActiveChannel && windowFocused;
+        const isLocallyOnline = ui.presence === 'online';
 
         const spaces = get(spaceStore);
         let channelName = '';
         let isDm = false;
+        let matchedSpaceId: string | undefined = undefined;
         const foundDm = spaces.dmChannels.find(d => d.id === channelId);
         if (foundDm) {
           isDm = true;
@@ -539,6 +850,7 @@ function createMessageStore() {
             const ch = spaces.channelsBySpace[spaceId].find(c => c.id === channelId);
             if (ch) {
               channelName = ch.name;
+              matchedSpaceId = spaceId;
               break;
             }
           }
@@ -547,43 +859,256 @@ function createMessageStore() {
           void spaceStore.refreshDms();
         }
 
+        const permsMod = await import('./permissions').catch(() => null);
         for (const msg of incomingForNotify) {
           const text = msg.content ?? '';
-          const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
-          // Hayalet bildirim engeli: ne içerik ne ek varsa (şifre çözülemedi /
-          // boş satır) kullanıcıya zil çaldırma — "bildirim geldi ama mesaj yok" bug'ı.
-          if (!text.trim() && !hasAttachments) continue;
-          const isMention = currentUsername
-            ? text.toLowerCase().includes(`@${currentUsername}`) || text.includes('@everyone') || text.includes('@here')
-            : text.includes('@everyone') || text.includes('@here');
+          const canMentionEveryone = isDm
+            ? true
+            : permsMod
+            ? await permsMod.permissionsStore.canUserInSpaceAsync(matchedSpaceId, msg.senderId, 'mention_everyone')
+            : false;
+          const isMention = isMentionForMe(text, {
+            username: currentUsername,
+            online: isLocallyOnline,
+            canMentionEveryone,
+          });
 
-          if (isCurrentActiveChannel && isDocumentFocused) continue;
-
-          if (!isCurrentActiveChannel) {
+          // Never gate unread/mention badges behind toast cooldowns!
+          if (!isCurrentActiveChannel || !windowFocused) {
             spaceStore.incrementUnread(channelId, isMention);
           }
 
+          if (!canNotifyMessage(msg, channelId)) continue;
+
+          markNotified(msg.id);
+          recordNotify(channelId);
           void toastStore.notifyMessage({
+            messageId: msg.id,
             senderName: msg.senderName || 'Kullanıcı',
             content: text,
             channelName,
             isMention,
             isDm,
             channelId,
+            spaceId: matchedSpaceId,
+            suppressDesktop,
           });
         }
-      } catch {
-        // sync failed, next interval will retry
+      } catch (err) {
+        // Sync failed (offline, key not ready, server error). Never silent: the
+        // poll retries, but the failure must be visible in devtools/logs.
+        console.warn('[messages] sync failed for channel', channelId, err);
       }
     },
 
+    /**
+     * Realtime (re)connected — postgres_changes never replays what was missed
+     * while the socket was down. Drop stale in-flight sync/load markers (their
+     * promises may belong to a dead connection and never settle) and re-run the
+     * cursor sync for the active channel plus every channel already rendered.
+     * Channel/DM/space lists are re-pulled too, because their events were lost
+     * the same way.
+     */
+    handleRealtimeResync(activeChannel?: () => string | null, reason?: string) {
+      syncInFlight.clear();
+      loadInFlight.clear();
+      const channels = new Set<string>();
+      try {
+        const active = activeChannel?.();
+        if (active) channels.add(active);
+      } catch { /* activeChannel() may throw during teardown */ }
+      for (const channelId of Object.keys(get({ subscribe }).byChannel)) {
+        if (channels.size >= 20) break;
+        if (channelId) channels.add(channelId);
+      }
+      for (const channelId of channels) {
+        void this.syncChannel(channelId);
+      }
+      // Membership/list changes (new DM, removed channel, space rename) are
+      // not replayed either; refresh them from the backend.
+      try { spaceStore.refreshDms(); } catch { /* ignored */ }
+      try { void spaceStore.loadSpaces(); } catch { /* ignored */ }
+      try {
+        for (const spaceId of Object.keys(get(spaceStore).channelsBySpace)) {
+          void spaceStore.loadChannels(spaceId);
+        }
+      } catch { /* ignored */ }
+      // MLS Welcomes/Commits emitted while the socket was down are gone too:
+      // re-run the group sync so a pending handshake can complete.
+      void mlsApi.syncAll().catch(() => { /* offline: channel open retries */ });
+      console.info(
+        '[messages] realtime resync',
+        reason ?? 'connected',
+        `(${channels.size} channel(s))`
+      );
+    },
+
+    /**
+     * Patch one bubble from a realtime row (edit/pin/reaction/attachment).
+     * Never drops optimistic rows: rows that are absent stay absent and the
+     * caller re-syncs their channel, while unconfirmed local statuses are never
+     * overwritten by a server echo. `content: null` means metadata-only (the
+     * plaintext in memory is still valid). Returns whether a bubble matched.
+     */
+    applyRealtimeMessageRow(channelId: string, messageId: string, row: Partial<Message>): boolean {
+      let found = false;
+      update(s => {
+        const list = s.byChannel[channelId];
+        if (!list || list.length === 0) return s;
+        let changed = false;
+        const nextList = list.map((m: Message) => {
+          if (m.id !== messageId) return m;
+          found = true;
+          const botRow =
+            m.authorIsBot === true ||
+            m.isBot === true ||
+            row.authorIsBot === true ||
+            row.isBot === true;
+          // Bot rows are plaintext: never let the send-pipeline protection
+          // freeze them at `waiting_key`/`failed`, and never replace their
+          // content with null.
+          const isLocalOnly = !botRow && LOCAL_UNCONFIRMED_STATUSES.has(m.status);
+          const contentIncluded = row.content !== null && row.content !== undefined;
+          const patched: Message = {
+            ...m,
+            pinned: typeof row.pinned === 'boolean' ? row.pinned : m.pinned,
+            reactions: Array.isArray(row.reactions) ? row.reactions : m.reactions,
+            editedAt: row.editedAt ?? m.editedAt,
+            deletedAt: row.deletedAt ?? m.deletedAt,
+            authorIsBot: botRow,
+          };
+          // A local-only row (sending/failed/queued/waiting_key) belongs to the
+          // send pipeline: never let a server echo replace its text.
+          if (contentIncluded && !isLocalOnly) {
+            patched.content = row.content ?? null;
+          }
+          if (Array.isArray(row.attachments)) {
+            patched.attachments = row.attachments;
+          }
+          if (row.embed !== undefined) patched.embed = row.embed;
+          if (row.components !== undefined) patched.components = row.components;
+          // The only server-driven status transition here is unlocking a
+          // previously undecryptable row once a content-carrying update
+          // arrives — never downgrade sent/read receipts. Bot rows always end
+          // up `sent`: they have no local send pipeline to protect.
+          if (botRow) {
+            patched.status = 'sent';
+          } else if (contentIncluded && m.status === 'locked' && row.status) {
+            patched.status = row.status;
+          }
+          changed = true;
+          return patched;
+        });
+        if (!changed) return s;
+        saveChannelCache(channelId, nextList);
+        return {
+          ...s,
+          byChannel: { ...s.byChannel, [channelId]: nextList },
+        };
+      });
+      return found;
+    },
+
+    /**
+     * Hide a bubble deleted on another client. Kept in the list with
+     * `deletedAt` (MessageList filters those) so a stale cache/page cannot
+     * resurrect it, matching what `sync_messages` returns for a tombstone.
+     */
+    applyRealtimeDeleted(channelId: string, messageId: string, deletedAt: number) {
+      update(s => {
+        const list = s.byChannel[channelId];
+        if (!list || list.length === 0) return s;
+        let changed = false;
+        const nextList = list.map((m: Message) => {
+          if (m.id !== messageId || m.deletedAt) return m;
+          changed = true;
+          return { ...m, deletedAt };
+        });
+        if (!changed) return s;
+        saveChannelCache(channelId, nextList);
+        return {
+          ...s,
+          byChannel: { ...s.byChannel, [channelId]: nextList },
+        };
+      });
+    },
+
+    /**
+     * Local-only system notice (command delivery feedback). It is never written
+     * to the server or the channel cache and disappears after `ttlMs`.
+     */
+    addLocalNotice(channelId: string, content: string, ttlMs = 6000) {
+      const id = `local-notice-${crypto.randomUUID()}`;
+      const notice: Message = {
+        id,
+        channelId,
+        senderId: 'system',
+        senderName: 'LD Bot',
+        senderAvatarHash: null,
+        content,
+        messageType: 'system',
+        status: 'sent',
+        replyToId: null,
+        pinned: false,
+        reactions: [],
+        attachments: [],
+        editedAt: null,
+        createdAt: Date.now() / 1000,
+        disappearsAt: null,
+        isOwn: false,
+      };
+
+      update((s) => {
+        const list = s.byChannel[channelId] ?? [];
+        return {
+          ...s,
+          byChannel: {
+            ...s.byChannel,
+            [channelId]: [...list, notice],
+          },
+        };
+      });
+
+      if (ttlMs > 0) {
+        setTimeout(() => {
+          update((s) => {
+            const list = s.byChannel[channelId];
+            if (!list?.some((message) => message.id === id)) return s;
+            return {
+              ...s,
+              byChannel: {
+                ...s.byChannel,
+                [channelId]: list.filter((message) => message.id !== id),
+              },
+            };
+          });
+        }, ttlMs);
+      }
+    },
+
+    /**
+     * Send a message. `existing` lets "Tekrar dene" reuse the same bubble id
+     * instead of deleting the row and creating a duplicate.
+     */
     async sendMessage(
       channelId: string,
       content: string,
       replyToId?: string,
       attachments: Message['attachments'] = [],
-      disappearSeconds?: number | null,
+      existing?: Message,
     ) {
+      const clearCommand = parseClearCommand(content);
+      if (clearCommand) {
+        await this.purgeChannel(channelId, clearCommand.count);
+        return;
+      }
+
+      // Recognized bot commands are dispatched as commands, not chat messages:
+      // `/play <query>` must never create a visible raw message bubble.
+      if (content.trim().startsWith('/') && (await dispatchSlashCommand(channelId, content))) {
+        return;
+      }
+
       // Optimistic update
       let currentUser: { id: string; displayName: string; username: string; avatarHash: string | null } | null = null;
       try {
@@ -599,28 +1124,40 @@ function createMessageStore() {
         }
       } catch { /* ignored */ }
 
-      const tempId = crypto.randomUUID();
-      const tempMsg: Message = {
-        id: tempId,
-        channelId,
-        senderId: currentUser?.id ?? 'self',
-        senderName: currentUser?.displayName || currentUser?.username || 'Sen',
-        senderAvatarHash: currentUser?.avatarHash ?? null,
-        content,
-        messageType: 'text',
-        status: 'sending',
-        replyToId: replyToId ?? null,
-        pinned: false,
-        reactions: [],
-        attachments,
-        editedAt: null,
-        createdAt: getServerNowSec(),
-        disappearsAt: disappearSeconds ? getServerNowSec() + disappearSeconds : null,
-        isOwn: true,
-      };
+      const tempId = existing?.id ?? crypto.randomUUID();
+      const tempMsg: Message = existing
+        ? {
+            ...existing,
+            channelId,
+            content,
+            attachments,
+            replyToId: replyToId ?? null,
+            status: 'sending',
+            sendError: null,
+            isOwn: true,
+          }
+        : {
+            id: tempId,
+            channelId,
+            senderId: currentUser?.id ?? 'self',
+            senderName: currentUser?.displayName || currentUser?.username || 'Sen',
+            senderAvatarHash: currentUser?.avatarHash ?? null,
+            content,
+            messageType: 'text',
+            status: 'sending',
+            replyToId: replyToId ?? null,
+            pinned: false,
+            reactions: [],
+            attachments,
+            editedAt: null,
+            createdAt: Date.now() / 1000,
+            disappearsAt: null,
+            isOwn: true,
+          };
 
       update(s => {
-        const nextList = [...(s.byChannel[channelId] ?? []), tempMsg];
+        const list = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== tempId);
+        const nextList = [...list, tempMsg].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
         saveChannelCache(channelId, nextList);
         return {
           ...s,
@@ -632,40 +1169,71 @@ function createMessageStore() {
       });
 
       try {
-        const sent = await invoke<Message>('send_message', {
-          input: {
-            channelId,
-            content,
-            replyToId,
-            attachments,
-            disappearSeconds: disappearSeconds ?? null,
-          }
+        // No pre-send MLS gate: `send_message` performs its own bounded (8 s)
+        // MLS sync. Awaiting a serialized, unbounded sync here was what showed
+        // a ~60 s spinner before the send even started. A `waiting_key` result
+        // is a valid, retryable outcome — the bubble stays.
+        //
+        // The slow-send hint below is NOT a timeout: the backend's own budget is
+        // 20–30 s, so rejecting at 15 s made a healthy send look failed and made
+        // MessageInput restore the old draft over text typed in the meantime.
+        // The promise keeps running; a real outcome still arrives here or via
+        // `veilanon:message-status`.
+        const sendPromise = invoke<Message>('send_message', {
+          input: { channelId, content, replyToId, attachments, messageId: tempId }
         });
+        let slowTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+          update(s => {
+            const nextList = (s.byChannel[channelId] ?? []).map((m: Message) =>
+              m.id === tempId && m.status === 'sending'
+                ? { ...m, sendError: 'Sunucu yanıtı gecikiyor — mesaj hâlâ gönderiliyor…' }
+                : m
+            );
+            return {
+              ...s,
+              byChannel: { ...s.byChannel, [channelId]: nextList },
+            };
+          });
+          toastStore.info('Mesaj gönderimi gecikiyor — sunucu yanıtı bekleniyor…');
+        }, SLOW_SEND_HINT_MS);
 
-        // Replace temp with confirmed
+        let sent: Message;
+        try {
+          sent = await sendPromise;
+        } finally {
+          if (slowTimer) {
+            clearTimeout(slowTimer);
+            slowTimer = null;
+          }
+        }
+
+        // Replace the optimistic bubble with the confirmed server row. The row
+        // id is shared now, so this is a direct id match; keep a fallback append
+        // in case a background sync already dropped/re-added the row.
         update(s => {
           const list = s.byChannel[channelId] ?? [];
-          const alreadyHasSent = list.some((m: Message) => m.id === sent.id);
-          let nextList: Message[];
-          if (alreadyHasSent) {
-            // Already reconciled by syncChannel — just remove temp message and ensure attachments
-            nextList = list
-              .filter((m: Message) => m.id !== tempId)
-              .map((m: Message) => m.id === sent.id ? {
-                ...m,
-                ...sent,
-                attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
-                isOwn: true,
-              } : m);
-          } else {
-            nextList = list.map((m: Message) =>
-              m.id === tempId ? {
-                ...sent,
-                attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
-                isOwn: true
-              } : m
-            );
+          let replaced = false;
+          let nextList: Message[] = list.map((m: Message) => {
+            if (m.id !== tempId && m.id !== sent.id) return m;
+            replaced = true;
+            return {
+              ...m,
+              ...sent,
+              attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : (m.attachments ?? attachments),
+              isOwn: true,
+              sendError: null,
+            };
+          });
+          if (!replaced) {
+            nextList = [...nextList, {
+              ...sent,
+              attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
+              isOwn: true,
+              sendError: null,
+            }];
           }
+          const byId = new Map<string, Message>(nextList.map((m) => [m.id, m]));
+          nextList = [...byId.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
           saveChannelCache(channelId, nextList);
           return {
             ...s,
@@ -675,12 +1243,32 @@ function createMessageStore() {
             },
           };
         });
+
       } catch (err) {
-        // Mark as failed
+        const errMsg = shortSendError(err);
+        const pending = isMlsPendingError(err);
+        // Backend timeouts already carry a precise typed reason
+        // ("… sunucu yanıt vermedi (zaman aşımı)."); show it verbatim.
+        const sendError = pending
+          ? 'Şifreli anahtar el sıkışması bekleniyor — mesaj sırada.'
+          : errMsg;
+        if (pending) {
+          setMlsPendingState(channelId, errMsg);
+        }
+        // NEVER remove the bubble. It becomes `waiting_key` or `failed` in
+        // place and keeps the real reason for the retry tooltip. Only the user
+        // can delete it.
         update(s => {
-          const nextList: Message[] = (s.byChannel[channelId] ?? []).map((m: Message) =>
-            m.id === tempId ? { ...m, status: 'failed' as const } : m
-          );
+          const nextList: Message[] = (s.byChannel[channelId] ?? []).map((m: Message) => {
+            if (m.id !== tempId) return m;
+            // A late sync already confirmed it — never downgrade a sent bubble.
+            if (m.status === 'sent' || m.status === 'delivered' || m.status === 'read') return m;
+            return {
+              ...m,
+              status: pending ? ('waiting_key' as const) : ('failed' as const),
+              sendError,
+            };
+          });
           saveChannelCache(channelId, nextList);
           return {
             ...s,
@@ -690,11 +1278,41 @@ function createMessageStore() {
             },
           };
         });
+        if (pending) {
+          toastStore.info('Şifreli anahtar el sıkışması bekleniyor — mesaj sırada, hazır olunca otomatik gönderilecek.');
+          return;
+        }
         throw err;
       }
     },
 
+    /** Retry a failed/waiting send in place. The bubble and its id are kept
+     *  (no filtering, no local-row delete): a failed message must stay visible. */
+    async retrySend(channelId: string, message: Message) {
+      const content = message.content ?? '';
+      if (!content.trim() && (!message.attachments || message.attachments.length === 0)) return;
+      const replyToId = message.replyToId ?? undefined;
+      const attachments = message.attachments ?? [];
+      await this.sendMessage(channelId, content, replyToId, attachments, message);
+    },
+
+    /** Load a channel page, coalesced per channel+page.
+     *
+     *  ChatView calls this from both its mount `$effect` and `onMount`, so two
+     *  identical IPC loads used to race and merge each other's pages. Callers
+     *  that arrive while a load is in flight now await that same load. */
     async loadMessages(channelId: string, beforeId?: string) {
+      const key = `${channelId}:${beforeId ?? 'first'}`;
+      const existing = loadInFlight.get(key);
+      if (existing) return existing;
+      const run = this.loadMessagesOnce(channelId, beforeId).finally(() => {
+        if (loadInFlight.get(key) === run) loadInFlight.delete(key);
+      });
+      loadInFlight.set(key, run);
+      return run;
+    },
+
+    async loadMessagesOnce(channelId: string, beforeId?: string) {
       // Optimistic cache load: if channel is empty in memory, immediately load from local cache
       const curr = get({ subscribe });
       if (!beforeId && (!curr.byChannel[channelId] || curr.byChannel[channelId].length === 0)) {
@@ -712,40 +1330,36 @@ function createMessageStore() {
 
       update(s => ({ ...s, loading: { ...s.loading, [channelId]: true } }));
       try {
+        if (!beforeId) {
+          // Best-effort key readiness, bounded: a hung MLS sync must never keep
+          // the message list (or the send path) waiting. The poll retries it.
+          await withTimeout(
+            ensureChannelMlsSynced(channelId),
+            10_000,
+            'MLS sync timeout'
+          ).catch(() => { /* proceed with local rows */ });
+        }
         const messages = await invoke<Message[]>('load_messages', {
           channelId,
           beforeId,
           limit: 50,
         });
 
+        let currentUserId: string | null = null;
+        try {
+          currentUserId = get(authStore).identity?.id ?? null;
+        } catch { /* ignored */ }
+
         update(s => {
           const currentList = s.byChannel[channelId] ?? [];
-          const confirmedIds = new Set(messages.map(m => m.id));
+          // Never drop local `sending`/`failed`/`queued`/`waiting_key` bubbles.
+          // Older-page loads keep every local row; first page keeps the
+          // unconfirmed ones that the server page does not know about yet.
+          const finalMessages = mergeMessages(currentList, messages, {
+            keepAllLocal: Boolean(beforeId),
+            currentUserId,
+          });
 
-          let finalMessages: Message[];
-          if (beforeId) {
-            const seen = new Set<string>();
-            finalMessages = [...messages, ...currentList].filter(m => {
-              if (seen.has(m.id)) return false;
-              seen.add(m.id);
-              return true;
-            });
-          } else if (messages.length > 0) {
-            // Merge instead of overwrite: keep local-only rows (in-flight sends
-            // plus freshly synced remote rows the backend read may lag behind on)
-            // so messages never visually disappear between loads.
-            const merged = new Map<string, Message>(messages.map(m => [m.id, m]));
-            for (const m of currentList) {
-              if (merged.has(m.id)) continue;
-              merged.set(m.id, m);
-            }
-            finalMessages = Array.from(merged.values());
-          } else {
-            finalMessages = currentList.length > 0 ? currentList : messages;
-          }
-
-          finalMessages.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-          
           if (finalMessages.length > 0) {
             saveChannelCache(channelId, finalMessages);
           }
@@ -794,12 +1408,37 @@ function createMessageStore() {
       }));
     },
 
-    async deleteMessage(channelId: string, messageId: string) {
+    /** Permission-gated bulk tombstone used by `/clear [n|all]`. The backend is
+     *  the authority; partial clears remove only the returned ids. */
+    async purgeChannel(channelId: string, count: number) {
       try {
-        await invoke('delete_message', { messageId });
-      } catch {
-        // Backend delete best effort; local purge will still proceed
+        const deletedIds = await invoke<string[]>('purge_channel_messages', {
+          channelId,
+          count: count > 0 ? count : 0,
+        });
+        const removed = new Set(deletedIds ?? []);
+        update(s => {
+          const current = s.byChannel[channelId] ?? [];
+          const nextList = count === 0
+            ? []
+            : current.filter((m: Message) => !removed.has(m.id));
+          saveChannelCache(channelId, nextList);
+          return { ...s, byChannel: { ...s.byChannel, [channelId]: nextList } };
+        });
+        spaceStore.markRead(channelId);
+        toastStore.success(
+          count > 0
+            ? `${removed.size} mesaj temizlendi.`
+            : `Kanal temizlendi (${removed.size} mesaj).`
+        );
+        if (count > 0) void this.syncChannel(channelId);
+      } catch (err) {
+        toastStore.error(humanizeError(err, 'Kanal temizlenemedi.'));
       }
+    },
+
+    async deleteMessage(channelId: string, messageId: string) {
+      await invoke('delete_message', { messageId });
       update(s => {
         const nextList = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== messageId);
         saveChannelCache(channelId, nextList);
@@ -844,22 +1483,23 @@ function createMessageStore() {
 
     /** Local reaction update (server round-trip already done). */
     patchReaction(channelId: string, messageId: string, emoji: string, add: boolean) {
+      const myId = get(authStore).identity?.id || 'self';
       update(s => {
         const nextList = (s.byChannel[channelId] ?? []).map((m: Message) => {
           if (m.id !== messageId) return m;
-          const reactions = [...m.reactions];
+          const reactions = m.reactions.map(r => ({ ...r, userIds: [...r.userIds] }));
           const idx = reactions.findIndex(r => r.emoji === emoji);
           if (add) {
             if (idx >= 0) {
               const r = reactions[idx];
-              if (!r.userIds.includes('self')) r.userIds.push('self');
+              if (!r.userIds.includes(myId)) r.userIds.push(myId);
               r.count = r.userIds.length;
             } else {
-              reactions.push({ emoji, userIds: ['self'], count: 1 });
+              reactions.push({ emoji, userIds: [myId], count: 1 });
             }
           } else if (idx >= 0) {
             const r = reactions[idx];
-            r.userIds = r.userIds.filter((u: string) => u !== 'self');
+            r.userIds = r.userIds.filter((u: string) => u !== myId && u !== 'self');
             r.count = r.userIds.length;
             if (r.userIds.length === 0) reactions.splice(idx, 1);
           }
@@ -876,6 +1516,21 @@ function createMessageStore() {
       });
     },
 
+    setMlsPending(channelId: string, message: string | null) {
+      setMlsPendingState(channelId, message);
+    },
+
+    async retryMlsHandshake(channelId: string) {
+      await withTimeout(
+        ensureChannelMlsSynced(channelId),
+        10_000,
+        'MLS sync timeout'
+      ).catch(() => { /* keep the pending banner; poll retries */ });
+      if (!get({ subscribe }).mlsPending[channelId]) {
+        await this.loadMessages(channelId);
+      }
+    },
+
     getForChannel: (channelId: string) =>
       derived({ subscribe }, s => s.byChannel[channelId] ?? []),
 
@@ -888,6 +1543,47 @@ function createMessageStore() {
         clearInterval(dmSyncTimer);
         dmSyncTimer = null;
       }
+      // Realtime + broadcast listeners must be released too, otherwise
+      // `initRealtime` early-returns on the next login (the old listener remains
+      // bound to a dead window/session) and no realtime message ever arrives.
+      if (realtimeUnlisten) {
+        try { realtimeUnlisten(); } catch { /* ignore */ }
+        realtimeUnlisten = null;
+      }
+      if (broadcastUnlisten) {
+        try { broadcastUnlisten(); } catch { /* ignore */ }
+        broadcastUnlisten = null;
+      }
+      for (const unlisten of [resyncUnlisten, messageUpdateUnlisten, messageDeleteUnlisten]) {
+        try { unlisten?.(); } catch { /* ignore */ }
+      }
+      resyncUnlisten = null;
+      messageUpdateUnlisten = null;
+      messageDeleteUnlisten = null;
+      if (mlsSessionUnlisten) {
+        try { mlsSessionUnlisten(); } catch { /* ignore */ }
+        mlsSessionUnlisten = null;
+      }
+      if (mlsPendingUnlisten) {
+        try { mlsPendingUnlisten(); } catch { /* ignore */ }
+        mlsPendingUnlisten = null;
+      }
+      for (const unlisten of [dmKeyReadyUnlisten, keyWaitingUnlisten, messageFailedUnlisten, messageStatusUnlisten]) {
+        try { unlisten?.(); } catch { /* ignore */ }
+      }
+      dmKeyReadyUnlisten = null;
+      keyWaitingUnlisten = null;
+      messageFailedUnlisten = null;
+      messageStatusUnlisten = null;
+      // Drop every in-flight marker so a stale promise cannot merge into the
+      // next identity's state, and clear pending typing timers.
+      for (const key of Object.keys(typingTimers)) {
+        clearTimeout(typingTimers[key]);
+        delete typingTimers[key];
+      }
+      syncInFlight.clear();
+      loadInFlight.clear();
+      mlsSyncInFlight.clear();
       if (typeof window !== 'undefined') {
         try {
           const keysToRemove: string[] = [];
@@ -907,6 +1603,7 @@ function createMessageStore() {
         loading: {},
         hasMore: {},
         typingUsers: {},
+        mlsPending: {},
       }));
     },
   };

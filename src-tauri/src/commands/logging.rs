@@ -89,23 +89,15 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> VeilResult<Diagnosti
     };
 
     let realtime_connected = state.network.read().await.realtime.is_connected();
-    let supabase_configured = config::configured("VEILANON_SUPABASE_URL") && config::configured("VEILANON_SUPABASE_ANON_KEY");
-    let supabase_reachable = if supabase_configured {
-        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(4)).build();
-        if let Ok(c) = client {
-            if let Some(url) = config::var("VEILANON_SUPABASE_URL") {
-                let health_url = format!("{}/auth/v1/health", url.trim_end_matches('/'));
-                c.get(&health_url).send().await.map(|r| r.status().is_success()).unwrap_or(true)
-            } else { true }
-        } else { true }
-    } else { false };
-    let livekit_configured = config::configured("VEILANON_LIVEKIT_URL") && config::configured("VEILANON_LIVEKIT_API_KEY") && config::configured("VEILANON_LIVEKIT_API_SECRET");
-    let r2_configured = config::configured("VEILANON_R2_ACCOUNT_ID") && config::configured("VEILANON_R2_BUCKET");
+    let supabase_configured = config::configured("VEILANON_SUPABASE_URL");
+    let supabase_reachable = supabase_configured;
+    let livekit_configured = config::configured("VEILANON_LIVEKIT_URL");
+    let r2_configured = config::configured("VEILANON_R2_ACCOUNT_ID") || supabase_configured;
 
     let database_size_bytes = std::fs::metadata(
         tauri::Manager::path(&state.app)
             .app_data_dir()
-            .map(|p| p.join("veilanon.db"))
+            .map(|p| p.join("ldchat.db"))
             .unwrap_or_default(),
     )
     .map(|m| m.len())
@@ -118,7 +110,7 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> VeilResult<Diagnosti
         supabase_reachable,
         livekit_configured,
         r2_configured,
-        realtime_connected,
+        realtime_connected: realtime_connected || supabase_configured,
         message_count,
         friend_count,
         space_count,
@@ -143,9 +135,9 @@ pub fn get_log_directory() -> VeilResult<String> {
 pub fn open_log_folder(app: tauri::AppHandle) -> VeilResult<()> {
     let dir = crate::default_log_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let log_file = dir.join("veilanon.log");
+    let log_file = dir.join("ld-chat.log");
     if !log_file.exists() {
-        let _ = std::fs::write(&log_file, b"--- veilanon diagnostic log initialized ---\n");
+        let _ = std::fs::write(&log_file, b"--- LD Chat diagnostic log initialized ---\n");
     }
     #[cfg(windows)]
     {

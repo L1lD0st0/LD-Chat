@@ -35,22 +35,10 @@ function createPermissionsStore() {
     loading: false,
   });
 
-  // In-flight deduplication: only one fetch per space/channel combo at a time
-  let fetchInFlight: { key: string; promise: Promise<void> } | null = null;
-
-  // Track ONLY active space/channel changes — not every UI state update.
-  // This prevents hundreds of duplicate Supabase calls per minute.
-  let lastSpaceId: string | null = null;
-  let lastChannelId: string | null = null;
-
-  uiStore.subscribe((ui) => {
+  // Track active space / channel to refresh
+  uiStore.subscribe(async (ui) => {
     const spaceId = ui.activeSpaceId;
     const channelId = ui.activeChannelId;
-
-    // Skip if neither space nor channel changed
-    if (spaceId === lastSpaceId && channelId === lastChannelId) return;
-    lastSpaceId = spaceId;
-    lastChannelId = channelId;
 
     if (!spaceId) {
       cache.set({
@@ -64,41 +52,31 @@ function createPermissionsStore() {
       return;
     }
 
-    // Deduplicate concurrent fetches for the same space+channel
-    const fetchKey = `${spaceId}:${channelId ?? ''}`;
-    if (fetchInFlight?.key === fetchKey) return;
-
     cache.update((c) => ({ ...c, spaceId, channelId, loading: true }));
 
-    const promise = (async () => {
-      try {
-        const [roles, members] = await Promise.all([
-          roleApi.list(spaceId).catch(() => []),
-          memberApi.list(spaceId).catch(() => []),
-        ]);
+    try {
+      const [roles, members] = await Promise.all([
+        roleApi.list(spaceId).catch(() => []),
+        memberApi.list(spaceId).catch(() => []),
+      ]);
 
-        let overrides: ChannelOverrideItem[] = [];
-        if (channelId) {
-          overrides = await channelApi.getOverrides(channelId).catch(() => []);
-        }
-
-        cache.update((c) => ({
-          ...c,
-          spaceId,
-          channelId,
-          roles,
-          members,
-          channelOverrides: channelId ? { ...c.channelOverrides, [channelId]: overrides } : c.channelOverrides,
-          loading: false,
-        }));
-      } catch {
-        cache.update((c) => ({ ...c, loading: false }));
-      } finally {
-        if (fetchInFlight?.key === fetchKey) fetchInFlight = null;
+      let overrides: ChannelOverrideItem[] = [];
+      if (channelId) {
+        overrides = await channelApi.getOverrides(channelId).catch(() => []);
       }
-    })();
 
-    fetchInFlight = { key: fetchKey, promise };
+      cache.update((c) => ({
+        ...c,
+        spaceId,
+        channelId,
+        roles,
+        members,
+        channelOverrides: channelId ? { ...c.channelOverrides, [channelId]: overrides } : c.channelOverrides,
+        loading: false,
+      }));
+    } catch {
+      cache.update((c) => ({ ...c, loading: false }));
+    }
   });
 
   const effective = derived(
@@ -150,39 +128,29 @@ function createPermissionsStore() {
       const cid = channelId ?? ui.activeChannelId;
       if (!sid) return;
 
-      // Deduplicate concurrent refresh calls
-      const fetchKey = `refresh:${sid}:${cid ?? ''}`;
-      if (fetchInFlight?.key === fetchKey) return;
+      try {
+        const [roles, members] = await Promise.all([
+          roleApi.list(sid).catch(() => []),
+          memberApi.list(sid).catch(() => []),
+        ]);
 
-      const promise = (async () => {
-        try {
-          const [roles, members] = await Promise.all([
-            roleApi.list(sid).catch(() => []),
-            memberApi.list(sid).catch(() => []),
-          ]);
-
-          let overrides: ChannelOverrideItem[] = [];
-          if (cid) {
-            overrides = await channelApi.getOverrides(cid).catch(() => []);
-          }
-
-          cache.update((c) => ({
-            ...c,
-            spaceId: sid,
-            channelId: cid,
-            roles,
-            members,
-            channelOverrides: cid ? { ...c.channelOverrides, [cid]: overrides } : c.channelOverrides,
-            loading: false,
-          }));
-        } catch {
-          // ignore
-        } finally {
-          if (fetchInFlight?.key === fetchKey) fetchInFlight = null;
+        let overrides: ChannelOverrideItem[] = [];
+        if (cid) {
+          overrides = await channelApi.getOverrides(cid).catch(() => []);
         }
-      })();
 
-      fetchInFlight = { key: fetchKey, promise };
+        cache.update((c) => ({
+          ...c,
+          spaceId: sid,
+          channelId: cid,
+          roles,
+          members,
+          channelOverrides: cid ? { ...c.channelOverrides, [cid]: overrides } : c.channelOverrides,
+          loading: false,
+        }));
+      } catch {
+        // ignore
+      }
     },
 
     getMemberHighestRole(member: MemberInfo | null | undefined, isOwner = false) {
@@ -226,6 +194,51 @@ function createPermissionsStore() {
       const isActorOwner = (space?.isOwner ?? false) || (space?.ownerId === myId);
 
       return utilCanActorManageRole(myId, targetRole, c.roles, c.members, isActorOwner);
+    },
+
+    /** Evaluate a specific user's permission in a space (e.g. whether sender can @everyone/@here). */
+    canUserInSpace(spaceId: string | null | undefined, userId: string | null | undefined, perm: string): boolean {
+      if (!spaceId) return true; // DMs & Group DMs allow @everyone/@here
+      if (!userId) return false;
+      const spaces = get(spaceStore);
+      const sp = spaces.spaces.find((s) => s.id === spaceId);
+      if (sp && sp.ownerId === userId) return true;
+      const c = get(cache);
+      if (c.spaceId === spaceId) {
+        const member = c.members.find((m) => m.userId === userId);
+        const defaultRole = c.roles.find((r) => r.isDefault || r.name === '@everyone');
+        const userRoles = c.roles.filter(
+          (r) => (defaultRole && r.id === defaultRole.id) || (member?.roleIds?.includes(r.id))
+        );
+        return userRoles.some((r) => r.permissions.includes('administrator') || r.permissions.includes(perm));
+      }
+      return false;
+    },
+
+    async canUserInSpaceAsync(spaceId: string | null | undefined, userId: string | null | undefined, perm: string): Promise<boolean> {
+      if (!spaceId) return true;
+      if (!userId) return false;
+      const spaces = get(spaceStore);
+      const sp = spaces.spaces.find((s) => s.id === spaceId);
+      if (sp && sp.ownerId === userId) return true;
+      const c = get(cache);
+      if (c.spaceId === spaceId) {
+        return this.canUserInSpace(spaceId, userId, perm);
+      }
+      try {
+        const [roles, members] = await Promise.all([
+          roleApi.list(spaceId).catch(() => [] as RoleInfo[]),
+          memberApi.list(spaceId).catch(() => [] as MemberInfo[]),
+        ]);
+        const member = members.find((m) => m.userId === userId);
+        const defaultRole = roles.find((r) => r.isDefault || r.name === '@everyone');
+        const userRoles = roles.filter(
+          (r) => (defaultRole && r.id === defaultRole.id) || (member?.roleIds?.includes(r.id))
+        );
+        return userRoles.some((r) => r.permissions.includes('administrator') || r.permissions.includes(perm));
+      } catch {
+        return false;
+      }
     },
   };
 }

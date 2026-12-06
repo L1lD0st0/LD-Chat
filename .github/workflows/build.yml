@@ -29,7 +29,6 @@ env:
   VEILANON_R2_BUCKET: ${{ secrets.VEILANON_R2_BUCKET }}
   VEILANON_UPSTASH_REDIS_REST_URL: ${{ secrets.VEILANON_UPSTASH_REDIS_REST_URL }}
   VEILANON_QDRANT_URL: ${{ secrets.VEILANON_QDRANT_URL }}
-  VEILANON_OLLAMA_URL: ${{ secrets.VEILANON_OLLAMA_URL }}
   VEILANON_TENOR_API_KEY: ${{ secrets.VEILANON_TENOR_API_KEY }}
   VEILANON_GIPHY_API_KEY: ${{ secrets.VEILANON_GIPHY_API_KEY }}
 
@@ -50,7 +49,7 @@ jobs:
         shell: pwsh
         run: |
           Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "C:\Users\runneradmin\.cargo" -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
           Add-MpPreference -ExclusionPath "$PWD" -ErrorAction SilentlyContinue
 
       - name: Setup Node.js 22
@@ -74,7 +73,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libfuse2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm
 
       - name: Install frontend dependencies
         run: npm ci --prefer-offline
@@ -107,7 +106,7 @@ jobs:
         shell: pwsh
         run: |
           Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "C:\Users\runneradmin\.cargo" -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
           Add-MpPreference -ExclusionPath "$PWD" -ErrorAction SilentlyContinue
 
       - name: Setup Node.js 22
@@ -131,7 +130,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libfuse2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm
 
       - name: Install frontend dependencies
         run: npm ci --prefer-offline
@@ -156,7 +155,6 @@ jobs:
           VEILANON_QDRANT_URL: ${{ secrets.VEILANON_QDRANT_URL }}
           VEILANON_TENOR_API_KEY: ${{ secrets.VEILANON_TENOR_API_KEY }}
           VEILANON_GIPHY_API_KEY: ${{ secrets.VEILANON_GIPHY_API_KEY }}
-          VEILANON_OLLAMA_URL: ${{ secrets.VEILANON_OLLAMA_URL }}
         with:
           tagName: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.0.1' }}
           releaseName: "veilanon ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'v0.0.1' }}"
@@ -216,7 +214,7 @@ jobs:
             src-tauri/target/release/bundle/**/*_x64-setup.exe
 
   # ---------------------------------------------------------------------------
-  # Finalize: collects all matrix packages, publishes to release & uploads unified SHA256SUMS.txt
+  # Finalize: cleans redundant release assets & uploads single SHA256SUMS.txt
   # ---------------------------------------------------------------------------
   finalize-release:
     name: Finalize Release (Checksums & Asset Cleanup)
@@ -228,14 +226,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all matrix build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: all_artifacts
-          pattern: veilanon-release-*
-          merge-multiple: true
-
-      - name: Publish all packages to release and generate unified SHA256SUMS.txt
+      - name: Cleanup redundant files and generate unified SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
@@ -244,56 +235,24 @@ jobs:
           mkdir -p release_assets
           cd release_assets
           
-          echo "Copying downloaded workflow artifacts..."
-          if [ -d "../all_artifacts" ]; then
-            find ../all_artifacts -type f \( \
-              -name "*.deb" -o \
-              -name "*.rpm" -o \
-              -name "*.AppImage" -o \
-              -name "*.dmg" -o \
-              -name "*.app.tar.gz" -o \
-              -name "*.tar.gz" -o \
-              -name "*.msi" -o \
-              -name "*.zip" -o \
-              -name "*_x64-setup.exe" -o \
-              -name "*_x64_en-US.msi" \
-            \) -exec cp -f {} . \;
-          fi
-
-          echo "Downloading existing release assets for fallback..."
+          echo "Downloading assets for $TARGET_TAG..."
           gh release download "$TARGET_TAG" --dir . || true
           
           # Delete known redundant or intermediate files from release
-          for unwanted in *.sha256 Trust-Certificate.bat veilanon-ca.cer veilanon-setup.exe veilanon_aarch64.app.tar.gz veilanon_0.0.1_x64.exe veilanon_0.0.2_x64.exe veilanon_0.0.2_x64.tar.gz veilanon_0.0.2_x64.zip control.tar.gz data.tar.gz; do
+          for unwanted in *.sha256 Trust-Certificate.bat veilanon-ca.cer veilanon-setup.exe veilanon_aarch64.app.tar.gz veilanon_0.0.1_x64.exe veilanon_0.0.2_x64.exe veilanon_0.0.2_x64.tar.gz veilanon_0.0.2_x64.zip; do
             if [ -f "$unwanted" ]; then
-              echo "Removing unwanted asset: $unwanted"
+              echo "Removing unwanted asset from release: $unwanted"
               gh release delete-asset "$TARGET_TAG" "$unwanted" -y || true
               rm -f "$unwanted"
             fi
           done
           
-          # Ensure release exists
-          gh release view "$TARGET_TAG" || gh release create "$TARGET_TAG" --title "veilanon $TARGET_TAG" --notes "Official release binaries for veilanon." || true
-          
+          # Exclude SBOM and existing SHA256SUMS from hash generation
           rm -f SHA256SUMS.txt
-          
-          # Upload all valid package binaries to release
-          for f in *; do
-            if [ -f "$f" ] && [ "$f" != "SHA256SUMS.txt" ]; then
-              echo "Uploading package $f to release $TARGET_TAG..."
-              for i in {1..5}; do
-                if gh release upload "$TARGET_TAG" "$f" --clobber; then
-                  echo "Successfully uploaded $f"
-                  break
-                fi
-                sleep 5
-              done
-            fi
-          done
           
           count=$(ls -1 | wc -l)
           if [ "$count" -gt 0 ]; then
-            echo "Generating SHA256SUMS.txt for all packages..."
+            echo "Generating SHA256SUMS.txt for remaining valid packages..."
             sha256sum * > SHA256SUMS.txt
             cat SHA256SUMS.txt
             gh release upload "$TARGET_TAG" SHA256SUMS.txt --clobber

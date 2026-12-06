@@ -3,6 +3,7 @@
   import type { ChannelType } from '$lib/api/tauri';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Icon from '../ui/Icon.svelte';
 
   const ui = $derived($uiStore);
@@ -11,7 +12,6 @@
 
   let channelType = $state<ChannelType>('text');
   let channelName = $state('');
-  let isE2ee = $state(false);
   let isSubmitting = $state(false);
   let validationError = $state<string | null>(null);
 
@@ -78,11 +78,11 @@
 
     isSubmitting = true;
     try {
-      await spaceStore.createChannel(spaceId, formatted, channelType, undefined, isE2ee);
+      await spaceStore.createChannel(spaceId, formatted, channelType, undefined, true);
       toastStore.success(`'#${formatted}' kanalı oluşturuldu.`);
       uiStore.closeModal();
     } catch (err) {
-      toastStore.error(`Kanal oluşturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Kanal oluşturulamadı, lütfen tekrar dene.'));
     } finally {
       isSubmitting = false;
     }
@@ -144,24 +144,6 @@
     {#if validationError}
       <div class="veil-form-error">{validationError}</div>
     {/if}
-  </div>
-
-  <div class="veil-e2ee-toggle-card">
-    <div class="veil-e2ee-toggle-info">
-      <div class="veil-e2ee-toggle-title">
-        <Icon name="lock" size={15} />
-        <span>Uçtan Uca Şifreleme (MLS E2EE)</span>
-      </div>
-      <div class="veil-e2ee-toggle-desc">
-        Mesajlar ve medya cihazında şifrelenir; sunucu veya aracılar içeriği göremez.
-      </div>
-    </div>
-    <label class="veil-toggle" aria-label="MLS Uçtan Uca Şifreleme">
-      <input type="checkbox" bind:checked={isE2ee} />
-      <span class="veil-toggle-track">
-        <span class="veil-toggle-thumb"></span>
-      </span>
-    </label>
   </div>
 
   <div class="veil-create-channel-actions">
@@ -328,32 +310,6 @@
     color: var(--veil-danger);
     font-size: var(--text-xs);
     margin-top: var(--space-2);
-  }
-  .veil-e2ee-toggle-card {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: var(--space-3) var(--space-4);
-    background: var(--veil-bg-elevated);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    gap: var(--space-3);
-  }
-  .veil-e2ee-toggle-info {
-    flex: 1;
-  }
-  .veil-e2ee-toggle-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--veil-text-primary);
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
-  .veil-e2ee-toggle-desc {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    margin-top: 2px;
   }
   .veil-create-channel-actions {
     display: flex;

@@ -77,7 +77,7 @@ export const ALL_PERMISSIONS: PermissionDef[] = [
   {
     id: 'manage_webhooks',
     label: 'Webhook & Entegrasyonları Yönet',
-    desc: 'Discord köprüsü ve harici bot webhook entegrasyonlarını ekleyebilir, güncelleyebilir veya kaldırabilir.',
+    desc: 'Harici webhook ve bot entegrasyonlarını ekleyebilir, güncelleyebilir veya kaldırabilir.',
     category: 'general',
     icon: 'megaphone',
   },

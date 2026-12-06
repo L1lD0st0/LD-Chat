@@ -17,10 +17,8 @@ import {
   assertThrowsAsync,
   TorMockProvider,
   IpTraceMockProvider,
-  DohMockProvider,
   PwnedPasswordsMockProvider,
   UrlHausMockProvider,
-  MultiDohBenchmarkMockProvider,
   LinkPreviewMockProvider,
   ClockSkewMockProvider,
   TauriIpcMockRouter,
@@ -125,20 +123,6 @@ export async function runTier3Tests(reporter) {
     assertGreaterThanOrEqual(remaining, 29, 'Message not prematurely expired due to client clock drift');
   });
 
-  // ── Pairwise 6: Encrypted DoH Test + Tor Anonymity Verification ───────
-  await reporter.test({ id: 'P06', name: 'DoH Test + Tor Check' }, 'P06 Comprehensive privacy hub audit runs DoH and Tor checks concurrently', async () => {
-    const ipc = new TauriIpcMockRouter();
-    ipc.torProvider.setTorExit(true, '185.220.101.5');
-
-    const [torRes, dohRes] = await Promise.all([
-      ipc.invoke('check_tor_status'),
-      ipc.invoke('check_doh_status'),
-    ]);
-
-    assertEqual(torRes.isTor, true, 'Tor check confirms anonymity');
-    assertEqual(dohRes.doh_working, true, 'DoH confirms encrypted DNS');
-  });
-
   // ── Pairwise 7: Streamer Mode + Diagnostics / Log Export ──────────────
   await reporter.test({ id: 'P07', name: 'Streamer Mode + Diagnostics Export' }, 'P07 Streamer mode redacts file paths and diagnostic paths in logs', async () => {
     const ipc = new TauriIpcMockRouter();
@@ -176,16 +160,6 @@ export async function runTier3Tests(reporter) {
     // Simulate user pressing Escape key
     ui.closeModal();
     assertEqual(ui.get().openModal, null, 'Modal cleanly closed by Esc');
-  });
-
-  // ── Pairwise 10: Multi-DoH Benchmark + Privacy Settings ────────────
-  await reporter.test({ id: 'P010', name: 'Multi-DoH + Privacy Settings' }, 'P010 Multi-DoH benchmark respects zero-telemetry settings and reports latencies', async () => {
-    const ipc = new TauriIpcMockRouter();
-    await ipc.invoke('save_settings', { input: { telemetryEnabled: false } });
-
-    const dohRes = await ipc.invoke('check_multi_doh_status');
-    assertEqual(dohRes.providers.length, 5, 'All 5 providers queried');
-    assertEqual(dohRes.censorshipTamperDetected, false, 'Clean network benchmark');
   });
 
   // ── Pairwise 11: Trusted Domains Whitelist + URLhaus Scanner ──────────

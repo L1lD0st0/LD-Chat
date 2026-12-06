@@ -70,10 +70,8 @@ export function installWebviewGuard(): () => void {
   };
 
   const ALLOWED_EXTERNAL_HOSTS = new Set([
-    'veilanon.com',
-    'www.veilanon.com',
-    'veilanon.online',
-    'veilanon.info',
+    'example.com',
+    'www.example.com',
     'github.com',
     'aegissoft.com.tr',
     'www.aegissoft.com.tr',

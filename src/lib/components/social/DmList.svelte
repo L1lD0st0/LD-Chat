@@ -1,106 +1,183 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { spaceStore } from '$lib/stores/spaces';
+  import { onMount, onDestroy } from 'svelte';
+  import { spaceStore, type Channel } from '$lib/stores/spaces';
+  import { friendsStore } from '$lib/stores/friends';
+  import { mediaStore } from '$lib/stores/media';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
-  import ContextMenu from '../ui/ContextMenu.svelte';
-  import type { ContextMenuItem } from '../ui/ContextMenu.svelte';
+  import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
 
   const spaces = $derived($spaceStore);
-  const ui = $derived($uiStore);
-  import { friendsStore } from '$lib/stores/friends';
   const friends = $derived($friendsStore);
+  const media = $derived($mediaStore);
+  const ui = $derived($uiStore);
+
+  const friendById = $derived(new Map(friends.friends.map(f => [f.userId, f])));
 
   let search = $state('');
-  function dmAvatarFallback(dm: { avatarHash?: string | null; peerId?: string | null; name: string }) {
-    if (dm.avatarHash) return dm.avatarHash;
-    if (dm.peerId) {
-      const f = friends.friends.find(x => x.userId === dm.peerId);
-      if (f?.avatarHash) return f.avatarHash;
+
+  function resolveDmMeta(dm: Channel) {
+    const isGroup = dm.channelType === 'group_dm';
+    if (isGroup) {
+      return {
+        isGroup: true,
+        name: dm.name || 'Grup Sohbeti',
+        avatarHash: null as string | null,
+        presence: null as 'online' | 'away' | 'dnd' | 'offline' | null,
+        peerId: null as string | null,
+        username: '',
+      };
     }
-    return null;
+    const peer = dm.peerId ? friendById.get(dm.peerId) : undefined;
+    const rawPresence = peer?.onlineStatus ?? dm.onlineStatus ?? 'offline';
+    const presence = (rawPresence === 'invisible' ? 'offline' : rawPresence) as 'online' | 'away' | 'dnd' | 'offline';
+    return {
+      isGroup: false,
+      name: peer?.displayName || peer?.username || dm.name || 'Direkt Mesaj',
+      avatarHash: peer?.avatarHash ?? dm.avatarHash ?? null,
+      presence,
+      peerId: dm.peerId ?? peer?.userId ?? null,
+      username: peer?.username ?? '',
+    };
   }
-  function dmPeerId(dm: { peerId?: string | null; id: string }) { return (dm as any).peerId ?? null; }
-  const dms = $derived(
-    (() => {
-      const q = search.trim().toLowerCase().replace(/^@/, '');
-      const base = spaces.dmChannels;
-      if (!q) return base;
-      return base.filter(d => d.name.toLowerCase().includes(q) || d.id.toLowerCase().includes(q));
-    })()
-  );
+
+  const dms = $derived.by(() => {
+    const q = search.trim().toLowerCase().replace(/^@/, '');
+    const hiddenSet = new Set(spaces.hiddenDmIds);
+    return spaces.dmChannels.filter(dm => {
+      const meta = resolveDmMeta(dm);
+      if (q) {
+        return (
+          meta.name.toLowerCase().includes(q) ||
+          (meta.username && meta.username.toLowerCase().includes(q)) ||
+          dm.id.toLowerCase().includes(q)
+        );
+      }
+      if (hiddenSet.has(dm.id) && ui.activeDmId !== dm.id && dm.unreadCount === 0) {
+        return false;
+      }
+      return true;
+    });
+  });
 
   let menuOpen = $state(false);
   let menuX = $state(0);
   let menuY = $state(0);
   let menuItems = $state<ContextMenuItem[]>([]);
 
-  let unlisten: (() => void) | null = null;
+  const unlistens: Array<() => void> = [];
   let dmReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   function debouncedLoadDms() {
     if (dmReloadTimer) clearTimeout(dmReloadTimer);
-    dmReloadTimer = setTimeout(() => spaceStore.loadDms(), 300);
+    dmReloadTimer = setTimeout(() => void spaceStore.loadDms(), 300);
   }
 
   onMount(() => {
-    spaceStore.loadDms();
+    void spaceStore.loadDms();
     if ('__TAURI_INTERNALS__' in window) {
       import('@tauri-apps/api/event').then(({ listen }) => {
-        listen('channels:changed', () => {
-          debouncedLoadDms();
-        });
-        listen('presence:changed', () => {
-          debouncedLoadDms();
-        });
-        listen<{ type: string }>('veilanon:broadcast', (e) => {
+        listen('channels:changed', () => debouncedLoadDms()).then(u => unlistens.push(u)).catch(() => {});
+        listen('presence:changed', () => debouncedLoadDms()).then(u => unlistens.push(u)).catch(() => {});
+        listen<{ type?: string }>('veilanon:broadcast', (e) => {
           if (e.payload?.type === 'presence') {
             debouncedLoadDms();
           }
-        });
+        }).then(u => unlistens.push(u)).catch(() => {});
       }).catch(() => {});
     }
   });
 
-  async function deleteDmChat(dm: { id: string; name: string }) {
-    const ok = await uiStore.confirm(
-      `"${dm.name}" ile olan sohbet geçmişi ve DM kanalı tamamen silinecek. Bu işlem geri alınamaz.`,
-      { title: 'Sohbeti Sil', confirmLabel: 'Sil', danger: true }
-    );
-    if (!ok) return;
+  onDestroy(() => {
+    for (const u of unlistens) {
+      u();
+    }
+    if (dmReloadTimer) clearTimeout(dmReloadTimer);
+  });
+
+  async function startCallInDm(dmId: string, withCamera: boolean) {
+    uiStore.navigateDm(dmId);
     try {
-      const { messageStore } = await import('$lib/stores/messages');
-      await messageStore.clearChannel(dm.id).catch(() => {});
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('channels_delete', { channelId: dm.id }).catch(() => {});
-      await spaceStore.loadDms();
-      if (uiStore) {
-        const cur = (await import('svelte/store')).get(uiStore);
-        if (cur.activeDmId === dm.id) uiStore.navigate(null, null);
+      if (media.isInCall && media.channelId === dmId) {
+        if (withCamera && !media.isCameraOn) {
+          await mediaStore.toggleCamera();
+        }
+        return;
       }
-      toastStore.success('Sohbet silindi.');
+      if (media.isInCall) {
+        await mediaStore.switchVoiceChannel(dmId, withCamera);
+      } else {
+        await mediaStore.joinVoice(dmId, withCamera);
+      }
     } catch (err) {
-      toastStore.error(`Silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      const msg = String(err);
+      if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
+        toastStore.error(humanizeError(err, 'Arama başlatılamadı.'));
+      }
     }
   }
 
-  function openDmMenu(e: MouseEvent, dm: { id: string; name: string }) {
+  function hideDm(dmId: string) {
+    spaceStore.hideDm(dmId);
+    if (ui.activeDmId === dmId) {
+      uiStore.navigate(null, null);
+    }
+  }
+
+  function openDmMenu(e: MouseEvent, dm: Channel) {
     e.preventDefault();
     e.stopPropagation();
-    menuItems = [
+    const meta = resolveDmMeta(dm);
+    const items: ContextMenuItem[] = [
       {
         label: 'Sohbeti Aç',
         icon: 'chat',
         onClick: () => uiStore.navigateDm(dm.id),
       },
       {
+        label: 'Sesli Ara',
+        icon: 'phone',
+        onClick: () => void startCallInDm(dm.id, false),
+      },
+      {
+        label: 'Görüntülü Ara',
+        icon: 'video',
+        onClick: () => void startCallInDm(dm.id, true),
+      },
+    ];
+
+    if (!meta.isGroup && meta.peerId) {
+      items.push({
+        label: 'Profili Gör',
+        icon: 'user',
+        onClick: () => {
+          uiStore.openModal('user-profile', {
+            userId: meta.peerId!,
+            username: meta.username || meta.name,
+            displayName: meta.name,
+            avatarHash: meta.avatarHash,
+            onlineStatus: meta.presence ?? 'offline',
+          });
+        },
+      });
+    }
+
+    items.push(
+      { label: '', separator: true },
+      {
+        label: 'Sohbeti Gizle',
+        icon: 'x',
+        onClick: () => hideDm(dm.id),
+      },
+      {
         label: 'DM Bağlantısını Kopyala',
         icon: 'link',
         onClick: async () => {
-          await copyText(`https://veilanon.com/dm/${dm.id}`);
+          await copyText(`https://example.com/dm/${dm.id}`);
           toastStore.success('DM bağlantısı kopyalandı.');
         },
       },
@@ -112,14 +189,9 @@
           toastStore.success('ID kopyalandı.');
         },
       },
-      { label: '', separator: true },
-      {
-        label: 'Sohbeti Sil',
-        icon: 'trash',
-        danger: true,
-        onClick: () => void deleteDmChat(dm),
-      },
-    ];
+    );
+
+    menuItems = items;
     menuX = e.clientX;
     menuY = e.clientY;
     menuOpen = true;
@@ -128,9 +200,24 @@
 
 <div class="veil-dm-search">
   <Icon name="search" size={13} />
-  <input class="veil-dm-search-input" bind:value={search} placeholder="Ara — DM veya grup adı" maxlength={40} aria-label="Direkt mesajlarda ara" />
+  <input
+    class="veil-dm-search-input"
+    bind:value={search}
+    placeholder="Ara — DM veya grup adı"
+    maxlength={40}
+    aria-label="Direkt mesajlarda ara"
+  />
   {#if search}
-    <button class="btn-icon" style="width:20px;height:20px;" onclick={() => (search = '')} title="Temizle"><Icon name="x" size={12} /></button>
+    <button
+      type="button"
+      class="btn-icon"
+      style="width:20px;height:20px;"
+      onclick={() => (search = '')}
+      title="Temizle"
+      aria-label="Aramayı temizle"
+    >
+      <Icon name="x" size={12} />
+    </button>
   {/if}
 </div>
 
@@ -138,84 +225,98 @@
   {#if dms.length === 0}
     <div class="veil-dm-empty">
       <div class="veil-dm-empty-icon" aria-hidden="true">
-        <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-3-.4-4.2-1.1L3 20l1.1-5.3a8.5 8.5 0 1 1 16.9-3.2Z"/>
-          <path d="M8 11.5h.01M12 11.5h.01M16 11.5h.01"/>
-        </svg>
+        <Icon name="chat" size={32} />
       </div>
-      <p class="veil-dm-empty-title">Gelen kutusu bomboş… kriket sesleri geliyor 🦗</p>
-      <p class="veil-dm-empty-hint">Bir arkadaşını seçip ilk mesajı at, dedikodunun veya projenin fitilini ateşle! 🚀</p>
+      <p class="veil-dm-empty-title">Henüz açık sohbet yok</p>
+      <p class="veil-dm-empty-hint">Arkadaşlar sekmesinden birine tıklayarak 1:1 özel sohbet veya arama başlatabilirsin.</p>
     </div>
   {:else}
     {#each dms as dm (dm.id)}
-      <div
-        class="veil-dm-row"
-        class:active={ui.activeDmId === dm.id}
-        oncontextmenu={(e) => openDmMenu(e, dm)}
-        role="group"
-      >
+      {@const meta = resolveDmMeta(dm)}
+      <div class="veil-dm-row-wrap">
         <button
-          class="veil-dm-avatar-btn"
-          onclick={(e) => {
-            e.stopPropagation();
-            const pid = dmPeerId(dm);
-            const av = dmAvatarFallback(dm);
-            if (pid) {
-              uiStore.openModal('user-profile', { userId: pid, username: dm.name, displayName: dm.name, avatarHash: av, onlineStatus: (dm as any).onlineStatus ?? 'offline' });
-            } else {
-              uiStore.openModal('user-profile', { userId: dm.id, username: dm.name, displayName: dm.name, avatarHash: av, onlineStatus: (dm as any).onlineStatus ?? 'offline' });
-            }
-          }}
-          title="Profili Gör"
-          aria-label="Profili gör"
-        >
-          <Avatar
-            name={dm.name}
-            hash={dmAvatarFallback(dm)}
-            presence={dm.onlineStatus as 'online' | 'away' | 'dnd' | 'offline' | 'invisible' | null | undefined}
-            size="sm"
-          />
-        </button>
-        <button
-          class="veil-dm-main"
+          type="button"
+          class="veil-dm-row"
+          class:active={ui.activeDmId === dm.id}
           onclick={() => uiStore.navigateDm(dm.id)}
-          aria-label="Sohbeti aç"
+          oncontextmenu={(e) => openDmMenu(e, dm)}
         >
+          {#if meta.isGroup}
+            <div class="veil-dm-group-avatar" aria-hidden="true">
+              <Icon name="users" size={14} />
+            </div>
+          {:else}
+            <Avatar
+              name={meta.name}
+              hash={meta.avatarHash}
+              presence={meta.presence}
+              size="sm"
+            />
+          {/if}
           <div class="veil-dm-info">
-            <div class="veil-dm-name">{dm.name}</div>
+            <div class="veil-dm-name">{meta.name}</div>
+            {#if meta.isGroup}
+              <span class="veil-dm-tag">Grup</span>
+            {/if}
             {#if dm.unreadCount > 0}
               <span class="veil-badge veil-dm-badge">{dm.unreadCount > 99 ? '99+' : dm.unreadCount}</span>
             {/if}
           </div>
           {#if dm.isE2ee}
-            <Icon name="lock" size={12} />
+            <span class="veil-dm-lock" title="Uçtan uca şifreli"><Icon name="lock" size={11} /></span>
           {/if}
+        </button>
+        <button
+          type="button"
+          class="veil-dm-hide-btn"
+          title="Sohbeti gizle"
+          aria-label="{meta.name} sohbetini gizle"
+          onclick={(e) => {
+            e.stopPropagation();
+            hideDm(dm.id);
+          }}
+        >
+          <Icon name="x" size={12} />
         </button>
       </div>
     {/each}
   {/if}
 </div>
 
-{#if menuOpen}
-  <ContextMenu
-    x={menuX}
-    y={menuY}
-    items={menuItems}
-    onClose={() => (menuOpen = false)}
-  />
-{/if}
+<ContextMenu
+  open={menuOpen}
+  x={menuX}
+  y={menuY}
+  items={menuItems}
+  onClose={() => (menuOpen = false)}
+/>
 
 <style>
   .veil-dm-search {
-    display: flex; align-items: center; gap: 6px;
-    background: var(--veil-bg-void); border: 1px solid var(--veil-border); border-radius: var(--radius-md);
-    padding: 6px 8px; color: var(--veil-text-muted); margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--veil-bg-void);
+    border: 1px solid var(--veil-border);
+    border-radius: var(--radius-md);
+    padding: 6px 8px;
+    color: var(--veil-text-muted);
+    margin-bottom: 6px;
   }
   .veil-dm-search-input {
-    flex: 1; min-width: 0; background: transparent; border: none; outline: none;
-    color: var(--veil-text-primary); font-size: var(--text-sm);
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--veil-text-primary);
+    font-size: var(--text-sm);
   }
-  .veil-dm-list { display: flex; flex-direction: column; gap: 2px; }
+  .veil-dm-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
   .veil-dm-empty {
     display: flex;
     flex-direction: column;
@@ -228,63 +329,119 @@
   .veil-dm-empty-icon {
     color: var(--veil-brand);
     background: var(--veil-brand-subtle);
-    width: 72px;
-    height: 72px;
+    width: 64px;
+    height: 64px;
     border-radius: var(--radius-2xl);
     display: flex;
     align-items: center;
     justify-content: center;
     margin-bottom: var(--space-1);
   }
-  .veil-dm-empty-title { font-weight: 600; color: var(--veil-text-secondary); }
-  .veil-dm-empty-hint { font-size: var(--text-sm); line-height: var(--leading-relaxed); max-width: 34ch; }
-  .veil-dm-row {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    border: none;
-    background: transparent;
-    border-radius: var(--radius-md);
+  .veil-dm-empty-title {
+    font-weight: 600;
     color: var(--veil-text-secondary);
-    transition: background var(--t-fast), color var(--t-fast);
-    text-align: left;
-    position: relative;
   }
-  .veil-dm-row:hover { background: var(--veil-channel-hover); color: var(--veil-text-primary); }
-  .veil-dm-row.active { background: var(--veil-channel-active); color: var(--veil-text-primary); font-weight: 500; }
-  .veil-dm-avatar-btn {
-    background: transparent;
-    border: none;
-    padding: 0;
-    margin: 0;
-    cursor: pointer;
+  .veil-dm-empty-hint {
+    font-size: var(--text-sm);
+    line-height: var(--leading-relaxed);
+    max-width: 34ch;
+  }
+  .veil-dm-row-wrap {
+    position: relative;
     display: flex;
     align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-full);
-    outline: none;
-    flex-shrink: 0;
-    transition: transform var(--t-fast);
   }
-  .veil-dm-avatar-btn:hover {
-    transform: scale(1.08);
-  }
-  .veil-dm-main {
+  .veil-dm-row {
     flex: 1;
     min-width: 0;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    background: transparent;
+    gap: var(--space-2);
+    padding: 6px 28px 6px var(--space-2);
     border: none;
-    padding: 0;
-    margin: 0;
+    background: transparent;
+    border-radius: var(--radius-md);
     cursor: pointer;
-    color: inherit;
+    color: var(--veil-text-secondary);
+    transition: background var(--t-fast), color var(--t-fast);
     text-align: left;
   }
-  .veil-dm-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--space-2); }
-  .veil-dm-name { font-size: var(--text-base); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .veil-dm-badge { flex-shrink: 0; }
+  .veil-dm-row:hover {
+    background: var(--veil-channel-hover);
+    color: var(--veil-text-primary);
+  }
+  .veil-dm-row.active {
+    background: var(--veil-channel-active);
+    color: var(--veil-text-primary);
+    font-weight: 600;
+  }
+  .veil-dm-group-avatar {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-full);
+    background: var(--veil-brand-subtle);
+    border: 1px solid var(--veil-brand-border);
+    color: var(--veil-brand);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .veil-dm-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .veil-dm-name {
+    font-size: 15px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-dm-tag {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--veil-text-muted);
+    background: var(--veil-bg-surface);
+    padding: 1px 5px;
+    border-radius: var(--radius-sm);
+    flex-shrink: 0;
+  }
+  .veil-dm-badge {
+    flex-shrink: 0;
+  }
+  .veil-dm-lock {
+    color: var(--veil-e2ee);
+    opacity: 0.7;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+  .veil-dm-hide-btn {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--veil-text-muted);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-fast), color var(--t-fast), background var(--t-fast);
+  }
+  .veil-dm-row-wrap:hover .veil-dm-hide-btn,
+  .veil-dm-row-wrap:focus-within .veil-dm-hide-btn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .veil-dm-hide-btn:hover {
+    color: var(--veil-text-primary);
+    background: var(--veil-bg-overlay);
+  }
 </style>

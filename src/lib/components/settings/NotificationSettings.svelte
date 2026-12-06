@@ -278,7 +278,7 @@
           onclick={() => {
             const now = Date.now();
             void toastStore.notifyMessage({
-              senderName: 'veilanon Bot',
+              senderName: 'LD Chat Bot',
               content: `Bildirimleriniz ve ses efektleriniz başarıyla yapılandırıldı! 🔔 (${new Date().toLocaleTimeString('tr-TR')})`,
               channelName: 'genel',
               isMention: false,
@@ -296,7 +296,7 @@
     </div>
 
     <p class="veil-settings-row-desc veil-note">
-      veilanon tüm bildirimleri Web Audio API ile sıfır gecikmeli ve yerel olarak sentezler; gizlilik ayarlarınıza tam uyum sağlar.
+      LD Chat tüm bildirimleri Web Audio API ile sıfır gecikmeli ve yerel olarak sentezler; gizlilik ayarlarınıza tam uyum sağlar.
     </p>
   {/if}
 </section>

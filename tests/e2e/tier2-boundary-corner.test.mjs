@@ -17,10 +17,8 @@ import {
   assertThrowsAsync,
   TorMockProvider,
   IpTraceMockProvider,
-  DohMockProvider,
   PwnedPasswordsMockProvider,
   UrlHausMockProvider,
-  MultiDohBenchmarkMockProvider,
   LinkPreviewMockProvider,
   ClockSkewMockProvider,
   TauriIpcMockRouter,
@@ -136,57 +134,6 @@ export async function runTier2Tests(reporter) {
   });
 
   // ═══════════════════════════════════════════════════════════════════
-  // FEATURE 3: Encrypted DoH Test (Boundary & Negative)
-  // ═══════════════════════════════════════════════════════════════════
-  await reporter.test(FEATURES.DOH_TEST, '3.1 DoH test handles complete blackout when both resolvers are down', async () => {
-    const doh = new DohMockProvider();
-    doh.setBlocked('both');
-    const res = await doh.checkDohStatus();
-    assertEqual(res.cloudflare_ok, false, 'Cloudflare must be false');
-    assertEqual(res.google_ok, false, 'Google must be false');
-    assertEqual(res.doh_working, false, 'doh_working must be false');
-    assertEqual(res.latency_cloudflare_ms, 0, 'Latency 0 when down');
-    assertEqual(res.latency_google_ms, 0, 'Latency 0 when down');
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.2 DoH test handles zero latency edge cases', async () => {
-    const doh = new DohMockProvider();
-    doh.cloudflareLatency = 0;
-    doh.googleLatency = 0;
-    const res = await doh.checkDohStatus();
-    assertEqual(res.latency_cloudflare_ms, 0, 'Zero latency handled');
-    assertEqual(res.latency_google_ms, 0, 'Zero latency handled');
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.3 DoH test handles rapid repeated probing without state corruption', async () => {
-    const doh = new DohMockProvider();
-    for (let i = 0; i < 20; i++) {
-      const res = await doh.checkDohStatus();
-      assertEqual(res.doh_working, true, 'Continuous checks should remain true');
-    }
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.4 DoH test handles partial provider degradation (Cloudflare down, Google up)', async () => {
-    const doh = new DohMockProvider();
-    doh.setBlocked('cloudflare');
-    const res = await doh.checkDohStatus();
-    assertEqual(res.cloudflare_ok, false, 'Cloudflare is down');
-    assertEqual(res.google_ok, true, 'Google is up');
-    assertEqual(res.doh_working, true, 'doh_working remains true');
-  });
-
-  await reporter.test(FEATURES.DOH_TEST, '3.5 DoH test handles provider state flipping', async () => {
-    const doh = new DohMockProvider();
-    doh.setBlocked('cloudflare');
-    let res = await doh.checkDohStatus();
-    assertEqual(res.cloudflare_ok, false, 'Initially blocked');
-
-    doh.setBlocked(null);
-    res = await doh.checkDohStatus();
-    assertEqual(res.cloudflare_ok, true, 'Restored to working');
-  });
-
-  // ═══════════════════════════════════════════════════════════════════
   // FEATURE 4: k-Anonymity Password Leak Check (Boundary & Negative)
   // ═══════════════════════════════════════════════════════════════════
   await reporter.test(FEATURES.PASSWORD_CHECK, '4.1 Password check rejects empty or null prefix', async () => {
@@ -284,41 +231,24 @@ export async function runTier2Tests(reporter) {
   });
 
   // ═══════════════════════════════════════════════════════════════════
-  // FEATURE 6: Multi-Resolver DoH & Link Preview (Boundary & Corner)
+  // FEATURE 6: Privacy-Preserving Link Preview (Boundary & Corner)
   // ═══════════════════════════════════════════════════════════════════
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.1 Multi-DoH handles 100% blocked resolver outage cleanly', async () => {
-    const multiDoh = new MultiDohBenchmarkMockProvider();
-    multiDoh.providers.forEach(p => { p.isReachable = false; });
-    const res = await multiDoh.checkMultiDohStatus();
-    assertEqual(res.censorshipTamperDetected, true, 'Must detect tamper when all resolvers blocked');
-    assertEqual(res.fastestProvider, null, 'Fastest provider is null when all fail');
-    assertEqual(res.averageLatencyMs, 0, 'Average latency is 0 when all fail');
-  });
+  const linkPreviewFeature = { id: 6, name: 'Privacy-Preserving Link Preview' };
 
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.2 Multi-DoH single provider online handles fallback without NaN', async () => {
-    const multiDoh = new MultiDohBenchmarkMockProvider();
-    multiDoh.providers.forEach(p => { p.isReachable = false; });
-    multiDoh.providers[2].isReachable = true; // Quad9 only
-    multiDoh.providers[2].latencyMs = 45;
-    const res = await multiDoh.checkMultiDohStatus();
-    assertEqual(res.fastestProvider, 'Quad9', 'Only active provider becomes fastest');
-    assertEqual(res.averageLatencyMs, 45, 'Average latency matches single provider');
-  });
-
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.3 Link preview rejects private loopback SSRF addresses (127.0.0.1)', async () => {
+  await reporter.test(linkPreviewFeature, '6.3 Link preview rejects private loopback SSRF addresses (127.0.0.1)', async () => {
     const linkPreview = new LinkPreviewMockProvider();
     const res = await linkPreview.fetchLinkPreview('http://127.0.0.1/internal/admin');
     assertEqual(res.isSafe, false, 'Loopback IP must be flagged as unsafe');
     assertEqual(res.title, null, 'Must not extract metadata from private IP');
   });
 
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.4 Link preview rejects LAN RFC 1918 private subnets (192.168.1.1)', async () => {
+  await reporter.test(linkPreviewFeature, '6.4 Link preview rejects LAN RFC 1918 private subnets (192.168.1.1)', async () => {
     const linkPreview = new LinkPreviewMockProvider();
     const res = await linkPreview.fetchLinkPreview('http://192.168.1.1/router');
     assertEqual(res.isSafe, false, 'Private LAN IP must be flagged as unsafe');
   });
 
-  await reporter.test(FEATURES.MULTI_DOH_BENCHMARK, '6.5 Link preview handles empty or null input without throwing', async () => {
+  await reporter.test(linkPreviewFeature, '6.5 Link preview handles empty or null input without throwing', async () => {
     const linkPreview = new LinkPreviewMockProvider();
     const resEmpty = await linkPreview.fetchLinkPreview('');
     assertEqual(resEmpty.isSafe, false, 'Empty URL must not crash');

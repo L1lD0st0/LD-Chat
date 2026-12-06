@@ -1,19 +1,19 @@
-<script lang="ts" module>
-  const memberCache = new Map<string, MemberInfo[]>();
-  const roleCache = new Map<string, RoleInfo[]>();
-</script>
-
 <script lang="ts">
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { friendsStore } from '$lib/stores/friends';
   import { authStore } from '$lib/stores/auth';
-  import { memberApi, roleApi, dmApi, type MemberInfo, type RoleInfo, type PresenceStatus } from '$lib/api/tauri';
+  import { memberApi, roleApi, dmApi, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { permissionsStore } from '$lib/stores/permissions';
+  import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
   import Avatar from '../ui/Avatar.svelte';
+  import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { isDevMode } from '$lib/utils/devMode';
+  import { peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -22,6 +22,12 @@
   let roles = $state<RoleInfo[]>([]);
   let loading = $state(false);
 
+  // Stale-while-revalidate caches — a spinner is only allowed for a genuinely
+  // empty first load; every later refresh updates the list in place.
+  const memberCache = new Map<string, MemberInfo[]>();
+  const roleCache = new Map<string, RoleInfo[]>();
+  let loadSeq = 0;
+
   let menuOpen = $state(false);
   let menuX = $state(0);
   let menuY = $state(0);
@@ -29,70 +35,120 @@
 
   const spaceId = $derived(ui.activeSpaceId);
   const activeDmChannel = $derived($spaceStore.dmChannels.find(d => d.id === ui.activeDmId) ?? null);
-  const isGroupDm = $derived(activeDmChannel?.channelType === 'group_dm');
-  const targetId = $derived(spaceId || (isGroupDm ? ui.activeDmId : null));
+  const groupDmId = $derived(!spaceId && activeDmChannel?.channelType === 'group_dm' ? activeDmChannel.id : null);
   const isOwner = $derived(spaceId ? ($spaceStore.spaces.find(s => s.id === spaceId)?.isOwner ?? false) : false);
 
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
 
-  $effect(() => {
-    const id = targetId;
-    if (!id) {
+  function sameMemberList(a: MemberInfo[], b: MemberInfo[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      const x = a[i];
+      const y = b[i];
+      if (
+        x.userId !== y.userId ||
+        x.username !== y.username ||
+        x.displayName !== y.displayName ||
+        (x.avatarHash ?? null) !== (y.avatarHash ?? null) ||
+        x.onlineStatus !== y.onlineStatus ||
+        (x.isBot ?? false) !== (y.isBot ?? false) ||
+        x.roleIds.length !== y.roleIds.length ||
+        x.roleIds.some((id, idx) => id !== y.roleIds[idx])
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sameRoleList(a: RoleInfo[], b: RoleInfo[]): boolean {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i].id !== b[i].id || a[i].name !== b[i].name || a[i].color !== b[i].color) return false;
+    }
+    return true;
+  }
+
+  function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timeout')), ms);
+      promise.then(
+        (value) => { clearTimeout(timer); resolve(value); },
+        (err) => { clearTimeout(timer); reject(err); }
+      );
+    });
+  }
+
+  async function refreshMembers(targetSpaceId: string | null = spaceId, targetGroupDmId: string | null = groupDmId): Promise<void> {
+    if (!targetSpaceId && !targetGroupDmId) {
       members = [];
       roles = [];
+      loading = false;
       return;
     }
-    const cachedMembers = memberCache.get(id);
-    const cachedRoles = spaceId ? roleCache.get(id) : [];
-    if (cachedMembers && cachedMembers.length > 0) {
-      members = cachedMembers;
-      if (cachedRoles) roles = cachedRoles;
-      loading = false;
-    } else {
-      loading = true;
+
+    const seq = ++loadSeq;
+    const cacheKey = targetSpaceId ? targetSpaceId : `dm:${targetGroupDmId}`;
+    const cachedMembers = memberCache.get(cacheKey);
+    const cachedRoles = targetSpaceId ? roleCache.get(targetSpaceId) : [];
+    if (cachedMembers) members = cachedMembers;
+    if (cachedRoles) roles = cachedRoles;
+
+    const showSpinner = !cachedMembers && members.length === 0;
+    if (showSpinner) loading = true;
+
+    try {
+      const [nextMembers, nextRoles] = await withTimeout(
+        targetSpaceId
+          ? Promise.all([memberApi.list(targetSpaceId), roleApi.list(targetSpaceId)])
+          : Promise.all([dmApi.members(targetGroupDmId!), Promise.resolve([] as RoleInfo[])]),
+        8000
+      );
+      if (seq !== loadSeq) return;
+      memberCache.set(cacheKey, nextMembers);
+      if (targetSpaceId) roleCache.set(targetSpaceId, nextRoles);
+      if (!sameMemberList(members, nextMembers)) members = nextMembers;
+      if (!sameRoleList(roles, nextRoles)) roles = nextRoles;
+    } catch {
+      // Keep whatever is on screen; a failed refresh must never blank the list.
+    } finally {
+      if (seq === loadSeq) loading = false;
     }
-    let cancelled = false;
-    void memberApi.list(id).then((m) => {
-      if (!cancelled) {
-        members = m;
-        memberCache.set(id, m);
-      }
-    }).catch(() => {
-      if (!cancelled && !cachedMembers) members = [];
-    }).finally(() => {
-      if (!cancelled) loading = false;
-    });
-    if (spaceId) {
-      void roleApi.list(id).then((r) => {
-        if (!cancelled) {
-          roles = r;
-          roleCache.set(id, r);
-        }
-      }).catch(() => {});
-    } else {
+  }
+
+  $effect(() => {
+    const id = spaceId;
+    const dmId = groupDmId;
+    if (!id && !dmId) {
+      members = [];
       roles = [];
+      loading = false;
+      return;
     }
-    return () => { cancelled = true; };
+    void refreshMembers(id, dmId);
   });
 
   onMount(() => {
     const unlisteners: Array<Promise<() => void>> = [];
 
+    // Eşlerin "Şu An Dinliyor / Oynuyor" yayını (paylaşılan store'a yazar).
+    initPeerActivityListener();
+
     unlisteners.push(
       listen('roles:changed', (e: { payload?: { spaceId?: string } }) => {
-        if (targetId && (!e.payload?.spaceId || e.payload.spaceId === targetId)) {
-          if (spaceId) roleApi.list(spaceId).then((r) => (roles = r)).catch(() => {});
-          memberApi.list(targetId).then((m) => (members = m)).catch(() => {});
-          reloadMembersImmediate();
+        if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
+          void refreshMembers(spaceId);
         }
       })
     );
 
     unlisteners.push(
-      listen('members:changed', (e: { payload?: { spaceId?: string } }) => {
-        if (targetId && (!e.payload?.spaceId || e.payload.spaceId === targetId)) {
-          memberApi.list(targetId).then((m) => (members = m)).catch(() => {});
+      listen('members:changed', (e: { payload?: { spaceId?: string; channelId?: string } }) => {
+        if ((spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) || (groupDmId && e.payload?.channelId === groupDmId)) {
+          void refreshMembers(spaceId, groupDmId);
         }
       })
     );
@@ -104,7 +160,8 @@
         const uid = p.user_id || p.userId;
         const status = p.status || 'online';
         if (uid) {
-          batchPresenceUpdate(uid, status);
+          // Bots never take presence updates.
+          members = members.map((m) => (m.userId === uid && !m.isBot ? { ...m, onlineStatus: status } : m));
         } else {
           reloadMembers();
         }
@@ -118,20 +175,7 @@
     );
 
     unlisteners.push(
-      listen('user:updated', (e: any) => {
-        const p = e.payload;
-        if (p?.id) {
-          members = members.map((m) =>
-            m.userId === p.id
-              ? {
-                  ...m,
-                  displayName: p.display_name ?? m.displayName,
-                  username: p.username ?? m.username,
-                  avatarHash: p.avatar_hash !== undefined ? p.avatar_hash : m.avatarHash,
-                }
-              : m
-          );
-        }
+      listen('user:updated', () => {
         reloadMembers();
       })
     );
@@ -147,28 +191,10 @@
     unlisteners.push(
       listen('veilanon:broadcast', (e: any) => {
         const payload = e.payload;
-        if (!payload) return;
-        if (payload.type === 'presence' && payload.user_id && payload.status) {
-          batchPresenceUpdate(payload.user_id, payload.status);
-        } else if (
-          payload.type === 'profile_updated' ||
-          payload.type === 'avatar_updated' ||
-          payload.type === 'user_updated'
-        ) {
-          const uid = payload.user_id || payload.id;
-          if (uid) {
-            members = members.map((m) =>
-              m.userId === uid
-                ? {
-                    ...m,
-                    displayName: payload.display_name ?? m.displayName,
-                    username: payload.username ?? m.username,
-                    avatarHash: payload.avatar_hash !== undefined ? payload.avatar_hash : m.avatarHash,
-                  }
-                : m
-            );
-          }
-          reloadMembers();
+        if (payload?.type === 'presence' && payload.user_id && payload.status) {
+          members = members.map((m) =>
+            m.userId === payload.user_id && !m.isBot ? { ...m, onlineStatus: payload.status } : m
+          );
         }
       })
     );
@@ -183,12 +209,14 @@
   // Kendi satırını canlı kimlikle senkronla: ayarlardan görünen ad/avatar
   // değişince üye listesi de anında güncellenir.
   const me = $derived($authStore.identity);
-  const friendsList = $derived($friendsStore.friends);
 
   const activeMembers = $derived(members.filter(m => isMemberActive(m)));
   const offlineMembers = $derived(members.filter(m => !isMemberActive(m)));
 
   function isMemberActive(m: MemberInfo): boolean {
+    // Bots have no presence heartbeat: an install is always "online" and must
+    // never drop into the collapsible offline group (or be dimmed by it).
+    if (m.isBot) return true;
     const p = myPresence(m);
     return p === 'online' || p === 'away' || p === 'dnd';
   }
@@ -216,18 +244,19 @@
   }
 
   function myPresence(m: MemberInfo): 'online' | 'away' | 'dnd' | 'offline' | 'invisible' {
+    // Bots are always online (the backend reports "online" too); a stale
+    // presence event must never make an installed bot look offline.
+    if (m.isBot) return 'online';
     if (m.userId === me?.id) return ui.presence;
     return m.onlineStatus === 'invisible' ? 'offline' : m.onlineStatus;
   }
 
-  function getFriendStatus(userId: string): string {
-    const friend = friendsList.find(f => f.userId === userId);
-    return friend?.status ?? 'none';
-  }
-
-  function isFriend(userId: string): boolean {
-    const s = getFriendStatus(userId);
-    return s === 'friends' || s === 'accepted';
+  /** "Oynuyor: Valorant" / "Dinliyor: Şarkı — Sanatçı" */
+  function activityLabel(activity: LocalActivity): string {
+    if (activity.kind === 'listening') {
+      return activity.detail ? `Dinliyor: ${activity.name} — ${activity.detail}` : `Dinliyor: ${activity.name}`;
+    }
+    return `Oynuyor: ${activity.name}`;
   }
 
   function openProfile(m: MemberInfo) {
@@ -236,7 +265,10 @@
       username: m.username,
       displayName: m.displayName,
       avatarHash: m.avatarHash,
-      onlineStatus: m.onlineStatus,
+      onlineStatus: m.isBot ? 'online' : m.onlineStatus,
+      // Bots have no friendship/mutual data; tell the modal so it skips those
+      // sections instead of querying (or rendering) them.
+      isBot: !!m.isBot,
     });
   }
 
@@ -303,7 +335,7 @@
           label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
-            await copyText(`https://veilanon.com/u/${m.username}`);
+            await copyText(`https://example.com/u/${m.username}`);
             toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },
@@ -315,40 +347,24 @@
             toastStore.success('Kullanıcı adı kopyalandı.');
           },
         },
-        {
-          label: 'Kullanıcı ID\'sini Kopyala',
-          icon: 'copy',
-          onClick: async () => {
-            await copyText(m.userId);
-            toastStore.success('Kullanıcı ID\'si kopyalandı.');
-          },
-        },
       );
     } else {
-      const friendStatus = getFriendStatus(m.userId);
-      const isAlreadyFriend = friendStatus === 'friends' || friendStatus === 'accepted';
-      const hasPendingRequest = friendStatus === 'pending_incoming' || friendStatus === 'pending_outgoing';
-
-      items.push(
-        { label: 'Profili Gör', icon: 'user', onClick: () => openProfile(m) },
-        { label: 'Mesaj Gönder (DM)', icon: 'chat', onClick: () => void openDm(m) },
-      );
-
-      if (isAlreadyFriend) {
-        items.push({ label: 'Zaten Arkadaş', icon: 'check', disabled: true });
-      } else if (hasPendingRequest) {
-        items.push({ label: 'İstek Bekleniyor', icon: 'clock', disabled: true });
-      } else {
-        items.push({ label: 'Arkadaş Ekle', icon: 'plus', onClick: () => void addFriend(m) });
+      items.push({ label: 'Profili Gör', icon: 'user', onClick: () => openProfile(m) });
+      // Bots cannot receive DMs or friendships: an install is not a person.
+      // Their management lives in the bot settings, not in member moderation.
+      if (!m.isBot) {
+        items.push(
+          { label: 'Mesaj Gönder (DM)', icon: 'chat', onClick: () => void openDm(m) },
+          { label: 'Arkadaş Ekle', icon: 'plus', onClick: () => void addFriend(m) },
+        );
       }
-
       items.push(
         { label: '', separator: true },
         {
           label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
-            await copyText(`https://veilanon.com/u/${m.username}`);
+            await copyText(`https://example.com/u/${m.username}`);
             toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },
@@ -360,19 +376,11 @@
             toastStore.success('Kullanıcı adı kopyalandı.');
           },
         },
-        {
-          label: 'Kullanıcı ID\'sini Kopyala',
-          icon: 'copy',
-          onClick: async () => {
-            await copyText(m.userId);
-            toastStore.success('Kullanıcı ID\'si kopyalandı.');
-          },
-        },
       );
       const effective = $permissionsStore;
-      const canManageRank = canManageTarget(m);
+      const canManageRank = Boolean(spaceId) && canManageTarget(m);
 
-      if (effective.isOwner || (canManageRank && (effective.has('manage_roles') || effective.has('timeout_members') || effective.has('kick_members') || effective.has('ban_members')))) {
+      if (spaceId && !m.isBot && (effective.isOwner || (canManageRank && (effective.has('manage_roles') || effective.has('timeout_members') || effective.has('kick_members') || effective.has('ban_members'))))) {
         items.push({ label: '', separator: true });
 
         if (effective.isOwner || (canManageRank && effective.has('manage_roles'))) {
@@ -399,6 +407,17 @@
         }
       }
     }
+    if (isDevMode()) {
+      items.push({ label: '', separator: true });
+      items.push({
+        label: 'Kullanıcı ID Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          if (await copyText(m.userId)) toastStore.success('Kullanıcı ID kopyalandı.');
+          else toastStore.error('Kopyalanamadı.');
+        },
+      });
+    }
     menuItems = items;
     menuX = e.clientX;
     menuY = e.clientY;
@@ -417,7 +436,7 @@
       toastStore.success('Üye atıldı.');
       reloadMembers();
     } catch (err) {
-      toastStore.error(`Atılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye topluluktan atılamadı.'));
     }
   }
 
@@ -438,7 +457,7 @@
       toastStore.success('Üye yasaklandı.');
       reloadMembers();
     } catch (err) {
-      toastStore.error(`Yasaklanamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye yasaklanamadı.'));
     }
   }
 
@@ -459,7 +478,7 @@
       await memberApi.timeout({ spaceId, userId: m.userId, until });
       toastStore.success(n === 0 ? 'Susturma kaldırıldı.' : `${n} dakikalık susturma uygulandı.`);
     } catch (err) {
-      toastStore.error(`Susturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye susturulamadı.'));
     }
   }
 
@@ -511,48 +530,18 @@
   });
 
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
-  let presenceBatchTimer: ReturnType<typeof setTimeout> | null = null;
-  let pendingPresenceUpdates = new Map<string, string>();
 
   async function reloadMembersImmediate() {
-    const id = targetId;
-    if (!id) return;
-    try {
-      if (spaceId) {
-        const [m, r] = await Promise.all([memberApi.list(id), roleApi.list(id)]);
-        members = m;
-        roles = r;
-      } else {
-        const m = await memberApi.list(id);
-        members = m;
-        roles = [];
-      }
-    } catch { /* keep previous list */ }
+    await refreshMembers(spaceId, groupDmId);
   }
 
   function reloadMembers() {
     if (reloadTimer) clearTimeout(reloadTimer);
-    reloadTimer = setTimeout(reloadMembersImmediate, 500);
-  }
-
-  function batchPresenceUpdate(userId: string, status: string) {
-    pendingPresenceUpdates.set(userId, status);
-    if (presenceBatchTimer) clearTimeout(presenceBatchTimer);
-    presenceBatchTimer = setTimeout(() => {
-      const updates = pendingPresenceUpdates;
-      pendingPresenceUpdates = new Map();
-      if (updates.size > 0) {
-        members = members.map((m) => {
-          const newStatus = updates.get(m.userId);
-          return newStatus ? { ...m, onlineStatus: newStatus as PresenceStatus } : m;
-        });
-      }
-    }, 150);
+    reloadTimer = setTimeout(reloadMembersImmediate, 300);
   }
 </script>
 
 <aside class="veil-member-list" aria-label="Üyeler">
-  <div class="veil-member-header">Üyeler — {members.length}</div>
   <div class="veil-member-scroll">
     {#if loading && members.length === 0}
       <div class="veil-member-loading"><div class="veil-spinner veil-spinner-sm"></div></div>
@@ -563,33 +552,29 @@
         </div>
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
+          {@const activity = $peerActivity.get(m.userId)}
+          {@const customStatus = (m as MemberInfo & { customStatus?: string | null }).customStatus?.trim() || ''}
+          {@const subText = activity ? activityLabel(activity) : customStatus}
           <button
             class="veil-member-row"
             class:offline={!isMemberActive(m)}
             onclick={() => openProfile(m)}
             oncontextmenu={(e) => openMemberMenu(e, m)}
           >
-            <Avatar name={myDisplayName(m)} size="sm" hash={myAvatar(m)} presence={myPresence(m)} />
+            <Avatar name={myDisplayName(m)} size="md" hash={myAvatar(m)} presence={myPresence(m)} />
             <div class="veil-member-info">
-              <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
-                {myDisplayName(m)}
+              <span class="veil-member-name-row">
+                <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
+                  {myDisplayName(m)}
+                </span>
+                {#if m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot}
+                  <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
+                {/if}
               </span>
-              {#if m.roleIds.length > 0}
-                <div class="veil-member-roles">
-                  {#each m.roleIds.slice(0, 3) as rid (rid)}
-                    {@const role = roleById.get(rid)}
-                    {#if role && role.name !== '@everyone'}
-                      <span
-                        class="veil-member-role-badge"
-                        style={role.color ? `--role-color:${role.color}; border-color:${role.color};` : ''}
-                        title={role.name}
-                      >
-                        <span class="veil-role-dot" style={role.color ? `background:${role.color};` : ''}></span>
-                        {role.name}
-                      </span>
-                    {/if}
-                  {/each}
-                </div>
+              {#if subText}
+                <span class="veil-member-activity" title={subText}>
+                  {subText}
+                </span>
               {/if}
             </div>
           </button>
@@ -610,88 +595,103 @@
 <style>
   .veil-member-list {
     grid-area: members;
-    width: var(--member-list-width);
+    width: var(--member-sidebar-width, 250px);
     background: var(--veil-channel-bg);
     border-left: 1px solid var(--veil-border-subtle);
     display: flex;
     flex-direction: column;
     overflow: hidden;
   }
-  .veil-member-header {
-    height: var(--header-height);
-    display: flex;
-    align-items: center;
-    padding: 0 var(--space-4);
-    font-size: var(--text-xs);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
-    border-bottom: 1px solid var(--veil-border-subtle);
-    flex-shrink: 0;
-  }
   .veil-member-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: var(--space-3);
+    padding: 8px;
     display: flex;
     flex-direction: column;
+    gap: 1px;
   }
   .veil-member-category {
-    font-size: var(--text-xs);
+    font-size: 11px;
     font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
+    letter-spacing: 0.04em;
     color: var(--veil-text-muted);
-    padding: var(--space-3) var(--space-2) var(--space-2);
+    padding: 14px 8px 4px;
+  }
+  .veil-member-category:first-child {
+    padding-top: 6px;
   }
   .veil-member-row {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-1) var(--space-2);
+    gap: 10px;
+    height: 48px;
+    min-height: 48px;
+    padding: 0 8px;
     border: none;
     background: transparent;
-    border-radius: var(--radius-md);
+    border-radius: 6px;
     cursor: pointer;
     color: var(--veil-text-secondary);
     text-align: left;
     transition: background var(--t-fast), color var(--t-fast);
   }
-  .veil-member-row:hover { background: var(--veil-channel-hover); color: var(--veil-text-primary); }
-  .veil-member-name {
-    font-size: var(--text-sm);
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .veil-member-row :global(.veil-avatar.veil-avatar-md) {
+    width: 38px;
+    height: 38px;
+    font-size: 15px;
   }
+  .veil-member-row :global(.veil-avatar.veil-avatar-md .veil-presence) {
+    width: 12px;
+    height: 12px;
+    border-width: 2px;
+    bottom: -1px;
+    right: -1px;
+  }
+  .veil-member-row:hover { background: var(--veil-channel-hover); color: var(--veil-text-primary); }
   .veil-member-info {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
+  }
+  .veil-member-name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .veil-member-name {
+    font-size: 15.5px;
+    font-weight: 500;
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-member-activity {
+    font-size: 11px;
+    line-height: 1.2;
+    color: #9CA3AF;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .veil-member-row.offline { opacity: 0.55; }
-  .veil-member-roles { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-  .veil-member-role-badge {
+
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 1px 6px;
-    font-size: 10px;
-    font-weight: 600;
-    border-radius: var(--radius-full);
-    background: var(--veil-bg-surface);
-    color: var(--veil-text-secondary);
-    border: 1px solid var(--veil-border-subtle);
-  }
-  .veil-role-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--veil-brand);
+    flex-shrink: 0;
   }
   .veil-member-empty {
     font-size: var(--text-sm);

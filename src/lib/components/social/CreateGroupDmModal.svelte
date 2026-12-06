@@ -3,7 +3,8 @@
   import { spaceStore } from '$lib/stores/spaces';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
-  import { dmApi } from '$lib/api/tauri';
+  import { humanizeError } from '$lib/utils/humanizeError';
+  import { dmApi, type FriendInfo } from '$lib/api/tauri';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
 
@@ -52,7 +53,7 @@
       uiStore.closeModal();
       uiStore.navigateDm(channel.id);
     } catch (err) {
-      toastStore.error(`Grup oluşturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Grup sohbeti oluşturulamadı.'));
     } finally {
       creating = false;
     }

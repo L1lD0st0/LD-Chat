@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
-  import { toastStore } from '$lib/stores/notifications';
-  import AppLogo from '../ui/AppLogo.svelte';
+  import { toastStore, mutedChannelsStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { isDevMode } from '$lib/utils/devMode';
   import { spaceApi, type SpaceInfo } from '$lib/api/tauri';
   import { friendsStore } from '$lib/stores/friends';
 
@@ -19,23 +21,54 @@
     expanded: boolean;
   }
 
+  interface RailTooltip {
+    label: string;
+    sub?: string;
+    top: number;
+    left: number;
+  }
+
   const spaces = $derived($spaceStore.spaces);
   const ui = $derived($uiStore);
-
-  const activeSpace = $derived(spaces.find(s => s.id === ui.activeSpaceId) ?? null);
-  const unreadDms = $derived($spaceStore.dmChannels.reduce((sum, dm) => sum + (dm.unreadCount || 0), 0));
   const friendsState = $derived($friendsStore);
   const pendingCount = $derived(friendsState.friends.filter(f => f.status === 'pending_incoming').length);
+  const isHomeActive = $derived(!ui.activeSpaceId);
 
   let folders = $state<ServerFolder[]>([]);
-  let dragOverFolderId = $state<string | null>(null);
-  let draggingSpaceId = $state<string | null>(null);
+  let tooltip = $state<RailTooltip | null>(null);
+
+  function showTooltip(e: MouseEvent | FocusEvent, label: string, sub?: string) {
+    if (!label) return;
+    const el = e.currentTarget as HTMLElement | null;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    tooltip = {
+      label,
+      sub,
+      top: Math.round(rect.top + rect.height / 2),
+      left: Math.round(rect.right + 12),
+    };
+  }
+
+  function hideTooltip() {
+    if (tooltip !== null) tooltip = null;
+  }
 
   onMount(() => {
     try {
       const stored = localStorage.getItem('veil_server_folders');
       if (stored) folders = JSON.parse(stored);
     } catch { /* defaults */ }
+
+    window.addEventListener('blur', hideTooltip);
+    window.addEventListener('resize', hideTooltip);
+  });
+
+  onDestroy(() => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('blur', hideTooltip);
+      window.removeEventListener('resize', hideTooltip);
+    }
   });
 
   function saveFolders(next: ServerFolder[]) {
@@ -45,6 +78,8 @@
     } catch { /* storage full */ }
   }
 
+  const spaceById = $derived(new Map(spaces.map(s => [s.id, s])));
+
   const spaceFolderMap = $derived(
     new Map(folders.flatMap(f => f.spaceIds.map(id => [id, f.id])))
   );
@@ -52,6 +87,58 @@
   const looseSpaces = $derived(
     spaces.filter(s => !spaceFolderMap.has(s.id))
   );
+
+  const spaceBadges = $derived.by(() => {
+    const muted = $mutedChannelsStore;
+    const bySpace = $spaceStore.channelsBySpace;
+    const map = new Map<string, { hasUnread: boolean; mentions: number }>();
+    for (const sp of spaces) {
+      const chs = bySpace[sp.id] ?? [];
+      let hasUnread = false;
+      let mentions = 0;
+      for (const ch of chs) {
+        if (muted.has(ch.id)) continue;
+        if (ch.unreadCount > 0) hasUnread = true;
+        if (ch.mentioned) mentions += Math.max(1, ch.unreadCount || 1);
+      }
+      if (hasUnread || mentions > 0) {
+        map.set(sp.id, { hasUnread, mentions });
+      }
+    }
+    return map;
+  });
+
+  async function markSpaceAsRead(sp: SpaceInfo) {
+    const chs = $spaceStore.channelsBySpace[sp.id] ?? [];
+    const targets = chs.filter(c => c.unreadCount > 0 || c.mentioned);
+    for (const ch of targets) {
+      spaceStore.markRead(ch.id);
+      void invoke('mark_as_read', { channelId: ch.id }).catch(() => {});
+    }
+    toastStore.success(`"${sp.name}" okundu olarak işaretlendi.`);
+  }
+
+  async function copyQuickInvite(sp: SpaceInfo) {
+    if (sp.customLink) {
+      await copyText(`https://example.com/join/${sp.customLink}`);
+      toastStore.success('Davet bağlantısı kopyalandı.');
+      return;
+    }
+    try {
+      const existing = await spaceApi.listInvites(sp.id).catch(() => []);
+      const active = existing.find(i => !i.expiresAt || i.expiresAt * 1000 > Date.now());
+      if (active) {
+        await copyText(`https://example.com/invite/${active.code}`);
+        toastStore.success('Davet bağlantısı kopyalandı.');
+        return;
+      }
+      const created = await spaceApi.createInvite({ spaceId: sp.id });
+      await copyText(`https://example.com/invite/${created.code}`);
+      toastStore.success('Davet bağlantısı oluşturuldu ve kopyalandı.');
+    } catch {
+      uiStore.openModal('invite', { spaceId: sp.id });
+    }
+  }
 
   let menuOpen = $state(false);
   let menuX = $state(0);
@@ -63,9 +150,12 @@
   }
 
   function getFolderSpaces(folder: ServerFolder): SpaceInfo[] {
-    return folder.spaceIds
-      .map(id => spaces.find(s => s.id === id))
-      .filter((s): s is SpaceInfo => Boolean(s));
+    const out: SpaceInfo[] = [];
+    for (const id of folder.spaceIds) {
+      const sp = spaceById.get(id);
+      if (sp) out.push(sp);
+    }
+    return out;
   }
 
   async function createFolderForSpace(sp: SpaceInfo) {
@@ -119,7 +209,7 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluk silindi.');
       } catch (err) {
-        toastStore.error(`Silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluk silinemedi.'));
       }
     } else {
       const ok = await uiStore.confirm(
@@ -133,7 +223,7 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluktan ayrıldın.');
       } catch (err) {
-        toastStore.error(`Ayrılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluktan ayrılınamadı.'));
       }
     }
   }
@@ -141,6 +231,7 @@
   function openSpaceMenu(e: MouseEvent, sp: SpaceInfo) {
     e.preventDefault();
     e.stopPropagation();
+    hideTooltip();
     const currentFolderId = spaceFolderMap.get(sp.id);
     const canManage = sp.isOwner || (sp.myRoles && sp.myRoles.length > 0);
     const items: ContextMenuItem[] = [];
@@ -162,7 +253,17 @@
 
     items.push(
       {
-        label: 'Davet Bağlantısı',
+        label: 'Okundu Olarak İşaretle',
+        icon: 'check',
+        onClick: () => void markSpaceAsRead(sp),
+      },
+      {
+        label: 'Davet Kopyala',
+        icon: 'copy',
+        onClick: () => void copyQuickInvite(sp),
+      },
+      {
+        label: 'Davet Penceresi',
         icon: 'link',
         onClick: () => uiStore.openModal('invite', { spaceId: sp.id }),
       },
@@ -170,20 +271,24 @@
         label: 'Sunucu Bağlantısını Kopyala',
         icon: 'link',
         onClick: async () => {
-          await copyText(`https://veilanon.com/server/${sp.id}`);
+          await copyText(`https://example.com/server/${sp.id}`);
           toastStore.success('Sunucu bağlantısı kopyalandı.');
-        },
-      },
-      {
-        label: 'Sunucu ID\'sini Kopyala',
-        icon: 'copy',
-        onClick: async () => {
-          await copyText(sp.id);
-          toastStore.success('Sunucu ID\'si kopyalandı.');
         },
       },
       { label: '', separator: true },
     );
+
+    if (isDevMode()) {
+      items.push({
+        label: 'Sunucu ID Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          await copyText(sp.id);
+          toastStore.success('Sunucu ID kopyalandı.');
+        },
+      });
+      items.push({ label: '', separator: true });
+    }
 
     if (currentFolderId) {
       items.push({
@@ -227,6 +332,7 @@
   function openFolderMenu(e: MouseEvent, f: ServerFolder) {
     e.preventDefault();
     e.stopPropagation();
+    hideTooltip();
     menuItems = [
       {
         label: 'Klasör Adını Değiştir',
@@ -248,7 +354,7 @@
         onClick: async () => {
           const color = await uiStore.promptInput('Renk Kodu (HEX):', {
             title: 'Klasör Rengi',
-            defaultValue: f.color || '#5865f2',
+            defaultValue: f.color || '#2589c8',
           });
           if (color?.trim()) {
             saveFolders(folders.map(fold => fold.id === f.id ? { ...fold, color: color.trim() } : fold));
@@ -273,22 +379,46 @@
   }
 </script>
 
-<nav class="veil-sidebar" aria-label="Topluluklar">
-  <!-- veilanon logo / home button -->
-  <button
-    class="veil-sidebar-logo"
-    title="veilanon — Ana Menü"
-    aria-label="Ana Menü"
-    onclick={() => uiStore.navigate(null, null)}
-  >
-    <AppLogo size={48} radius={20} alt="veilanon" />
-  </button>
+<nav
+  class="veil-sidebar"
+  aria-label="Sunucular"
+  onscroll={hideTooltip}
+  onmouseleave={hideTooltip}
+>
+  <!-- Home / LD Chat logo button -->
+  <div class="veil-sidebar-item" class:active={isHomeActive}>
+    <button
+      type="button"
+      class="veil-sidebar-logo"
+      class:active={isHomeActive}
+      aria-label="Ana Menü"
+      aria-pressed={isHomeActive}
+      onclick={() => uiStore.navigate(null, null)}
+      onmouseenter={(e) => showTooltip(e, 'Ana Menü')}
+      onmouseleave={hideTooltip}
+      onfocus={(e) => showTooltip(e, 'Ana Menü')}
+      onblur={hideTooltip}
+    >
+      <Icon name="home" size={21} strokeWidth={1.9} />
+    </button>
+  </div>
 
   {#if pendingCount > 0}
-    <button class="veil-sidebar-friends-badge" title="{pendingCount} bekleyen arkadaşlık isteği" aria-label="{pendingCount} bekleyen istek" onclick={() => uiStore.navigate(null, null)}>
-      <Icon name="users" size={16} />
-      <span class="veil-sidebar-badge-count">{pendingCount > 99 ? '99+' : pendingCount}</span>
-    </button>
+    <div class="veil-sidebar-item">
+      <button
+        type="button"
+        class="veil-sidebar-friends-badge"
+        aria-label="{pendingCount} bekleyen arkadaşlık isteği"
+        onclick={() => uiStore.navigate(null, null)}
+        onmouseenter={(e) => showTooltip(e, `${pendingCount} bekleyen arkadaşlık isteği`)}
+        onmouseleave={hideTooltip}
+        onfocus={(e) => showTooltip(e, `${pendingCount} bekleyen arkadaşlık isteği`)}
+        onblur={hideTooltip}
+      >
+        <Icon name="users" size={18} />
+        <span class="veil-sidebar-badge-count">{pendingCount > 99 ? '99+' : pendingCount}</span>
+      </button>
+    </div>
   {/if}
 
   <div class="veil-sidebar-divider" role="separator"></div>
@@ -298,44 +428,66 @@
     {@const folderSpaces = getFolderSpaces(folder)}
     {#if folderSpaces.length > 0}
       <div class="veil-folder-wrap">
-        <button
-          type="button"
-          class="veil-folder-icon"
-          class:expanded={folder.expanded}
-          style="--folder-bg: {folder.color};"
-          title="{folder.name} ({folderSpaces.length} topluluk)"
-          aria-label="{folder.name} klasörü"
-          aria-expanded={folder.expanded}
-          onclick={() => toggleFolder(folder.id)}
-          oncontextmenu={(e) => openFolderMenu(e, folder)}
-        >
-          {#if !folder.expanded}
-            <div class="veil-folder-grid">
-              {#each folderSpaces.slice(0, 4) as sp (sp.id)}
-                <div class="veil-folder-mini-avatar">
-                  {sp.name.slice(0, 1).toUpperCase()}
-                </div>
-              {/each}
-            </div>
-          {:else}
-            <Icon name="shield" size={20} />
-          {/if}
-        </button>
+        <div class="veil-sidebar-item">
+          <button
+            type="button"
+            class="veil-folder-icon"
+            class:expanded={folder.expanded}
+            style="--folder-bg: {folder.color};"
+            aria-label="{folder.name} klasörü"
+            aria-expanded={folder.expanded}
+            onclick={() => toggleFolder(folder.id)}
+            oncontextmenu={(e) => openFolderMenu(e, folder)}
+            onmouseenter={(e) => showTooltip(e, folder.name, `${folderSpaces.length} sunucu`)}
+            onmouseleave={hideTooltip}
+            onfocus={(e) => showTooltip(e, folder.name, `${folderSpaces.length} sunucu`)}
+            onblur={hideTooltip}
+          >
+            {#if !folder.expanded}
+              <div class="veil-folder-grid">
+                {#each folderSpaces.slice(0, 4) as sp (sp.id)}
+                  <div class="veil-folder-mini-avatar">
+                    {sp.name.slice(0, 1).toUpperCase()}
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <Icon name="shield" size={20} />
+            {/if}
+          </button>
+        </div>
 
         {#if folder.expanded}
           <div class="veil-folder-children" style="--folder-bg: {folder.color};">
             {#each folderSpaces as space (space.id)}
-              <button
-                class="veil-space-icon"
+              {@const badge = spaceBadges.get(space.id)}
+              <div
+                class="veil-sidebar-item"
                 class:active={ui.activeSpaceId === space.id}
-                title={space.name}
-                aria-label={space.name}
-                aria-pressed={ui.activeSpaceId === space.id}
-                onclick={() => void uiStore.navigateSpace(space.id)}
-                oncontextmenu={(e) => openSpaceMenu(e, space)}
+                class:has-unread={Boolean(badge?.hasUnread) && ui.activeSpaceId !== space.id}
               >
-                <Avatar name={space.name} hash={space.iconHash} size="lg" />
-              </button>
+                <button
+                  type="button"
+                  class="veil-space-icon"
+                  class:active={ui.activeSpaceId === space.id}
+                  class:has-image={Boolean(space.iconHash)}
+                  aria-label={space.name}
+                  aria-pressed={ui.activeSpaceId === space.id}
+                  onclick={() => void uiStore.navigateSpace(space.id)}
+                  oncontextmenu={(e) => openSpaceMenu(e, space)}
+                  onmouseenter={(e) => showTooltip(e, space.name)}
+                  onmouseleave={hideTooltip}
+                  onfocus={(e) => showTooltip(e, space.name)}
+                  onblur={hideTooltip}
+                >
+                  <Avatar name={space.name} hash={space.iconHash} size="lg" />
+                </button>
+                {#if badge && badge.mentions > 0}
+                  <span class="veil-space-mention-badge" aria-label="{badge.mentions} bahsedilme">
+                    {badge.mentions > 99 ? '99+' : badge.mentions}
+                  </span>
+                {/if}
+              </div>
             {/each}
           </div>
         {/if}
@@ -345,42 +497,184 @@
 
   <!-- Loose (non-foldered) Spaces -->
   {#each looseSpaces as space (space.id)}
-    <button
-      class="veil-space-icon"
+    {@const badge = spaceBadges.get(space.id)}
+    <div
+      class="veil-sidebar-item"
       class:active={ui.activeSpaceId === space.id}
-      title={space.name}
-      aria-label={space.name}
-      aria-pressed={ui.activeSpaceId === space.id}
-      onclick={() => void uiStore.navigateSpace(space.id)}
-      oncontextmenu={(e) => openSpaceMenu(e, space)}
+      class:has-unread={Boolean(badge?.hasUnread) && ui.activeSpaceId !== space.id}
     >
-      <Avatar name={space.name} hash={space.iconHash} size="lg" />
-    </button>
+      <button
+        type="button"
+        class="veil-space-icon"
+        class:active={ui.activeSpaceId === space.id}
+        class:has-image={Boolean(space.iconHash)}
+        aria-label={space.name}
+        aria-pressed={ui.activeSpaceId === space.id}
+        onclick={() => void uiStore.navigateSpace(space.id)}
+        oncontextmenu={(e) => openSpaceMenu(e, space)}
+        onmouseenter={(e) => showTooltip(e, space.name)}
+        onmouseleave={hideTooltip}
+        onfocus={(e) => showTooltip(e, space.name)}
+        onblur={hideTooltip}
+      >
+        <Avatar name={space.name} hash={space.iconHash} size="lg" />
+      </button>
+      {#if badge && badge.mentions > 0}
+        <span class="veil-space-mention-badge" aria-label="{badge.mentions} bahsedilme">
+          {badge.mentions > 99 ? '99+' : badge.mentions}
+        </span>
+      {/if}
+    </div>
   {/each}
 
   <!-- Add space button -->
-  <button
-    class="veil-space-icon"
-    title="Yeni Topluluk Oluştur"
-    aria-label="Yeni topluluk oluştur"
-    onclick={() => uiStore.openModal('create-space')}
-    style="color: var(--veil-success);"
-  >
-    <Icon name="plus" size={22} />
-  </button>
+  <div class="veil-sidebar-item">
+    <button
+      type="button"
+      class="veil-space-icon veil-space-icon-add"
+      aria-label="Yeni sunucu oluştur"
+      onclick={() => uiStore.openModal('create-space')}
+      onmouseenter={(e) => showTooltip(e, 'Yeni Sunucu Oluştur')}
+      onmouseleave={hideTooltip}
+      onfocus={(e) => showTooltip(e, 'Yeni Sunucu Oluştur')}
+      onblur={hideTooltip}
+    >
+      <Icon name="plus" size={22} />
+    </button>
+  </div>
 </nav>
 
-<ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
+{#if tooltip}
+  <div
+    class="veil-sidebar-tooltip"
+    role="tooltip"
+    style="top: {tooltip.top}px; left: {tooltip.left}px;"
+  >
+    <span class="veil-sidebar-tooltip-label">{tooltip.label}</span>
+    {#if tooltip.sub}
+      <span class="veil-sidebar-tooltip-sub">{tooltip.sub}</span>
+    {/if}
+  </div>
+{/if}
+
+{#if menuOpen}
+  <ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
+{/if}
 
 <style>
   .veil-sidebar-friends-badge {
-    position: relative; width: 48px; height: 48px; border-radius: 12px;
-    background: var(--veil-brand-subtle); color: var(--veil-brand); border: 1px solid var(--veil-brand-border);
-    display: flex; align-items: center; justify-content: center; cursor: pointer;
+    position: relative;
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    background: var(--veil-brand-subtle);
+    color: var(--veil-brand);
+    border: 1px solid var(--veil-brand-border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color var(--t-fast), border-color var(--t-fast);
+  }
+  .veil-sidebar-friends-badge:hover {
+    background: color-mix(in srgb, var(--veil-brand) 20%, var(--veil-bg-elevated));
+    border-color: var(--veil-brand);
   }
   .veil-sidebar-badge-count {
-    position: absolute; top: -4px; right: -4px; min-width: 16px; height: 16px; padding: 0 4px;
-    border-radius: 999px; background: var(--veil-danger); color: #fff; font-size: 10px; font-weight: 700;
-    display: flex; align-items: center; justify-content: center;
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--veil-danger);
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .veil-space-mention-badge {
+    position: absolute;
+    right: 8px;
+    bottom: -2px;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #dc2626;
+    border: 2px solid #090b0e;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .veil-sidebar-tooltip {
+    position: fixed;
+    z-index: var(--z-modal);
+    pointer-events: none;
+    transform: translateY(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 240px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: var(--veil-bg-raised);
+    color: var(--veil-text-primary);
+    border: 1px solid var(--veil-border);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.48);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.25;
+    white-space: nowrap;
+    animation: veil-rail-tip-in 90ms var(--ease-out);
+  }
+  .veil-sidebar-tooltip::before {
+    content: '';
+    position: absolute;
+    left: -5px;
+    top: 50%;
+    width: 8px;
+    height: 8px;
+    background: var(--veil-bg-raised);
+    border-left: 1px solid var(--veil-border);
+    border-bottom: 1px solid var(--veil-border);
+    transform: translateY(-50%) rotate(45deg);
+  }
+  .veil-sidebar-tooltip-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-sidebar-tooltip-sub {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--veil-text-muted);
+    flex-shrink: 0;
+  }
+
+  @keyframes veil-rail-tip-in {
+    from {
+      opacity: 0;
+      transform: translate3d(-4px, -50%, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, -50%, 0);
+    }
+  }
+
+  :global([data-reduce-motion='true']) .veil-sidebar-tooltip {
+    animation: none;
   }
 </style>

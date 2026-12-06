@@ -35,7 +35,7 @@ begin
     alter publication supabase_realtime add table friendships;
   end if;
 
-  if not exists (
+  if to_regclass('public.channel_members') is not null and not exists (
     select 1 from pg_publication_tables
     where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'channel_members'
   ) then

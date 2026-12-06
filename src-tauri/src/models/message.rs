@@ -59,9 +59,15 @@ pub enum MessageStatus {
     Read,
     Failed,
     Queued, // offline queue
+    /// Received but not decryptable yet (missing DM session / MLS epoch).
+    /// Persisted locally so a later sync retries the row instead of skipping it.
+    Locked,
+    /// DM peer key not registered yet; the plaintext is queued in
+    /// `pending_dm_messages` and flushes automatically when the key arrives.
+    WaitingKey,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reaction {
     pub emoji: String,
@@ -71,7 +77,7 @@ pub struct Reaction {
 
 /// Reference to an encrypted file attachment
 /// The actual content key is encrypted with the message key
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentRef {
     pub file_id: Uuid,

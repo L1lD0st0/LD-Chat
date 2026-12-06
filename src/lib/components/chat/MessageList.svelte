@@ -1,6 +1,19 @@
+<script lang="ts" module>
+  const dayDateFormatter = new Intl.DateTimeFormat('tr-TR', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+
+  function dayKey(d: Date): number {
+    return d.getFullYear() * 10000 + d.getMonth() * 100 + d.getDate();
+  }
+</script>
+
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { messageStore } from '$lib/stores/messages';
+  import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
   import MessageItem from './MessageItem.svelte';
   import type { Message } from '$lib/stores/messages';
@@ -23,73 +36,215 @@
 
   let scrollEl = $state<HTMLDivElement | null>(null);
   let isAtBottom = $state(true);
+  let loadingOlder = false;
+  let lastScrolledChannelId: string | null = null;
+  let lastTailMessageId: string | null = null;
+  let lastMessageCount = 0;
+  let firstUnreadMessageId = $state<string | null>(null);
+  // Unread arrivals while the user is scrolled up. Drives the "Yeni mesajlar"
+  // label; 0 means the jump control is a neutral "En alta in".
+  let unreadWhileAway = $state(0);
+  const BOTTOM_TOLERANCE_PX = 24;
+
+  function findUnreadAnchor(msgs: Message[], unreadCount: number): string | null {
+    if (!unreadCount || msgs.length === 0) return null;
+    const selfId = auth.identity?.id ?? null;
+    let remaining = unreadCount;
+    let anchor: string | null = null;
+    for (let i = msgs.length - 1; i >= 0 && remaining > 0; i--) {
+      const m = msgs[i];
+      const own = Boolean(m.isOwn || m.senderId === 'self' || (selfId && m.senderId === selfId));
+      if (!own) {
+        anchor = m.id;
+        remaining -= 1;
+      }
+    }
+    return anchor;
+  }
+
+  function loadMoreOlder() {
+    if (!scrollEl || loadingOlder) return;
+    const oldest = messages[0]?.id;
+    if (!oldest) return;
+    loadingOlder = true;
+    const prevScrollHeight = scrollEl.scrollHeight;
+    const prevScrollTop = scrollEl.scrollTop;
+    Promise.resolve(messageStore.loadMessages(channelId, oldest))
+      .then(() => tick())
+      .then(() => {
+        if (!scrollEl) return;
+        const delta = scrollEl.scrollHeight - prevScrollHeight;
+        if (delta > 0) {
+          scrollEl.scrollTop = prevScrollTop + delta;
+        }
+      })
+      .finally(() => {
+        loadingOlder = false;
+      });
+  }
+
+  function measureBottom(): boolean {
+    const el = scrollEl;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_TOLERANCE_PX;
+  }
+
+  function settleAtBottom() {
+    isAtBottom = measureBottom();
+    if (isAtBottom) {
+      unreadWhileAway = 0;
+      spaceStore.markRead(channelId);
+    }
+  }
 
   onMount(() => {
     tick().then(() => {
       if (scrollEl) {
         scrollEl.scrollTop = scrollEl.scrollHeight;
       }
+      settleAtBottom();
     });
+    if (typeof ResizeObserver === 'undefined') return;
+    const el = scrollEl;
+    if (!el) return;
+    // Deleting/purging messages or toggling embeds changes scrollHeight without
+    // a scroll event; keep the jump control's visibility honest.
+    const ro = new ResizeObserver(() => {
+      settleAtBottom();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
   });
 
-  // Auto-scroll when new messages arrive
+  // Auto-scroll when switching channels / initial load (instant) or when a new message arrives while at bottom
   $effect(() => {
-    if (messages && isAtBottom && scrollEl) {
+    const ch = channelId;
+    const count = messages.length;
+    const tailId = count > 0 ? messages[count - 1].id : null;
+    if (!scrollEl) return;
+
+    if (ch !== lastScrolledChannelId) {
+      lastScrolledChannelId = ch;
+      lastTailMessageId = tailId;
+      lastMessageCount = count;
+      isAtBottom = true;
+      unreadWhileAway = 0;
+      loadingOlder = false;
+      const allChannels = [...$spaceStore.dmChannels, ...Object.values($spaceStore.channelsBySpace).flat()];
+      const activeChInfo = allChannels.find(c => c.id === ch);
+      firstUnreadMessageId = findUnreadAnchor(messages, activeChInfo?.unreadCount ?? 0);
       tick().then(() => {
-        scrollEl?.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        settleAtBottom();
       });
+      return;
+    }
+
+    const shrank = count < lastMessageCount;
+    lastMessageCount = count;
+
+    if (tailId && tailId !== lastTailMessageId) {
+      lastTailMessageId = tailId;
+      if (shrank) {
+        // A delete/tombstone changed the tail: never treat it as a new message.
+        tick().then(settleAtBottom);
+      } else if (isAtBottom) {
+        unreadWhileAway = 0;
+        firstUnreadMessageId = null;
+        spaceStore.markRead(channelId);
+        tick().then(() => {
+          if (!scrollEl) return;
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+          settleAtBottom();
+        });
+      } else {
+        const selfId = auth.identity?.id ?? null;
+        const tail = messages[count - 1];
+        if (!(tail?.isOwn || tail?.senderId === 'self' || (selfId && tail?.senderId === selfId))) {
+          unreadWhileAway += 1;
+          if (!firstUnreadMessageId && tail) {
+            firstUnreadMessageId = tail.id;
+          }
+        }
+      }
+    } else if (shrank) {
+      tick().then(settleAtBottom);
     }
   });
 
   function onScroll() {
     if (!scrollEl) return;
-    const { scrollTop, scrollHeight, clientHeight } = scrollEl;
-    isAtBottom = scrollHeight - scrollTop - clientHeight < 50;
+    const { scrollTop } = scrollEl;
+    isAtBottom = measureBottom();
+    if (isAtBottom) {
+      unreadWhileAway = 0;
+      spaceStore.markRead(channelId);
+    }
 
-    // Load more when scrolled to top
-    if (scrollTop < 100 && hasMore) {
-      const oldest = messages[0]?.id;
-      if (oldest) {
-        messageStore.loadMessages(channelId, oldest);
-      }
+    // Load more when scrolled to top (guarded to prevent overlapping IPC bursts)
+    if (scrollTop < 100 && hasMore && !loadingOlder) {
+      loadMoreOlder();
     }
   }
 
-  function getEffectiveSenderId(m: Message): string {
-    if (m.isOwn || m.senderId === 'self' || m.senderId === auth.identity?.id) {
-      return auth.identity?.id || 'self';
-    }
-    return m.senderId;
+  interface RenderedMessageItem {
+    msg: Message;
+    showDivider: boolean;
+    dayText: string;
+    grouped: boolean;
+    groupStart: boolean;
+    isOwn: boolean;
   }
 
-  // Group consecutive messages from same sender within 5 minutes
-  function shouldGroup(msg: Message, prev: Message | undefined): boolean {
-    if (!prev) return false;
-    if (getEffectiveSenderId(prev) !== getEffectiveSenderId(msg)) return false;
-    if (showDayDivider(msg, prev)) return false;
-    if (msg.replyToId) return false;
-    // Group if within 5 minutes (300 seconds)
-    return Math.abs(msg.createdAt - prev.createdAt) < 300;
-  }
+  // Single O(n) pass for day dividers, message grouping, and ownership flags
+  const renderedItems = $derived.by<RenderedMessageItem[]>(() => {
+    const len = messages.length;
+    if (len === 0) return [];
 
-  // Format day divider
-  function dayLabel(timestamp: number): string {
-    const d = new Date(timestamp * 1000);
+    const selfId = auth.identity?.id ?? null;
     const today = new Date();
-    const yesterday = new Date(today);
-    yesterday.setDate(today.getDate() - 1);
+    const todayKey = dayKey(today);
+    const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+    const yesterdayKey = dayKey(yesterday);
 
-    if (d.toDateString() === today.toDateString()) return 'Bugün';
-    if (d.toDateString() === yesterday.toDateString()) return 'Dün';
-    return d.toLocaleDateString('tr-TR', { year: 'numeric', month: 'long', day: 'numeric' });
-  }
+    const out: RenderedMessageItem[] = new Array(len);
+    let prevDayKey = -1;
+    let prevSender = '';
+    let prevTs = 0;
 
-  function showDayDivider(msg: Message, prev: Message | undefined): boolean {
-    if (!prev) return true;
-    const d1 = new Date(msg.createdAt * 1000);
-    const d2 = new Date(prev.createdAt * 1000);
-    return d1.toDateString() !== d2.toDateString();
-  }
+    for (let i = 0; i < len; i++) {
+      const msg = messages[i];
+      const d = new Date(msg.createdAt * 1000);
+      const dk = dayKey(d);
+      const showDivider = i === 0 || dk !== prevDayKey;
+
+      let dayText = '';
+      if (showDivider) {
+        if (dk === todayKey) dayText = 'Bugün';
+        else if (dk === yesterdayKey) dayText = 'Dün';
+        else dayText = dayDateFormatter.format(d);
+      }
+
+      const isOwn = Boolean(msg.isOwn || (selfId && msg.senderId === selfId) || msg.senderId === 'self');
+      const effectiveSender = isOwn ? (selfId || 'self') : msg.senderId;
+
+      const grouped =
+        i > 0 &&
+        !showDivider &&
+        !msg.replyToId &&
+        effectiveSender === prevSender &&
+        Math.abs(msg.createdAt - prevTs) < 300;
+
+      const groupStart = i > 0 && !grouped && !showDivider;
+
+      out[i] = { msg, showDivider, dayText, grouped, groupStart, isOwn };
+      prevDayKey = dk;
+      prevSender = effectiveSender;
+      prevTs = msg.createdAt;
+    }
+
+    return out;
+  });
 </script>
 
 <div
@@ -104,7 +259,7 @@
     <div class="veil-load-more">
       <button
         class="btn btn-secondary btn-sm"
-        onclick={() => messageStore.loadMessages(channelId, messages[0]?.id)}
+        onclick={loadMoreOlder}
       >
         Daha fazla yükle
       </button>
@@ -125,18 +280,24 @@
     </div>
   {/if}
 
-  {#each messages as msg, i (msg.id)}
-    {#if showDayDivider(msg, messages[i - 1])}
-      <div class="veil-day-divider" role="separator" aria-label={dayLabel(msg.createdAt)}>
-        {dayLabel(msg.createdAt)}
+  {#each renderedItems as item (item.msg.id)}
+    {#if item.showDivider}
+      <div class="veil-day-divider" role="separator" aria-label={item.dayText}>
+        {item.dayText}
+      </div>
+    {/if}
+
+    {#if firstUnreadMessageId === item.msg.id}
+      <div class="veil-unread-divider" role="separator" aria-label="Okunmamış yeni mesajlar">
+        <span>YENİ</span>
       </div>
     {/if}
 
     <MessageItem
-      message={msg}
-      grouped={shouldGroup(msg, messages[i - 1])}
-      groupStart={i > 0 && !shouldGroup(msg, messages[i - 1]) && !showDayDivider(msg, messages[i - 1])}
-      isOwn={msg.senderId === auth.identity?.id || msg.isOwn}
+      message={item.msg}
+      grouped={item.grouped}
+      groupStart={item.groupStart}
+      isOwn={item.isOwn}
     />
   {/each}
 </div>
@@ -145,14 +306,51 @@
 {#if !isAtBottom && messages.length > 0}
   <button
     class="veil-scroll-bottom"
-    onclick={() => scrollEl?.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' })}
-    aria-label="En alta git"
+    class:has-new={unreadWhileAway > 0}
+    onclick={() => {
+      unreadWhileAway = 0;
+      firstUnreadMessageId = null;
+      spaceStore.markRead(channelId);
+      scrollEl?.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+      tick().then(() => setTimeout(settleAtBottom, 220));
+    }}
+    aria-label={unreadWhileAway > 0 ? `${unreadWhileAway} yeni mesaj — en alta git` : 'En alta git'}
   >
-    ↓ Yeni mesajlar
+    {#if unreadWhileAway > 0}
+      ↓ Yeni mesajlar var — Aşağı in ({unreadWhileAway})
+    {:else}
+      En alta in
+    {/if}
   </button>
 {/if}
 
 <style>
+  .veil-unread-divider {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px var(--space-4);
+    margin: 4px 0;
+  }
+  .veil-unread-divider::before,
+  .veil-unread-divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: #ef4444;
+    opacity: 0.75;
+  }
+  .veil-unread-divider span {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    border-radius: 999px;
+    padding: 1px 8px;
+    line-height: 1.4;
+  }
   .veil-load-more {
     display: flex;
     justify-content: center;
@@ -195,7 +393,7 @@
     font-weight: 600;
     cursor: pointer;
     box-shadow: var(--shadow-md);
-    transition: transform var(--t-spring), opacity var(--t-fast);
+    transition: transform var(--t-fast), opacity var(--t-fast);
   }
   .veil-scroll-bottom:hover { transform: translateX(-50%) scale(1.05); }
 </style>

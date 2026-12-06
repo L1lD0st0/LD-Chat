@@ -218,7 +218,7 @@ pub fn derive_identity_bundle_from_recovery(
         .map_err(|_| VeilError::KeyDerivationError)?
         .fill(&mut auth_raw)
         .map_err(|_| VeilError::KeyDerivationError)?;
-    let auth_password = format!("VA1!{}", hex::encode(auth_raw));
+    let auth_password = format!("VA1!{}", hex::encode(&auth_raw));
 
     let device_identity = identity::DeviceIdentity::from_seeds(dh_seed, sign_seed);
     Ok((device_identity, db_key, auth_password))

@@ -3,8 +3,9 @@
 //! Each migration is a SQL string applied in order.
 //! Migrations are tracked in the `schema_version` user_version PRAGMA.
 //! 
-//! SECURITY INVARIANT: No plaintext message content is ever stored.
-//! Only `ciphertext` (AES-256-GCM encrypted) and routing metadata.
+//! SECURITY INVARIANT: no plaintext message content is stored for user
+//! messages. The only exception is `messages.content` (migration 0020), which
+//! holds bot-api plaintext rows because bots have no E2EE key.
 
 use rusqlite::Connection;
 use tracing::info;
@@ -26,7 +27,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0014_pending_dm_messages", MIGRATION_0014),
     ("0015_fix_channel_type_strings", MIGRATION_0015),
     ("0016_encrypt_pending_dm", MIGRATION_0016),
-    ("0017_channel_clears", MIGRATION_0017),
+    ("0017_spaces_is_public", MIGRATION_0017),
+    ("0018_dm_pairs", MIGRATION_0018),
+    ("0019_dm_session_version", MIGRATION_0019),
+    ("0020_message_plaintext_column", MIGRATION_0020),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -49,7 +53,26 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
         if !already_applied {
             info!("Applying migration: {}", name);
             let tx = conn.transaction()?;
-            tx.execute_batch(sql)?;
+            if *name == "0020_message_plaintext_column" {
+                // Idempotent on databases that already gained any of these
+                // columns (a partial/rolled-back run or a dev build): ALTER
+                // TABLE ADD COLUMN has no IF NOT EXISTS in SQLite.
+                for column in ["content", "embed", "components"] {
+                    let has_column: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = ?1)",
+                        [column],
+                        |row| row.get(0),
+                    )?;
+                    if !has_column {
+                        tx.execute(
+                            &format!("ALTER TABLE messages ADD COLUMN {column} TEXT"),
+                            [],
+                        )?;
+                    }
+                }
+            } else {
+                tx.execute_batch(sql)?;
+            }
             tx.execute(
                 "INSERT INTO _schema_migrations (name) VALUES (?1)",
                 [name],
@@ -326,7 +349,7 @@ CREATE TABLE IF NOT EXISTS mls_welcomes (
     PRIMARY KEY (channel_id, user_id)
 );
 
--- Discord köprüsü: kanal başına webhook URL'si (yalnızca çıkış aynalama).
+-- Harici webhook: kanal başına webhook URL'si (çıkış aynalama; özellik kaldırıldı).
 CREATE TABLE IF NOT EXISTS discord_webhooks (
     channel_id  TEXT PRIMARY KEY,
     webhook_url TEXT NOT NULL,
@@ -442,13 +465,72 @@ ALTER TABLE pending_dm_messages ADD COLUMN content_nonce TEXT;
 -- Keep old content column for migration week, then drop in 0017.
 "#;
 
-// ── Migration 0017: per-channel clear gate ───────────────────────────────────
-// "Sohbeti Temizle" uzak taraf RLS yüzünden bulk-update edilemese bile yerel
-// görünümde kalıcı olmalı: sync, bu zamandan eski uzak satırları yok sayar.
+// ── Migration 0017: Server public discovery visibility toggle ──────────────
 const MIGRATION_0017: &str = r#"
-CREATE TABLE IF NOT EXISTS channel_clears (
-    channel_id TEXT PRIMARY KEY,
-    cleared_at INTEGER NOT NULL DEFAULT (unixepoch())
+ALTER TABLE spaces ADD COLUMN is_public INTEGER NOT NULL DEFAULT 1;
+"#;
+
+// ── Migration 0018: Deterministic 1:1 DM identity ───────────────────────────
+// `pair_key` = "<min(userA,userB)>:<max(userA,userB)>" — order independent, so
+// both participants derive the SAME key. One channel per pair, enforced by the
+// UNIQUE channel_id and the PRIMARY KEY on pair_key. Fixes repeated "open DM"
+// creating a second conversation whenever member rows were incomplete.
+const MIGRATION_0018: &str = r#"
+CREATE TABLE IF NOT EXISTS dm_pairs (
+    pair_key   TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL UNIQUE REFERENCES channels(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
+
+-- Backfill: the OLDEST 1:1 DM channel per pair wins; stale duplicates are left
+-- unkeyed (they are merged lazily by `Database::find_direct_dm`).
+INSERT OR IGNORE INTO dm_pairs (pair_key, channel_id)
+SELECT MIN(m.user_id) || ':' || MAX(m.user_id), c.id
+FROM channels c
+JOIN channel_members m ON m.channel_id = c.id
+WHERE c.space_id IS NULL
+  AND c.channel_type IN ('dm', 'direct_message')
+  AND (SELECT COUNT(*) FROM channel_members x WHERE x.channel_id = c.id) = 2
+  -- no older channel holds exactly the same member set
+  AND NOT EXISTS (
+      SELECT 1 FROM channels c2
+      JOIN channel_members m2 ON m2.channel_id = c2.id
+      WHERE c2.space_id IS NULL
+        AND c2.channel_type IN ('dm', 'direct_message')
+        AND (SELECT COUNT(*) FROM channel_members x2 WHERE x2.channel_id = c2.id) = 2
+        AND NOT EXISTS (
+            SELECT 1 FROM channel_members a
+            WHERE a.channel_id = c.id
+              AND NOT EXISTS (
+                  SELECT 1 FROM channel_members b
+                  WHERE b.channel_id = c2.id AND b.user_id = a.user_id
+              )
+        )
+        AND (c2.created_at < c.created_at OR (c2.created_at = c.created_at AND c2.id < c.id))
+  )
+GROUP BY c.id;
+"#;
+
+// ── Migration 0019: DM session version ──────────────────────────────────────
+// A `dm_sessions` row persists a ratchet whose header key may have been taken
+// from the stored identity row instead of the device key actually used for DH.
+// Such rows can never decrypt and were re-saved forever, locking every DM. The
+// version lets the loader tell those rows apart and rebuild a clean session
+// (see `commands::messages::load_or_create_ratchet`).
+const MIGRATION_0019: &str = r#"
+ALTER TABLE dm_sessions ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;
+"#;
+
+// ── Migration 0020: Plaintext + bot payloads for bot messages ───────────────
+// Bots have no E2EE key, so bot-api stores their text in `messages.content`
+// (server-side) and writes the `bot-plaintext` sentinel into ciphertext/iv. The
+// local mirror needs the same columns so those rows can render without ever
+// going through a decryptor. User E2EE rows leave them NULL.
+//
+// Applied column-by-column in `run` (SQLite has no ADD COLUMN IF NOT EXISTS).
+const MIGRATION_0020: &str = r#"
+ALTER TABLE messages ADD COLUMN content TEXT;
+ALTER TABLE messages ADD COLUMN embed TEXT;
+ALTER TABLE messages ADD COLUMN components TEXT;
 "#;
 

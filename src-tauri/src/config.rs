@@ -38,8 +38,6 @@ fn embedded(key: &str) -> Option<String> {
         "VEILANON_SUPABASE_SERVICE_ROLE_KEY" => option_env!("VEILANON_SUPABASE_SERVICE_ROLE_KEY_OBF"),
         "VEILANON_SUPABASE_DB_URL" => option_env!("VEILANON_SUPABASE_DB_URL_OBF"),
         "VEILANON_LIVEKIT_URL" => option_env!("VEILANON_LIVEKIT_URL_OBF"),
-        "VEILANON_LIVEKIT_API_KEY" => option_env!("VEILANON_LIVEKIT_API_KEY_OBF"),
-        "VEILANON_LIVEKIT_API_SECRET" => option_env!("VEILANON_LIVEKIT_API_SECRET_OBF"),
         "VEILANON_R2_ACCOUNT_ID" => option_env!("VEILANON_R2_ACCOUNT_ID_OBF"),
         "VEILANON_R2_ACCESS_KEY_ID" => option_env!("VEILANON_R2_ACCESS_KEY_ID_OBF"),
         "VEILANON_R2_SECRET_ACCESS_KEY" => option_env!("VEILANON_R2_SECRET_ACCESS_KEY_OBF"),
@@ -49,9 +47,6 @@ fn embedded(key: &str) -> Option<String> {
         "VEILANON_UPSTASH_REDIS_REST_TOKEN" => option_env!("VEILANON_UPSTASH_REDIS_REST_TOKEN_OBF"),
         "VEILANON_QDRANT_URL" => option_env!("VEILANON_QDRANT_URL_OBF"),
         "VEILANON_QDRANT_API_KEY" => option_env!("VEILANON_QDRANT_API_KEY_OBF"),
-        "VEILANON_DISCORD_CLIENT_ID" => option_env!("VEILANON_DISCORD_CLIENT_ID_OBF"),
-        "VEILANON_DISCORD_CLIENT_SECRET" => option_env!("VEILANON_DISCORD_CLIENT_SECRET_OBF"),
-        "VEILANON_OLLAMA_URL" => option_env!("VEILANON_OLLAMA_URL_OBF"),
         "VEILANON_TENOR_API_KEY" => option_env!("VEILANON_TENOR_API_KEY_OBF"),
         "VEILANON_GIPHY_API_KEY" => option_env!("VEILANON_GIPHY_API_KEY_OBF"),
         _ => None,
@@ -76,14 +71,7 @@ fn key_aliases(key: &str) -> Vec<String> {
         list.push(format!("VEILANON_{upper}"));
     }
 
-    if upper == "VEILANON_LIVEKIT_API_SECRET" || upper == "LIVEKIT_API_SECRET" {
-        list.push("LIVEKIT_SECRET".to_string());
-        list.push("VEILANON_LIVEKIT_SECRET".to_string());
-        list.push("LIVEKIT_SECRET_KEY".to_string());
-    } else if upper == "VEILANON_LIVEKIT_API_KEY" || upper == "LIVEKIT_API_KEY" {
-        list.push("LIVEKIT_KEY".to_string());
-        list.push("VEILANON_LIVEKIT_KEY".to_string());
-    } else if upper == "VEILANON_SUPABASE_ANON_KEY" || upper == "SUPABASE_ANON_KEY" {
+    if upper == "VEILANON_SUPABASE_ANON_KEY" || upper == "SUPABASE_ANON_KEY" {
         list.push("SUPABASE_KEY".to_string());
         list.push("VEILANON_SUPABASE_KEY".to_string());
     } else if upper == "VEILANON_R2_ACCOUNT_ID" || upper == "R2_ACCOUNT_ID" {
@@ -218,7 +206,6 @@ mod tests {
         assert!(configured("VEILANON_SUPABASE_URL"));
         assert!(var("VEILANON_SUPABASE_URL").is_some());
         assert!(configured("VEILANON_LIVEKIT_URL"));
-        assert!(configured("VEILANON_LIVEKIT_API_KEY"));
     }
 
     #[test]

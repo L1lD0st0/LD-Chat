@@ -1,6 +1,7 @@
 <script lang="ts">
   import { authStore, type IdentityInfo } from '$lib/stores/auth';
   import { privacyToolsApi } from '$lib/api/tauri';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Icon from '$lib/components/ui/Icon.svelte';
 
   let {
@@ -35,7 +36,7 @@
         try {
           const res = await privacyToolsApi.checkPasswordPwned(p);
           if (res.isPwned) {
-            pwnedWarning = `⚠️ Bu parola bilinen ${res.breachCount.toLocaleString('tr-TR')} veri sızıntısında bulundu! Farklı bir parola seçmeniz önerilir.`;
+            pwnedWarning = `Bu parola bilinen ${res.breachCount.toLocaleString('tr-TR')} veri sızıntısında bulundu. Farklı bir parola seçmeniz önerilir.`;
           } else {
             pwnedWarning = null;
           }
@@ -48,19 +49,18 @@
     }
   });
 
-  function scorePassphrase(p: string): { label: string; color: string; score: number } {
-    if (!p) return { label: '', color: 'transparent', score: 0 };
+  function scorePassphrase(p: string): { label: string; color: string; segments: number } {
+    if (!p) return { label: '', color: 'transparent', segments: 0 };
     let score = 0;
     if (p.length >= 12) score++;
     if (/[A-Z]/.test(p)) score++;
     if (/[0-9]/.test(p)) score++;
     if (/[^A-Za-z0-9]/.test(p)) score++;
     if (p.length >= 20) score++;
-    if (score <= 1) return { label: 'Çok zayıf', color: 'var(--veil-danger)', score };
-    if (score === 2) return { label: 'Zayıf', color: 'var(--veil-warning)', score };
-    if (score === 3) return { label: 'Orta', color: 'var(--veil-info)', score };
-    if (score === 4) return { label: 'Güçlü', color: 'var(--veil-success)', score };
-    return { label: 'Çok güçlü', color: 'var(--veil-success)', score };
+    if (score <= 1) return { label: 'Zayıf', color: '#ef4444', segments: 1 };
+    if (score === 2) return { label: 'Orta', color: '#f59e0b', segments: 2 };
+    if (score <= 4) return { label: 'Güçlü', color: '#10b981', segments: 3 };
+    return { label: 'Çok güçlü', color: '#34d399', segments: 4 };
   }
 
   const passStrength = $derived(scorePassphrase(passphrase));
@@ -95,7 +95,7 @@
       } else if (msg.includes('rate limit')) {
         error = 'Çok fazla deneme yapıldı. Lütfen biraz bekleyip tekrar deneyin.';
       } else {
-        error = raw || 'Kimlik oluşturulamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.';
+        error = humanizeError(err, 'Kimlik oluşturulamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.');
       }
     } finally {
       loading = false;
@@ -103,139 +103,199 @@
   }
 </script>
 
-<h1 class="veil-onboarding-title" id="create-title">Kimlik Oluştur</h1>
-<p class="veil-onboarding-subtitle">
-  E-posta gerekmez. Parola tamamen cihazında kalır.
-</p>
+<div class="ld-auth-header">
+  <div class="ld-step-kicker">
+    <Icon name="plus" size={12} />
+    <span>YENİ KİMLİK</span>
+  </div>
+  <h2 class="ld-auth-title" id="create-title">Yeni Kimlik Oluştur</h2>
+  <p class="ld-auth-desc">
+    E-posta gerekmez. Anahtarlarınız yerel cihazınızda üretilir.
+  </p>
+</div>
+
+{#if identityExists}
+  <div class="ld-alert-warn" role="status">
+    <Icon name="info" size={15} />
+    <span>Bu cihazda zaten kayıtlı bir kimlik mevcut; yeni kimlik için önce sıfırlama gerekebilir.</span>
+  </div>
+{/if}
 
 {#if error}
-  <div class="veil-alert-error" role="alert">
-    <Icon name="warning" size={16} />
+  <div class="ld-alert-error" role="alert">
+    <Icon name="warning" size={15} />
     <span>{error}</span>
   </div>
 {/if}
 
-<form onsubmit={(e) => { e.preventDefault(); createIdentity(); }}>
-  <div class="veil-form-group">
-    <label class="veil-form-label" for="username">Kullanıcı Adı</label>
+<form class="ld-form" onsubmit={(e) => { e.preventDefault(); createIdentity(); }}>
+  <div class="ld-field">
+    <div class="ld-field-head">
+      <label class="ld-field-label" for="username">Kullanıcı Adı</label>
+      <span class="ld-field-hint">2-32 karakter, harf ve rakam</span>
+    </div>
     <!-- svelte-ignore a11y_autofocus — first field of the creation flow -->
     <input
       id="username"
-      class="veil-input"
+      class="ld-input"
       class:error={username.length > 0 && username.trim().length < 2}
       type="text"
       bind:value={username}
-      placeholder="örn: mrspy"
+      placeholder="örn: kullanici"
       maxlength={32}
       autocomplete="off"
+      spellcheck={false}
       autofocus
       required
     />
-    <span class="veil-form-desc">2-32 karakter, harf ve rakam</span>
   </div>
 
-  <div class="veil-form-group">
-    <label class="veil-form-label" for="displayName">Görünen Ad</label>
+  <div class="ld-field">
+    <div class="ld-field-head">
+      <label class="ld-field-label" for="displayName">Görünen Ad</label>
+      <span class="ld-field-hint">İsteğe bağlı</span>
+    </div>
     <input
       id="displayName"
-      class="veil-input"
+      class="ld-input"
       type="text"
       bind:value={displayName}
       placeholder={username || 'Görünen adın'}
       maxlength={64}
       autocomplete="off"
     />
-    <span class="veil-form-desc">Boş bırakırsan kullanıcı adın kullanılır</span>
   </div>
 
-  <div class="veil-form-group">
-    <label class="veil-form-label" for="passphrase">Parola</label>
-    <div class="veil-pass-field">
-      <input
-        id="passphrase"
-        class="veil-input"
-        type={showPass ? 'text' : 'password'}
-        bind:value={passphrase}
-        placeholder="En az 8 karakter"
-        minlength={8}
-        autocomplete="new-password"
-        required
-      />
-      <button
-        type="button"
-        class="btn-icon veil-pass-toggle"
-        onclick={() => showPass = !showPass}
-        aria-label={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
-      >
-        <Icon name={showPass ? 'eye-off' : 'eye'} size={18} />
-      </button>
+  <div class="ld-field">
+    <div class="ld-pass-grid">
+      <div class="ld-field">
+        <div class="ld-field-head">
+          <label class="ld-field-label" for="passphrase">Parola</label>
+          <span class="ld-field-hint">En az 8</span>
+        </div>
+        <div class="ld-input-wrap">
+          <input
+            id="passphrase"
+            class="ld-input has-toggle"
+            type={showPass ? 'text' : 'password'}
+            bind:value={passphrase}
+            placeholder="••••••••"
+            minlength={8}
+            autocomplete="new-password"
+            required
+          />
+          <button
+            type="button"
+            class="ld-input-icon-btn"
+            onclick={() => (showPass = !showPass)}
+            title={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
+            aria-label={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
+          >
+            <Icon name={showPass ? 'eye-off' : 'eye'} size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div class="ld-field">
+        <div class="ld-field-head">
+          <label class="ld-field-label" for="passConfirm">Parolayı Onayla</label>
+        </div>
+        <input
+          id="passConfirm"
+          class="ld-input"
+          class:error={passConfirm.length > 0 && passConfirm !== passphrase}
+          type={showPass ? 'text' : 'password'}
+          bind:value={passConfirm}
+          placeholder="••••••••"
+          autocomplete="new-password"
+          required
+        />
+      </div>
     </div>
 
     {#if passphrase}
       <div
-        class="veil-strength-bar"
+        class="ld-strength-row"
         role="meter"
         aria-label="Parola gücü: {passStrength.label}"
         aria-valuemin={0}
-        aria-valuemax={5}
-        aria-valuenow={passStrength.score}
+        aria-valuemax={4}
+        aria-valuenow={passStrength.segments}
       >
-        {#each [1, 2, 3, 4, 5] as n}
-          <div class="veil-strength-seg" class:active={n <= passStrength.score}></div>
-        {/each}
-        <span
-          class="veil-strength-label"
-          style:--seg-color={passStrength.color}
-        >{passStrength.label}</span>
+        <div class="ld-strength-track">
+          {#each [1, 2, 3, 4] as n}
+            <span
+              class="ld-strength-seg"
+              style:background={n <= passStrength.segments ? passStrength.color : '#1f2530'}
+            ></span>
+          {/each}
+        </div>
+        <span class="ld-strength-text" style:color={passStrength.color}>{passStrength.label}</span>
       </div>
+    {/if}
+
+    {#if passConfirm.length > 0 && passConfirm !== passphrase}
+      <span class="ld-field-error" role="alert">Parolalar eşleşmiyor.</span>
     {/if}
 
     {#if pwnedWarning}
-      <div class="veil-form-error" style="margin-top: 6px; font-size: 11px; line-height: 1.4;">
-        {pwnedWarning}
-      </div>
+      <span class="ld-field-error" role="alert">{pwnedWarning}</span>
     {/if}
   </div>
 
-  <div class="veil-form-group">
-    <label class="veil-form-label" for="passConfirm">Parolayı Onayla</label>
-    <input
-      id="passConfirm"
-      class="veil-input"
-      class:error={passConfirm.length > 0 && passConfirm !== passphrase}
-      type="password"
-      bind:value={passConfirm}
-      placeholder="Parolanı tekrar gir"
-      autocomplete="new-password"
-      required
-    />
-    {#if passConfirm.length > 0 && passConfirm !== passphrase}
-      <span class="veil-form-error" role="alert">Parolalar eşleşmiyor</span>
-    {/if}
-  </div>
-
-  <label class="veil-remember-box" style="margin-bottom: var(--space-4);">
-    <input type="checkbox" bind:checked={rememberMe} />
+  <label class="ld-remember-row">
+    <input class="ld-checkbox" type="checkbox" bind:checked={rememberMe} />
     <span>Bu cihazda beni hatırla (Açılışta parola sorma)</span>
   </label>
 
-  <div class="veil-form-row">
-    <button type="button" class="btn btn-secondary" onclick={onBack}>
-      <Icon name="arrow-left" size={16} />
-      Geri
+  <div class="ld-form-actions">
+    <button type="button" class="ld-btn-back" onclick={onBack}>
+      <Icon name="arrow-left" size={15} />
+      <span>Geri</span>
     </button>
-    <button type="submit" class="btn btn-primary" disabled={!canCreate}>
+    <button type="submit" class="ld-btn-submit" disabled={!canCreate}>
       {#if loading}
         <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-        Oluşturuluyor…
+        <span>Oluşturuluyor…</span>
       {:else}
-        Kimlik Oluştur
+        <span>Kimlik Oluştur</span>
+        <Icon name="arrow-right" size={15} />
       {/if}
     </button>
   </div>
 </form>
 
-<div class="veil-onboarding-footer-card">
-  <Icon name="key" size={15} />
-  <span>Parolanı unutursan verilerine erişemezsin. Güçlü bir parola seç.</span>
-</div>
+<footer class="ld-form-footer">
+  <Icon name="key" size={13} />
+  <span>Parolanızı unutursanız verilerinize erişemezsiniz.</span>
+</footer>
+
+<style>
+  .ld-strength-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 8px;
+  }
+
+  .ld-strength-track {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 5px;
+  }
+
+  .ld-strength-seg {
+    height: 3px;
+    border-radius: 999px;
+    transition: background-color 150ms ease;
+  }
+
+  .ld-strength-text {
+    font-family: 'JetBrains Mono', 'Fira Code', var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    min-width: 60px;
+    text-align: right;
+  }
+</style>

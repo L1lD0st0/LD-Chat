@@ -46,7 +46,7 @@
   .veil-lightbox-overlay {
     position: fixed;
     inset: 0;
-    z-index: 9999;
+    z-index: var(--z-modal);
     background: hsl(220 25% 4% / 0.92);
     backdrop-filter: blur(12px);
     display: flex;

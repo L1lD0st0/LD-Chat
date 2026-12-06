@@ -1,10 +1,12 @@
 <script lang="ts" module>
-  const bannerMemoryCache = new Map<string, { url: string; at: number }>();
-  const BANNER_TTL_MS = 5 * 60 * 1000;
+  // Public bucket origin. Banners are public by design, so this URL is a
+  // synchronous, dependency-free render path beside the IPC/local cache.
+  const PUBLIC_BANNER_BASE = 'https://your-supabase-instance.example.com/storage/v1/object/public/banners';
+  const bannerMemoryCache = new Map<string, string>();
 
   export function cacheBanner(hash: string, dataUrl: string) {
     if (hash && dataUrl) {
-      bannerMemoryCache.set(hash.trim(), { url: dataUrl, at: Date.now() });
+      bannerMemoryCache.set(hash.trim(), dataUrl);
     }
   }
 
@@ -14,44 +16,80 @@
     }
   }
 
-  /** Belirli bir hash'in cache'de olup olmadığını kontrol et ve gerekirse yeniden çek. */
-  export function invalidateBanner(hash: string | null | undefined) {
-    if (hash) {
-      bannerMemoryCache.delete(hash.trim());
-    }
-  }
-
-  export function clearAllBannerCache() {
+  export function clearBannerCache() {
     bannerMemoryCache.clear();
-  }
-
-  function getCachedBanner(hash: string): string | null {
-    const e = bannerMemoryCache.get(hash);
-    if (!e) return null;
-    if (Date.now() - e.at > BANNER_TTL_MS) {
-      bannerMemoryCache.delete(hash);
-      return null;
-    }
-    return e.url;
   }
 </script>
 
 <script lang="ts">
   import { identityApi } from '$lib/api/tauri';
+  import { invoke } from '@tauri-apps/api/core';
+  import { getGiphyStillUrl, isAnimatedGifUrl } from '$lib/utils/giphy';
 
   let {
     hash = null,
     alt = '',
     class: className = '',
+    animate = false,
   }: {
     hash?: string | null;
     alt?: string;
     class?: string;
+    /** GIF bannerı sürekli oynat; varsayılan yalnızca durağan kare + hover. */
+    animate?: boolean;
   } = $props();
 
   let resolvedSrc = $state<string | null>(null);
-  let hasError = $state(false);
+  // Only the current <img> failed to decode; the banner hash and last good
+  // image are kept so a transient error can never erase the banner.
+  let imgBroken = $state(false);
+  let lastGoodSrc = $state<string | null>(null);
+  let decodeRetried = $state(false);
   let lastHash = $state<string | null>(null);
+  let hoverAnimated = $state(false);
+
+  const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
+  const isAnimated = $derived(!!resolvedSrc && isAnimatedGifUrl(resolvedSrc));
+  const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
+  const directPublicSrc = $derived(
+    hash && typeof hash === 'string' && !/^(data:|https?:)/.test(hash.trim())
+      ? `${PUBLIC_BANNER_BASE}/${encodeURIComponent(hash.trim())}`
+      : null,
+  );
+  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : (stillSrc ?? directPublicSrc));
+
+  /** Current image failed to decode: re-ask the backend once (cache-busted),
+   *  then fall back to the last image that did load. The hash is never cleared. */
+  function tryPublicBanner(hash: string, onDone: (ok: boolean) => void): void {
+    console.warn('[BannerImage] IPC çözümlemesi başarısız, public URL denenecek:', hash);
+    invoke<string>('banner_public_url', { hash })
+      .then((url) => {
+        console.info('[BannerImage] public banner URL:', url);
+        resolvedSrc = url;
+        imgBroken = false;
+        onDone(true);
+      })
+      .catch((error) => {
+        console.warn('[BannerImage] public banner URL alınamadı:', hash, error);
+        onDone(false);
+      });
+  }
+
+  function handleImgError() {
+    const hash = lastHash;
+    if (hash && !decodeRetried) {
+      decodeRetried = true;
+      bannerMemoryCache.delete(hash);
+      identityApi.getAvatar(hash, true).then((dataUrl) => {
+        if (!dataUrl) return;
+        bannerMemoryCache.set(hash, dataUrl);
+        resolvedSrc = dataUrl;
+        imgBroken = false;
+      }).catch(() => { if (hash) tryPublicBanner(hash, (ok) => { if (!ok) imgBroken = true; }); });
+      return;
+    }
+    imgBroken = true;
+  }
 
   $effect(() => {
     const cleanHash = (hash && typeof hash === 'string') ? hash.trim() : null;
@@ -59,78 +97,85 @@
       return;
     }
     lastHash = cleanHash;
+    imgBroken = false;
+    decodeRetried = false;
+    hoverAnimated = false;
 
     if (!cleanHash) {
       resolvedSrc = null;
-      hasError = false;
+      lastGoodSrc = null;
       return;
     }
 
     if (cleanHash.startsWith('data:') || cleanHash.startsWith('http://') || cleanHash.startsWith('https://')) {
       resolvedSrc = cleanHash;
-      hasError = false;
       return;
     }
 
-    const cached = getCachedBanner(cleanHash);
+    const cached = bannerMemoryCache.get(cleanHash);
     if (cached) {
       resolvedSrc = cached;
-      hasError = false;
       return;
     }
 
-    // Keep current banner visible while fetching new one — no flicker gap
+    // Keep the current banner visible while fetching the new one — no flicker.
     let cancelled = false;
-    hasError = false;
-
-    identityApi.getAvatar(cleanHash).then((dataUrl) => {
-      if (cancelled) return;
-      if (dataUrl) {
-        cacheBanner(cleanHash, dataUrl);
+    // The IPC resolver can stay pending indefinitely on a cold WebView2 IPC
+    // channel. Race it with the public bucket URL so <img> always gets a src.
+    const publicFallback = setTimeout(() => {
+      if (cancelled || resolvedSrc) return;
+      tryPublicBanner(cleanHash, () => {});
+    }, 1200);
+    const load = (attempt: number) => {
+      identityApi.getAvatar(cleanHash, attempt > 0).then((dataUrl) => {
+        if (cancelled || !dataUrl) return;
+        bannerMemoryCache.set(cleanHash, dataUrl);
         resolvedSrc = dataUrl;
-        hasError = false;
-      } else {
-        hasError = true;
-      }
-    }).catch(() => {
-      if (!cancelled) hasError = true;
-    });
-    return () => { cancelled = true; };
+        imgBroken = false;
+      }).catch((error) => {
+        if (cancelled) return;
+        // Transient IPC/network/file error: keep the hash and the previous
+        // image, retry once. It must never clear the banner or its cache.
+        if (attempt === 0) {
+          setTimeout(() => { if (!cancelled) load(1); }, 800);
+        } else {
+          console.warn('[banner] could not resolve banner hash', cleanHash, error);
+          tryPublicBanner(cleanHash, (ok) => { if (!ok) imgBroken = true; });
+        }
+      });
+    };
+    load(0);
+    return () => { cancelled = true; clearTimeout(publicFallback); };
   });
-
-  const isVideo = $derived(
-    !!resolvedSrc && (
-      resolvedSrc.startsWith('data:video/') ||
-      resolvedSrc.includes('.mp4') ||
-      resolvedSrc.includes('.webm') ||
-      resolvedSrc.includes('.mov')
-    )
-  );
 </script>
 
-<div class="veil-banner-wrapper {className}">
+<div
+  class="veil-banner-wrapper {className}"
+  role="presentation"
+  onmouseenter={() => { if (isAnimated) hoverAnimated = true; }}
+  onmouseleave={() => { hoverAnimated = false; }}
+>
   <div class="veil-banner-fallback" aria-hidden="true"></div>
-  {#if resolvedSrc && !hasError}
-    {#if isVideo}
-      <video
-        src={resolvedSrc}
-        autoplay
-        loop
-        muted
-        playsinline
-        disablepictureinpicture
-        class="veil-banner-img loaded"
-      ></video>
-    {:else}
+  {#if displaySrc}
+    <img
+      src={displaySrc}
+      {alt}
+      loading="eager"
+      class="veil-banner-img loaded"
+      onload={() => { if (!imgBroken) lastGoodSrc = displaySrc; }}
+      onerror={handleImgError}
+    />
+    {#if showAnimated}
       <img
         src={resolvedSrc}
-        {alt}
+        alt=""
+        aria-hidden="true"
         loading="eager"
-        class="veil-banner-img loaded"
-        onerror={() => (hasError = true)}
+        class="veil-banner-img veil-banner-anim loaded"
       />
     {/if}
   {/if}
+  <div class="veil-banner-gradient" aria-hidden="true"></div>
 </div>
 
 <style>
@@ -143,6 +188,17 @@
     display: block;
     background-color: var(--veil-bg-surface, #1e1f22);
   }
+  .veil-banner-wrapper:global(.veil-channel-banner) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    max-height: none;
+    aspect-ratio: auto;
+    padding: 0;
+    margin: 0;
+  }
   .veil-banner-fallback {
     position: absolute;
     inset: 0;
@@ -151,25 +207,30 @@
     background:
       radial-gradient(120% 160% at 15% 0%, var(--veil-brand-subtle, rgba(88, 101, 242, 0.15)), transparent 55%),
       linear-gradient(160deg, var(--veil-bg-surface, #2b2d31), var(--veil-bg-void, #111214));
-    z-index: 1;
+    z-index: var(--z-base);
   }
   .veil-banner-wrapper img {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
+    max-width: none;
+    max-height: none;
     object-fit: cover;
-    object-position: center;
+    object-position: center center;
     display: block;
     opacity: 1;
-    z-index: 2;
-    transition: opacity 0.28s ease;
+    z-index: var(--z-base);
+    transition: opacity 0.2s ease;
   }
-  .veil-banner-wrapper img.loaded {
-    animation: veil-banner-fade 0.28s ease;
+  .veil-banner-gradient {
+    position: absolute;
+    inset: 0;
+    z-index: var(--z-base);
+    pointer-events: none;
+    background: linear-gradient(to top, rgba(20, 24, 31, 0.8), transparent);
   }
-  @keyframes veil-banner-fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
+  .veil-banner-wrapper:global(.veil-channel-banner) .veil-banner-gradient {
+    display: none;
   }
 </style>

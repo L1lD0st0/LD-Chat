@@ -485,21 +485,21 @@ FunctionEnd
   !include "{{this}}"
 {{/each}}
 
-; ── veilanon custom strings ────────────────────────────────────────────────────
-LangString veilanonInfoTitle   ${LANG_ENGLISH} "About veilanon"
-LangString veilanonInfoTitle   ${LANG_TURKISH} "veilanon hakkında"
-LangString veilanonInfoDesc    ${LANG_ENGLISH} "veilanon is a privacy-first, open-source communication platform. Project links:"
-LangString veilanonInfoDesc    ${LANG_TURKISH} "veilanon gizlilik odaklı, açık kaynaklı bir iletişim platformudur. Proje bağlantıları:"
-LangString veilanonInfoSite    ${LANG_ENGLISH} "Developer: aegisSoft"
-LangString veilanonInfoSite    ${LANG_TURKISH} "Geliştirici: aegisSoft"
+; ── LD Chat custom strings ────────────────────────────────────────────────────
+LangString veilanonInfoTitle   ${LANG_ENGLISH} "About LD Chat"
+LangString veilanonInfoTitle   ${LANG_TURKISH} "LD Chat hakkında"
+LangString veilanonInfoDesc    ${LANG_ENGLISH} "LD Chat is a privacy-first, open-source communication platform (AGPL-3.0, based on veilanon). Links:"
+LangString veilanonInfoDesc    ${LANG_TURKISH} "LD Chat gizlilik odaklı, açık kaynaklı bir iletişim platformudur (AGPL-3.0, veilanon tabanlı). Bağlantılar:"
+LangString veilanonInfoSite    ${LANG_ENGLISH} "Original project author: aegisSoft"
+LangString veilanonInfoSite    ${LANG_TURKISH} "Özgün proje yazarı: aegisSoft"
 LangString veilanonInfoRepo    ${LANG_ENGLISH} "Project repository (GitHub)"
 LangString veilanonInfoRepo    ${LANG_TURKISH} "Proje deposu (GitHub)"
 LangString veilanonInfoSupport ${LANG_ENGLISH} "Support the project (Buy Me a Coffee)"
 LangString veilanonInfoSupport ${LANG_TURKISH} "Projeyi destekle (Buy Me a Coffee)"
 LangString desktopShortcutTitle ${LANG_ENGLISH} "Desktop shortcut"
 LangString desktopShortcutTitle ${LANG_TURKISH} "Masaüstü kısayolu"
-LangString desktopShortcutDesc  ${LANG_ENGLISH} "Create a desktop shortcut for veilanon"
-LangString desktopShortcutDesc  ${LANG_TURKISH} "veilanon için masaüstü kısayolu oluşturulsun mu?"
+LangString desktopShortcutDesc  ${LANG_ENGLISH} "Create a desktop shortcut for LD Chat"
+LangString desktopShortcutDesc  ${LANG_TURKISH} "LD Chat için masaüstü kısayolu oluşturulsun mu?"
 
 ; ── veilanon info page (interactive mode only) ────────────────────────────────
 Function VeilanonInfoPage
@@ -739,6 +739,12 @@ Section Install
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
+  ; WebView2Loader.dll ships next to the built exe (bundler stages it there).
+  ; Without it the installed app dies at startup with "WebView2Loader.dll bulunamadı".
+  !if /FileExists "..\..\WebView2Loader.dll"
+    File "/oname=WebView2Loader.dll" "..\..\WebView2Loader.dll"
+  !endif
+
   ; Copy resources
   {{#each resources_dirs}}
     CreateDirectory "$INSTDIR\\{{this}}"
@@ -886,6 +892,7 @@ Section Uninstall
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  Delete "$INSTDIR\WebView2Loader.dll"
 
   ; Delete resources
   {{#each resources}}
@@ -983,7 +990,9 @@ Section Uninstall
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${PRODUCTNAME}"
 
-    ; Clean up Windows Credential Store entries (com.aegissoft.veilanon keyring secrets)
+    ; Clean up Windows Credential Store entries (LD Chat and legacy veilanon keyring secrets)
+    nsExec::Exec 'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "cmdkey /list | Select-String \"com.ldchat.desktop\" | ForEach-Object { $t = ($_ -replace \".*Target:\s*\", \"\").Trim(); if ($t) { cmdkey /delete:$t } }"'
+    nsExec::Exec 'cmdkey /delete:com.ldchat.desktop'
     nsExec::Exec 'powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "cmdkey /list | Select-String \"com.aegissoft.veilanon\" | ForEach-Object { $t = ($_ -replace \".*Target:\s*\", \"\").Trim(); if ($t) { cmdkey /delete:$t } }"'
     nsExec::Exec 'cmdkey /delete:com.aegissoft.veilanon'
   ${EndIf}

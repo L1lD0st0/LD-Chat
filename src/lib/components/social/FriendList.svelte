@@ -1,18 +1,26 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
-  import { friendsStore } from '$lib/stores/friends';
+  import { onMount } from 'svelte';
+  import { friendsStore, normalizeFriendInput } from '$lib/stores/friends';
   import { spaceStore } from '$lib/stores/spaces';
   import { uiStore } from '$lib/stores/ui';
   import { authStore } from '$lib/stores/auth';
-  import { dmApi } from '$lib/api/tauri';
-  import { toastStore } from '$lib/stores/notifications';
-  import { listen } from '@tauri-apps/api/event';
+  import { mediaStore } from '$lib/stores/media';
+  import { toastStore, unreadNotificationCount } from '$lib/stores/notifications';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
-  import ContextMenu from '../ui/ContextMenu.svelte';
-  import type { ContextMenuItem } from '../ui/ContextMenu.svelte';
+  import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import type { FriendInfo } from '$lib/api/tauri';
+
+  let {
+    onOpenDiscover,
+    notifOpen = false,
+    onToggleNotif,
+  }: {
+    onOpenDiscover?: () => void;
+    notifOpen?: boolean;
+    onToggleNotif?: () => void;
+  } = $props();
 
   type FriendTab = 'online' | 'all' | 'pending' | 'blocked' | 'add';
   let activeTab = $state<FriendTab>('online');
@@ -20,6 +28,8 @@
   let newUsername = $state('');
   let adding = $state(false);
   let refreshing = $state(false);
+  let busyUserId = $state<string | null>(null);
+  let openingDmUserId = $state<string | null>(null);
 
   let menuOpen = $state(false);
   let menuX = $state(0);
@@ -29,16 +39,13 @@
   const friendsState = $derived($friendsStore);
   const allList = $derived(friendsState.friends);
   const auth = $derived($authStore);
+  const media = $derived($mediaStore);
 
-  function isAccepted(s: string | null | undefined): boolean {
-    const v = (s ?? '').toString().trim().toLowerCase();
-    return v === 'friends' || v === 'accepted' || v === 'friend' || v === 'approved';
-  }
   const onlineFriends = $derived(
-    allList.filter(f => isAccepted(f.status) && f.onlineStatus !== 'offline' && f.onlineStatus !== 'invisible')
+    allList.filter(f => f.status === 'friends' && f.onlineStatus !== 'offline' && f.onlineStatus !== 'invisible')
   );
   const acceptedFriends = $derived(
-    allList.filter(f => isAccepted(f.status))
+    allList.filter(f => f.status === 'friends')
   );
   const incomingRequests = $derived(
     allList.filter(f => f.status === 'pending_incoming')
@@ -51,76 +58,30 @@
     allList.filter(f => f.status === 'blocked')
   );
 
-  const filteredList = $derived(
-    (() => {
-      const q = searchQuery.trim().toLowerCase().replace(/^@/, '');
-      let base: FriendInfo[] = [];
-      if (activeTab === 'online') base = onlineFriends;
-      else if (activeTab === 'all') base = acceptedFriends;
-      else if (activeTab === 'blocked') base = blockedList;
-      else return [];
+  const filteredList = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase().replace(/^@/, '');
+    let base: FriendInfo[] = [];
+    if (activeTab === 'online') base = onlineFriends;
+    else if (activeTab === 'all') base = acceptedFriends;
+    else if (activeTab === 'blocked') base = blockedList;
+    else return [];
 
-      if (!q) return base;
-      return base.filter(
-        f => f.username.toLowerCase().includes(q) || (f.displayName && f.displayName.toLowerCase().includes(q))
-      );
-    })()
-  );
-
-  let friendsLoadDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  function debouncedFriendsLoad() {
-    if (friendsLoadDebounceTimer) clearTimeout(friendsLoadDebounceTimer);
-    friendsLoadDebounceTimer = setTimeout(() => {
-      void friendsStore.load();
-    }, 1000);
-  }
-
-  const unlistenFns: Array<() => void> = [];
-
-  onMount(async () => {
-    // Sayfa açıldığında arkadaş listesini yenile
-    await friendsStore.load();
-    listen('friends:changed', () => {
-      debouncedFriendsLoad();
-    }).then(u => unlistenFns.push(u));
-
-    listen('presence:changed', () => {
-      debouncedFriendsLoad();
-    }).then(u => unlistenFns.push(u));
-
-    listen('user:updated', () => {
-      debouncedFriendsLoad();
-    }).then(u => unlistenFns.push(u));
-
-    listen('veilanon:broadcast', (e: any) => {
-      const p = e.payload;
-      if (p?.type === 'friend_request') {
-        const isTarget = !p.target_id || p.target_id === auth.identity?.id;
-        const isSender = p.sender_id === auth.identity?.id;
-        if (isTarget || isSender) {
-          debouncedFriendsLoad();
-          if (isTarget && p.sender_username && p.action === 'incoming') {
-            void toastStore.notifyFriendRequest({
-              username: p.sender_username,
-              displayName: p.sender_display_name || p.sender_username,
-            });
-          }
-        }
-      }
-    }).then(u => unlistenFns.push(u));
+    if (!q) return base;
+    return base.filter(
+      f =>
+        f.username.toLowerCase().includes(q) ||
+        (f.displayName && f.displayName.toLowerCase().includes(q))
+    );
   });
 
-  onDestroy(() => {
-    if (friendsLoadDebounceTimer) clearTimeout(friendsLoadDebounceTimer);
-    for (const u of unlistenFns) {
-      try { u(); } catch { /* ignore */ }
-    }
+  onMount(() => {
+    void friendsStore.load();
   });
 
   async function refresh() {
     refreshing = true;
     try {
-      await friendsStore.load();
+      await friendsStore.load(true);
       toastStore.success('Arkadaş listesi güncellendi.');
     } catch {
       toastStore.error('Güncelleme başarısız oldu.');
@@ -129,18 +90,29 @@
     }
   }
 
+  function formatErr(err: unknown, fallback: string): string {
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    const clean = raw.replace(/^Error:\s*/i, '').trim();
+    return clean || fallback;
+  }
+
   async function handleAddFriend() {
-    const raw = newUsername.trim().replace(/^@/, '');
-    if (!raw || adding) return;
+    const raw = newUsername.trim();
+    const handle = normalizeFriendInput(raw);
+    if (!handle || adding) return;
     adding = true;
     try {
-      await friendsStore.add(raw);
+      const matched = await friendsStore.add(raw);
       newUsername = '';
-      toastStore.success(`@${raw} kullanıcısına arkadaşlık isteği gönderildi!`);
-      activeTab = 'pending';
+      if (matched?.status === 'friends') {
+        toastStore.success(`@${matched.username} ile karşılıklı istek eşleşti — artık arkadaşsınız!`);
+        activeTab = 'all';
+      } else {
+        toastStore.success(`@${matched?.username || handle} kullanıcısına arkadaşlık isteği gönderildi!`);
+        activeTab = 'pending';
+      }
     } catch (err) {
-      const msg = String(err).replace(/^Error:\s*/, '');
-      toastStore.error(msg || 'İstek gönderilemedi. Kullanıcı adını kontrol edin.');
+      toastStore.error(formatErr(err, 'İstek gönderilemedi. Kullanıcı adını kontrol edin.'));
     } finally {
       adding = false;
     }
@@ -148,34 +120,46 @@
 
   async function copyMyProfileLink() {
     if (!auth.identity?.username) return;
-    await copyText(`https://veilanon.com/u/${auth.identity.username}`);
+    await copyText(`https://example.com/u/${auth.identity.username}`);
     toastStore.success('Profil bağlantın kopyalandı.');
   }
 
   async function acceptRequest(f: FriendInfo) {
+    if (busyUserId === f.userId) return;
+    busyUserId = f.userId;
     try {
       await friendsStore.accept(f.userId);
-      toastStore.success(`${f.displayName || f.username} ile artık arkadaşsınız! 🎉`);
-    } catch {
-      toastStore.error('İstek kabul edilirken bir hata oluştu.');
+      toastStore.success(`${f.displayName || f.username} ile artık arkadaşsınız!`);
+    } catch (err) {
+      toastStore.error(formatErr(err, 'İstek kabul edilirken bir hata oluştu.'));
+    } finally {
+      busyUserId = null;
     }
   }
 
   async function rejectRequest(f: FriendInfo) {
+    if (busyUserId === f.userId) return;
+    busyUserId = f.userId;
     try {
       await friendsStore.reject(f.userId);
       toastStore.success('Arkadaşlık isteği reddedildi.');
-    } catch {
-      toastStore.error('İstek reddedilemedi.');
+    } catch (err) {
+      toastStore.error(formatErr(err, 'İstek reddedilemedi.'));
+    } finally {
+      busyUserId = null;
     }
   }
 
   async function cancelRequest(f: FriendInfo) {
+    if (busyUserId === f.userId) return;
+    busyUserId = f.userId;
     try {
       await friendsStore.cancel(f.userId);
       toastStore.success('Arkadaşlık isteği iptal edildi.');
-    } catch {
-      toastStore.error('İstek iptal edilemedi.');
+    } catch (err) {
+      toastStore.error(formatErr(err, 'İstek iptal edilemedi.'));
+    } finally {
+      busyUserId = null;
     }
   }
 
@@ -217,17 +201,43 @@
   }
 
   async function openDm(f: FriendInfo) {
+    if (openingDmUserId === f.userId) return;
+    openingDmUserId = f.userId;
     try {
-      const channel = await dmApi.open(f.userId);
-      await spaceStore.loadDms();
+      const channel = await spaceStore.openDirectMessage(f.userId);
       uiStore.navigateDm(channel.id);
     } catch (err) {
-      const msg = String(err);
-      if (msg.includes('arkadaşlarınızla') || msg.includes('aynı sunucudaki') || msg.includes('engelliyor')) {
-        toastStore.error(msg.replace(/^Error:\s*/, ''));
-      } else {
-        toastStore.error('Mesajlaşma kanalı açılamadı.');
+      const msg = formatErr(err, 'Özel sohbet açılamadı.');
+      toastStore.error(msg);
+    } finally {
+      openingDmUserId = null;
+    }
+  }
+
+  async function callFriend(f: FriendInfo, withCamera = false) {
+    if (openingDmUserId === f.userId) return;
+    openingDmUserId = f.userId;
+    try {
+      const channel = await spaceStore.openDirectMessage(f.userId);
+      uiStore.navigateDm(channel.id);
+      if (media.isInCall && media.channelId === channel.id) {
+        if (withCamera && !media.isCameraOn) {
+          await mediaStore.toggleCamera();
+        }
+        return;
       }
+      if (media.isInCall) {
+        await mediaStore.switchVoiceChannel(channel.id, withCamera);
+      } else {
+        await mediaStore.joinVoice(channel.id, withCamera);
+      }
+    } catch (err) {
+      const msg = formatErr(err, 'Arama başlatılamadı.');
+      if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
+        toastStore.error(msg);
+      }
+    } finally {
+      openingDmUserId = null;
     }
   }
 
@@ -236,6 +246,7 @@
       userId: f.userId,
       username: f.username,
       displayName: f.displayName,
+      avatarHash: f.avatarHash,
       onlineStatus: f.onlineStatus,
     });
   }
@@ -253,15 +264,17 @@
         icon: 'shield',
         onClick: () => void unblockUser(f),
       });
-    } else {
+    } else if (f.status === 'friends') {
       items.push(
-        { label: 'Mesaj Gönder (DM)', icon: 'chat', onClick: () => void openDm(f) },
+        { label: 'Mesaj Gönder', icon: 'chat', onClick: () => void openDm(f) },
+        { label: 'Sesli Ara', icon: 'phone', onClick: () => void callFriend(f, false) },
+        { label: 'Görüntülü Ara', icon: 'video', onClick: () => void callFriend(f, true) },
         { label: '', separator: true },
         {
           label: 'Profil Bağlantısını Kopyala',
           icon: 'link',
           onClick: async () => {
-            await copyText(`https://veilanon.com/u/${f.username}`);
+            await copyText(`https://example.com/u/${f.username}`);
             toastStore.success('Profil bağlantısı kopyalandı.');
           },
         },
@@ -287,6 +300,16 @@
           onClick: () => void blockUser(f),
         },
       );
+    } else {
+      items.push(
+        { label: 'Mesaj Gönder', icon: 'chat', onClick: () => void openDm(f) },
+        {
+          label: 'Engelle',
+          icon: 'x',
+          danger: true,
+          onClick: () => void blockUser(f),
+        },
+      );
     }
 
     menuItems = items;
@@ -294,339 +317,476 @@
     menuY = e.clientY;
     menuOpen = true;
   }
+
+  function statusLabel(status: string): string {
+    switch (status) {
+      case 'online': return 'Çevrimiçi';
+      case 'away': return 'Boşta';
+      case 'dnd': return 'Rahatsız Etmeyin';
+      default: return 'Çevrimdışı';
+    }
+  }
 </script>
 
 <div class="veil-friends-manager">
-  <!-- Sekme Başlığı -->
-  <header class="veil-friends-subnav">
-    <div class="veil-friends-subnav-left">
-      <div class="veil-friends-icon-badge" aria-hidden="true">
-        <Icon name="users" size={18} />
-      </div>
-      <span class="veil-friends-title">Arkadaşlar</span>
+  <header class="veil-friends-topbar">
+    <div class="veil-friends-topbar-left">
+      <h2 class="veil-friends-title">Arkadaşlar</h2>
       <div class="veil-friends-separator" aria-hidden="true"></div>
 
-      <button
-        class="veil-subnav-tab"
-        class:active={activeTab === 'online'}
-        onclick={() => (activeTab = 'online')}
-      >
-        <span>Çevrimiçi</span>
-        {#if onlineFriends.length > 0}
-          <span class="veil-tab-count">{onlineFriends.length}</span>
-        {/if}
-      </button>
+      <nav class="veil-friends-tabs" aria-label="Arkadaş filtreleri">
+        <button
+          type="button"
+          class="veil-subnav-tab"
+          class:active={activeTab === 'online'}
+          onclick={() => (activeTab = 'online')}
+        >
+          <span>Çevrimiçi</span>
+          {#if onlineFriends.length > 0}
+            <span class="veil-tab-count">{onlineFriends.length}</span>
+          {/if}
+        </button>
 
-      <button
-        class="veil-subnav-tab"
-        class:active={activeTab === 'all'}
-        onclick={() => (activeTab = 'all')}
-      >
-        <span>Tümü</span>
-        <span class="veil-tab-count">{friendsState.loading && allList.length === 0 ? '…' : acceptedFriends.length}</span>
-      </button>
+        <button
+          type="button"
+          class="veil-subnav-tab"
+          class:active={activeTab === 'all'}
+          onclick={() => (activeTab = 'all')}
+        >
+          <span>Tümü</span>
+          {#if acceptedFriends.length > 0}
+            <span class="veil-tab-count">{acceptedFriends.length}</span>
+          {/if}
+        </button>
 
-      <button
-        class="veil-subnav-tab"
-        class:active={activeTab === 'pending'}
-        onclick={() => (activeTab = 'pending')}
-      >
-        <span>Bekleyenler</span>
-        {#if pendingTotal > 0}
-          <span class="veil-tab-badge" class:has-incoming={incomingRequests.length > 0}>
-            {incomingRequests.length > 0 ? incomingRequests.length : pendingTotal}
-          </span>
-        {/if}
-      </button>
+        <button
+          type="button"
+          class="veil-subnav-tab"
+          class:active={activeTab === 'pending'}
+          onclick={() => (activeTab = 'pending')}
+        >
+          <span>Bekleyen</span>
+          {#if pendingTotal > 0}
+            <span class="veil-tab-badge" class:has-incoming={incomingRequests.length > 0}>
+              {incomingRequests.length > 0 ? incomingRequests.length : pendingTotal}
+            </span>
+          {/if}
+        </button>
 
-      <button
-        class="veil-subnav-tab"
-        class:active={activeTab === 'blocked'}
-        onclick={() => (activeTab = 'blocked')}
-      >
-        <span>Engellenenler</span>
-        {#if blockedList.length > 0}
-          <span class="veil-tab-count">{blockedList.length}</span>
-        {/if}
-      </button>
+        <button
+          type="button"
+          class="veil-subnav-tab"
+          class:active={activeTab === 'blocked'}
+          onclick={() => (activeTab = 'blocked')}
+        >
+          <span>Engellenenler</span>
+          {#if blockedList.length > 0}
+            <span class="veil-tab-count">{blockedList.length}</span>
+          {/if}
+        </button>
+      </nav>
+    </div>
 
+    <div class="veil-friends-topbar-right">
       <button
-        class="veil-subnav-tab veil-tab-add"
+        type="button"
+        class="veil-add-friend-btn"
         class:active={activeTab === 'add'}
         onclick={() => (activeTab = 'add')}
       >
-        <Icon name="plus" size={14} />
-        <span>Arkadaş Ekle</span>
+        Arkadaş Ekle
       </button>
-    </div>
 
-    <div class="veil-friends-subnav-right">
+      {#if onOpenDiscover}
+        <button
+          type="button"
+          class="veil-topbar-icon"
+          title="Toplulukları Keşfet / Davetle Katıl"
+          aria-label="Toplulukları Keşfet"
+          onclick={onOpenDiscover}
+        >
+          <Icon name="compass" size={16} />
+        </button>
+      {/if}
       <button
-        class="btn-icon"
+        type="button"
+        class="veil-topbar-icon"
         class:spin={refreshing}
-        title="Yenile / Eşitle"
+        title="Listeyi Yenile"
         aria-label="Yenile"
         onclick={refresh}
         disabled={refreshing}
       >
-        <Icon name="refresh-cw" size={16} />
+        <Icon name="refresh-cw" size={15} />
       </button>
+      {#if onToggleNotif}
+        <button
+          type="button"
+          class="veil-topbar-icon veil-friends-notif-btn"
+          title="Bildirimler"
+          aria-label="Bildirimler"
+          aria-expanded={notifOpen}
+          onclick={onToggleNotif}
+        >
+          <Icon name="bell" size={16} />
+          {#if $unreadNotificationCount > 0}
+            <span class="veil-friends-notif-badge">
+              {$unreadNotificationCount > 99 ? '99+' : $unreadNotificationCount}
+            </span>
+          {/if}
+        </button>
+      {/if}
     </div>
   </header>
 
-  <!-- Sekme İçeriği -->
-  <div class="veil-friends-content">
-    {#if activeTab === 'add'}
-      <!-- ARKADAŞ EKLE PANELİ -->
-      <div class="veil-add-friend-panel">
-        <div class="veil-add-header">
-          <h3>Arkadaş Ekle</h3>
-          <p>Veilanon kullanıcı adını girerek arkadaşlık isteği gönderin.</p>
-        </div>
-
-        <div class="veil-add-input-box" class:focused={adding}>
-          <div class="veil-add-prefix">@</div>
-          <!-- svelte-ignore a11y_autofocus -->
-          <input
-            class="veil-add-input"
-            bind:value={newUsername}
-            placeholder="kullanici_adi"
-            maxlength={32}
-            autocomplete="off"
-            autofocus
-            onkeydown={(e) => { if (e.key === 'Enter') handleAddFriend(); }}
-          />
-          <button
-            class="btn btn-primary"
-            onclick={handleAddFriend}
-            disabled={!newUsername.trim() || adding}
-          >
-            {adding ? 'Gönderiliyor…' : 'Arkadaşlık İsteği Gönder'}
-          </button>
-        </div>
-
-        <div class="veil-add-tips">
-          <div class="veil-tip-item">
-            <Icon name="shield" size={16} />
-            <span>Kullanıcı adları büyük/küçük harfe duyarsızdır.</span>
+  <div class="veil-friends-body">
+    <!-- Main Content -->
+    <div class="veil-friends-content">
+      {#if activeTab === 'add'}
+        <!-- ARKADAŞ EKLE -->
+        <div class="veil-add-friend-panel">
+          <div class="veil-add-header">
+            <h3>ARKADAŞ EKLE</h3>
+            <p>Kullanıcı adını veya profil bağlantısını girerek arkadaşlık isteği gönderebilirsin.</p>
           </div>
-          <div class="veil-tip-item">
-            <Icon name="lock" size={16} />
-            <span>Arkadaş olduktan sonra uçtan uca şifreli (E2EE) 1:1 mesajlaşabilirsiniz.</span>
-          </div>
-        </div>
 
-        {#if auth.identity?.username}
-          <div class="veil-add-share-box">
-            <div class="veil-add-share-label">Veya arkadaşlarına kendi profil bağlantını gönder:</div>
-            <div class="veil-add-share-row">
-              <code>veilanon.com/u/{auth.identity.username}</code>
-              <button class="btn btn-secondary btn-sm" onclick={copyMyProfileLink} title="Profil bağlantısını kopyala">
-                <Icon name="copy" size={13} />
-                Bağlantıyı Kopyala
-              </button>
-            </div>
-          </div>
-        {/if}
-      </div>
-
-    {:else if activeTab === 'pending'}
-      <!-- BEKLEYEN İSTEKLER PANELİ -->
-      <div class="veil-pending-manager">
-        <!-- Gelen İstekler -->
-        <div class="veil-pending-section">
-          <div class="veil-pending-header">
-            <span>Gelen İstekler — {incomingRequests.length}</span>
-          </div>
-          {#if incomingRequests.length === 0}
-            <p class="veil-section-empty">Gelen arkadaşlık isteği yok.</p>
-          {:else}
-            <div class="veil-friends-grid">
-              {#each incomingRequests as req (req.userId)}
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div class="veil-friend-card" oncontextmenu={(e) => openFriendMenu(e, req)}>
-                  <div class="veil-card-left" onclick={() => openProfile(req)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openProfile(req); }}>
-                    <Avatar name={req.displayName || req.username} hash={req.avatarHash} size="md" presence={req.onlineStatus === 'invisible' ? 'offline' : (req.onlineStatus as any || 'offline')} />
-                    <div class="veil-card-details">
-                      <span class="veil-card-title">{req.displayName || req.username}</span>
-                      <span class="veil-card-sub">@{req.username} · Gelen İstek</span>
-                    </div>
-                  </div>
-                  <div class="veil-card-actions">
-                    <button class="btn btn-primary btn-sm" onclick={() => acceptRequest(req)} title="Kabul Et">
-                      <Icon name="check" size={15} />
-                      <span>Kabul Et</span>
-                    </button>
-                    <button class="btn btn-ghost btn-sm veil-btn-danger" onclick={() => rejectRequest(req)} title="Reddet">
-                      <Icon name="x" size={15} />
-                      <span>Reddet</span>
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
-
-        <div class="veil-friends-divider" role="separator"></div>
-
-        <!-- Giden İstekler -->
-        <div class="veil-pending-section">
-          <div class="veil-pending-header">
-            <span>Giden İstekler — {outgoingRequests.length}</span>
-          </div>
-          {#if outgoingRequests.length === 0}
-            <p class="veil-section-empty">Giden arkadaşlık isteği yok.</p>
-          {:else}
-            <div class="veil-friends-grid">
-              {#each outgoingRequests as req (req.userId)}
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div class="veil-friend-card" oncontextmenu={(e) => openFriendMenu(e, req)}>
-                  <div class="veil-card-left" onclick={() => openProfile(req)} role="button" tabindex="0" onkeydown={(e) => { if (e.key === 'Enter') openProfile(req); }}>
-                    <Avatar name={req.displayName || req.username} hash={req.avatarHash} size="md" presence={req.onlineStatus === 'invisible' ? 'offline' : (req.onlineStatus as any || 'offline')} />
-                    <div class="veil-card-details">
-                      <span class="veil-card-title">{req.displayName || req.username}</span>
-                      <span class="veil-card-sub">@{req.username} · Yanıt Bekleniyor</span>
-                    </div>
-                  </div>
-                  <div class="veil-card-actions">
-                    <button class="btn btn-ghost btn-sm" onclick={() => cancelRequest(req)} title="İsteği İptal Et">
-                      <Icon name="x" size={15} />
-                      <span>İptal Et</span>
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      </div>
-
-    {:else}
-      <!-- ÇEVRİMİÇİ, TÜMÜ VEYA ENGELLENENLER LİSTESİ -->
-      <div class="veil-list-container">
-        <!-- Arama Çubuğu -->
-        <div class="veil-search-bar">
-          <Icon name="search" size={15} />
-          <input
-            class="veil-search-input"
-            bind:value={searchQuery}
-            placeholder="Ara..."
-            maxlength={40}
-          />
-          {#if searchQuery}
-            <button class="veil-search-clear" onclick={() => (searchQuery = '')} aria-label="Aramayı Temizle">
-              <Icon name="x" size={14} />
+          <div class="veil-add-input-box">
+            <span class="veil-add-prefix" aria-hidden="true">@</span>
+            <!-- svelte-ignore a11y_autofocus -->
+            <input
+              class="veil-add-input"
+              bind:value={newUsername}
+              placeholder="kullanici_adi veya profil bağlantısı"
+              maxlength={128}
+              autocomplete="off"
+              autofocus
+              onkeydown={(e) => { if (e.key === 'Enter') void handleAddFriend(); }}
+            />
+            <button
+              type="button"
+              class="veil-primary-btn"
+              onclick={() => void handleAddFriend()}
+              disabled={!newUsername.trim() || adding}
+            >
+              {adding ? 'Gönderiliyor…' : 'Arkadaşlık İsteği Gönder'}
             </button>
+          </div>
+
+          <div class="veil-add-tips">
+            <div class="veil-tip-item">
+              <Icon name="shield" size={14} />
+              <span>Kullanıcı adları büyük/küçük harfe duyarsızdır.</span>
+            </div>
+            <div class="veil-tip-item">
+              <Icon name="lock" size={14} />
+              <span>Tüm 1:1 özel sohbetler ve sesli/görüntülü aramalar uçtan uca şifrelidir (E2EE).</span>
+            </div>
+          </div>
+
+          {#if auth.identity?.username}
+            <div class="veil-add-share-box">
+              <span class="veil-add-share-label">Kendi profil bağlantını paylaş</span>
+              <div class="veil-add-share-row">
+                <code>example.com/u/{auth.identity.username}</code>
+                <button type="button" class="veil-neutral-btn" onclick={copyMyProfileLink}>
+                  <Icon name="copy" size={13} />
+                  <span>Kopyala</span>
+                </button>
+              </div>
+            </div>
           {/if}
         </div>
 
-        <div class="veil-list-header">
-          <span>
-            {activeTab === 'online' ? `Çevrimiçi — ${filteredList.length}` : activeTab === 'all' ? `Tüm Arkadaşlar — ${filteredList.length}` : `Engellenenler — ${filteredList.length}`}
-          </span>
+      {:else if activeTab === 'pending'}
+        <!-- BEKLEYEN İSTEKLER -->
+        <div class="veil-pending-manager">
+          <div class="veil-pending-section">
+            <div class="veil-list-header">
+              <span>GELEN İSTEKLER — {incomingRequests.length}</span>
+            </div>
+            {#if incomingRequests.length === 0}
+              <p class="veil-section-empty">Gelen arkadaşlık isteği yok.</p>
+            {:else}
+              <div class="veil-friends-rows">
+                {#each incomingRequests as req (req.userId)}
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="veil-friend-row" oncontextmenu={(e) => openFriendMenu(e, req)}>
+                    <button type="button" class="veil-friend-row-main" onclick={() => openProfile(req)}>
+                      <Avatar
+                        name={req.displayName || req.username}
+                        hash={req.avatarHash}
+                        size="lg"
+                        presence={req.onlineStatus === 'invisible' ? 'offline' : (req.onlineStatus as any || 'offline')}
+                      />
+                      <div class="veil-friend-meta">
+                        <div class="veil-friend-name-line">
+                          <span class="veil-friend-display">{req.displayName || req.username}</span>
+                          <span class="veil-friend-handle">@{req.username}</span>
+                        </div>
+                        <span class="veil-friend-status">Gelen Arkadaşlık İsteği</span>
+                      </div>
+                    </button>
+                    <div class="veil-friend-actions">
+                      <button
+                        type="button"
+                        class="veil-circle-action veil-circle-accept"
+                        onclick={() => void acceptRequest(req)}
+                        disabled={busyUserId === req.userId}
+                        title="Kabul Et"
+                        aria-label="İsteği kabul et"
+                      >
+                        <Icon name="check" size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        class="veil-circle-action veil-circle-danger"
+                        onclick={() => void rejectRequest(req)}
+                        disabled={busyUserId === req.userId}
+                        title="Reddet"
+                        aria-label="İsteği reddet"
+                      >
+                        <Icon name="x" size={16} />
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+
+          <div class="veil-pending-section">
+            <div class="veil-list-header">
+              <span>GİDEN İSTEKLER — {outgoingRequests.length}</span>
+            </div>
+            {#if outgoingRequests.length === 0}
+              <p class="veil-section-empty">Giden arkadaşlık isteği yok.</p>
+            {:else}
+              <div class="veil-friends-rows">
+                {#each outgoingRequests as req (req.userId)}
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="veil-friend-row" oncontextmenu={(e) => openFriendMenu(e, req)}>
+                    <button type="button" class="veil-friend-row-main" onclick={() => openProfile(req)}>
+                      <Avatar
+                        name={req.displayName || req.username}
+                        hash={req.avatarHash}
+                        size="lg"
+                        presence={req.onlineStatus === 'invisible' ? 'offline' : (req.onlineStatus as any || 'offline')}
+                      />
+                      <div class="veil-friend-meta">
+                        <div class="veil-friend-name-line">
+                          <span class="veil-friend-display">{req.displayName || req.username}</span>
+                          <span class="veil-friend-handle">@{req.username}</span>
+                        </div>
+                        <span class="veil-friend-status">Giden Arkadaşlık İsteği</span>
+                      </div>
+                    </button>
+                    <div class="veil-friend-actions">
+                      <button
+                        type="button"
+                        class="veil-circle-action veil-circle-danger"
+                        onclick={() => void cancelRequest(req)}
+                        disabled={busyUserId === req.userId}
+                        title="İsteği İptal Et"
+                        aria-label="İsteği iptal et"
+                      >
+                        <Icon name="x" size={16} />
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
         </div>
 
-        {#if friendsState.loading && allList.length === 0}
-          <div class="veil-empty-state">
-            <p>Arkadaşlar yükleniyor…</p>
+      {:else}
+        <!-- ÇEVRİMİÇİ / TÜMÜ / ENGELLENENLER -->
+        <div class="veil-list-container">
+          <div class="veil-search-bar">
+            <Icon name="search" size={15} />
+            <input
+              class="veil-search-input"
+              bind:value={searchQuery}
+              placeholder="Ara"
+              aria-label="Arkadaşlarda ara"
+              maxlength={40}
+            />
+            {#if searchQuery}
+              <button type="button" class="veil-search-clear" onclick={() => (searchQuery = '')} aria-label="Aramayı Temizle">
+                <Icon name="x" size={14} />
+              </button>
+            {/if}
           </div>
-        {:else if filteredList.length === 0}
-          <div class="veil-empty-state">
-            <div class="veil-empty-state-icon">
-              {#if activeTab === 'online'}
-                <Icon name="users" size={44} />
-              {:else if activeTab === 'blocked'}
-                <Icon name="shield" size={44} />
-              {:else}
-                <Icon name="users" size={44} />
-              {/if}
-            </div>
-            <p class="veil-empty-title">
-              {#if searchQuery}
-                Eşleşen arkadaş bulunamadı
-              {:else if activeTab === 'online'}
-                Şu anda çevrimiçi arkadaşın yok
-              {:else if activeTab === 'blocked'}
-                Engellenen kullanıcı yok
-              {:else}
-                Henüz arkadaş listen boş
-              {/if}
-            </p>
-            <span class="veil-empty-hint">
-              {#if activeTab === 'online'}
-                Arkadaşların bağlandığında burada listelenir.
-              {:else if activeTab === 'all'}
-                Yukarıdaki <strong>Arkadaş Ekle</strong> sekmesinden kullanıcı adı ile istek gönderebilirsin.
-              {/if}
+
+          <div class="veil-list-header">
+            <span>
+              {activeTab === 'online'
+                ? `ÇEVRİMİÇİ — ${filteredList.length}`
+                : activeTab === 'all'
+                  ? `TÜM ARKADAŞLAR — ${filteredList.length}`
+                  : `ENGELLENENLER — ${filteredList.length}`}
             </span>
           </div>
-        {:else}
-          <div class="veil-friends-grid">
-            {#each filteredList as f (f.userId)}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div class="veil-friend-card" oncontextmenu={(e) => openFriendMenu(e, f)}>
+
+          {#if friendsState.loading && allList.length === 0}
+            <div class="veil-empty-state">
+              <div class="veil-spinner veil-spinner-sm"></div>
+              <p class="veil-empty-title">Arkadaşlar yükleniyor…</p>
+            </div>
+          {:else if filteredList.length === 0}
+            <div class="veil-empty-state">
+              <div class="veil-empty-state-icon">
+                <Icon name={activeTab === 'blocked' ? 'shield' : 'users'} size={40} />
+              </div>
+              <p class="veil-empty-title">
+                {#if searchQuery}
+                  Eşleşen arkadaş bulunamadı
+                {:else if activeTab === 'online'}
+                  Şu anda çevrimiçi arkadaşın yok
+                {:else if activeTab === 'blocked'}
+                  Engellenen kullanıcı yok
+                {:else}
+                  Henüz arkadaş listen boş
+                {/if}
+              </p>
+              <span class="veil-empty-hint">
+                {#if searchQuery}
+                  Farklı bir kullanıcı adı deneyebilirsin.
+                {:else if activeTab === 'online'}
+                  Arkadaşların bağlandığında burada görünür. Tüm arkadaşların için <strong>Tümü</strong> sekmesine bakabilirsin.
+                {:else if activeTab === 'blocked'}
+                  Engellediğin kullanıcılar burada listelenir.
+                {:else}
+                  Kullanıcı adı ile arkadaş ekleyerek başlayabilirsin.
+                {/if}
+              </span>
+              {#if !searchQuery && activeTab !== 'blocked'}
+                <button type="button" class="veil-neutral-btn veil-empty-action" onclick={() => (activeTab = 'add')}>
+                  Arkadaş Ekle
+                </button>
+              {/if}
+            </div>
+          {:else}
+            <div class="veil-friends-rows" role="list">
+              {#each filteredList as f (f.userId)}
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div
-                  class="veil-card-left"
-                  onclick={() => openProfile(f)}
-                  role="button"
-                  tabindex="0"
-                  onkeydown={(e) => { if (e.key === 'Enter') openProfile(f); }}
+                  class="veil-friend-row"
+                  role="listitem"
+                  oncontextmenu={(e) => openFriendMenu(e, f)}
                 >
-                  <Avatar
-                    name={f.displayName || f.username}
-                    hash={f.avatarHash}
-                    size="md"
-                    presence={activeTab === 'blocked' ? 'offline' : (f.onlineStatus === 'invisible' ? 'offline' : (f.onlineStatus as any))}
-                  />
-                  <div class="veil-card-details">
-                    <span class="veil-card-title">{f.displayName || f.username}</span>
-                    <span class="veil-card-sub">
-                      @{f.username}
-                      {#if activeTab !== 'blocked'}
-                        · <span class="veil-status-text" class:online={f.onlineStatus === 'online'}>
-                          {f.onlineStatus === 'online' ? 'Çevrimiçi' : f.onlineStatus === 'away' ? 'Uzakta' : f.onlineStatus === 'dnd' ? 'Rahatsız Etmeyin' : 'Çevrimdışı'}
-                        </span>
-                      {/if}
-                    </span>
+                  <button
+                    type="button"
+                    class="veil-friend-row-main"
+                    title={activeTab === 'blocked' ? 'Profili Gör' : `${f.displayName || f.username} ile özel sohbet aç`}
+                    onclick={() => (activeTab === 'blocked' ? openProfile(f) : void openDm(f))}
+                  >
+                    <Avatar
+                      name={f.displayName || f.username}
+                      hash={f.avatarHash}
+                      size="lg"
+                      presence={activeTab === 'blocked' ? 'offline' : (f.onlineStatus === 'invisible' ? 'offline' : (f.onlineStatus as any))}
+                    />
+                    <div class="veil-friend-meta">
+                      <div class="veil-friend-name-line">
+                        <span class="veil-friend-display">{f.displayName || f.username}</span>
+                        <span class="veil-friend-handle">@{f.username}</span>
+                      </div>
+                      <span class="veil-friend-status" class:online={activeTab !== 'blocked' && f.onlineStatus === 'online'}>
+                        {activeTab === 'blocked' ? 'Engellendi' : statusLabel(f.onlineStatus)}
+                      </span>
+                    </div>
+                  </button>
+
+                  <div class="veil-friend-actions">
+                    {#if activeTab === 'blocked'}
+                      <button
+                        type="button"
+                        class="veil-neutral-btn"
+                        onclick={() => void unblockUser(f)}
+                        title="Engeli Kaldır"
+                      >
+                        <Icon name="check" size={14} />
+                        <span>Engeli Kaldır</span>
+                      </button>
+                    {:else}
+                      <button
+                        type="button"
+                        class="veil-circle-action"
+                        onclick={() => void openDm(f)}
+                        disabled={openingDmUserId === f.userId}
+                        title="Mesaj Gönder"
+                        aria-label="{f.displayName || f.username} kişisine mesaj gönder"
+                      >
+                        <Icon name="chat" size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        class="veil-circle-action"
+                        onclick={() => void callFriend(f, false)}
+                        disabled={openingDmUserId === f.userId}
+                        title="Sesli Ara"
+                        aria-label="{f.displayName || f.username} kişisini sesli ara"
+                      >
+                        <Icon name="phone" size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        class="veil-circle-action"
+                        onclick={(e) => openFriendMenu(e, f)}
+                        title="Daha Fazla"
+                        aria-label="Daha fazla seçenek"
+                      >
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                          <circle cx="12" cy="5" r="2" />
+                          <circle cx="12" cy="12" r="2" />
+                          <circle cx="12" cy="19" r="2" />
+                        </svg>
+                      </button>
+                    {/if}
                   </div>
                 </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
 
-                <div class="veil-card-actions">
-                  {#if activeTab === 'blocked'}
-                    <button class="btn btn-secondary btn-sm" onclick={() => unblockUser(f)} title="Engeli Kaldır">
-                      <Icon name="check" size={15} />
-                      <span>Engeli Kaldır</span>
-                    </button>
-                  {:else}
-                    <button class="btn-icon" onclick={() => openDm(f)} title="Mesaj Gönder" aria-label="Mesaj Gönder">
-                      <Icon name="chat" size={17} />
-                    </button>
-                    <button class="btn-icon" onclick={() => openProfile(f)} title="Profili Görüntüle" aria-label="Profil">
-                      <Icon name="users" size={17} />
-                    </button>
-                    <button class="btn-icon veil-btn-danger" onclick={() => removeFriend(f)} title="Arkadaşlıktan Çıkar" aria-label="Arkadaşlıktan Çıkar">
-                      <Icon name="x" size={17} />
-                    </button>
-                  {/if}
-                </div>
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </div>
-    {/if}
+    <!-- Right "active now" panel (wide screens only) -->
+    <aside class="veil-friends-aside" aria-label="Şu Anda Aktif">
+      <h3 class="veil-aside-heading">Şu Anda Aktif</h3>
+      {#if onlineFriends.length > 0}
+        <div class="veil-aside-list">
+          {#each onlineFriends as f (f.userId)}
+            <button type="button" class="veil-aside-row" onclick={() => void openDm(f)} title="Mesaj Gönder">
+              <Avatar
+                name={f.displayName || f.username}
+                hash={f.avatarHash}
+                size="md"
+                presence={f.onlineStatus === 'invisible' ? 'offline' : (f.onlineStatus as any)}
+              />
+              <span class="veil-aside-meta">
+                <span class="veil-aside-name">{f.displayName || f.username}</span>
+                <span class="veil-aside-status">{statusLabel(f.onlineStatus)}</span>
+              </span>
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <p class="veil-aside-empty">Şu anda seste olan kimse yok.</p>
+      {/if}
+    </aside>
   </div>
 </div>
 
-{#if menuOpen}
-  <ContextMenu
-    x={menuX}
-    y={menuY}
-    items={menuItems}
-    onClose={() => (menuOpen = false)}
-  />
-{/if}
+<ContextMenu
+  open={menuOpen}
+  x={menuX}
+  y={menuY}
+  items={menuItems}
+  onClose={() => (menuOpen = false)}
+/>
 
 <style>
   .veil-friends-manager {
@@ -634,374 +794,598 @@
     flex-direction: column;
     width: 100%;
     height: 100%;
-    gap: var(--space-4);
+    min-height: 0;
+    background: #0b0d11;
   }
 
-  .veil-friends-subnav {
+  /* ---------- 48px top bar ---------- */
+  .veil-friends-topbar {
+    height: 48px;
+    min-height: 48px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding-bottom: var(--space-3);
-    border-bottom: 1px solid var(--veil-border-subtle);
-    gap: var(--space-2);
+    padding: 0 16px;
+    border-bottom: 1px solid #1e232d;
+    background: #0b0d11;
+    gap: 12px;
+    flex-shrink: 0;
   }
-
-  .veil-friends-subnav-left {
+  .veil-friends-topbar-left {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+    overflow-x: auto;
   }
-
-  .veil-friends-icon-badge {
-    color: var(--veil-text-muted);
-    display: flex;
-    align-items: center;
-  }
-
   .veil-friends-title {
-    font-size: var(--text-md);
-    font-weight: 700;
-    color: var(--veil-text-primary);
+    font-size: 15px;
+    font-weight: 600;
+    color: #f3f4f6;
+    margin: 0;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
-
   .veil-friends-separator {
     width: 1px;
     height: 18px;
-    background: var(--veil-border);
-    margin: 0 var(--space-2);
+    background: #222732;
+    margin: 0 4px;
+    flex-shrink: 0;
+  }
+  .veil-friends-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
   }
 
   .veil-subnav-tab {
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
-    padding: 6px 10px;
-    border-radius: var(--radius-md);
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--veil-text-secondary);
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: #9ca3af;
     background: transparent;
     border: none;
     cursor: pointer;
-    transition: all var(--t-fast);
+    white-space: nowrap;
+    transition: background 0.12s ease, color 0.12s ease;
   }
-
   .veil-subnav-tab:hover {
-    background: var(--veil-bg-overlay);
-    color: var(--veil-text-primary);
+    background: #14181f;
+    color: #e5e7eb;
   }
-
   .veil-subnav-tab.active {
-    background: var(--veil-bg-overlay);
-    color: var(--veil-text-primary);
-  }
-
-  .veil-tab-add {
-    background: var(--veil-brand);
-    color: #fff !important;
-  }
-
-  .veil-tab-add:hover {
-    background: var(--veil-brand-hover, #6d58ff);
+    background: #1d222b;
+    color: #f3f4f6;
   }
 
   .veil-tab-count {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    margin-left: 2px;
+    font-size: 11px;
+    color: #9ca3af;
+    font-weight: 600;
   }
-
   .veil-tab-badge {
-    min-width: 18px;
-    height: 18px;
+    min-width: 17px;
+    height: 17px;
     padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--veil-bg-surface);
-    color: var(--veil-text-secondary);
-    font-size: var(--text-xs);
+    border-radius: 9px;
+    background: #1d222b;
+    color: #e5e7eb;
+    font-size: 11px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     font-weight: 700;
   }
-
   .veil-tab-badge.has-incoming {
-    background: var(--veil-danger);
-    color: #fff;
+    background: #10b981;
+    color: #050807;
   }
 
+  .veil-friends-topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .veil-add-friend-btn {
+    background: #10b981;
+    color: #050807;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 12px;
+    border-radius: 6px;
+    border: none;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease;
+  }
+  .veil-add-friend-btn:hover,
+  .veil-add-friend-btn.active {
+    background: #059669;
+  }
+
+  .veil-topbar-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: transparent;
+    border: none;
+    color: #9ca3af;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    position: relative;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .veil-topbar-icon:hover {
+    background: #1d222b;
+    color: #f3f4f6;
+  }
+  .veil-topbar-icon:disabled {
+    opacity: 0.5;
+    cursor: wait;
+  }
+  .veil-friends-notif-badge {
+    position: absolute;
+    top: 1px;
+    right: 1px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background: #10b981;
+    color: #050807;
+    font-size: 10px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid #0b0d11;
+  }
+
+  /* ---------- body: content + right panel ---------- */
+  .veil-friends-body {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
   .veil-friends-content {
     display: flex;
     flex-direction: column;
     flex: 1;
+    min-width: 0;
     min-height: 0;
+    overflow-y: auto;
+    padding: 20px 24px;
   }
 
-  /* ARKADAŞ EKLE */
-  .veil-add-friend-panel {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-4);
-    padding: var(--space-4) 0;
-    max-width: 600px;
-  }
-
-  .veil-add-header h3 {
-    font-size: var(--text-lg);
-    font-weight: 700;
-    margin-bottom: var(--space-1);
-  }
-
-  .veil-add-header p {
-    font-size: var(--text-sm);
-    color: var(--veil-text-muted);
-  }
-
-  .veil-add-input-box {
-    display: flex;
-    align-items: center;
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border);
-    border-radius: var(--radius-lg);
-    padding: var(--space-2) var(--space-3);
-    gap: var(--space-2);
-    transition: border-color var(--t-fast);
-  }
-
-  .veil-add-input-box:focus-within {
-    border-color: var(--veil-brand);
-  }
-
-  .veil-add-prefix {
-    color: var(--veil-text-muted);
-    font-weight: 700;
-    font-size: var(--text-md);
-  }
-
-  .veil-add-input {
-    flex: 1;
-    background: transparent;
-    border: none;
-    color: var(--veil-text-primary);
-    font-size: var(--text-md);
-    outline: none;
-  }
-
-  .veil-add-tips {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    margin-top: var(--space-2);
-  }
-
-  .veil-tip-item {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-  }
-
-  .veil-add-share-box {
-    margin-top: var(--space-4);
-    padding: var(--space-4);
-    background: var(--veil-bg-void);
-    border: 1px dashed var(--veil-brand-border);
-    border-radius: var(--radius-lg);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-
-  .veil-add-share-label {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    font-weight: 500;
-  }
-
-  .veil-add-share-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-
-  .veil-add-share-row code {
-    font-family: var(--font-mono);
-    font-size: var(--text-sm);
-    color: var(--veil-brand);
-    font-weight: 600;
-  }
-
-  /* ARAMA VE LİSTE */
   .veil-list-container {
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
+    gap: 8px;
+    max-width: 960px;
+    width: 100%;
   }
 
+  /* ---------- search ---------- */
   .veil-search-bar {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-    background: var(--veil-bg-void);
-    border: 1px solid var(--veil-border);
-    border-radius: var(--radius-md);
-    padding: var(--space-2) var(--space-3);
-    color: var(--veil-text-muted);
+    gap: 8px;
+    background: #0b0d11;
+    border: 1px solid #1e232d;
+    border-radius: 8px;
+    height: 38px;
+    padding: 0 10px;
+    color: #6b7280;
+    max-width: 480px;
+    width: 100%;
+    transition: border-color 0.12s ease;
   }
-
+  .veil-search-bar:focus-within {
+    border-color: #10b981;
+  }
   .veil-search-input {
     flex: 1;
+    min-width: 0;
     background: transparent;
     border: none;
-    color: var(--veil-text-primary);
-    font-size: var(--text-sm);
     outline: none;
+    color: #e5e7eb;
+    font-size: 14px;
   }
-
+  .veil-search-input::placeholder {
+    color: #6b7280;
+  }
   .veil-search-clear {
     background: transparent;
     border: none;
-    color: var(--veil-text-muted);
+    color: #9ca3af;
     cursor: pointer;
-    display: flex;
+    display: inline-flex;
     align-items: center;
+  }
+  .veil-search-clear:hover {
+    color: #f3f4f6;
   }
 
   .veil-list-header {
-    font-size: var(--text-xs);
-    font-weight: 700;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
     text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
-    padding: var(--space-2) 0;
+    color: #9ca3af;
+    padding: 4px 2px 0;
+    user-select: none;
   }
 
-  .veil-friends-grid {
+  /* ---------- friend rows ---------- */
+  .veil-friends-rows {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
   }
-
-  .veil-friend-card {
+  .veil-friend-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: var(--space-2) var(--space-3);
-    background: var(--veil-bg-surface);
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
-    transition: background var(--t-fast), border-color var(--t-fast);
+    gap: 12px;
+    padding: 8px 10px;
+    background: #0b0d11;
+    border-bottom: 1px solid #1e232d;
+    transition: background 0.12s ease;
+  }
+  .veil-friend-row:last-child {
+    border-bottom: none;
+  }
+  .veil-friend-row:hover {
+    background: #14181f;
   }
 
-  .veil-friend-card:hover {
-    background: var(--veil-bg-overlay);
-    border-color: var(--veil-border);
-  }
-
-  .veil-card-left {
+  .veil-friend-row-main {
     display: flex;
     align-items: center;
-    gap: var(--space-3);
+    gap: 12px;
     flex: 1;
     min-width: 0;
-    cursor: pointer;
-    background: none;
+    background: transparent;
     border: none;
     text-align: left;
+    cursor: pointer;
+    padding: 2px 0;
   }
-
-  .veil-card-details {
+  .veil-friend-meta {
     display: flex;
     flex-direction: column;
     min-width: 0;
+    gap: 2px;
   }
-
-  .veil-card-title {
-    font-size: var(--text-sm);
+  .veil-friend-name-line {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+  }
+  .veil-friend-display {
+    font-size: 14px;
     font-weight: 600;
-    color: var(--veil-text-primary);
+    color: #f3f4f6;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-
-  .veil-card-sub {
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
+  .veil-friend-handle {
+    font-size: 12px;
+    color: #9ca3af;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+    white-space: nowrap;
+  }
+  .veil-friend-row:hover .veil-friend-handle {
+    opacity: 1;
+  }
+  .veil-friend-status {
+    font-size: 12px;
+    color: #9ca3af;
+  }
+  .veil-friend-status.online {
+    color: #10b981;
   }
 
-  .veil-status-text.online {
-    color: var(--veil-success, #22c55e);
-  }
-
-  .veil-card-actions {
+  .veil-friend-actions {
     display: flex;
     align-items: center;
-    gap: var(--space-1);
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .veil-circle-action {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: transparent;
+    border: none;
+    color: #9ca3af;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .veil-circle-action:hover {
+    background: #1d222b;
+    color: #f3f4f6;
+  }
+  .veil-circle-action:disabled {
+    opacity: 0.5;
+    cursor: wait;
+  }
+  .veil-circle-danger:hover {
+    color: #f87171;
   }
 
-  .veil-btn-danger:hover {
-    color: var(--veil-danger) !important;
+  .veil-neutral-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: #1d222b;
+    color: #e5e7eb;
+    border: none;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+  .veil-neutral-btn:hover {
+    background: #262c38;
   }
 
-  /* BEKLEYEN LİSTE */
+  .veil-primary-btn {
+    background: #10b981;
+    color: #050807;
+    border: none;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.12s ease;
+  }
+  .veil-primary-btn:hover:not(:disabled) {
+    background: #059669;
+  }
+  .veil-primary-btn:disabled {
+    background: rgba(16, 185, 129, 0.2);
+    color: rgba(16, 185, 129, 0.6);
+    cursor: not-allowed;
+  }
+
+  /* ---------- add friend flow ---------- */
+  .veil-add-friend-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    max-width: 680px;
+    padding-top: 4px;
+  }
+  .veil-add-header h3 {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #f3f4f6;
+    margin: 0 0 4px;
+  }
+  .veil-add-header p {
+    font-size: 13px;
+    color: #9ca3af;
+    margin: 0;
+  }
+  .veil-add-input-box {
+    display: flex;
+    align-items: center;
+    background: #0b0d11;
+    border: 1px solid #1e232d;
+    border-radius: 8px;
+    padding: 6px 8px 6px 12px;
+    gap: 8px;
+    transition: border-color 0.12s ease;
+  }
+  .veil-add-input-box:focus-within {
+    border-color: #10b981;
+  }
+  .veil-add-prefix {
+    color: #9ca3af;
+    font-weight: 700;
+    font-size: 14px;
+    user-select: none;
+  }
+  .veil-add-input {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    border: none;
+    color: #e5e7eb;
+    font-size: 14px;
+    outline: none;
+  }
+  .veil-add-input::placeholder {
+    color: #6b7280;
+  }
+  .veil-add-tips {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .veil-tip-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: #9ca3af;
+  }
+  .veil-add-share-box {
+    margin-top: 4px;
+    padding: 12px 16px;
+    background: #13171e;
+    border: 1px solid #222732;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .veil-add-share-label {
+    font-size: 12px;
+    color: #9ca3af;
+    font-weight: 600;
+  }
+  .veil-add-share-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .veil-add-share-row code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    color: #9ca3af;
+    font-weight: 600;
+  }
+
+  /* ---------- pending ---------- */
   .veil-pending-manager {
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
+    gap: 20px;
+    max-width: 960px;
+    width: 100%;
   }
-
   .veil-pending-section {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: 4px;
   }
-
-  .veil-pending-header {
-    font-size: var(--text-xs);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: var(--tracking-wider);
-    color: var(--veil-text-muted);
-  }
-
   .veil-section-empty {
-    font-size: var(--text-sm);
-    color: var(--veil-text-muted);
-    padding: var(--space-3) 0;
+    font-size: 13px;
+    color: #9ca3af;
+    padding: 12px 2px;
+    margin: 0;
   }
 
-  .veil-friends-divider {
-    height: 1px;
-    background: var(--veil-border-subtle);
-    margin: var(--space-2) 0;
-  }
-
+  /* ---------- empty / loading ---------- */
   .veil-empty-state {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-8) var(--space-4);
+    gap: 8px;
+    padding: 64px 16px;
     text-align: center;
-    color: var(--veil-text-muted);
+    color: #9ca3af;
   }
-
   .veil-empty-state-icon {
-    color: var(--veil-text-disabled);
-    margin-bottom: var(--space-2);
+    color: #4b5563;
+    margin-bottom: 4px;
   }
-
   .veil-empty-title {
+    font-size: 14px;
     font-weight: 600;
-    color: var(--veil-text-secondary);
+    color: #e5e7eb;
+    margin: 0;
+  }
+  .veil-empty-hint {
+    font-size: 12px;
+    max-width: 44ch;
+    line-height: 1.5;
+  }
+  .veil-empty-action {
+    margin-top: 8px;
   }
 
-  .veil-empty-hint {
-    font-size: var(--text-sm);
-    max-width: 40ch;
+  /* ---------- right panel ---------- */
+  .veil-friends-aside {
+    display: none;
+  }
+  @media (min-width: 1100px) {
+    .veil-friends-aside {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      width: 320px;
+      flex-shrink: 0;
+      border-left: 1px solid #1e232d;
+      padding: 20px 16px;
+      overflow-y: auto;
+      background: #0b0d11;
+    }
+  }
+  .veil-aside-heading {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #9ca3af;
+    margin: 0 0 2px;
+  }
+  .veil-aside-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .veil-aside-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: #e5e7eb;
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+    transition: background 0.12s ease;
+  }
+  .veil-aside-row:hover {
+    background: #14181f;
+  }
+  .veil-aside-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
+  }
+  .veil-aside-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: #e5e7eb;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-aside-status {
+    font-size: 11px;
+    color: #9ca3af;
+  }
+  .veil-aside-empty {
+    font-size: 12px;
+    color: #6b7280;
+    margin: 0;
+    line-height: 1.5;
+  }
+
+  .spin {
+    animation: veil-spin 1s linear infinite;
+  }
+  @keyframes veil-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>

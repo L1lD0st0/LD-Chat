@@ -1,26 +1,202 @@
+<script lang="ts" module>
+  import type { LinkPreviewResult } from '$lib/api/tauri';
+  import type { MediaCard } from '$lib/api/cards';
+
+  const timeFormatter = new Intl.DateTimeFormat('tr-TR', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  function formatHeaderTimestamp(date: Date): string {
+    const time = timeFormatter.format(date);
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const msgDayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+    const diffDays = Math.round((todayStart - msgDayStart) / 86_400_000);
+    if (diffDays === 0) return `Bugün ${time}`;
+    if (diffDays === 1) return `Dün ${time}`;
+    const dd = String(date.getDate()).padStart(2, '0');
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const yyyy = date.getFullYear();
+    return `${dd}.${mm}.${yyyy} ${time}`;
+  }
+
+  const linkPreviewCache = new Map<string, LinkPreviewResult | null>();
+  const MAX_LINK_PREVIEW_CACHE = 120;
+
+  function cacheLinkPreview(url: string, value: LinkPreviewResult | null) {
+    if (linkPreviewCache.size >= MAX_LINK_PREVIEW_CACHE) {
+      const firstKey = linkPreviewCache.keys().next().value;
+      if (firstKey !== undefined) linkPreviewCache.delete(firstKey);
+    }
+    linkPreviewCache.set(url, value);
+  }
+
+  // ── Zengin medya kartı (Steam / AniList) ──────────────────────────────────
+  const MEDIA_CARD_URL_PATTERN =
+    /^https?:\/\/(?:store\.steampowered\.com\/(?:agecheck\/)?app\/\d+|anilist\.co\/(?:anime|manga)\/\d+)(?:[/?#]|$)/i;
+  const mediaCardCache = new Map<string, MediaCard | null>();
+  const MAX_MEDIA_CARD_CACHE = 80;
+
+  function isMediaCardUrl(url: string): boolean {
+    return MEDIA_CARD_URL_PATTERN.test(url);
+  }
+
+  function cacheMediaCard(url: string, card: MediaCard | null) {
+    if (mediaCardCache.size >= MAX_MEDIA_CARD_CACHE) {
+      const firstKey = mediaCardCache.keys().next().value;
+      if (firstKey !== undefined) mediaCardCache.delete(firstKey);
+    }
+    mediaCardCache.set(url, card);
+  }
+
+  /** Mesaj başına çeviri sonucu — bileşen yeniden bağlansa da korunur. */
+  const translationCache = new Map<string, string>();
+
+  // ── GIF algılama ──────────────────────────────────────────────────────────
+  const URL_PATTERN = /https?:\/\/[^\s<>"'()]+/gi;
+  const MARKDOWN_IMAGE_PATTERN = /!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/;
+
+  function isGifUrl(url: string): boolean {
+    const lower = url.toLowerCase();
+    if (/^https?:\/\/(?:[a-z0-9-]+\.)*giphy\.com\//.test(lower)) return true;
+    return /\.(?:gif|webp)(?:[?#]|$)/.test(lower);
+  }
+
+  /** giphy.com/gifs/<slug>-<id> sayfa bağlantısı ise doğrudan medya URL'ine çevirir. */
+  function gifImageUrl(url: string): string {
+    const page = url.match(/^https?:\/\/(?:www\.)?giphy\.com\/gifs\/(?:[^/?#]+\/)?([^/?#]+)/i);
+    if (page) {
+      const id = page[1].split('-').pop() ?? '';
+      if (/^[a-z0-9]+$/i.test(id)) return `https://i.giphy.com/${id}.gif`;
+    }
+    return url;
+  }
+
+  function trimRest(value: string): string {
+    const rest = value.trim();
+    return /^[.,;:!?]+$/.test(rest) ? '' : rest;
+  }
+
+  interface GifMessage {
+    url: string;
+    imgUrl: string;
+    alt: string;
+    rest: string;
+  }
+
+  function extractGifMessage(content: string): GifMessage | null {
+    if (!content) return null;
+
+    const markdown = content.match(MARKDOWN_IMAGE_PATTERN);
+    if (markdown && isGifUrl(markdown[2])) {
+      return {
+        url: markdown[2],
+        imgUrl: gifImageUrl(markdown[2]),
+        alt: markdown[1]?.trim() || 'GIF',
+        rest: trimRest(content.replace(markdown[0], '')),
+      };
+    }
+
+    for (const match of content.matchAll(URL_PATTERN)) {
+      const url = match[0].replace(/[.,;:!?]+$/, '');
+      if (isGifUrl(url)) {
+        return {
+          url,
+          imgUrl: gifImageUrl(url),
+          alt: 'GIF',
+          rest: trimRest(content.replace(url, '')),
+        };
+      }
+    }
+
+    return null;
+  }
+
+  // ── ldchat://invite davet bağlantıları ──────────────────────────────────
+  const INVITE_LINK_PATTERN = /ldchat:\/\/invite\/([A-Za-z0-9_-]+)\/?/gi;
+  const MAX_INVITE_CARDS = 3;
+
+  interface InviteLinkHit {
+    code: string;
+    start: number;
+    end: number;
+  }
+
+  /**
+   * Metindeki davet bağlantılarını bulur. Kod blokları ve satır içi kod
+   * aynı uzunlukta maskelendiği için içlerindeki bağlantılar yok sayılır.
+   */
+  function findInviteLinks(content: string): InviteLinkHit[] {
+    if (!content || !content.toLowerCase().includes('ldchat://invite')) return [];
+    const masked = content.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => '\u0000'.repeat(m.length));
+    const hits: InviteLinkHit[] = [];
+    for (const match of masked.matchAll(INVITE_LINK_PATTERN)) {
+      const code = match[1];
+      if (!code) continue;
+      hits.push({ code, start: match.index, end: match.index + match[0].length });
+    }
+    return hits;
+  }
+
+  /** Tekrarsız davet kodları (en fazla 3 kart). */
+  function inviteCodesFrom(content: string): string[] {
+    const codes: string[] = [];
+    for (const hit of findInviteLinks(content)) {
+      if (!codes.includes(hit.code)) codes.push(hit.code);
+      if (codes.length >= MAX_INVITE_CARDS) break;
+    }
+    return codes;
+  }
+
+  /** Ham bağlantıyı metinden çıkarır — yerine kart çizilir. */
+  function stripInviteLinks(content: string): string {
+    const hits = findInviteLinks(content);
+    if (hits.length === 0) return content;
+    let out = content;
+    for (let i = hits.length - 1; i >= 0; i--) {
+      out = out.slice(0, hits[i].start) + out.slice(hits[i].end);
+    }
+    return out.trim();
+  }
+</script>
+
 <script lang="ts">
   import { messageStore } from '$lib/stores/messages';
   import { toastStore } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
-  import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi, type LinkPreviewResult } from '$lib/api/tauri';
+  import { clockSeconds } from '$lib/stores/clock';
+  import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi } from '$lib/api/tauri';
+  import { fetchMediaCard, translateText } from '$lib/api/cards';
   import { permissionsStore } from '$lib/stores/permissions';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
+  import { privacySettingsStore } from '$lib/stores/privacySettings';
   import ExternalLinkModal from '../ui/ExternalLinkModal.svelte';
   import { save } from '@tauri-apps/plugin-dialog';
-  import { onDestroy, tick } from 'svelte';
+  import { tick, onMount } from 'svelte';
   import Icon from '../ui/Icon.svelte';
   import Markdown from '../ui/Markdown.svelte';
   import Avatar from '../ui/Avatar.svelte';
   import MediaAttachment from './MediaAttachment.svelte';
+  import InviteCard from './InviteCard.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
+  import { handleEscape } from '$lib/utils/accessibility';
   import { copyText } from '$lib/utils/clipboard';
+  import { isMentionForMe } from '$lib/utils/mentions';
+  import { memberApi } from '$lib/api/tauri';
+  import { isDevMode } from '$lib/utils/devMode';
   import type { Message } from '$lib/stores/messages';
-  import { getServerNowSec } from '$lib/stores/messages';
   import { detectDomains } from '$lib/utils/domainDetector';
+  import {
+    ensureGifFavoritesLoaded,
+    gifFavorites,
+    toggleGifFavorite,
+  } from '$lib/stores/gifFavorites';
+  import { asActionRows, asEmbed, clickInteraction } from '$lib/bots/api';
 
   interface Attachment {
     fileId: string;
@@ -39,20 +215,27 @@
   }>();
 
   const auth = $derived($authStore);
-  const spaces = $derived($spaceStore);
-  const ui = $derived($uiStore);
-  const isOwner = $derived(ui.activeSpaceId ? (spaces.spaces.find(s => s.id === ui.activeSpaceId)?.isOwner ?? false) : false);
 
-  const isE2eeChannel = $derived.by(() => {
-    if (!message.channelId) return false;
-    const isDm = spaces.dmChannels.some(d => d.id === message.channelId);
-    if (isDm) return true;
-    for (const sid in spaces.channelsBySpace) {
-      const ch = spaces.channelsBySpace[sid].find(c => c.id === message.channelId);
-      if (ch?.isE2ee) return true;
-    }
-    return false;
-  });
+  // Mention highlighting: evaluate the SENDER's permission in this space,
+  // and check local user's real online presence for @here.
+  const mentionedMe = $derived(
+    isMentionForMe(message.content ?? '', {
+      username: auth.identity?.username,
+      online: $uiStore.presence === 'online',
+      canMentionEveryone: permissionsStore.canUserInSpace(
+        $uiStore.activeSpaceId,
+        message.senderId === 'self' ? auth.identity?.id : message.senderId,
+        'mention_everyone',
+      ),
+    })
+  );
+
+  const canDeleteAnyMessage = $derived(
+    isOwn ||
+    $permissionsStore.isOwner ||
+    $permissionsStore.isAdmin ||
+    $permissionsStore.has('manage_messages')
+  );
 
   const resolvedAuthor = $derived.by(() => {
     if (isOwn || message.senderId === 'self' || message.senderId === auth.identity?.id) {
@@ -65,7 +248,7 @@
     }
 
     const rawName = message.senderName?.trim();
-    const isCryptoKey = rawName && (rawName.startsWith('ec') || rawName.length > 32 || /^[a-f0-9]{32,}$/i.test(rawName));
+    const isCryptoKey = rawName && (/^[a-f0-9]{32,}$/i.test(rawName) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(rawName));
 
     if (rawName && rawName !== 'self' && !isCryptoKey) {
       return {
@@ -89,18 +272,51 @@
   let menuY = $state(0);
   let menuItems = $state<ContextMenuItem[]>([]);
   let reactOpen = $state(false);
+  let reactPos = $state({ top: 0, left: 0 });
+
+  function toggleReactionPicker(event: MouseEvent): void {
+    event.stopPropagation();
+    const r = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const width = 252;
+    const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
+    const top = r.top > 60 ? r.top - 46 : r.bottom + 6;
+    reactPos = { top: Math.max(8, top), left };
+    reactOpen = !reactOpen;
+  }
+
+  $effect(() => {
+    if (!reactOpen) return;
+    const close = () => { reactOpen = false; };
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.veil-react-pop')) return;
+      reactOpen = false;
+    };
+    const cleanupEsc = handleEscape(close);
+    window.addEventListener('mousedown', onDown, true);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      cleanupEsc();
+      window.removeEventListener('mousedown', onDown, true);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  });
+
+  // ── Çeviri durumu (bu mesaja özel) ─────────────────────────────────────
+  let translated = $state<string | null>(null);
+  let translating = $state(false);
 
   // ── Inline düzenleme durumu (Discord tarzı) ────────────────────────────
   let editing = $state(false);
   let editDraft = $state('');
   let editTextarea = $state<HTMLTextAreaElement | null>(null);
 
-  function formatTime(ts: number): string {
-    return new Date(ts * 1000).toLocaleTimeString('tr-TR', {
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  }
+  const createdDate = $derived(new Date(message.createdAt * 1000));
+  const formattedTime = $derived(timeFormatter.format(createdDate));
+  const headerTimestamp = $derived(formatHeaderTimestamp(createdDate));
+  const isoTime = $derived(createdDate.toISOString());
 
   function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -118,6 +334,16 @@
     await messageStore.deleteMessage(message.channelId, message.id);
   }
 
+  /** "Gönderilemedi • Tekrar dene" — resend the same content/attachments. */
+  async function retryFailed() {
+    if (!isOwn) return;
+    try {
+      await messageStore.retrySend(message.channelId, message);
+    } catch {
+      toastStore.error('Mesaj gönderilemedi. Tekrar deneyin.');
+    }
+  }
+
   async function handleCopy() {
     if (message.content) {
       await copyText(message.content);
@@ -125,8 +351,30 @@
     }
   }
 
+  /** Türkçeye çevir — sonuç yalnızca bu mesajın altında gösterilir. */
+  async function translateMessage() {
+    if (translating) return;
+    const text = (message.content ?? '').trim();
+    if (!text) return;
+    const cached = translationCache.get(message.id);
+    if (cached) {
+      translated = cached;
+      return;
+    }
+    translating = true;
+    try {
+      const result = await translateText(text, 'tr');
+      translationCache.set(message.id, result.translatedText);
+      translated = result.translatedText;
+    } catch {
+      toastStore.error('Çeviri alınamadı.');
+    } finally {
+      translating = false;
+    }
+  }
+
   async function copyMessageLink() {
-    await copyText(`https://veilanon.com/message/${message.channelId}/${message.id}`);
+    await copyText(`https://example.com/message/${message.channelId}/${message.id}`);
     toastStore.success('Mesaj bağlantısı kopyalandı.');
   }
 
@@ -201,6 +449,8 @@
     }
   }
 
+  const pendingReactions = new Set<string>();
+
   async function addReaction(emoji: string) {
     reactOpen = false;
     if (!isEmoji(emoji) && !COMMON_EMOJI.includes(emoji)) {
@@ -212,20 +462,28 @@
       if (!custom) return;
       emoji = custom.trim();
     }
+    if (!emoji || pendingReactions.has(emoji)) return;
+    pendingReactions.add(emoji);
     try {
       await messageApi.addReaction(message.id, emoji);
       messageStore.patchReaction(message.channelId, message.id, emoji, true);
     } catch {
       toastStore.error('Tepki eklenemedi.');
+    } finally {
+      pendingReactions.delete(emoji);
     }
   }
 
   async function removeReaction(emoji: string) {
+    if (!emoji || pendingReactions.has(emoji)) return;
+    pendingReactions.add(emoji);
     try {
       await messageApi.removeReaction(message.id, emoji);
       messageStore.patchReaction(message.channelId, message.id, emoji, false);
     } catch {
       toastStore.error('Tepki kaldırılamadı.');
+    } finally {
+      pendingReactions.delete(emoji);
     }
   }
 
@@ -234,7 +492,7 @@
     e.stopPropagation();
     const perms = $permissionsStore;
     const canPin = perms.isOwner || perms.has('pin_messages') || perms.has('manage_messages');
-    const canDelete = isOwn || perms.isOwner || perms.has('manage_messages');
+    const canDelete = canDeleteAnyMessage || perms.isOwner || perms.isAdmin || perms.has('manage_messages');
     const canReact = perms.isOwner || perms.has('add_reactions');
     const canSend = perms.isOwner || perms.has('send_messages');
 
@@ -243,13 +501,34 @@
       { label: 'Mesaj bağlantısı', icon: 'link', onClick: copyMessageLink },
     ];
 
+    if (!isDeleted && !gifMessage && (message.content ?? '').trim()) {
+      items.push({
+        label: translating ? 'Çevriliyor…' : 'Türkçeye Çevir',
+        icon: 'globe',
+        disabled: translating,
+        onClick: () => void translateMessage(),
+      });
+    }
+
     if (canSend) {
       items.push({ label: '', separator: true });
       items.push({ label: 'Yanıtla', icon: 'arrow-left', onClick: startReply });
     }
 
     if (canReact) {
-      items.push({ label: 'Tepki ekle', icon: 'sparkle', onClick: () => (reactOpen = !reactOpen) });
+      const cx = e.clientX;
+      const cy = e.clientY;
+      items.push({
+        label: 'Tepki ekle',
+        icon: 'smile',
+        onClick: () => {
+          reactPos = {
+            left: Math.max(8, Math.min(cx, window.innerWidth - 260)),
+            top: Math.max(8, Math.min(cy, window.innerHeight - 60)),
+          };
+          reactOpen = true;
+        },
+      });
     }
 
     if (canPin) {
@@ -271,6 +550,57 @@
     menuOpen = true;
   }
 
+  async function openMentionProfile(name: string): Promise<void> {
+    const lower = name.toLowerCase();
+    if (lower === 'everyone' || lower === 'here') return;
+    const spaceId = $uiStore.activeSpaceId;
+    try {
+      if (spaceId) {
+        const members = await memberApi.list(spaceId);
+        const member = members.find((m) => m.username.toLowerCase() === lower);
+        if (!member) {
+          toastStore.info(`@${name} bu sunucuda bulunamadı.`);
+          return;
+        }
+        uiStore.openModal('user-profile', {
+          userId: member.userId,
+          username: member.username,
+          displayName: member.displayName,
+          avatarHash: member.avatarHash,
+          onlineStatus: member.onlineStatus,
+          isBot: member.isBot,
+        });
+        return;
+      }
+      const self = auth.identity;
+      if (self && self.username?.toLowerCase() === lower) {
+        uiStore.openModal('user-profile', {
+          userId: self.id,
+          username: self.username,
+          displayName: self.displayName,
+          avatarHash: self.avatarHash ?? null,
+          onlineStatus: $uiStore.presence,
+        });
+        return;
+      }
+      const dmMembers = await dmApi.members(message.channelId).catch(() => []);
+      const found = dmMembers.find((m) => m.username?.toLowerCase() === lower);
+      if (found) {
+        uiStore.openModal('user-profile', {
+          userId: found.userId,
+          username: found.username,
+          displayName: found.displayName,
+          avatarHash: found.avatarHash ?? null,
+          onlineStatus: found.onlineStatus ?? 'offline',
+        });
+      } else {
+        toastStore.info(`@${name} bu sohbette bulunamadı.`);
+      }
+    } catch {
+      toastStore.error('Profil açılamadı.');
+    }
+  }
+
   function openUserProfile(e?: MouseEvent | KeyboardEvent) {
     e?.preventDefault();
     e?.stopPropagation();
@@ -280,6 +610,7 @@
       displayName: resolvedAuthor.name,
       avatarHash: resolvedAuthor.avatarHash,
       onlineStatus: 'offline',
+      isBot: isBotAuthor,
     });
   }
 
@@ -293,13 +624,23 @@
         icon: 'link',
         onClick: async () => {
           const u = resolvedAuthor.username || resolvedAuthor.name;
-          await copyText(`https://veilanon.com/u/${u}`);
+          await copyText(`https://example.com/u/${u}`);
           toastStore.success('Profil bağlantısı kopyalandı.');
         },
       },
       { label: 'Etiketi kopyala', icon: 'copy', onClick: async () => { await copyText(`@${resolvedAuthor.name}`); toastStore.success('Etiket kopyalandı.'); } },
     ];
-    if (!isOwn) {
+    if (isDevMode()) {
+      items.push({
+        label: 'Kullanıcı ID Kopyala',
+        icon: 'copy',
+        onClick: async () => {
+          if (await copyText(message.senderId)) toastStore.success('Kullanıcı ID kopyalandı.');
+          else toastStore.error('Kopyalanamadı.');
+        },
+      });
+    }
+    if (!isOwn && !isBotAuthor) {
       items.push(
         { label: '', separator: true },
         { label: 'DM ile devam et', icon: 'chat', onClick: () => void openDm() },
@@ -348,89 +689,105 @@
   }
 
   const isDeleted = $derived(Boolean(message.deletedAt));
-  const displayContent = $derived(isDeleted ? '[Mesaj silindi]' : (message.content ?? ''));
+  const displayContent = $derived(isDeleted ? '[Mesaj silindi]' : stripInviteLinks(message.content ?? ''));
+  const inviteCodes = $derived(isDeleted ? [] : inviteCodesFrom(message.content ?? ''));
 
-  // ── Kaybolan Mesaj Geri Sayım Sayacı (server-synced, absolute) ─────
-  // disappearsAt is absolute server unix seconds. Both clients compute
-  // remaining = disappearsAt - Date.now()/1000 so both show identical countdown.
-  // No clock-skew correction — local skew <2s in practice, offset correction caused 3s divergence.
-  const purgedMessageIds = (typeof window !== 'undefined' ? ((window as any).__veilPurgedIds ??= new Set<string>()) : new Set<string>());
+  // ── Bot mesajı: yazar rozeti, embed kartı ve etkileşim butonları ────────
+  const isBotAuthor = $derived.by(() => {
+    // The edge function sends `author_is_bot`; Rust's MessageInfo uses camelCase.
+    const raw = message as Message & { author_is_bot?: boolean; senderIsBot?: boolean };
+    return raw.authorIsBot === true || raw.author_is_bot === true || raw.isBot === true || raw.senderIsBot === true;
+  });
+  const botEmbed = $derived(isDeleted ? null : asEmbed(message.embed));
+  const botRows = $derived(isDeleted ? [] : asActionRows(message.components));
+  let interactionBusy = $state<string | null>(null);
+
+  async function handleComponentClick(customId: string) {
+    if (interactionBusy) return;
+    interactionBusy = customId;
+    try {
+      await clickInteraction({
+        messageId: message.id,
+        channelId: message.channelId,
+        customId,
+      });
+      toastStore.success('Etkileşim gönderildi.');
+    } catch {
+      toastStore.error('Bot yanıt vermedi');
+    } finally {
+      setTimeout(() => {
+        if (interactionBusy === customId) interactionBusy = null;
+      }, 1500);
+    }
+  }
+
+  // ── GIF mesajı (kart olarak çizilir) ────────────────────────────────────
+  const gifMessage = $derived(isDeleted ? null : extractGifMessage(message.content ?? ''));
+  const gifFavorite = $derived.by(() => {
+    const id = gifMessage?.url ?? '';
+    if (!id) return false;
+    return $gifFavorites.some((gif) => gif.id === id);
+  });
+
+  function toggleGifCardFavorite(e: MouseEvent) {
+    e.stopPropagation();
+    if (!gifMessage) return;
+    toggleGifFavorite({
+      id: gifMessage.url,
+      title: gifMessage.alt,
+      previewUrl: gifMessage.imgUrl,
+      fullUrl: gifMessage.url,
+      width: 0,
+      height: 0,
+    });
+  }
+
+  onMount(() => {
+    ensureGifFavoritesLoaded();
+    // Bileşen yeniden bağlanırsa daha önce alınmış çeviri kaybolmasın.
+    translated = translationCache.get(message.id) ?? null;
+  });
+
+  // ── Kaybolan Mesaj Geri Sayım Sayacı (paylaşımlı tek saat deposu) ──────
   let countdown = $state<number | null>(null);
-  let countdownTimer: ReturnType<typeof setInterval> | null = null;
-  let isBurning = $state(false);
-  let deleteScheduled = false;
-
-  function nowSec(): number {
-    return getServerNowSec();
-  }
-
-  function startCountdown() {
-    if (!message.disappearsAt) return;
-    if (purgedMessageIds.has(message.id)) {
-      countdown = 0;
-      isBurning = true;
-      return;
-    }
-    if (countdownTimer) {
-      clearInterval(countdownTimer);
-      countdownTimer = null;
-    }
-    deleteScheduled = false;
-
-    const update = () => {
-      const remaining = message.disappearsAt! - nowSec();
-
-      if (remaining <= 0) {
-        countdown = 0;
-        if (countdownTimer) {
-          clearInterval(countdownTimer);
-          countdownTimer = null;
-        }
-        // Tek silme mekanizması: purgeExpiredLocal() veya deleteMessage() — ikisi birden çalışmaz
-        if (!deleteScheduled && !purgedMessageIds.has(message.id)) {
-          deleteScheduled = true;
-          purgedMessageIds.add(message.id);
-          isBurning = true;
-          // Backend tombstone + local purge — çift silmeyi mutex ile önle
-          void messageStore.deleteMessage(message.channelId, message.id).catch(() => {
-            messageStore.purgeExpiredLocal();
-          });
-        }
-      } else {
-        // Math.floor kullan: her iki client'ta da Math.floor(serverTime - Date.now()/1000)
-        // aynı sonucu verir. +1 eklenmez — her iki client'ta da birebir aynı süre gösterilir.
-        countdown = Math.max(0, Math.ceil(remaining));
-      }
-    };
-    update();
-    if (!deleteScheduled && (message.disappearsAt - nowSec()) > 0) {
-      countdownTimer = setInterval(update, 250);
-    }
-  }
 
   $effect(() => {
-    if (message.disappearsAt) {
-      startCountdown();
-    } else {
-      if (countdownTimer) {
-        clearInterval(countdownTimer);
-        countdownTimer = null;
-      }
+    const target = message.disappearsAt;
+    if (!target) {
       countdown = null;
-      isBurning = false;
+      return;
     }
-    return () => {
-      if (countdownTimer) {
-        clearInterval(countdownTimer);
-        countdownTimer = null;
+
+    const initial = Math.max(0, target - Math.floor(Date.now() / 1000));
+    countdown = initial;
+    if (initial <= 0) return;
+
+    let active = true;
+    let unsub: (() => void) | null = null;
+    unsub = clockSeconds.subscribe((nowSec) => {
+      if (!active) return;
+      const remaining = target - nowSec;
+      if (remaining <= 0) {
+        countdown = 0;
+        active = false;
+        unsub?.();
+        unsub = null;
+      } else {
+        countdown = remaining;
       }
+    });
+
+    return () => {
+      active = false;
+      unsub?.();
+      unsub = null;
     };
   });
 
   function formatCountdown(secs: number): string {
-    if (secs <= 0) return '0sn';
-    if (secs < 60) return `${secs}sn`;
-    if (secs < 3600) return `${Math.floor(secs / 60)}dk ${secs % 60}sn`;
+    if (secs <= 0) return '0s';
+    if (secs < 60) return `${secs}s`;
+    if (secs < 3600) return `${Math.floor(secs / 60)}d ${secs % 60}s`;
     if (secs < 86400) return `${Math.floor(secs / 3600)}sa`;
     return `${Math.floor(secs / 86400)}g`;
   }
@@ -468,42 +825,95 @@
     }
   }
 
-  $effect(() => {
-    const url: string | undefined = detectedUrls[0];
-    linkPreview = null;
-    linkPreviewError = false;
-    if (url && !message.disappearsAt) {
-      linkPreviewLoading = true;
-      privacyToolsApi.fetchLinkPreview(url).then((result) => {
-        if (result && result.isSafe !== false && (result.title || result.description || result.image)) {
-          linkPreview = result;
-        }
-        linkPreviewLoading = false;
-      }).catch(() => {
-        linkPreviewLoading = false;
-        linkPreviewError = true;
-      });
-    } else {
-      linkPreviewLoading = false;
-    }
+  // ── Zengin medya kartı: Steam / AniList ─────────────────────────────────
+  let mediaCard = $state<MediaCard | null>(null);
+
+  const mediaCardUrl = $derived.by<string | null>(() => {
+    if (isDeleted || message.disappearsAt || gifMessage || botEmbed || isBotAuthor) return null;
+    const url = detectedUrls[0];
+    return url && isMediaCardUrl(url) ? url : null;
   });
 
-  onDestroy(() => {
-    if (countdownTimer) clearInterval(countdownTimer);
+  $effect(() => {
+    const url = mediaCardUrl;
+    mediaCard = null;
+    if (!url) return;
+    if (mediaCardCache.has(url)) {
+      mediaCard = mediaCardCache.get(url) ?? null;
+      return;
+    }
+    let cancelled = false;
+    fetchMediaCard(url)
+      .then((card) => {
+        if (cancelled) return;
+        cacheMediaCard(url, card);
+        mediaCard = card;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Başarısız sonuç da önbellekte: aynı bağlantı için tekrar denenmez.
+        cacheMediaCard(url, null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  function openMediaCard() {
+    if (mediaCard) openExternalLink(mediaCard.url);
+  }
+
+  $effect(() => {
+    const allowPreviews = $privacySettingsStore.linkPreviews;
+    const url: string | undefined = gifMessage || mediaCardUrl || !allowPreviews ? undefined : detectedUrls[0];
+    linkPreview = null;
+    linkPreviewError = false;
+    if (!url || message.disappearsAt) {
+      linkPreviewLoading = false;
+      return;
+    }
+    if (linkPreviewCache.has(url)) {
+      linkPreview = linkPreviewCache.get(url) ?? null;
+      linkPreviewLoading = false;
+      return;
+    }
+
+    let cancelled = false;
+    linkPreviewLoading = true;
+    privacyToolsApi.fetchLinkPreview(url).then((result) => {
+      if (cancelled) return;
+      if (result && result.isSafe !== false && (result.title || result.description || result.image)) {
+        cacheLinkPreview(url, result);
+        linkPreview = result;
+      } else {
+        cacheLinkPreview(url, null);
+      }
+      linkPreviewLoading = false;
+    }).catch(() => {
+      if (cancelled) return;
+      linkPreviewLoading = false;
+      linkPreviewError = true;
+    });
+
+    return () => {
+      cancelled = true;
+    };
   });
 </script>
 
 
 <article
-  class="veil-message"
+  class="veil-message" class:mentioned={mentionedMe}
   class:grouped
   class:group-start={groupStart && !grouped}
   class:own={isOwn}
-  class:burning={isBurning}
   id="msg-{message.id}"
   aria-label="Mesaj"
   oncontextmenu={openMenu}
 >
+  {#if message.messageType === 'system'}
+    <div class="veil-system-notice" role="status">{message.content}</div>
+  {:else}
   <!-- Avatar (hidden when grouped) -->
   <div class="veil-message-avatar" aria-hidden="true">
     {#if !grouped}
@@ -532,8 +942,11 @@
           oncontextmenu={openUserMenu}
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openUserProfile(e); } }}
         >{resolvedAuthor.name}</span>
-        <time class="veil-message-time" datetime={new Date(message.createdAt * 1000).toISOString()}>
-          {formatTime(message.createdAt)}
+        {#if isBotAuthor}
+          <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
+        {/if}
+        <time class="veil-message-time" datetime={isoTime}>
+          {headerTimestamp}
         </time>
         {#if message.editedAt}
           <span class="veil-message-edited">(düzenlendi)</span>
@@ -547,7 +960,7 @@
             title="Bu mesaj kaybolacak"
             style="color:{getCountdownColor(countdown)};"
           >
-            <Icon name="flame" size={11} />
+            <Icon name="clock" size={10} />
             <span>{formatCountdown(countdown)}</span>
           </span>
         {/if}
@@ -555,8 +968,23 @@
           <span class="veil-message-status" aria-label="Status: {message.status}">
             {#if message.status === 'sending'}
               <span class="veil-status-spinner" aria-hidden="true"></span>
+            {:else if message.status === 'waiting_key'}
+              <span class="veil-status-waiting" title="Anahtar bekleniyor">
+                <Icon name="key" size={11} /> Anahtar bekleniyor
+              </span>
+            {:else if message.status === 'queued'}
+              <span class="veil-status-waiting" title="Bağlantı bekleniyor">
+                <Icon name="clock" size={11} /> Sırada
+              </span>
             {:else if message.status === 'failed'}
-              <span class="veil-status-failed"><Icon name="x" size={12} /></span>
+              <button
+                type="button"
+                class="veil-status-retry"
+                onclick={retryFailed}
+                title={message.sendError ? `Tekrar dene\n${message.sendError}` : 'Tekrar dene'}
+              >
+                Gönderilemedi • Tekrar dene
+              </button>
             {:else if message.status === 'read'}
               <span class="veil-status-read"><Icon name="check-double" size={13} /></span>
             {:else if message.status === 'delivered'}
@@ -570,20 +998,10 @@
     {:else}
       <time
         class="veil-message-time veil-message-time-grouped"
-        datetime={new Date(message.createdAt * 1000).toISOString()}
+        datetime={isoTime}
       >
-        {formatTime(message.createdAt)}
+        {formattedTime}
       </time>
-      {#if countdown !== null && message.disappearsAt}
-        <span
-          class="veil-disappear-countdown veil-disappear-countdown-grouped"
-          title="Bu mesaj kaybolacak"
-          style="color:{getCountdownColor(countdown)};"
-        >
-          <Icon name="flame" size={10} />
-          <span>{formatCountdown(countdown)}</span>
-        </span>
-      {/if}
     {/if}
 
     <!-- Reply bar -->
@@ -629,22 +1047,221 @@
         </div>
       {:else if isDeleted}
         {displayContent}
-      {:else if message.content}
-        {#if message.content.startsWith('[Şifreli mesaj')}
-          {#if isE2eeChannel}
-            <div class="veil-encrypted-placeholder" role="status">
-              <Icon name="lock" size={13} />
-              <span>{message.content}</span>
-            </div>
-          {/if}
-        {:else}
-          <Markdown content={displayContent} />
+      {:else if gifMessage}
+        {#if gifMessage.rest}
+          <Markdown content={gifMessage.rest} onMention={openMentionProfile} />
         {/if}
+        <div class="veil-gif-card">
+          <img
+            class="veil-gif-img"
+            src={gifMessage.imgUrl}
+            alt={gifMessage.alt}
+            loading="lazy"
+            decoding="async"
+          />
+          <button
+            type="button"
+            class="veil-gif-fav"
+            class:on={gifFavorite}
+            aria-pressed={gifFavorite}
+            title={gifFavorite ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+            aria-label={gifFavorite ? 'Favorilerden çıkar' : 'Favorilere ekle'}
+            onclick={toggleGifCardFavorite}
+          >
+            <Icon name="star" size={13} />
+          </button>
+        </div>
+      {:else if message.content}
+        <Markdown content={displayContent} onMention={openMentionProfile} />
+      {:else if message.status === 'locked' && !isBotAuthor}
+        <span class="veil-message-locked">
+          <Icon name="lock" size={12} /> Şifreli mesaj — anahtar bekleniyor
+        </span>
       {/if}
     </div>
 
+    <!-- ldchat://invite davet kartları (ham bağlantı metinden çıkarılır) -->
+    {#if inviteCodes.length > 0}
+      {#each inviteCodes as code (code)}
+        <InviteCard {code} />
+      {/each}
+    {/if}
+
+    <!-- Delivery state for grouped messages (the header above shows it too). -->
+    {#if grouped && !isDeleted}
+      {#if message.status === 'failed'}
+        <div class="veil-message-delivery veil-delivery-failed">
+          <span>Gönderilemedi</span>
+          <button
+            type="button"
+            onclick={retryFailed}
+            title={message.sendError ? `Tekrar dene\n${message.sendError}` : 'Tekrar dene'}
+          >Tekrar dene</button>
+          {#if message.sendError}
+            <span class="veil-delivery-reason">{message.sendError}</span>
+          {/if}
+        </div>
+      {:else if message.status === 'waiting_key' && !isBotAuthor}
+        <div class="veil-message-delivery veil-delivery-waiting">
+          <Icon name="key" size={11} /> Anahtar bekleniyor
+        </div>
+      {/if}
+    {/if}
+
+    <!-- Türkçe çeviri (orijinal mesaj dokunulmadan) -->
+    {#if translated}
+      <div class="veil-translation">
+        <p class="veil-translation-text">{translated}</p>
+        <button type="button" class="veil-translation-hide" onclick={() => (translated = null)}>Gizle</button>
+      </div>
+    {:else if translating}
+      <div class="veil-translation">
+        <p class="veil-translation-text">Çevriliyor…</p>
+      </div>
+    {/if}
+
+    <!-- Bot embed kartı + butonlar -->
+    {#if botEmbed}
+      <div class="veil-embed" style="border-left-color: {botEmbed.color}; --embed-accent: {botEmbed.color};">
+        <div class="veil-embed-body">
+          {#if botEmbed.authorName}
+            <div class="veil-embed-author">
+              {#if botEmbed.authorIcon}
+                <img
+                  class="veil-embed-author-icon"
+                  src={botEmbed.authorIcon}
+                  alt=""
+                  loading="lazy"
+                  onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+                />
+              {/if}
+              {#if botEmbed.authorUrl}
+                <a
+                  class="veil-embed-author-name"
+                  href={botEmbed.authorUrl}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                >{botEmbed.authorName}</a>
+              {:else}
+                <span class="veil-embed-author-name">{botEmbed.authorName}</span>
+              {/if}
+            </div>
+          {/if}
+          {#if botEmbed.title}
+            <div class="veil-embed-title">{botEmbed.title}</div>
+          {/if}
+          {#if botEmbed.description}
+            <div class="veil-embed-desc"><Markdown content={botEmbed.description} /></div>
+          {/if}
+          {#if botEmbed.fields.length > 0}
+            <div class="veil-embed-fields">
+              {#each botEmbed.fields as field, i (`${i}:${field.name}`)}
+                <div class="veil-embed-field" class:full={!field.inline}>
+                  <div class="veil-embed-field-name">{field.name}</div>
+                  <div class="veil-embed-field-value"><Markdown content={field.value} /></div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if botEmbed.footer}
+            <div class="veil-embed-footer">{botEmbed.footer}</div>
+          {/if}
+        </div>
+        {#if botEmbed.thumbnail}
+          <img
+            class="veil-embed-thumb"
+            src={botEmbed.thumbnail}
+            alt=""
+            loading="lazy"
+            onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+          />
+        {/if}
+      </div>
+      {#if botEmbed.image}
+        <img
+          class="veil-embed-image"
+          src={botEmbed.image}
+          alt={botEmbed.title ?? 'Bot görseli'}
+          loading="lazy"
+          onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+        />
+      {/if}
+    {/if}
+
+    {#if botRows.length > 0}
+      <div class="veil-components" role="group" aria-label="Bot butonları">
+        {#each botRows as row, rowIndex (`row-${rowIndex}`)}
+          <div class="veil-component-row">
+            {#each row.buttons as button (button.customId)}
+              <button
+                type="button"
+                class="veil-component-btn {button.style}"
+                disabled={button.disabled || interactionBusy === button.customId}
+                onclick={() => handleComponentClick(button.customId)}
+              >
+                {#if interactionBusy === button.customId}
+                  <span class="veil-spinner veil-spinner-sm" aria-hidden="true"></span>
+                {/if}
+                {button.label}
+              </button>
+            {/each}
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <!-- Steam / AniList zengin kart -->
+    {#if mediaCard && mediaCardUrl}
+      <div
+        class="veil-media-card"
+        class:anilist={mediaCard.kind !== 'steam'}
+        role="link"
+        tabindex="0"
+        aria-label="{mediaCard.title} — {mediaCardUrl}"
+        onclick={openMediaCard}
+        onkeydown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            openMediaCard();
+          }
+        }}
+      >
+        {#if mediaCard.coverUrl}
+          <img
+            class="veil-media-cover"
+            src={mediaCard.coverUrl}
+            alt=""
+            loading="lazy"
+            onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+          />
+        {/if}
+        <div class="veil-media-body">
+          <p class="veil-media-title">{mediaCard.title}</p>
+          {#if mediaCard.badge || mediaCard.score !== null}
+            <div class="veil-media-chips">
+              {#if mediaCard.badge}
+                <span class="veil-media-chip">{mediaCard.badge}</span>
+              {:else if mediaCard.score !== null}
+                <span class="veil-media-chip">{Math.round(mediaCard.score)} puan</span>
+              {/if}
+            </div>
+          {/if}
+          {#if mediaCard.genres.length > 0}
+            <div class="veil-media-genres">
+              {#each mediaCard.genres as genre (genre)}
+                <span class="veil-media-genre">{genre}</span>
+              {/each}
+            </div>
+          {/if}
+          {#if mediaCard.summary}
+            <p class="veil-media-summary">{mediaCard.summary}</p>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
     <!-- Link Preview Card -->
-    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt}
+    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt && !gifMessage && !mediaCardUrl}
       {#if linkPreviewLoading}
         <div class="veil-link-preview-loading">
           <div class="veil-link-preview-skeleton"></div>
@@ -697,20 +1314,22 @@
 
     <!-- Reactions -->
     {#if message.reactions.length > 0}
+      {@const myId = auth.identity?.id ?? ''}
       <div class="veil-reactions" role="group" aria-label="Tepkiler">
         {#each message.reactions as reaction}
+          {@const isOwnReaction = reaction.userIds.includes(myId) || reaction.userIds.includes('self')}
           <button
             class="veil-reaction"
-            class:own={reaction.userIds.includes('self')}
+            class:own={isOwnReaction}
             aria-label="{reaction.emoji} {reaction.count}"
             title="{reaction.count} kişi tepki verdi"
-            onclick={() => reaction.userIds.includes('self') ? removeReaction(reaction.emoji) : addReaction(reaction.emoji)}
+            onclick={() => isOwnReaction ? removeReaction(reaction.emoji) : addReaction(reaction.emoji)}
           >
             {reaction.emoji}
             <span class="veil-reaction-count">{reaction.count}</span>
           </button>
         {/each}
-        <button class="veil-reaction" aria-label="Tepki ekle" title="Tepki ekle" onclick={() => (reactOpen = !reactOpen)}>
+        <button class="veil-reaction" aria-label="Tepki ekle" title="Tepki ekle" onclick={toggleReactionPicker}>
           <Icon name="plus" size={12} />
         </button>
       </div>
@@ -720,10 +1339,12 @@
   <!-- Message actions (appear on hover) -->
   <div class="veil-message-actions" role="toolbar" aria-label="Mesaj işlemleri">
     <button class="btn-icon" onclick={handleCopy} title="Kopyala" aria-label="Mesajı kopyala"><Icon name="copy" size={14} /></button>
-    <button class="btn-icon" onclick={() => (reactOpen = !reactOpen)} title="Tepki ekle" aria-label="Tepki ekle"><Icon name="sparkle" size={14} /></button>
+    <button class="btn-icon" onclick={toggleReactionPicker} title="Tepki ekle" aria-label="Tepki ekle"><Icon name="smile" size={14} /></button>
     <button class="btn-icon" onclick={startReply} title="Yanıtla" aria-label="Mesaja yanıt ver"><span class="veil-reply-flip"><Icon name="arrow-left" size={14} /></span></button>
     {#if isOwn}
       <button class="btn-icon" onclick={beginEdit} title="Düzenle" aria-label="Mesajı düzenle"><Icon name="edit" size={14} /></button>
+    {/if}
+    {#if canDeleteAnyMessage}
       <button
         class="btn-icon"
         style="color: var(--veil-danger);"
@@ -736,7 +1357,7 @@
 
   <!-- Quick reaction popover -->
   {#if reactOpen}
-    <div class="veil-react-pop veil-pop-in" role="menu" aria-label="Hızlı tepkiler">
+    <div class="veil-react-pop veil-pop-in" role="menu" aria-label="Hızlı tepkiler" style={`top:${reactPos.top}px; left:${reactPos.left}px;`}>
       {#each COMMON_EMOJI as emoji (emoji)}
         <button type="button" role="menuitem" aria-label={emoji} onclick={() => addReaction(emoji)}>
           {emoji}
@@ -747,18 +1368,28 @@
       </button>
     </div>
   {/if}
+  {/if}
 </article>
 
-<!-- Global context menu for this message -->
-<ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
+<!-- Global context menu for this message (mounted lazily only when open) -->
+{#if menuOpen}
+  <ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
+{/if}
 
-<ExternalLinkModal
-  open={linkModalOpen}
-  url={selectedExternalUrl}
-  onClose={() => { linkModalOpen = false; selectedExternalUrl = ''; }}
-/>
+{#if linkModalOpen}
+  <ExternalLinkModal
+    open={linkModalOpen}
+    url={selectedExternalUrl}
+    onClose={() => { linkModalOpen = false; selectedExternalUrl = ''; }}
+  />
+{/if}
 
 <style>
+  .veil-message.mentioned {
+    background: rgba(245, 158, 11, 0.08);
+    border-left: 2px solid #f59e0b;
+  }
+
   .veil-message-avatar-btn {
     border: none;
     background: transparent;
@@ -774,11 +1405,14 @@
   .veil-message-author.role-colored:hover { color: var(--veil-brand); filter: brightness(1.1); }
   .veil-message-time-grouped {
     position: absolute;
-    top: var(--space-1);
-    right: var(--space-4);
+    top: 3px;
+    left: var(--space-4);
+    width: 36px;
+    text-align: center;
     opacity: 0;
     transition: opacity var(--t-fast);
-    font-size: var(--text-xs);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
     color: var(--veil-text-disabled);
     pointer-events: none;
   }
@@ -800,23 +1434,245 @@
     display: inline-block;
   }
   .veil-status-failed { color: var(--veil-danger); display: inline-flex; }
+  .veil-status-waiting {
+    color: var(--veil-warning);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .veil-status-retry {
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    color: var(--veil-danger);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    text-decoration: underline dotted;
+  }
+  .veil-status-retry:hover { text-decoration: underline; }
+  .veil-message-locked {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--veil-text-muted);
+    font-style: italic;
+    font-size: 13px;
+  }
+  .veil-message-delivery {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .veil-delivery-failed { color: var(--veil-danger); }
+  .veil-delivery-failed button {
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline dotted;
+  }
+  .veil-delivery-waiting { color: var(--veil-warning); }
+  .veil-delivery-reason {
+    font-weight: 400;
+    opacity: 0.85;
+    max-width: 60ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .veil-status-read { color: var(--veil-info); display: inline-flex; }
   .veil-status-delivered { display: inline-flex; }
   .veil-reply-flip { display: inline-flex; transform: scaleX(-1); }
   .veil-message-pinned { color: var(--veil-warning); display: inline-flex; }
 
-  .veil-encrypted-placeholder {
+  /* ── BOT rozeti ──────────────────────────────────────────────── */
+  .veil-bot-badge {
+    background: rgba(16, 185, 129, 0.15);
+    color: #10B981;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
     display: inline-flex;
     align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-xs);
-    color: var(--veil-text-muted);
-    background: var(--veil-bg-subtle);
-    padding: 3px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px dashed var(--veil-border-subtle);
-    font-style: italic;
+    flex-shrink: 0;
   }
+
+  /* ── Yerel komut bildirimi ──────────────────────────────────── */
+  .veil-system-notice {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0 4px 2px;
+    padding: 7px 11px;
+    border: 1px solid var(--veil-border-subtle);
+    border-radius: var(--radius-full);
+    background: var(--veil-bg-raised);
+    color: var(--veil-text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    box-shadow: var(--shadow-sm);
+  }
+
+  /* ── Bot embed kartı ─────────────────────────────────────────── */
+  .veil-embed {
+    display: flex;
+    gap: 10px;
+    margin-top: 6px;
+    max-width: 520px;
+    padding: 8px 12px;
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-left: 4px solid #10B981;
+    border-radius: 6px;
+  }
+  .veil-embed-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .veil-embed-author {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .veil-embed-author-icon {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+  .veil-embed-author-name {
+    color: #E5E7EB;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    text-decoration: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .veil-embed-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #FFFFFF;
+    line-height: 1.35;
+    letter-spacing: 0.01em;
+  }
+  .veil-embed-desc {
+    font-size: 13px;
+    color: #D1D5DB;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .veil-embed-desc :global(.veil-markdown),
+  .veil-embed-field-value :global(.veil-markdown) {
+    line-height: 1.45;
+  }
+  .veil-embed-desc :global(strong),
+  .veil-embed-field-value :global(strong) {
+    color: #F9FAFB;
+    font-weight: 700;
+  }
+  .veil-embed-desc :global(code),
+  .veil-embed-field-value :global(code) {
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.06);
+    color: #A7F3D0;
+    font-family: var(--font-mono);
+    font-size: 0.92em;
+  }
+  .veil-embed-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+    gap: 6px 12px;
+  }
+  .veil-embed-field.full { grid-column: 1 / -1; }
+  .veil-embed-field-name {
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #9CA3AF;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    margin-bottom: 2px;
+  }
+  .veil-embed-field-value {
+    font-size: 12.5px;
+    color: #D1D5DB;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+  .veil-embed-footer {
+    font-size: 11px;
+    color: #9CA3AF;
+    line-height: 1.4;
+  }
+  .veil-embed-thumb {
+    width: 72px;
+    max-width: 72px;
+    max-height: 72px;
+    border-radius: 6px;
+    object-fit: cover;
+    flex-shrink: 0;
+    align-self: flex-start;
+  }
+  .veil-embed-image {
+    display: block;
+    width: 100%;
+    max-width: 520px;
+    margin-top: 6px;
+    border-radius: 8px;
+    object-fit: cover;
+  }
+
+  /* ── Bot etkileşim butonları ─────────────────────────────────── */
+  .veil-components {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: var(--space-2);
+  }
+  .veil-component-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .veil-component-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: filter var(--t-fast), opacity var(--t-fast);
+  }
+  .veil-component-btn.primary { background: #10B981; color: #050807; }
+  .veil-component-btn.secondary { background: #1C212B; color: #E5E7EB; }
+  .veil-component-btn.danger { background: #DC2626; color: #FFFFFF; }
+  .veil-component-btn:hover:not(:disabled) { filter: brightness(1.08); }
+  .veil-component-btn:disabled { opacity: 0.6; cursor: default; }
 
   .veil-message-attachments {
     display: flex;
@@ -825,11 +1681,58 @@
     margin-top: var(--space-2);
   }
 
-  .veil-react-pop {
+  /* ── GIF mesaj kartı ─────────────────────────────────────────── */
+  .veil-gif-card {
+    position: relative;
+    display: inline-block;
+    margin-top: var(--space-2);
+    line-height: 0;
+  }
+
+  .veil-gif-img {
+    max-width: 320px;
+    max-height: 260px;
+    border-radius: 12px;
+    object-fit: cover;
+    background: #0E1116;
+    display: block;
+    border: 1px solid var(--veil-border-subtle);
+  }
+
+  .veil-gif-fav {
     position: absolute;
-    top: calc(100% + 6px);
-    left: var(--space-4);
-    z-index: 40;
+    top: 6px;
+    right: 6px;
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border-radius: 6px;
+    border: 1px solid #252B36;
+    background: rgba(11, 13, 17, 0.82);
+    color: #9CA3AF;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity var(--t-fast), color var(--t-fast), border-color var(--t-fast);
+  }
+
+  .veil-gif-card:hover .veil-gif-fav,
+  .veil-gif-card:focus-within .veil-gif-fav,
+  .veil-gif-fav.on {
+    opacity: 1;
+  }
+
+  .veil-gif-fav.on,
+  .veil-gif-fav:hover {
+    color: #10B981;
+    border-color: #10B981;
+  }
+
+  .veil-react-pop {
+    position: fixed;
+    z-index: var(--z-popover);
     display: grid;
     grid-template-columns: repeat(6, 1fr);
     gap: 2px;
@@ -1031,11 +1934,119 @@
     gap: var(--space-2);
   }
 
-  .veil-message.burning {
-    opacity: 0;
-    transform: scale(0.96) translateY(-6px);
-    filter: blur(6px) brightness(1.5);
-    transition: opacity 0.45s cubic-bezier(0.4, 0, 1, 1), transform 0.45s ease, filter 0.45s ease;
-    pointer-events: none;
+  /* ── Türkçe çeviri bloğu ──────────────────────────────────────── */
+  .veil-translation {
+    border-left: 2px solid rgba(16, 185, 129, 0.5);
+    padding-left: 10px;
+    margin-top: 6px;
+    font-size: 13px;
+    color: #94A3B8;
   }
+  .veil-translation-text {
+    margin: 0;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .veil-translation-hide {
+    margin-top: 2px;
+    padding: 0;
+    border: none;
+    background: none;
+    color: #10B981;
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .veil-translation-hide:hover { text-decoration: underline; }
+
+  /* ── Steam / AniList zengin kartı ──────────────────────────────── */
+  .veil-media-card {
+    display: flex;
+    flex-direction: column;
+    margin-top: var(--space-2);
+    max-width: 420px;
+    background: #14181F;
+    border: 1px solid #252B36;
+    border-radius: 12px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color var(--t-fast);
+    animation: veil-pop-in 0.18s ease-out;
+  }
+  .veil-media-card:hover,
+  .veil-media-card:focus-visible { border-color: #10B981; }
+  .veil-media-card.anilist { flex-direction: row; }
+  .veil-media-cover {
+    display: block;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: cover;
+    background: #0E1116;
+  }
+  .veil-media-card.anilist .veil-media-cover {
+    width: 80px;
+    max-width: 80px;
+    max-height: 120px;
+    aspect-ratio: 2 / 3;
+    flex-shrink: 0;
+  }
+  .veil-media-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    min-width: 0;
+  }
+  .veil-media-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: #FFFFFF;
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .veil-media-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .veil-media-chip {
+    font-size: 11px;
+    font-weight: 600;
+    color: #10B981;
+    background: rgba(16, 185, 129, 0.12);
+    border-radius: 6px;
+    padding: 2px 8px;
+  }
+  .veil-media-genres {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .veil-media-genre {
+    font-size: 10px;
+    color: #94A3B8;
+    background: #1C212B;
+    border: 1px solid #252B36;
+    border-radius: 6px;
+    padding: 1px 6px;
+  }
+  .veil-media-summary {
+    margin: 0;
+    font-size: 12.5px;
+    color: #94A3B8;
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
 </style>
+
+

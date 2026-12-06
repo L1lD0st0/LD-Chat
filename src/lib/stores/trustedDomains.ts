@@ -10,7 +10,7 @@ const DEFAULT_TRUSTED_DOMAINS = [
   'youtube.com',
   'youtu.be',
   'aegissoft.com.tr',
-  'veilanon.com',
+  'example.com',
   'gitlab.com',
   'wikipedia.org',
   'twitter.com',

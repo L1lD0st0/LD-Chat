@@ -43,9 +43,6 @@ pub struct UploadFileInput {
 pub struct DownloadFileInput {
     pub file_id: String,
     pub destination_path: String,
-    pub r2_key: Option<String>,
-    pub content_key_ciphertext: Option<String>,
-    pub mime_type_hint: Option<String>,
     #[allow(dead_code)] // legacy fields kept for IPC contract compatibility
     pub content_key_b64: Option<String>,
     #[allow(dead_code)]
@@ -147,28 +144,9 @@ pub async fn encrypt_and_store_bytes(
 /// whether uploaded locally or received as an attachment in a message.
 async fn resolve_file_metadata_and_ciphertext(
     file_id: &str,
-    fallback_r2_key: Option<&str>,
-    fallback_key_cipher: Option<&str>,
-    fallback_mime: Option<&str>,
     state: &AppState,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Option<String>), VeilError> {
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
-
-    // 0. Direct fallback from message attachment metadata if provided
-    let mut direct_found: Option<(String, i64, Vec<u8>, Vec<u8>, Option<String>)> = None;
-    if let Some(cipher_str) = fallback_key_cipher {
-        let parts: Vec<&str> = cipher_str.split(':').collect();
-        if parts.len() == 2 {
-            if let (Ok(k), Ok(n)) = (B64.decode(parts[0]), B64.decode(parts[1])) {
-                let sp = fallback_r2_key
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(file_id)
-                    .to_string();
-                let mh = fallback_mime.map(|s| s.to_string());
-                direct_found = Some((sp, 0, k, n, mh));
-            }
-        }
-    }
 
     // 1. Check local file_metadata table
     let local_res: Option<(String, i64, String, String, String)> = {
@@ -181,9 +159,7 @@ async fn resolve_file_metadata_and_ciphertext(
         ).ok()
     };
 
-    let (storage_path, size_bytes, content_key, nonce_bytes, mime_hint) = if let Some(df) = direct_found {
-        df
-    } else if let Some((sp, sb, kc, ki, n)) = local_res {
+    let (storage_path, size_bytes, content_key, nonce_bytes, mime_hint) = if let Some((sp, sb, kc, ki, n)) = local_res {
         let key = decrypt_aes_gcm(
             &db_key,
             &B64.decode(&kc).map_err(|_| VeilError::DecryptionError)?,
@@ -240,28 +216,6 @@ async fn resolve_file_metadata_and_ciphertext(
         }
         drop(db);
 
-        if found.is_none() && crate::config::configured("VEILANON_SUPABASE_URL") {
-            let network = state.network.read().await;
-            let filter = format!("attachments=like.*{}*", file_id);
-            if let Ok(rows) = network.api.select::<serde_json::Value>("messages", &filter, None, Some(5)).await {
-                for r in rows {
-                    if let Some(atts_val) = r.get("attachments") {
-                        if let Ok(atts) = serde_json::from_value::<Vec<crate::models::message::AttachmentRef>>(atts_val.clone()) {
-                            if let Some(att) = atts.into_iter().find(|a| a.file_id.to_string() == file_id) {
-                                let parts: Vec<&str> = att.content_key_ciphertext.split(':').collect();
-                                if parts.len() == 2 {
-                                    if let (Ok(k), Ok(n)) = (B64.decode(parts[0]), B64.decode(parts[1])) {
-                                        found = Some((att.r2_key, att.size_bytes as i64, k, n, att.mime_type_hint));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if let Some((sp, sb, k, n, mh)) = found {
             if let Ok((key_cipher, key_iv)) = encrypt_aes_gcm(&db_key, &k) {
                 let db = state.db.read().await;
@@ -269,10 +223,7 @@ async fn resolve_file_metadata_and_ciphertext(
                     r#"INSERT INTO file_metadata
                        (id, channel_id, storage_path, size_bytes, content_key_cipher, content_key_iv, nonce)
                        VALUES (?1, '', ?2, ?3, ?4, ?5, ?6)
-                       ON CONFLICT(id) DO UPDATE SET
-                           content_key_cipher = excluded.content_key_cipher,
-                           content_key_iv = excluded.content_key_iv,
-                           nonce = excluded.nonce"#,
+                       ON CONFLICT(id) DO NOTHING"#,
                     rusqlite::params![
                         file_id,
                         sp,
@@ -307,7 +258,7 @@ async fn resolve_file_metadata_and_ciphertext(
         downloaded
     };
 
-    if size_bytes > 0 && (ciphertext.len() as i64) < size_bytes {
+    if (ciphertext.len() as i64) < size_bytes {
         return Err(VeilError::InvalidInput("incomplete file on server".into()));
     }
 
@@ -343,7 +294,6 @@ fn validate_download_path(input_path: &str, data_dir: &std::path::Path) -> Resul
         let downloads = dirs_next();
         p.starts_with(data_dir)
             || downloads.iter().any(|d| p.starts_with(d))
-            || p.extension().is_some()
     };
     if !allowed { return Err(VeilError::InvalidInput("Dosya yalnızca güvenli klasörlere indirilebilir".into())); }
     Ok(p.to_path_buf())
@@ -371,14 +321,8 @@ pub async fn download_file(
     let data_dir = state.app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let dest = validate_download_path(&input.destination_path, &data_dir)?;
     if dest.to_string_lossy().contains("..") { return Err(VeilError::InvalidInput("Geçersiz dosya yolu".into())); }
-    let (ciphertext, content_key, nonce_bytes, _) = resolve_file_metadata_and_ciphertext(
-        &input.file_id,
-        input.r2_key.as_deref(),
-        input.content_key_ciphertext.as_deref(),
-        input.mime_type_hint.as_deref(),
-        &state,
-    )
-    .await?;
+    let (ciphertext, content_key, nonce_bytes, _) =
+        resolve_file_metadata_and_ciphertext(&input.file_id, &state).await?;
 
     let plaintext = file_enc::decrypt_file(&ciphertext, &content_key, &nonce_bytes)?;
     if plaintext.len() as u64 > MAX_FILE_SIZE { return Err(VeilError::FileTooLarge); }
@@ -455,19 +399,10 @@ pub async fn get_file_info(
 #[tauri::command]
 pub async fn get_file_data_url(
     file_id: String,
-    r2_key: Option<String>,
-    content_key_ciphertext: Option<String>,
-    mime_type_hint: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, VeilError> {
-    let (ciphertext, content_key, nonce_bytes, mime_hint) = resolve_file_metadata_and_ciphertext(
-        &file_id,
-        r2_key.as_deref(),
-        content_key_ciphertext.as_deref(),
-        mime_type_hint.as_deref(),
-        &state,
-    )
-    .await?;
+    let (ciphertext, content_key, nonce_bytes, mime_hint) =
+        resolve_file_metadata_and_ciphertext(&file_id, &state).await?;
 
     let plaintext = file_enc::decrypt_file(&ciphertext, &content_key, &nonce_bytes)?;
 

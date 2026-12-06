@@ -89,6 +89,7 @@ impl MlsGroupSession {
         let group_id = GroupId::from_slice(group_id);
         let create_config = MlsGroupCreateConfig::builder()
             .use_ratchet_tree_extension(true)
+            .max_past_epochs(10)
             .build();
         let group = MlsGroup::new_with_group_id(
             &provider,
@@ -137,22 +138,99 @@ impl MlsGroupSession {
         Ok((bytes, signer_bytes, storage))
     }
 
-    /// Owner: add a member from their serialized KeyPackage; returns the Welcome.
-    pub fn add_key_package(&mut self, key_package_bytes: &[u8]) -> VeilResult<Vec<u8>> {
+    /// Owner or existing member: add a member from their serialized KeyPackage.
+    /// Returns `(serialized_commit, serialized_welcome, new_epoch)`.
+    pub fn add_key_package_with_commit(
+        &mut self,
+        key_package_bytes: &[u8],
+    ) -> VeilResult<(Vec<u8>, Vec<u8>, u64)> {
         let key_package = KeyPackageIn::tls_deserialize(&mut &key_package_bytes[..])
             .map_err(|_| VeilError::InvalidInput("Invalid key package".into()))?
             .validate(self.provider.crypto(), ProtocolVersion::default())
             .map_err(|_| VeilError::InvalidInput("Invalid key package".into()))?;
-        let (_commit, welcome, _group_info) = self
+        let (commit, welcome, _group_info) = self
             .group
             .add_members(&self.provider, &self.signer, &[key_package])
             .map_err(|_| VeilError::CryptoError)?;
         self.group
             .merge_pending_commit(&self.provider)
             .map_err(|_| VeilError::CryptoError)?;
-        welcome
+        let commit_bytes = commit
             .tls_serialize_detached()
-            .map_err(|_| VeilError::SerializationError)
+            .map_err(|_| VeilError::SerializationError)?;
+        let welcome_bytes = welcome
+            .tls_serialize_detached()
+            .map_err(|_| VeilError::SerializationError)?;
+        Ok((commit_bytes, welcome_bytes, self.epoch()))
+    }
+
+    /// Owner: add a member from their serialized KeyPackage; returns the Welcome.
+    pub fn add_key_package(&mut self, key_package_bytes: &[u8]) -> VeilResult<Vec<u8>> {
+        let (_commit, welcome, _epoch) = self.add_key_package_with_commit(key_package_bytes)?;
+        Ok(welcome)
+    }
+
+    /// Process an incoming MLS Commit (or Proposal) message to advance the group epoch.
+    /// Idempotent for commits belonging to an epoch earlier than the current local epoch.
+    pub fn process_commit(&mut self, commit_bytes: &[u8]) -> VeilResult<u64> {
+        let msg_in = MlsMessageIn::tls_deserialize(&mut &commit_bytes[..])
+            .map_err(|_| VeilError::DecryptionError)?;
+        let protocol_message = msg_in
+            .try_into_protocol_message()
+            .map_err(|_| VeilError::DecryptionError)?;
+
+        let msg_epoch = protocol_message.epoch().as_u64();
+        let current_epoch = self.epoch();
+        if msg_epoch < current_epoch {
+            return Ok(current_epoch);
+        }
+        if msg_epoch > current_epoch {
+            return Err(VeilError::InvalidInput(format!(
+                "Commit epoch {} is ahead of local epoch {}",
+                msg_epoch, current_epoch
+            )));
+        }
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.group.process_message(&self.provider, protocol_message)
+        }));
+        let processed = match res {
+            Ok(Ok(p)) => p,
+            _ => return Err(VeilError::DecryptionError),
+        };
+
+        match processed.into_content() {
+            ProcessedMessageContent::StagedCommitMessage(staged) => {
+                self.group
+                    .merge_staged_commit(&self.provider, *staged)
+                    .map_err(|_| VeilError::CryptoError)?;
+                Ok(self.epoch())
+            }
+            ProcessedMessageContent::ProposalMessage(proposal) => {
+                self.group
+                    .store_pending_proposal(self.provider.storage(), *proposal)
+                    .map_err(|_| VeilError::CryptoError)?;
+                Ok(self.epoch())
+            }
+            _ => Err(VeilError::DecryptionError),
+        }
+    }
+
+    /// Current MLS group epoch.
+    pub fn epoch(&self) -> u64 {
+        self.group.epoch().as_u64()
+    }
+
+    /// List credential identity strings of all current members in the MLS ratchet tree.
+    pub fn member_identities(&self) -> Vec<String> {
+        self.group
+            .members()
+            .filter_map(|member| {
+                BasicCredential::try_from(member.credential)
+                    .ok()
+                    .and_then(|basic| String::from_utf8(basic.identity().to_vec()).ok())
+            })
+            .collect()
     }
 
     /// Member: join from a Welcome (their own signer key and key package storage must be pre-stored).
@@ -178,6 +256,7 @@ impl MlsGroupSession {
         };
         let join_config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
+            .max_past_epochs(10)
             .build();
         let staged = StagedWelcome::new_from_welcome(&provider, &join_config, welcome, None)
             .map_err(|_| VeilError::DecryptionError)?;
@@ -490,5 +569,79 @@ mod tests {
 
         let res = bob.decrypt_message(&encrypted);
         assert!(res.is_err(), "decrypting tampered message must return error");
+    }
+
+    #[test]
+    fn mls_three_party_commit_welcome_epoch_and_media_secret_sync() {
+        // 1. Alice creates group at epoch 0
+        let mut alice = MlsGroupSession::create(TEST_CIPHERSUITE, "alice-id").expect("alice create");
+        assert_eq!(alice.epoch(), 0);
+        assert_eq!(alice.member_identities(), vec!["alice-id".to_string()]);
+
+        // 2. Bob publishes KeyPackage -> Alice adds Bob (epoch 0 -> 1)
+        let (bob_kp, bob_signer, bob_storage) =
+            MlsGroupSession::create_key_package(TEST_CIPHERSUITE, "bob-id").expect("bob kp");
+        let (_commit_1, welcome_bob, epoch_1) = alice
+            .add_key_package_with_commit(&bob_kp)
+            .expect("alice add bob");
+        assert_eq!(epoch_1, 1);
+        let mut bob = MlsGroupSession::join_from_welcome(&welcome_bob, &bob_signer, &bob_storage, "bob-id")
+            .expect("bob join");
+        assert_eq!(bob.epoch(), 1);
+
+        // Message sent in epoch 1 before Charlie joins
+        let msg_epoch_1 = alice.encrypt_message(b"Epoch 1 message").expect("alice enc e1");
+
+        // 3. Charlie publishes KeyPackage -> Alice adds Charlie (epoch 1 -> 2)
+        let (charlie_kp, charlie_signer, charlie_storage) =
+            MlsGroupSession::create_key_package(TEST_CIPHERSUITE, "charlie-id").expect("charlie kp");
+        let (commit_2, welcome_charlie, epoch_2) = alice
+            .add_key_package_with_commit(&charlie_kp)
+            .expect("alice add charlie");
+        assert_eq!(epoch_2, 2);
+
+        // 4. Bob processes Commit 2 -> advances to epoch 2 (and re-processing is idempotent)
+        assert_eq!(bob.process_commit(&commit_2).expect("bob process commit 2"), 2);
+        assert_eq!(bob.process_commit(&commit_2).expect("idempotent commit 2"), 2);
+
+        // Bob can STILL decrypt the epoch 1 message thanks to max_past_epochs(10)!
+        assert_eq!(
+            bob.decrypt_message(&msg_epoch_1).expect("bob decrypt past epoch"),
+            b"Epoch 1 message"
+        );
+
+        // 5. Charlie joins via Welcome directly at epoch 2
+        let mut charlie = MlsGroupSession::join_from_welcome(
+            &welcome_charlie,
+            &charlie_signer,
+            &charlie_storage,
+            "charlie-id",
+        )
+        .expect("charlie join");
+        assert_eq!(charlie.epoch(), 2);
+
+        // All 3 members agree on membership roster
+        for ids in [
+            alice.member_identities(),
+            bob.member_identities(),
+            charlie.member_identities(),
+        ] {
+            assert!(ids.contains(&"alice-id".to_string()));
+            assert!(ids.contains(&"bob-id".to_string()));
+            assert!(ids.contains(&"charlie-id".to_string()));
+            assert_eq!(ids.len(), 3);
+        }
+
+        // All 3 members derive the exact same voice/video media E2EE key
+        let key_a = alice.export_secret("veilanon-media-e2ee").expect("key a");
+        let key_b = bob.export_secret("veilanon-media-e2ee").expect("key b");
+        let key_c = charlie.export_secret("veilanon-media-e2ee").expect("key c");
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_b, key_c);
+
+        // Charlie sends message -> Alice & Bob both decrypt
+        let msg_c = charlie.encrypt_message(b"Hello from Charlie!").expect("charlie enc");
+        assert_eq!(alice.decrypt_message(&msg_c).expect("alice dec"), b"Hello from Charlie!");
+        assert_eq!(bob.decrypt_message(&msg_c).expect("bob dec"), b"Hello from Charlie!");
     }
 }

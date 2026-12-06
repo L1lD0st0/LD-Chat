@@ -2,28 +2,15 @@
  * veilanon — Comprehensive Notification & Toast Store
  *
  * Manages in-app toasts, notification inbox/center history, desktop notifications,
- * and crystal-clear Web Audio cues with strict respect to user privacy & DND settings.
+ * and soft Web Audio cues with strict respect to user privacy & DND settings.
  */
 import { writable, derived, get } from 'svelte/store';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import { settingsApi, type NotificationPreview, type AppSettings } from '$lib/api/tauri';
 import { uiStore } from '$lib/stores/ui';
 import { streamerMode } from '$lib/stores/streamerMode';
-import {
-  playMessageSound,
-  playMentionSound,
-  playFriendRequestSound,
-  playCallJoinSound,
-  playCallLeaveSound,
-  playIncomingCallRing,
-} from '$lib/utils/sound';
-
-let activeRingStop: (() => void) | null = null;
-
-export function stopIncomingRing(): void {
-  activeRingStop?.();
-  activeRingStop = null;
-}
+import { playSound } from '$lib/utils/soundEngine';
+import { sanitizeTechnicalMessage } from '$lib/utils/humanizeError';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -64,6 +51,10 @@ export interface NotificationItem {
 }
 
 export interface MessageNotificationParams {
+  /** Stable message id: the same message can never notify twice. */
+  messageId?: string;
+  /** The user is actively viewing this channel in a focused window. */
+  suppressDesktop?: boolean;
   senderName: string;
   content: string;
   channelName?: string;
@@ -158,7 +149,10 @@ function normalizeToastKey(msg: string): string {
 
 function addToast(type: ToastType, message: string, duration = 4000, action?: ToastAction) {
   if (!message || !message.trim()) return '';
-  const cleanMsg = message.trim();
+  const cleanMsg =
+    type === 'error' || type === 'warning'
+      ? sanitizeTechnicalMessage(message, 'İşlem tamamlanamadı, lütfen tekrar dene.')
+      : message.trim();
   const key = normalizeToastKey(cleanMsg);
   const now = Date.now();
   // Global throttle: no toast within 900ms of any previous toast
@@ -208,6 +202,57 @@ async function checkDesktopPermission(): Promise<boolean> {
     notificationPermissionGranted = granted;
     permissionCheckedAt = now;
     return granted;
+  } catch {
+    return false;
+  }
+}
+
+const MUTED_CHANNELS_KEY = 'ldchat_muted_channels';
+
+function loadMutedChannels(): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = localStorage.getItem(MUTED_CHANNELS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter((x): x is string => typeof x === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+export const mutedChannelsStore = writable<Set<string>>(loadMutedChannels());
+
+export function isChannelMuted(channelId: string | null | undefined): boolean {
+  if (!channelId) return false;
+  return get(mutedChannelsStore).has(channelId);
+}
+
+export function toggleChannelMute(channelId: string): boolean {
+  let muted = false;
+  mutedChannelsStore.update((set) => {
+    const next = new Set(set);
+    if (next.has(channelId)) {
+      next.delete(channelId);
+      muted = false;
+    } else {
+      next.add(channelId);
+      muted = true;
+    }
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(MUTED_CHANNELS_KEY, JSON.stringify(Array.from(next)));
+      }
+    } catch { /* quota */ }
+    return next;
+  });
+  return muted;
+}
+
+async function isDeafenedActive(): Promise<boolean> {
+  try {
+    const mod = await import('$lib/stores/media');
+    return Boolean(get(mod.mediaStore).isDeafened);
   } catch {
     return false;
   }
@@ -281,6 +326,24 @@ export const notificationStore = {
   },
 };
 
+// ── Message notification hygiene ─────────────────────────────────────────
+// Defense in depth on top of `messages.ts`: the same message id notifies at
+// most once, and bursts are damped globally so reconnect/reconcile storms
+// cannot flood the OS notification center or the SFX engine.
+const notifiedMessageIds = new Set<string>();
+const NOTIFIED_ID_LIMIT = 2000;
+const MESSAGE_NOTIFY_COOLDOWN_MS = 1500;
+let lastMessageNotificationAt = 0;
+
+function markMessageNotified(id: string) {
+  if (!id) return;
+  notifiedMessageIds.add(id);
+  if (notifiedMessageIds.size > NOTIFIED_ID_LIMIT) {
+    const first = notifiedMessageIds.values().next().value as string | undefined;
+    if (first) notifiedMessageIds.delete(first);
+  }
+}
+
 export const toastStore = {
   subscribe: TOASTS_STORE.subscribe,
   success: (msg: string, dur?: number, act?: ToastAction) => addToast('success', msg, dur, act),
@@ -294,53 +357,68 @@ export const toastStore = {
    * Handle incoming message notification: plays sound & emits desktop notification & records to history
    */
   async notifyMessage(params: MessageNotificationParams) {
+    // Duplicate realtime event / reconnect replay: never notify twice.
+    if (params.messageId) {
+      if (notifiedMessageIds.has(params.messageId)) return;
+      markMessageNotified(params.messageId);
+    }
+    // The user is looking at this channel in a focused window: no desktop
+    // notification, no sound, no notification-center spam.
+    if (params.suppressDesktop) return;
+    const nowMs = Date.now();
+    if (nowMs - lastMessageNotificationAt < MESSAGE_NOTIFY_COOLDOWN_MS) return;
+    lastMessageNotificationAt = nowMs;
+
     const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
     const desktopEnabled = settings?.desktopNotifications ?? true;
     const mentionOnly = settings?.mentionOnly ?? false;
     const preview: NotificationPreview = settings?.notificationPreview ?? 'full';
     const isDnd = isDndActive(settings);
+    const isDeafened = await isDeafenedActive();
+    const mutedChannel = isChannelMuted(params.channelId);
 
     const isMention = !!params.isMention;
     const isDm = !!params.isDm;
 
-    // Check specific sound categories
-    const soundAllowed = isMention
-      ? (settings?.soundMentions ?? true)
-      : (settings?.soundMessages ?? true);
+    // Mention-only or muted channel silences non-mention channel chatter everywhere.
+    if (mutedChannel && !isMention) return;
+    if (mentionOnly && !isMention && !isDm) return;
 
-    // 1. Audio cue (if not DND and sound enabled)
-    if (soundMasterEnabled && soundAllowed && !isDnd) {
-      if (isMention || isDm) {
-        playMentionSound(computeVolume(settings, 0.5));
-      } else {
-        playMessageSound(computeVolume(settings, 0.4));
-      }
+    const suppressAlerts = isDnd || isStreamerPopupSuppressed();
+
+    // 1. Audio cue — respects notification-sound toggles, DND, Streamer Mode, and Deafen.
+    const soundAllowed =
+      !suppressAlerts &&
+      !isDeafened &&
+      (settings?.notificationSound ?? true) &&
+      (isMention || isDm
+        ? (settings?.soundMentions ?? true)
+        : (settings?.soundMessages ?? true));
+    if (soundAllowed) {
+      playSound('message', { volume: computeVolume(settings, isMention || isDm ? 1.2 : 1) });
     }
 
-    // 2. Add to Notification Center history
-    const historyTitle = isMention
-      ? `📢 @${params.senderName} senden bahsetti`
-      : isDm
-      ? `💬 ${params.senderName}`
-      : `#${params.channelName || 'kanal'} · ${params.senderName}`;
+    // 2. Add to Notification Center history (skip noisy popups in DND/Streamer)
+    if (!suppressAlerts) {
+      const historyTitle = isMention
+        ? `📢 @${params.senderName} senden bahsetti`
+        : isDm
+        ? `💬 ${params.senderName}`
+        : `#${params.channelName || 'kanal'} · ${params.senderName}`;
 
-    notificationStore.add({
-      type: isMention ? 'mention' : 'message',
-      title: historyTitle,
-      body: params.content || 'Yeni bir ek veya mesaj paylaştı.',
-      avatarHash: params.avatarHash,
-      username: params.username || params.senderName,
-      channelId: params.channelId,
-      spaceId: params.spaceId,
-    });
+      notificationStore.add({
+        type: isMention ? 'mention' : 'message',
+        title: historyTitle,
+        body: params.content || 'Yeni bir ek veya mesaj paylaştı.',
+        avatarHash: params.avatarHash,
+        username: params.username || params.senderName,
+        channelId: params.channelId,
+        spaceId: params.spaceId,
+      });
+    }
 
     // 3. Desktop notification
-    if (desktopEnabled && !isDnd && !isStreamerPopupSuppressed()) {
-      if (mentionOnly && !isMention && !isDm) {
-        return;
-      }
-
+    if (desktopEnabled && !suppressAlerts) {
       const hasPerm = await checkDesktopPermission();
       if (!hasPerm) return;
 
@@ -379,17 +457,19 @@ export const toastStore = {
    */
   async notifyFriendRequest(params: FriendRequestNotificationParams) {
     const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const friendSoundEnabled = settings?.soundFriends ?? true;
     const desktopEnabled = settings?.desktopNotifications ?? true;
     const isDnd = isDndActive(settings);
+    const isDeafened = await isDeafenedActive();
+    const suppressAlerts = isDnd || isStreamerPopupSuppressed();
 
-    if (soundMasterEnabled && friendSoundEnabled && !isDnd) {
-      playFriendRequestSound(computeVolume(settings, 0.45));
+    if (!suppressAlerts && !isDeafened) {
+      playSound('streamStart', { volume: computeVolume(settings, 1) });
     }
 
     const name = params.displayName || params.username;
-    addToast('info', `@${params.username} sana arkadaşlık isteği gönderdi! 🎉`, 6000);
+    if (!suppressAlerts) {
+      addToast('info', `@${params.username} sana arkadaşlık isteği gönderdi! 🎉`, 6000);
+    }
 
     notificationStore.add({
       type: 'friend_request',
@@ -400,7 +480,7 @@ export const toastStore = {
       actionLabel: 'Görüntüle',
     });
 
-    if (desktopEnabled && !isDnd) {
+    if (desktopEnabled && !suppressAlerts) {
       const hasPerm = await checkDesktopPermission();
       if (hasPerm) {
         try {
@@ -420,18 +500,21 @@ export const toastStore = {
    */
   async notifySpaceInvite(params: SpaceInviteNotificationParams) {
     const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
     const isDnd = isDndActive(settings);
+    const isDeafened = await isDeafenedActive();
+    const suppressAlerts = isDnd || isStreamerPopupSuppressed();
 
-    if (soundMasterEnabled && !isDnd) {
-      playMentionSound(computeVolume(settings, 0.4));
+    if (!suppressAlerts && !isDeafened) {
+      playSound('message', { volume: computeVolume(settings, 1) });
     }
 
     const title = params.inviterName
       ? `${params.inviterName} seni davet etti`
       : 'Topluluk Daveti';
 
-    addToast('info', `"${params.spaceName}" topluluğuna davet edildin! 🚀`, 6000);
+    if (!suppressAlerts) {
+      addToast('info', `"${params.spaceName}" topluluğuna davet edildin! 🚀`, 6000);
+    }
 
     notificationStore.add({
       type: 'space_invite',
@@ -444,60 +527,14 @@ export const toastStore = {
   },
 
   /**
-   * Incoming call ring: looping chime + desktop notification
-   */
-  async notifyIncomingCall(params: { callerName: string; kind: 'audio' | 'video' }) {
-    stopIncomingRing();
-    const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const callSoundEnabled = settings?.soundCalls ?? true;
-    const isDnd = isDndActive(settings);
-    if (soundMasterEnabled && callSoundEnabled && !isDnd) {
-      activeRingStop = playIncomingCallRing(computeVolume(settings, 0.5));
-    }
-
-    notificationStore.add({
-      type: 'call',
-      title: params.kind === 'video' ? `📹 Görüntülü Arama — ${params.callerName}` : `📞 Sesli Arama — ${params.callerName}`,
-      body: `${params.callerName} seni arıyor…`,
-      username: params.callerName,
-    });
-
-    if (settings?.desktopNotifications && !isDnd && !isStreamerPopupSuppressed()) {
-      const hasPerm = await checkDesktopPermission();
-      if (hasPerm) {
-        try {
-          sendNotification({
-            title: params.kind === 'video' ? 'Görüntülü Arama' : 'Sesli Arama',
-            body: `${params.callerName} seni arıyor…`,
-          });
-        } catch {
-          // best-effort
-        }
-      }
-    }
-  },
-
-  /**
    * Sound cues for voice call actions
    */
   async notifyCallJoin() {
-    const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const callSoundEnabled = settings?.soundCalls ?? true;
-    stopIncomingRing();
-    if (soundMasterEnabled && callSoundEnabled) {
-      playCallJoinSound(computeVolume(settings, 0.35));
-    }
+    playSound('join');
   },
 
   async notifyCallLeave() {
-    const settings = await getOrFetchSettings();
-    const soundMasterEnabled = settings?.notificationSound ?? true;
-    const callSoundEnabled = settings?.soundCalls ?? true;
-    if (soundMasterEnabled && callSoundEnabled) {
-      playCallLeaveSound(computeVolume(settings, 0.3));
-    }
+    playSound('leave');
   },
 
   /**

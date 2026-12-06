@@ -1,10 +1,10 @@
-"""Generate high-DPI, crystal-clear NSIS installer header and sidebar bitmaps from brand logo.
+"""Generate high-DPI, crystal-clear NSIS installer header and sidebar bitmaps from the LD Chat brand icon.
 
 Features:
 1. 4x supersampling with Lanczos downsampling for ultra-crisp, anti-aliased graphics and typography.
-2. Seamless alpha extraction of the glowing purple 'veilanon' emblem to eliminate harsh background borders.
+2. Uses the regenerated LD Chat RGBA icon (`src-tauri/icons/icon.png`) derived from `static/brand/ld-chat-logo.svg`.
 3. Full Turkish character support (Segoe UI) for slogans ('Gizlilik · Hız · Özgürlük', 'Uçtan Uca Şifreli İletişim').
-4. Prominent, elegant aegisSoft developer branding at the bottom.
+4. Clean LD Apps branding at the bottom matching `tauri.conf.json`.
 5. Clean right-aligned header badge seamlessly matching the white NSIS header bar without text clipping.
 """
 
@@ -13,10 +13,11 @@ import numpy as np
 import pathlib
 
 BASE = pathlib.Path(__file__).parent  # src-tauri
-LOGO = BASE.parent / "brand" / "png" / "veilanon-1024x1024.png"
+LOGO = BASE / "icons" / "icon.png"
 INSTALLER = BASE / "installer"
 
 SCALE = 4  # 4x supersampling
+
 
 def get_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     font_files = [
@@ -33,21 +34,9 @@ def get_font(size: int, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont
     return ImageFont.load_default()
 
 
-def extract_emblem() -> Image.Image:
-    """Extracts the stylized glowing veilanon emblem with smooth alpha transparency."""
-    raw = Image.open(LOGO).convert("RGB")
-    arr = np.array(raw, dtype=float)
-
-    # Crop wordmark region (y: 360..680, x: 80..944)
-    cropped = arr[360:680, 80:944]
-    bright = np.max(cropped, axis=2)
-
-    # Smooth alpha mask: 0 below noise floor (13), smoothly ramp up to 255
-    alpha = np.clip((bright - 13.0) / (75.0 - 13.0), 0.0, 1.0)
-    alpha = np.power(alpha, 0.85) * 255.0
-
-    rgba = np.dstack([cropped, alpha]).astype(np.uint8)
-    return Image.fromarray(rgba, "RGBA")
+def load_emblem() -> Image.Image:
+    """Loads the LD Chat RGBA brand icon."""
+    return Image.open(LOGO).convert("RGBA")
 
 
 def draw_center_text(draw, y_pos, width, text, fnt, fill, line_gap=0):
@@ -61,53 +50,62 @@ def draw_center_text(draw, y_pos, width, text, fnt, fill, line_gap=0):
 
 def make_sidebar():
     SW, SH = 164 * SCALE, 314 * SCALE
-    emblem = extract_emblem()
+    emblem = load_emblem()
 
-    # Premium dark violet gradient: (15, 16, 23) -> (28, 22, 46)
-    top_c = np.array([15, 16, 23], dtype=float)
-    bot_c = np.array([28, 22, 46], dtype=float)
+    # Deep obsidian-slate gradient matching #0B0F17 with a subtle emerald undertone at bottom
+    top_c = np.array([11, 15, 23], dtype=float)
+    bot_c = np.array([14, 28, 34], dtype=float)
     canvas = np.zeros((SH, SW, 3), dtype=np.uint8)
     for y in range(SH):
         t = y / (SH - 1)
         canvas[y, :] = (top_c + (bot_c - top_c) * t).astype(np.uint8)
 
     sidebar = Image.fromarray(canvas, "RGB")
-
-    # Place seamlessly blended emblem
-    logo_w = int(SW * 0.84)
-    logo_h = int(emblem.height * (logo_w / emblem.width))
-    logo_resized = emblem.resize((logo_w, logo_h), Image.LANCZOS)
-    logo_x = (SW - logo_w) // 2
-    logo_y = int(36 * SCALE)
-    sidebar.paste(logo_resized, (logo_x, logo_y), logo_resized)
-
     draw = ImageDraw.Draw(sidebar)
 
-    # Sleek accent divider bar
-    div_y = logo_y + logo_h + int(12 * SCALE)
-    div_w = int(36 * SCALE)
+    # Subtle rounded frame around the emblem so it pops against the dark background
+    logo_size = int(84 * SCALE)
+    logo_resized = emblem.resize((logo_size, logo_size), Image.LANCZOS)
+    logo_x = (SW - logo_size) // 2
+    logo_y = int(34 * SCALE)
+
+    frame_pad = int(2 * SCALE)
+    draw.rounded_rectangle(
+        [
+            (logo_x - frame_pad, logo_y - frame_pad),
+            (logo_x + logo_size + frame_pad, logo_y + logo_size + frame_pad),
+        ],
+        radius=int(20 * SCALE),
+        outline=(52, 211, 153),
+        width=int(1.25 * SCALE),
+    )
+    sidebar.paste(logo_resized, (logo_x, logo_y), logo_resized)
+
+    # Sleek emerald accent divider bar
+    div_y = logo_y + logo_size + int(18 * SCALE)
+    div_w = int(32 * SCALE)
     draw.rounded_rectangle(
         [(SW // 2 - div_w, div_y), (SW // 2 + div_w, div_y + int(2 * SCALE))],
         radius=int(1 * SCALE),
-        fill=(157, 122, 232),
+        fill=(16, 185, 129),
     )
 
     # Typography with full Turkish characters
-    f_title = get_font(23, bold=True)
-    f_tagline = get_font(11, bold=False)
+    f_title = get_font(22, bold=True)
+    f_tagline = get_font(10, bold=False)
     f_feature = get_font(9, bold=False)
-    f_aegis = get_font(16, bold=True)
+    f_brand = get_font(14, bold=True)
     f_sub = get_font(9, bold=False)
 
     y = div_y + int(14 * SCALE)
-    y = draw_center_text(draw, y, SW, "veilanon", f_title, (244, 245, 252), int(4 * SCALE))
-    y = draw_center_text(draw, y, SW, "Gizlilik  ·  Hız  ·  Özgürlük", f_tagline, (185, 190, 205), int(10 * SCALE))
-    y = draw_center_text(draw, y, SW, "Uçtan Uca Şifreli İletişim", f_feature, (140, 145, 165), int(6 * SCALE))
+    y = draw_center_text(draw, y, SW, "LD Chat", f_title, (248, 250, 252), int(6 * SCALE))
+    y = draw_center_text(draw, y, SW, "Gizlilik  ·  Hız  ·  Özgürlük", f_tagline, (186, 200, 214), int(10 * SCALE))
+    y = draw_center_text(draw, y, SW, "Uçtan Uca Şifreli İletişim", f_feature, (148, 163, 184), int(6 * SCALE))
 
-    # Prominent bottom branding: aegisSoft (larger & clearer)
-    by = SH - int(56 * SCALE)
-    draw_center_text(draw, by, SW, "aegisSoft", f_aegis, (170, 138, 248), int(2 * SCALE))
-    draw_center_text(draw, by + int(21 * SCALE), SW, "www.aegissoft.com.tr", f_sub, (135, 140, 155), 0)
+    # Bottom branding: LD Apps
+    by = SH - int(52 * SCALE)
+    draw_center_text(draw, by, SW, "LD Apps", f_brand, (52, 211, 153), int(3 * SCALE))
+    draw_center_text(draw, by + int(20 * SCALE), SW, "example.com", f_sub, (148, 163, 184), 0)
 
     # Downsample with Lanczos for ultra-crisp finish
     final_sidebar = sidebar.resize((164, 314), Image.LANCZOS)
@@ -117,37 +115,45 @@ def make_sidebar():
 
 def make_header():
     HW, HH = 150 * SCALE, 57 * SCALE
-    emblem = extract_emblem()
+    emblem = load_emblem()
 
     # Clean white background matching NSIS header area
     header = Image.new("RGB", (HW, HH), (255, 255, 255))
 
-    # Create a sleek dark squircle brand badge on the right side
-    badge_w = int(140 * SCALE)
-    badge_h = int(45 * SCALE)
+    # Sleek dark obsidian brand badge on the right side
+    badge_w = int(134 * SCALE)
+    badge_h = int(43 * SCALE)
     badge_x = HW - badge_w - int(8 * SCALE)
     badge_y = (HH - badge_h) // 2
 
     badge_img = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
     b_draw = ImageDraw.Draw(badge_img)
 
-    # Dark rounded background with soft brand purple border
     b_draw.rounded_rectangle(
         [(0, 0), (badge_w - 1, badge_h - 1)],
-        radius=int(8 * SCALE),
-        fill=(18, 17, 28, 255),
-        outline=(157, 122, 232, 220),
+        radius=int(9 * SCALE),
+        fill=(11, 15, 23, 255),
+        outline=(16, 185, 129, 220),
         width=int(1.5 * SCALE),
     )
 
-    # Place emblem inside badge
-    h_logo_w = int(132 * SCALE)
-    h_logo_h = int(emblem.height * (h_logo_w / emblem.width))
-    h_logo_resized = emblem.resize((h_logo_w, h_logo_h), Image.LANCZOS)
+    # Place icon on the left side of the badge (composite on #0B0F17 before resizing to avoid corner ringing)
+    icon_size = int(29 * SCALE)
+    icon_bg = Image.new("RGBA", emblem.size, (11, 15, 23, 255))
+    icon_bg.alpha_composite(emblem)
+    icon_resized = icon_bg.resize((icon_size, icon_size), Image.LANCZOS)
+    icon_x = int(10 * SCALE)
+    icon_y = (badge_h - icon_size) // 2
+    badge_img.paste(icon_resized, (icon_x, icon_y))
 
-    b_logo_x = (badge_w - h_logo_w) // 2
-    b_logo_y = (badge_h - h_logo_h) // 2
-    badge_img.paste(h_logo_resized, (b_logo_x, b_logo_y), h_logo_resized)
+    # Place crisp "LD Chat" wordmark beside the icon
+    f_hdr = get_font(16, bold=True)
+    text = "LD Chat"
+    bbox = b_draw.textbbox((0, 0), text, font=f_hdr)
+    th = bbox[3] - bbox[1]
+    tx = icon_x + icon_size + int(10 * SCALE) - bbox[0]
+    ty = (badge_h - th) // 2 - bbox[1]
+    b_draw.text((tx, ty), text, font=f_hdr, fill=(248, 250, 252, 255))
 
     header.paste(badge_img, (badge_x, badge_y), badge_img)
 

@@ -7,16 +7,46 @@
 
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use crate::error::{VeilError, VeilResult};
 use crate::config;
 
+#[derive(Clone)]
 pub struct ApiClient {
     client: Client,
     base_url: String,
     anon_key: String,
     access_token: Option<String>,
     active_proxy: Option<String>,
+}
+
+/// Upper bound for one control-plane REST/auth request. A send must fail fast
+/// with a typed error instead of hanging for the old 30 s (and two sequential
+/// calls then looked like a ~60 s freeze in the UI).
+pub const API_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// TCP/TLS connect budget — a dead network path fails before any request body
+/// is even sent.
+pub const API_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Storage object transfers (encrypted file upload/download) legitimately take
+/// longer than a JSON control-plane call; they opt into this per request.
+pub const STORAGE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Content type for a storage object path. `avatars`/`banners` buckets only
+/// accept image MIME types, so uploads that are stored as images must declare
+/// the real one; anything else stays a generic binary blob.
+fn content_type_for_path(path: &str) -> &'static str {
+    match std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "application/octet-stream",
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,7 +67,11 @@ pub struct SupabaseUser {
 impl ApiClient {
     pub fn build_http_client(proxy_url: Option<&str>) -> VeilResult<Client> {
         let mut builder = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            // No single request may silently consume a minute of the UI's time.
+            // connect_timeout covers a black-holed TCP/TLS handshake; timeout
+            // covers a server that accepted the request but never answers.
+            .connect_timeout(API_CONNECT_TIMEOUT)
+            .timeout(API_REQUEST_TIMEOUT)
             .connection_verbose(false); // No verbose logging — prevents token leakage
 
         if let Some(proxy_str) = proxy_url {
@@ -86,6 +120,10 @@ impl ApiClient {
 
     pub fn clear_token(&mut self) {
         self.access_token = None;
+    }
+
+    pub fn has_access_token(&self) -> bool {
+        self.access_token.is_some()
     }
 
     fn auth_header(&self) -> String {
@@ -141,6 +179,17 @@ impl ApiClient {
 
     /// Sign up with deterministic internal email + password
     pub async fn sign_up_with_password(&self, email: &str, password: &str) -> VeilResult<AuthResponse> {
+        self.sign_up_with_metadata(email, password, serde_json::json!({})).await
+    }
+
+    /// Sign up with deterministic internal email, password, and raw_user_meta_data
+    /// (ensures Postgres handle_new_user() trigger seeds public.users with the real username/display_name).
+    pub async fn sign_up_with_metadata(
+        &self,
+        email: &str,
+        password: &str,
+        metadata: serde_json::Value,
+    ) -> VeilResult<AuthResponse> {
         let url = format!("{}/auth/v1/signup", self.base_url);
         let resp = self.client
             .post(&url)
@@ -149,7 +198,7 @@ impl ApiClient {
             .json(&serde_json::json!({
                 "email": email,
                 "password": password,
-                "data": {},
+                "data": metadata,
                 "gotrue_meta_security": {}
             }))
             .send()
@@ -228,6 +277,42 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Insert a row and require proof that it was written.
+    ///
+    /// Unlike [`insert`], this asks PostgREST for `return=representation`, so a
+    /// 2xx response with zero rows (row filtered by an RLS `WITH CHECK`, or
+    /// swallowed by a trigger) is distinguishable from a real write. Callers
+    /// get the number of rows the server actually wrote.
+    pub async fn insert_checked<T: Serialize>(
+        &self,
+        table: &str,
+        row: &T,
+    ) -> VeilResult<usize> {
+        let url = format!("{}/rest/v1/{}", self.base_url, table);
+        let resp = self.client
+            .post(&url)
+            .header("apikey", &self.anon_key)
+            .header("Authorization", self.auth_header())
+            .header("Content-Type", "application/json")
+            .header("Prefer", "return=representation")
+            .json(row)
+            .send()
+            .await?;
+
+        // Read the body even on failure: PostgREST's `message`/`details` name
+        // the real cause (e.g. `new row violates check constraint
+        // "messages_iv_check"`), which the generic status mapping hides.
+        let status = resp.status();
+        let body = resp.text().await?;
+        if !status.is_success() {
+            let reason = postgrest_reason(&body);
+            warn!("POST {} rejected with {}: {}", table, status, reason);
+            return Err(status_error(status.as_u16(), &reason));
+        }
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
+        Ok(rows.len())
+    }
+
     /// Upsert a row (merge-duplicates on conflict) — used for profiles,
     /// presence and memberships where the id is the natural key.
     pub async fn upsert<T: Serialize>(&self, table: &str, row: &T, on_conflict: &str) -> VeilResult<()> {
@@ -298,8 +383,7 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Update rows matching a filter (tombstones, statuses).
-    #[allow(dead_code)] // tombstone sync is wired via delete_message when the UI calls it
+    /// Update rows matching a filter (tombstones, statuses, friendship accept).
     pub async fn update(
         &self,
         table: &str,
@@ -312,6 +396,7 @@ impl ApiClient {
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
             .header("Content-Type", "application/json")
+            .header("Prefer", "return=minimal")
             .json(patch)
             .send()
             .await?;
@@ -322,32 +407,84 @@ impl ApiClient {
     /// Upload an opaque (already encrypted) blob to Supabase Storage.
     /// Paths are namespaced: `files/{channel}/{fileId}` — plaintext filenames
     /// never reach the server.
+    ///
+    /// Retry policy (deliberately narrow):
+    /// * `401` — the JWT is expired. Re-sending the *same* token (as POST or as a
+    ///   PUT fallback) can never succeed, so this fails fast with
+    ///   [`VeilError::Unauthenticated`] and logs the real status; the caller is
+    ///   expected to refresh the Supabase session and retry. (The refresh itself
+    ///   lives in `commands::auth` because it needs the persisted refresh token —
+    ///   this client only holds an access token.)
+    /// * `403` — bucket/policy denial. Never retried, never downgraded to a PUT
+    ///   fallback: the same headers would be rejected again.
+    /// * `404` / `405` / `501` — the deployment does not accept `POST` for this
+    ///   object route, so one `PUT` fallback is attempted.
+    /// * anything else — final (the real status is logged).
+    ///
+    /// All storage requests keep the long [`STORAGE_TRANSFER_TIMEOUT`] (an
+    /// encrypted file upload is not a control-plane call).
     pub async fn upload_blob(&self, path: &str, bytes: Vec<u8>) -> VeilResult<()> {
         let url = format!("{}/storage/v1/object/{}", self.base_url, path);
-        let resp = self.client
-            .post(&url)
-            .header("apikey", &self.anon_key)
-            .header("Authorization", self.auth_header())
-            .header("Content-Type", "application/octet-stream")
-            .header("x-upsert", "true")
-            .body(bytes.clone())
-            .send()
+        // The `avatars`/`banners` buckets only accept image/* MIME types, so the
+        // content type must match the file, not the generic octet-stream.
+        let content_type = content_type_for_path(path);
+
+        let resp = self
+            .storage_write(reqwest::Method::POST, &url, content_type, &bytes)
             .await?;
-        if resp.status().is_client_error() {
-            let put_resp = self.client
-                .put(&url)
-                .header("apikey", &self.anon_key)
-                .header("Authorization", self.auth_header())
-                .header("Content-Type", "application/octet-stream")
-                .header("x-upsert", "true")
-                .body(bytes)
-                .send()
-                .await?;
-            self.check_status(put_resp.status())?;
+        let status = resp.status();
+        if status.is_success() {
             return Ok(());
         }
-        self.check_status(resp.status())?;
-        Ok(())
+
+        if storage_write_fallback(status.as_u16()) {
+            let put_resp = self
+                .storage_write(reqwest::Method::PUT, &url, content_type, &bytes)
+                .await?;
+            let put_status = put_resp.status();
+            if put_status.is_success() {
+                return Ok(());
+            }
+            let reason = postgrest_reason(&put_resp.text().await.unwrap_or_default());
+            warn!(
+                "Storage upload failed for {}: POST {} then PUT {} ({})",
+                path, status, put_status, reason
+            );
+            return Err(status_error(put_status.as_u16(), &reason));
+        }
+
+        // Never retried here (see the retry policy above); just report the truth.
+        let reason = postgrest_reason(&resp.text().await.unwrap_or_default());
+        warn!(
+            "Storage upload failed for {} with status {} ({})",
+            path, status, reason
+        );
+        Err(status_error(status.as_u16(), &reason))
+    }
+
+    /// One storage write attempt. Every call carries the long transfer timeout.
+    async fn storage_write(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> VeilResult<reqwest::Response> {
+        let request = if method == reqwest::Method::PUT {
+            self.client.put(url)
+        } else {
+            self.client.post(url)
+        };
+        let resp = request
+            .header("apikey", &self.anon_key)
+            .header("Authorization", self.auth_header())
+            .header("Content-Type", content_type)
+            .header("x-upsert", "true")
+            .body(bytes.to_vec())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
+            .send()
+            .await?;
+        Ok(resp)
     }
 
     /// Download an opaque blob from Supabase Storage.
@@ -361,6 +498,7 @@ impl ApiClient {
             .get(&public_url)
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await;
 
@@ -378,6 +516,7 @@ impl ApiClient {
             .get(&auth_url)
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await;
 
@@ -395,6 +534,7 @@ impl ApiClient {
             .get(&direct_url)
             .header("apikey", &self.anon_key)
             .header("Authorization", self.auth_header())
+            .timeout(STORAGE_TRANSFER_TIMEOUT)
             .send()
             .await?;
         self.check_status(resp.status())?;
@@ -459,6 +599,97 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Invoke a Supabase Edge Function (`POST {base_url}/functions/v1/{function_name}`)
+    /// authenticated with the current user's Bearer JWT + `apikey`.
+    /// Never falls back to the anon key; requires an active user session.
+    pub async fn invoke_function<T: for<'de> Deserialize<'de>>(
+        &self,
+        function_name: &str,
+        body: &serde_json::Value,
+    ) -> VeilResult<T> {
+        let token = self
+            .access_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or(VeilError::Unauthenticated)?;
+        if self.base_url.is_empty() || self.anon_key.is_empty() {
+            return Err(VeilError::NotConfigured(
+                "Sunucu bağlantısı yapılandırılmamış.".into(),
+            ));
+        }
+
+        let url = format!(
+            "{}/functions/v1/{}",
+            self.base_url.trim_end_matches('/'),
+            function_name.trim_start_matches('/')
+        );
+        let resp = self
+            .client
+            .post(&url)
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "application/json")
+            .json(body)
+            .send()
+            .await?;
+
+        self.check_status(resp.status())?;
+        let result: T = resp.json().await?;
+        Ok(result)
+    }
+
+    /// Generic authenticated Edge Function call with an arbitrary method/path
+    /// (used by the bot platform UI: `/bots`, `/servers/:id/commands`, …).
+    pub async fn invoke_function_request(
+        &self,
+        function_name: &str,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> VeilResult<serde_json::Value> {
+        let token = self
+            .access_token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .ok_or(VeilError::Unauthenticated)?;
+        if self.base_url.is_empty() || self.anon_key.is_empty() {
+            return Err(VeilError::NotConfigured(
+                "Sunucu bağlantısı yapılandırılmamış.".into(),
+            ));
+        }
+
+        let normalized_path = if path.starts_with('/') { path.to_string() } else { format!("/{}", path) };
+        let url = format!(
+            "{}/functions/v1/{}{}",
+            self.base_url.trim_end_matches('/'),
+            function_name.trim_start_matches('/'),
+            normalized_path
+        );
+        let http_method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
+            .map_err(|_| VeilError::InvalidInput("Geçersiz HTTP metodu".into()))?;
+
+        let mut request = self
+            .client
+            .request(http_method, &url)
+            .header("apikey", &self.anon_key)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "application/json");
+        if let Some(payload) = body {
+            request = request.json(payload);
+        }
+
+        let resp = request.send().await?;
+        self.check_status(resp.status())?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(serde_json::Value::Null);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|_| VeilError::SerializationError)
+    }
+
     /// Delete rows matching a filter (device revocation, account cleanup).
     pub async fn delete(&self, table: &str, filter: &str) -> VeilResult<()> {
         let url = format!("{}/rest/v1/{}?{}", self.base_url, table, filter);
@@ -484,5 +715,80 @@ impl ApiClient {
                 Err(VeilError::ServerError { code: s })
             }
         }
+    }
+}
+
+/// Short reason extracted from a PostgREST error body
+/// (`{"code":"23514","message":"...","details":"..."}`).
+///
+/// `details` is deliberately dropped: for a check violation PostgREST echoes
+/// the whole failing row, which contains ciphertext — logs must never carry it.
+fn postgrest_reason(body: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return String::new();
+    };
+    let part = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let (code, message) = (part("code"), part("message"));
+    let mut out = String::new();
+    if !code.is_empty() {
+        out.push_str(code);
+        out.push_str(": ");
+    }
+    out.push_str(message);
+    out.chars().take(200).collect()
+}
+
+/// Storage verb fallback policy: only when the server says the `POST` route or
+/// method itself is unsupported. `401` (expired JWT) and `403` (bucket policy)
+/// must never be retried — repeating the same request cannot change the answer,
+/// and a blind `PUT` retry just doubled the failed transfer.
+fn storage_write_fallback(status: u16) -> bool {
+    matches!(status, 404 | 405 | 501)
+}
+
+/// Same mapping as [`ApiClient::check_status`], but carries the server's own
+/// explanation into the 400 (validation/constraint) case.
+fn status_error(status: u16, reason: &str) -> VeilError {
+    match status {
+        400 if !reason.is_empty() => {
+            VeilError::InvalidInput(format!("Sunucu isteği reddetti (400): {reason}"))
+        }
+        400 => VeilError::InvalidInput("Geçersiz istek veya hatalı giriş bilgileri.".into()),
+        401 => VeilError::Unauthenticated,
+        403 => VeilError::PermissionDenied,
+        429 => VeilError::RateLimitError,
+        s => VeilError::ServerError { code: s },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_upload_never_retries_auth_failures() {
+        // 401 (expired JWT) and 403 (bucket policy) must fail fast: a blind
+        // POST→PUT retry used to burn a second 120 s transfer and log a useless
+        // "400" instead of the real status.
+        assert!(!storage_write_fallback(401));
+        assert!(!storage_write_fallback(403));
+    }
+
+    #[test]
+    fn storage_upload_falls_back_only_when_the_verb_is_unsupported() {
+        for status in [404u16, 405, 501] {
+            assert!(storage_write_fallback(status), "status {status} should retry");
+        }
+        for status in [200u16, 201, 400, 409, 413, 415, 429, 500, 502, 503] {
+            assert!(!storage_write_fallback(status), "status {status} should not retry");
+        }
+    }
+
+    #[test]
+    fn timeouts_keep_control_plane_fast_and_storage_transfers_long() {
+        // Control-plane calls fail fast; storage transfers keep their own budget.
+        assert_eq!(API_REQUEST_TIMEOUT, std::time::Duration::from_secs(10));
+        assert_eq!(API_CONNECT_TIMEOUT, std::time::Duration::from_secs(5));
+        assert_eq!(STORAGE_TRANSFER_TIMEOUT, std::time::Duration::from_secs(120));
     }
 }

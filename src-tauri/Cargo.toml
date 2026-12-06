@@ -1,20 +1,19 @@
 [package]
-name = "veilanon"
-version = "0.0.1"
-description = "veilanon — Privacy-first, open-source desktop communication platform by aegisSoft"
-authors = ["aegisSoft <aegissoft0@gmail.com>"]
-repository = "https://github.com/MrSpy00/veilanon"
+name = "ld-chat"
+version = "0.1.37"
+description = "LD Chat â€” Privacy-first desktop communication platform"
+authors = ["LD Apps"]
 license = "AGPL-3.0"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
-name = "veilanon_lib"
+name = "ld_chat_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "veilanon"
+name = "ld-chat"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -22,7 +21,7 @@ tauri-build = { version = "2", features = [] }
 chrono = "0.4"
 
 [dependencies]
-# ── Tauri Core ──────────────────────────────────────────────────────────────
+# â”€â”€ Tauri Core â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 tauri = { version = "2", features = ["tray-icon", "image-ico", "image-png"] }
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
@@ -37,10 +36,10 @@ tauri-plugin-autostart = "2"
 tauri-plugin-deep-link = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 
-# ── Environment (.env loading for dev; secrets never logged) ─────────────────
+# â”€â”€ Environment (.env loading for dev; secrets never logged) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 dotenvy = "0.15"
 
-# ── Async Runtime ────────────────────────────────────────────────────────────
+# â”€â”€ Async Runtime â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 # native-tls (schannel/OpenSSL) for the realtime WebSocket: rustls' TLS
@@ -49,11 +48,11 @@ tokio-native-tls = "0.3"
 native-tls = "0.2"
 futures-util = "0.3"
 
-# ── Serialization ────────────────────────────────────────────────────────────
+# â”€â”€ Serialization â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# ── Cryptography (zero custom crypto — audited libs only) ───────────────────
+# â”€â”€ Cryptography (zero custom crypto â€” audited libs only) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 ring = "0.17"                          # AES-256-GCM, HKDF, SHA-2, random
 ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "serde"] }
@@ -65,14 +64,14 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
 hex = "0.4"
 
-# ── Double Ratchet (1:1 DM E2EE) ─────────────────────────────────────────────
+# â”€â”€ Double Ratchet (1:1 DM E2EE) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Using our own implementation wrapper around ring primitives
 # (openmls handles groups; custom ratchet for DM to avoid heavy libsignal dep)
 
-# ── MLS Group E2EE (RFC 9420) ─────────────────────────────────────────────────
+# â”€â”€ MLS Group E2EE (RFC 9420) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # openmls 0.8 depends on openmls_traits 0.5; provider crates must match that
 # trait version. The hpke-rs 0.6 chain replaces the vulnerable 0.2 chain
-# (RUSTSEC-2026-0069..0072 — KDF/nonce-reuse advisories).
+# (RUSTSEC-2026-0069..0072 â€” KDF/nonce-reuse advisories).
 openmls = "0.8.1"
 openmls_rust_crypto = "0.5.1"
 openmls_basic_credential = "0.5.0"
@@ -80,59 +79,61 @@ openmls_memory_storage = "0.5.0"
 openmls_traits = "0.5.0"
 tls_codec = "0.4.2"
 
-# ── LiveKit JWT (HS256) ───────────────────────────────────────────────────────
+# â”€â”€ LiveKit JWT (HS256) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 jsonwebtoken = "9"
 
-# ── Encrypted Local Database ──────────────────────────────────────────────────
+# â”€â”€ Encrypted Local Database â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # SQLCipher (vendored OpenSSL) requires perl/nasm and is not portable to all
 # dev machines. veilanon uses bundled SQLite + application-layer AES-256-GCM
 # over sensitive columns (see db::cipher); SQLCipher stays a drop-in option.
 rusqlite = { version = "0.32", features = ["bundled"] }
 
-# ── OS Keychain (Credential Store) ───────────────────────────────────────────
+# â”€â”€ OS Keychain (Credential Store) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native", "sync-secret-service", "crypto-rust"] }
 
-# ── HTTP Client ──────────────────────────────────────────────────────────────
+# â”€â”€ HTTP Client â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "multipart", "socks"] }
 url = "2"
 
-# ── UUID / ID Generation ─────────────────────────────────────────────────────
+# â”€â”€ UUID / ID Generation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 ulid = { version = "1", features = ["serde"] }
 
-# ── Time ─────────────────────────────────────────────────────────────────────
+# â”€â”€ Time â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 chrono = { version = "0.4", features = ["serde"] }
 
-# ── Error Handling ────────────────────────────────────────────────────────────
+# â”€â”€ Error Handling â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 thiserror = "2"
 anyhow = "1"
 
-# ── Logging (no PII leakage; console + rolling file in app data dir) ────────
+# â”€â”€ Logging (no PII leakage; console + rolling file in app data dir) â”€â”€â”€â”€â”€â”€â”€â”€
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
 
-# ── Compression ──────────────────────────────────────────────────────────────
+# â”€â”€ Compression â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 flate2 = "1"
 zstd = "0.13"
 
-# ── Regex / Text ──────────────────────────────────────────────────────────────
+# â”€â”€ Regex / Text â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 regex = "1"
 once_cell = "1"
 sha2 = "0.10"     # SHA-256 hash for update verification
 
-# ── QR Code Generator (offline deterministic SVG) ─────────────────────────────
+# â”€â”€ QR Code Generator (offline deterministic SVG) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 
-# ── System Info (diagnostics only, no user data) ─────────────────────────────
+# â”€â”€ System Info (diagnostics only, no user data) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 sysinfo = "0.31"
 
-# ── WebView2 COM interop (Windows) ───────────────────────────────────────────
+# â”€â”€ WebView2 COM interop (Windows) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Media permission auto-grant: microphone/camera/screen prompts are answered
 # by the app itself so the WebView2 permission dialog never appears.
 [target.'cfg(windows)'.dependencies]
-webview2-com = "0.38"
-windows-core = "0.61"
+webview2-com = "0.39"
+windows-core = "0.62"
+# SMTC (Windows.Media.Control) for "Şu An Dinliyor" rich presence.
+windows = { version = "0.62", features = ["Foundation", "Media_Control"] }
 
 [features]
 default = ["custom-protocol"]

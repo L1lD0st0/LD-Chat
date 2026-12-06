@@ -172,7 +172,7 @@
       <div class="veil-sim-row">
         <span class="veil-sim-key">E-Posta</span>
         <span class="veil-sim-val" class:blurred={$streamerMode.enabled && $streamerMode.hideAccountDetails && $streamerMode.maskStyle === 'blur'}>
-          {maskEmail('yayinci@veilanon.com')}
+          {maskEmail('yayinci@example.com')}
         </span>
       </div>
       <div class="veil-sim-row">
@@ -184,7 +184,7 @@
       <div class="veil-sim-row">
         <span class="veil-sim-key">Davet Linki</span>
         <span class="veil-sim-val veil-brand-text" class:blurred={$streamerMode.enabled && $streamerMode.hideInviteLinks && $streamerMode.maskStyle === 'blur'}>
-          {maskInviteLink('veilanon://join/vip-lounge')}
+          {maskInviteLink('ldchat://join/vip-lounge')}
         </span>
       </div>
       <div class="veil-sim-row">

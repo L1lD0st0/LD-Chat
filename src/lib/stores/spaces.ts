@@ -1,9 +1,8 @@
 /**
  * Spaces (communities) store
  */
-import { writable, get } from 'svelte/store';
-import { spaceApi, channelApi, dmApi, inviteApi, type ChannelType, type SpaceInfo } from '$lib/api/tauri';
-import { authStore } from '$lib/stores/auth';
+import { writable } from 'svelte/store';
+import { spaceApi, channelApi, dmApi, inviteApi, mlsApi, type ChannelType, type SpaceInfo } from '$lib/api/tauri';
 export type { ChannelType };
 
 export interface Space {
@@ -30,16 +29,46 @@ export interface Channel {
   unreadCount: number;
   mentioned: boolean;
   lastMessageId: string | null;
+  topic?: string | null;
+  slowModeSeconds?: number;
   avatarHash?: string | null;
   peerId?: string | null;
   onlineStatus?: string | null;
 }
 
+export type HomeView = 'friends' | 'discover';
+
 interface SpaceState {
   spaces: Space[];
   channelsBySpace: Record<string, Channel[]>;
   dmChannels: Channel[];
+  hiddenDmIds: string[];
+  homeView: HomeView;
   loading: boolean;
+}
+
+const HIDDEN_DMS_STORAGE_KEY = 'veil_hidden_dm_ids';
+const pendingUnreadByChannel = new Map<string, { unreadCount: number; mentioned: boolean }>();
+
+function loadHiddenDmIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(HIDDEN_DMS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHiddenDmIds(ids: string[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(HIDDEN_DMS_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 function createSpaceStore() {
@@ -47,89 +76,50 @@ function createSpaceStore() {
     spaces: [],
     channelsBySpace: {},
     dmChannels: [],
+    hiddenDmIds: loadHiddenDmIds(),
+    homeView: 'friends',
     loading: false,
   });
-
-  let dmLoadInFlight = false;
-  // Dedup maps: prevent concurrent identical fetches to reduce Supabase egress
-  const spacesInFlight = new Map<string, Promise<Space[]>>();
-  const channelsInFlight = new Map<string, Promise<Channel[]>>();
-
-  /** 1:1 DM adı gerçek değilse (boş / "Direkt Mesaj" / UUID / kendi nick) doğrudur. */
-  function isDmPlaceholder(name: string | null | undefined, selfName: string): boolean {
-    const t = (name ?? '').trim();
-    if (!t || t === 'Direkt Mesaj') return true;
-    if (t.length === 36 && t.includes('-')) return true;
-    if (selfName && t.toLowerCase() === selfName.toLowerCase()) return true;
-    return false;
-  }
-
-  function authIdentitySelfName(): string {
-    try {
-      const auth = get(authStore);
-      const d = auth.identity?.displayName?.trim();
-      const u = auth.identity?.username?.trim();
-      if (d) return d;
-      if (u) return u;
-    } catch { /* store may not be ready */ }
-    return '';
-  }
 
   return {
     subscribe,
 
     // ── Loading ─────────────────────────────────────────────
     async loadSpaces() {
-      const key = 'all';
-      const existing = spacesInFlight.get(key);
-      if (existing) return existing;
-
       update(s => ({ ...s, loading: true }));
-      const promise = spaceApi.list()
-        .then((spaces) => {
-          update(s => ({ ...s, spaces, loading: false }));
-          return spaces;
-        })
-        .catch(() => {
-          update(s => ({ ...s, loading: false }));
-          return [] as Space[];
-        })
-        .finally(() => {
-          spacesInFlight.delete(key);
-        });
-
-      spacesInFlight.set(key, promise);
-      return promise;
+      try {
+        const spaces = await spaceApi.list();
+        update(s => ({
+          ...s,
+          loading: false,
+          spaces: spaces.map((sp) => ({
+            ...sp,
+            bannerHash: sp.bannerHash ?? null,
+            iconHash: sp.iconHash ?? null,
+          })),
+        }));
+      } catch {
+        update(s => ({ ...s, loading: false }));
+      }
     },
 
     async loadChannels(spaceId: string) {
-      const existing = channelsInFlight.get(spaceId);
-      if (existing) return existing;
-
-      const promise = channelApi.list(spaceId)
-        .then((channels) => {
-          this.setChannels(spaceId, channels);
-          return channels;
-        })
-        .catch(() => [] as Channel[])
-        .finally(() => {
-          channelsInFlight.delete(spaceId);
-        });
-
-      channelsInFlight.set(spaceId, promise);
-      return promise;
+      try {
+        const channels = await channelApi.list(spaceId);
+        this.setChannels(spaceId, channels);
+        void mlsApi.syncSpace(spaceId).catch(() => {});
+        return channels;
+      } catch {
+        return [];
+      }
     },
 
     async loadDms() {
-      if (dmLoadInFlight) return;
-      dmLoadInFlight = true;
       try {
         const dms = await dmApi.list();
         this.setDmChannels(dms);
       } catch {
         // Ignore — UI keeps previous state.
-      } finally {
-        dmLoadInFlight = false;
       }
     },
 
@@ -137,14 +127,73 @@ function createSpaceStore() {
       void this.loadDms();
     },
 
+    setHomeView(homeView: HomeView) {
+      update(s => ({ ...s, homeView }));
+    },
+
+    hideDm(channelId: string) {
+      update(s => {
+        if (s.hiddenDmIds.includes(channelId)) return s;
+        const hiddenDmIds = [...s.hiddenDmIds, channelId];
+        saveHiddenDmIds(hiddenDmIds);
+        return { ...s, hiddenDmIds };
+      });
+    },
+
+    unhideDm(channelId: string) {
+      update(s => {
+        if (!s.hiddenDmIds.includes(channelId)) return s;
+        const hiddenDmIds = s.hiddenDmIds.filter(id => id !== channelId);
+        saveHiddenDmIds(hiddenDmIds);
+        return { ...s, hiddenDmIds };
+      });
+    },
+
+    /**
+     * Open (or create) a strictly 1:1 DM with `userId`, immediately insert/update
+     * it in `dmChannels` (and un-hide if previously closed), then sync in background.
+     *
+     * Dedupe by channel id AND by peer id: a conversation is identified by the
+     * peer, so a stale entry with another channel id for the same person is
+     * dropped instead of showing a second chat.
+     */
+    async openDirectMessage(userId: string): Promise<Channel> {
+      const channel = await dmApi.open(userId);
+      const normalized: Channel = {
+        ...channel,
+        channelType: 'dm',
+        isE2ee: true,
+        peerId: channel.peerId ?? userId,
+      };
+      update(s => {
+        const peerId = normalized.peerId ?? userId;
+        const existing = s.dmChannels.find(c => c.id === normalized.id);
+        const dmChannels = existing
+          ? s.dmChannels
+              .filter(c => c.id === normalized.id || (c.peerId ?? c.id) !== peerId)
+              .map(c => (c.id === normalized.id ? { ...c, ...normalized } : c))
+          : [
+              normalized,
+              ...s.dmChannels.filter(c => c.id !== normalized.id && (c.peerId ?? c.id) !== peerId),
+            ];
+        const hiddenDmIds = s.hiddenDmIds.filter(id => id !== normalized.id);
+        if (hiddenDmIds.length !== s.hiddenDmIds.length) {
+          saveHiddenDmIds(hiddenDmIds);
+        }
+        return { ...s, dmChannels, hiddenDmIds };
+      });
+      void this.loadDms();
+      return normalized;
+    },
+
     // ── Mutations ───────────────────────────────────────────
-    async createSpace(name: string, iconHash?: string | null): Promise<SpaceInfo> {
-      const space = await spaceApi.create({ name, iconHash: iconHash ?? null });
+    async createSpace(name: string, iconHash?: string | null, isPublic = true): Promise<SpaceInfo> {
+      const space = await spaceApi.create({ name, iconHash: iconHash ?? null, isPublic });
       update(s => ({ ...s, spaces: [...s.spaces, space] }));
       return space;
     },
 
-    async createChannel(spaceId: string, name: string, channelType: ChannelType, position?: number, e2ee = false) {
+    async createChannel(spaceId: string, name: string, channelType: ChannelType, position?: number, e2ee = true) {
       const channel = await channelApi.create({ spaceId, name, channelType, position, e2ee });
       update(s => ({
         ...s,
@@ -153,6 +202,9 @@ function createSpaceStore() {
           [spaceId]: [...(s.channelsBySpace[spaceId] ?? []), channel],
         },
       }));
+      if (channelType !== 'category') {
+        void mlsApi.syncChannel(channel.id).catch(() => {});
+      }
       return channel;
     },
 
@@ -161,73 +213,35 @@ function createSpaceStore() {
     },
 
     async redeem(code: string): Promise<SpaceInfo> {
-      try {
-        const space = await inviteApi.redeem(code);
-        update(s => ({
-          ...s,
-          spaces: s.spaces.some(sp => sp.id === space.id)
-            ? s.spaces.map(sp => (sp.id === space.id ? space : sp))
-            : [...s.spaces, space],
-        }));
-        await Promise.all([
-          this.loadChannels(space.id).catch(() => []),
-          this.loadSpaces().catch(() => {}),
-        ]);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('spaces:changed'));
-        }
-        return space;
-      } catch (err) {
-        await this.loadSpaces().catch(() => {});
-        const refreshed = get({ subscribe }).spaces;
-        const cleanCode = code.trim().replace(/^@/, '').toLowerCase();
-        const found = refreshed.find(s =>
-          s.id.toLowerCase() === cleanCode ||
-          s.customLink?.toLowerCase() === cleanCode ||
-          cleanCode.includes(s.id.toLowerCase()) ||
-          (s.customLink && cleanCode.includes(s.customLink.toLowerCase()))
-        );
-        if (found) {
-          await this.loadChannels(found.id).catch(() => []);
-          return found;
-        }
-        throw err;
-      }
+      const space = await inviteApi.redeem(code);
+      update(s => ({
+        ...s,
+        spaces: s.spaces.some(sp => sp.id === space.id)
+          ? s.spaces.map(sp => (sp.id === space.id ? space : sp))
+          : [...s.spaces, space],
+      }));
+      void mlsApi
+        .publishKeyPackages()
+        .then(() => mlsApi.syncSpace(space.id))
+        .catch(() => {});
+      void this.loadChannels(space.id);
+      return space;
     },
 
     async joinPublic(spaceIdOrLink: string): Promise<SpaceInfo> {
-      try {
-        const space = await spaceApi.joinPublic(spaceIdOrLink);
-        update(s => ({
-          ...s,
-          spaces: s.spaces.some(sp => sp.id === space.id)
-            ? s.spaces.map(sp => (sp.id === space.id ? space : sp))
-            : [...s.spaces, space],
-        }));
-        await Promise.all([
-          this.loadChannels(space.id).catch(() => []),
-          this.loadSpaces().catch(() => {}),
-        ]);
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('spaces:changed'));
-        }
-        return space;
-      } catch (err) {
-        await this.loadSpaces().catch(() => {});
-        const refreshed = get({ subscribe }).spaces;
-        const trimmed = spaceIdOrLink.trim().replace(/^@/, '').toLowerCase();
-        const found = refreshed.find(s =>
-          s.id.toLowerCase() === trimmed ||
-          s.customLink?.toLowerCase() === trimmed ||
-          trimmed.includes(s.id.toLowerCase()) ||
-          (s.customLink && trimmed.includes(s.customLink.toLowerCase()))
-        );
-        if (found) {
-          await this.loadChannels(found.id).catch(() => {});
-          return found;
-        }
-        throw err;
-      }
+      const space = await spaceApi.joinPublic(spaceIdOrLink);
+      update(s => ({
+        ...s,
+        spaces: s.spaces.some(sp => sp.id === space.id)
+          ? s.spaces.map(sp => (sp.id === space.id ? space : sp))
+          : [...s.spaces, space],
+      }));
+      void mlsApi
+        .publishKeyPackages()
+        .then(() => mlsApi.syncSpace(space.id))
+        .catch(() => {});
+      void this.loadChannels(space.id);
+      return space;
     },
 
     async transferOwnership(spaceId: string, newOwnerId: string): Promise<SpaceInfo> {
@@ -258,10 +272,25 @@ function createSpaceStore() {
       }));
     },
 
-    applySpace(space: SpaceInfo) {
+    applySpace(space: SpaceInfo, opts?: { clearBanner?: boolean }) {
       update(s => ({
         ...s,
-        spaces: s.spaces.map(sp => (sp.id === space.id ? { ...sp, ...space } : sp)),
+        spaces: s.spaces.map(sp => (sp.id === space.id
+          ? {
+              ...sp,
+              ...space,
+              bannerHash: opts?.clearBanner
+                ? null
+                : (space.bannerHash === undefined ? sp.bannerHash : space.bannerHash),
+            }
+          : sp)),
+      }));
+    },
+
+    setSpaceBanner(spaceId: string, bannerHash: string | null) {
+      update(s => ({
+        ...s,
+        spaces: s.spaces.map(sp => sp.id === spaceId ? { ...sp, bannerHash } : sp),
       }));
     },
 
@@ -272,46 +301,59 @@ function createSpaceStore() {
     setChannels(spaceId: string, channels: Channel[]) {
       update(s => ({
         ...s,
-        channelsBySpace: { ...s.channelsBySpace, [spaceId]: channels },
+        channelsBySpace: {
+          ...s.channelsBySpace,
+          [spaceId]: channels.map(ch => {
+            const pending = pendingUnreadByChannel.get(ch.id);
+            if (!pending) return ch;
+            return {
+              ...ch,
+              unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+              mentioned: Boolean(ch.mentioned || pending.mentioned),
+            };
+          }),
+        },
       }));
     },
 
     setDmChannels(channels: Channel[]) {
       update(s => {
-        const selfName = authIdentitySelfName();
-        const isPlaceholder = (name: string | null | undefined) =>
-          isDmPlaceholder(name, selfName);
-        if (s.dmChannels.length === channels.length) {
-          let identical = true;
-          for (let i = 0; i < channels.length; i++) {
-            const a = s.dmChannels[i];
-            const b = channels[i];
-            if (a.id !== b.id || a.unreadCount !== b.unreadCount || a.mentioned !== b.mentioned) { identical = false; break; }
-            const aIsPlaceholder = isPlaceholder(a.name);
-            const bIsPlaceholder = isPlaceholder(b.name);
-            if (!aIsPlaceholder && !bIsPlaceholder && a.name !== b.name) { identical = false; break; }
-            if (a.avatarHash !== b.avatarHash || a.onlineStatus !== b.onlineStatus) { identical = false; break; }
-          }
-          if (identical) return s;
+        // One conversation per channel id AND per peer. When the backend list
+        // still carries a stale duplicate for a peer, keep the id the UI already
+        // knows about so `ui.activeDmId` stays resolvable.
+        const knownIds = new Set(s.dmChannels.map(c => c.id));
+        const keeperByPeer = new Map<string, string>();
+        for (const ch of channels) {
+          if (ch.peerId && knownIds.has(ch.id)) keeperByPeer.set(ch.peerId, ch.id);
         }
-        // Merge: keep existing good name if incoming is generic placeholder or UUID
-        const merged = channels.map(nc => {
-          const existing = s.dmChannels.find(e => e.id === nc.id);
-          const ncIsPlaceholder = isPlaceholder(nc.name);
-          if (existing && existing.name && !isPlaceholder(existing.name) && ncIsPlaceholder) {
-            return { ...nc, name: existing.name, avatarHash: existing.avatarHash ?? nc.avatarHash };
-          }
-          // Also prefer existing name if it's more descriptive (longer, not UUID)
-          if (existing && ncIsPlaceholder && existing.name.length > 2) {
-            return { ...nc, name: existing.name, avatarHash: existing.avatarHash ?? nc.avatarHash };
-          }
-          return nc;
-        });
-        return { ...s, dmChannels: merged };
+        const seenIds = new Set<string>();
+        const seenPeers = new Set<string>();
+        const dmChannels = channels
+          .filter(ch => {
+            if (seenIds.has(ch.id)) return false;
+            seenIds.add(ch.id);
+            if (!ch.peerId) return true;
+            const keeper = keeperByPeer.get(ch.peerId);
+            if (keeper && keeper !== ch.id) return false;
+            if (!keeper && seenPeers.has(ch.peerId)) return false;
+            seenPeers.add(ch.peerId);
+            return true;
+          })
+          .map(ch => {
+            const pending = pendingUnreadByChannel.get(ch.id);
+            if (!pending) return ch;
+            return {
+              ...ch,
+              unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+              mentioned: Boolean(ch.mentioned || pending.mentioned),
+            };
+          });
+        return { ...s, dmChannels };
       });
     },
 
     markRead(channelId: string) {
+      pendingUnreadByChannel.delete(channelId);
       update(s => {
         const updated = { ...s };
         for (const spaceId in updated.channelsBySpace) {
@@ -327,6 +369,11 @@ function createSpaceStore() {
     },
 
     incrementUnread(channelId: string, isMention = false) {
+      const prev = pendingUnreadByChannel.get(channelId);
+      pendingUnreadByChannel.set(channelId, {
+        unreadCount: (prev?.unreadCount ?? 0) + 1,
+        mentioned: Boolean(prev?.mentioned || isMention),
+      });
       update(s => {
         const updated = { ...s };
         for (const spaceId in updated.channelsBySpace) {
@@ -334,30 +381,38 @@ function createSpaceStore() {
             ch.id === channelId
               ? {
                   ...ch,
-                  unreadCount: (ch.unreadCount || 0) + 1,
+                  unreadCount: Math.max((ch.unreadCount || 0) + 1, pendingUnreadByChannel.get(channelId)?.unreadCount ?? 1),
                   mentioned: ch.mentioned || isMention,
                 }
               : ch
           );
         }
+        const dmMatch = updated.dmChannels.some(ch => ch.id === channelId);
         updated.dmChannels = updated.dmChannels.map(ch =>
           ch.id === channelId
             ? {
                 ...ch,
-                unreadCount: (ch.unreadCount || 0) + 1,
+                unreadCount: Math.max((ch.unreadCount || 0) + 1, pendingUnreadByChannel.get(channelId)?.unreadCount ?? 1),
                 mentioned: ch.mentioned || isMention,
               }
             : ch
         );
+        if (dmMatch && updated.hiddenDmIds.includes(channelId)) {
+          updated.hiddenDmIds = updated.hiddenDmIds.filter(id => id !== channelId);
+          saveHiddenDmIds(updated.hiddenDmIds);
+        }
         return updated;
       });
     },
 
     reset() {
+      pendingUnreadByChannel.clear();
       set({
         spaces: [],
         channelsBySpace: {},
         dmChannels: [],
+        hiddenDmIds: loadHiddenDmIds(),
+        homeView: 'friends',
         loading: false,
       });
     },

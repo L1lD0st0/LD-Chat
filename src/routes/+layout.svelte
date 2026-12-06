@@ -10,14 +10,19 @@
   import { installWebviewGuard } from '$lib/utils/webview-guard';
   import { handleDeepLink } from '$lib/utils/deeplink';
   import { toastStore } from '$lib/stores/notifications';
-  import { loadAllPlugins } from '$lib/effects/plugin';
   import ToastContainer from '$lib/components/ui/ToastContainer.svelte';
   import AppLogo from '$lib/components/ui/AppLogo.svelte';
+  import Titlebar from '$lib/components/layout/Titlebar.svelte';
+  import UpdateBanner from '$lib/components/ui/UpdateBanner.svelte';
+  import UpdateModal from '$lib/components/ui/UpdateModal.svelte';
+  import { updaterStore } from '$lib/stores/updater';
+  import { startActivityWatcher, stopActivityWatcher } from '$lib/stores/activity';
+  import { callStore } from '$lib/stores/call';
+  import IncomingCall from '$lib/components/media/IncomingCall.svelte';
 
   let { children } = $props();
   let mounted = $state(false);
   let cleanupWebviewGuard: (() => void) | undefined;
-  const unlistens: Array<() => void> = [];
 
   /** Resolves null if `p` doesn't settle within `ms` — keeps startup resilient
    *  against slow IPC / Argon2 / keychain stalls instead of hanging the splash. */
@@ -28,6 +33,15 @@
     ]);
   }
 
+  function syncHtmlAttr(name: string, value: string | null) {
+    const docEl = document.documentElement;
+    if (value === null) {
+      if (docEl.hasAttribute(name)) docEl.removeAttribute(name);
+    } else if (docEl.getAttribute(name) !== value) {
+      docEl.setAttribute(name, value);
+    }
+  }
+
   $effect(() => {
     if (typeof document === 'undefined') return;
     const sm = $streamerMode;
@@ -35,38 +49,101 @@
     const screenSharing = $isScreenShareActive;
     const shieldActive = $isShieldActive;
 
-    if (sm.enabled) {
-      document.documentElement.setAttribute('data-streamer-mode', 'true');
-      document.documentElement.setAttribute('data-mask-style', sm.maskStyle);
-    } else {
-      document.documentElement.removeAttribute('data-streamer-mode');
-      document.documentElement.removeAttribute('data-mask-style');
-    }
+    syncHtmlAttr('data-streamer-mode', sm.enabled ? 'true' : null);
+    syncHtmlAttr('data-mask-style', sm.enabled ? sm.maskStyle : null);
+    syncHtmlAttr('data-screen-sharing', screenSharing ? 'true' : null);
+    syncHtmlAttr('data-privacy-shield', shieldActive || sm.enabled ? 'true' : null);
+    syncHtmlAttr(
+      'data-streamer-blur-media',
+      sm.blurMediaAttachments || (screenSharing && shield.blurMediaOnShare) ? 'true' : null
+    );
+  });
 
-    if (screenSharing) {
-      document.documentElement.setAttribute('data-screen-sharing', 'true');
-    } else {
-      document.documentElement.removeAttribute('data-screen-sharing');
-    }
+  // Track only custom-bg presence separately so channel/modal/reply updates in uiStore
+  // never re-run streamer/privacy DOM attribute work.
+  const hasCustomBg = $derived(Boolean($uiStore.customBgImage || $uiStore.customBgVideo));
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    syncHtmlAttr('data-has-custom-bg', hasCustomBg ? 'true' : null);
+  });
 
-    if (shieldActive || sm.enabled) {
-      document.documentElement.setAttribute('data-privacy-shield', 'true');
-    } else {
-      document.documentElement.removeAttribute('data-privacy-shield');
-    }
+  // Cached Push-to-Talk config — updated on startup and whenever the Settings modal closes
+  // so global keydown/keyup handlers stay strictly synchronous O(1) with ZERO IPC overhead.
+  let pttEnabled = false;
+  let pttKey = 'V';
+  let pttKeyDown = false;
+  let cachedAutoUpdateCheck: boolean | null = null;
+  let cachedTauriApi: typeof import('$lib/api/tauri') | null = null;
+  let cachedMediaStore: (typeof import('$lib/stores/media'))['mediaStore'] | null = null;
+  let pttRefreshInFlight: Promise<void> | null = null;
 
-    if (sm.blurMediaAttachments || (screenSharing && shield.blurMediaOnShare)) {
-      document.documentElement.setAttribute('data-streamer-blur-media', 'true');
-    } else {
-      document.documentElement.removeAttribute('data-streamer-blur-media');
-    }
+  async function getTauriApi() {
+    if (cachedTauriApi) return cachedTauriApi;
+    cachedTauriApi = await import('$lib/api/tauri');
+    return cachedTauriApi;
+  }
 
-    const ui = $uiStore;
-    if (ui.customBgImage || ui.customBgVideo) {
-      document.documentElement.setAttribute('data-has-custom-bg', 'true');
-    } else {
-      document.documentElement.removeAttribute('data-has-custom-bg');
+  /** If a saved tunnel mode is dead at startup, fall back to a direct connection
+   *  instead of leaving the app unable to reach chat/voice. */
+  async function ensureProxyReachable(api: any, np: any) {
+    if (!np || np.mode === 'direct' || np.mode === 'wireguard') return;
+    let port = 0;
+    if (np.mode === 'tor') port = np.proxyPort || 9050;
+    else if (np.mode === 'cloudflare_warp') port = np.proxyPort || 40000;
+    else if (np.mode === 'shadowsocks') port = np.shadowsocks?.localPort || np.proxyPort || 1080;
+    else if (np.mode === 'custom_socks' || np.mode === 'custom_http') port = np.proxyPort || 1080;
+    if (!port) return;
+    let reachable = false;
+    try {
+      reachable = await api.privacyToolsApi.probeLocalPort('127.0.0.1', port);
+    } catch {
+      return;
     }
+    if (reachable) return;
+    try {
+      await api.settingsApi.update({ networkPrivacy: { ...np, mode: 'direct' } });
+      toastStore.info('Önceki tünel bulunamadı, doğrudan bağlantıya geçildi.');
+    } catch { /* keep saved mode if the update fails */ }
+  }
+
+  async function getMediaStore() {
+    if (cachedMediaStore) return cachedMediaStore;
+    const mod = await import('$lib/stores/media');
+    cachedMediaStore = mod.mediaStore;
+    return cachedMediaStore;
+  }
+
+  function normalizePttKey(raw: string | null | undefined): string {
+    const val = (raw || 'V').trim();
+    if (val === ' ') return 'SPACE';
+    return val.toUpperCase();
+  }
+
+  async function refreshPttCache() {
+    if (pttRefreshInFlight) return pttRefreshInFlight;
+    pttRefreshInFlight = (async () => {
+      try {
+        const { settingsApi } = await getTauriApi();
+        const s = await withTimeout(settingsApi.get(), 3000);
+        if (s) {
+          pttEnabled = Boolean(s.pushToTalk);
+          pttKey = normalizePttKey(s.pushToTalkKey);
+          cachedAutoUpdateCheck = s.autoUpdateCheck ?? true;
+        }
+      } catch { /* ignored */ } finally {
+        pttRefreshInFlight = null;
+      }
+    })();
+    return pttRefreshInFlight;
+  }
+
+  let prevOpenModal: string | null = null;
+  $effect(() => {
+    const currentModal = $uiStore.openModal;
+    if (prevOpenModal === 'settings' && currentModal !== 'settings') {
+      void refreshPttCache();
+    }
+    prevOpenModal = currentModal;
   });
 
   $effect(() => {
@@ -81,6 +158,19 @@
     }
   });
 
+  const unlistenHandles: Array<() => void> = [];
+  let layoutDestroyed = false;
+
+  function trackUnlisten(p: Promise<() => void>) {
+    p.then((unlisten) => {
+      if (layoutDestroyed) {
+        unlisten();
+      } else {
+        unlistenHandles.push(unlisten);
+      }
+    }).catch(() => {});
+  }
+
   onMount(async () => {
     splashTimeout = setTimeout(() => {
       if (!mounted) mounted = true;
@@ -89,9 +179,12 @@
     uiStore.initTheme();
 
     try {
-      const { settingsApi } = await import('$lib/api/tauri');
+      const { settingsApi } = await getTauriApi();
       const s = await withTimeout(settingsApi.get(), 4000);
       if (s) {
+        pttEnabled = Boolean(s.pushToTalk);
+        pttKey = normalizePttKey(s.pushToTalkKey);
+        cachedAutoUpdateCheck = s.autoUpdateCheck ?? true;
         if (s.theme) {
           uiStore.setTheme(s.theme as any);
         }
@@ -118,10 +211,10 @@
         }
         if (s.accentColor) uiStore.setAccentColor(s.accentColor);
         if (s.amoledMode !== undefined) uiStore.setAmoledMode(s.amoledMode);
+        const api = await getTauriApi();
+        void ensureProxyReachable(api, s.networkPrivacy);
       }
     } catch { /* backend yok (tarayıcı önizleme) */ }
-
-    void loadAllPlugins().catch(() => { /* Python plugin yüklenemedi */ });
 
     if ('__TAURI_INTERNALS__' in window) {
       let registered = false;
@@ -142,7 +235,7 @@
       } catch { /* fallback to event listener if plugin hook fails */ }
 
       if (!registered) {
-        listen<string[] | string>('deep-link://new-url', (e) => {
+        trackUnlisten(listen<string[] | string>('deep-link://new-url', (e) => {
           const payload = e.payload;
           const urls = Array.isArray(payload) ? payload : [payload];
           for (const u of urls) {
@@ -154,124 +247,140 @@
               }
             }
           }
-        }).then((u) => unlistens.push(u)).catch(() => {});
+        }));
       }
     }
 
     if ('__TAURI_INTERNALS__' in window) {
-      window.addEventListener('error', (e) => {
+      const onError = (e: ErrorEvent) => {
         invoke('log_client_error', { level: 'error', message: String(e.message ?? e.error).slice(0, 500) }).catch(() => {});
-      });
-      window.addEventListener('unhandledrejection', (e) => {
+      };
+      const onUnhandledRejection = (e: PromiseRejectionEvent) => {
         invoke('log_client_error', { level: 'error', message: String(e.reason).slice(0, 500) }).catch(() => {});
+      };
+      window.addEventListener('error', onError);
+      window.addEventListener('unhandledrejection', onUnhandledRejection);
+      unlistenHandles.push(() => {
+        window.removeEventListener('error', onError);
+        window.removeEventListener('unhandledrejection', onUnhandledRejection);
       });
 
-      const origDebug = console.debug.bind(console);
-      const origInfo = console.info.bind(console);
-      const origLog = console.log.bind(console);
+      // Only bridge warn & error to backend log (never debug/info/log) to avoid
+      // JSON.stringify + IPC overhead on high-frequency media/realtime logs.
       const origWarn = console.warn.bind(console);
       const origError = console.error.bind(console);
+      let logWindowStart = 0;
+      let logCountInWindow = 0;
+
+      const formatArg = (a: unknown): string => {
+        if (typeof a === 'string') return a;
+        if (a instanceof Error) return `${a.name}: ${a.message}`;
+        if (typeof a === 'number' || typeof a === 'boolean' || a == null) return String(a);
+        try {
+          return JSON.stringify(a);
+        } catch {
+          return String(a);
+        }
+      };
 
       const bridge = (orig: (...args: any[]) => void, level: string) => (...args: unknown[]) => {
         try { orig(...args); } catch { /* best effort */ }
-        let text = args
-          .map(a => (typeof a === 'string' ? a : (a instanceof Error ? `${a.name}: ${a.message}` : JSON.stringify(a))))
-          .join(' ')
-          .slice(0, 1000);
+        const now = Date.now();
+        if (now - logWindowStart > 1000) {
+          logWindowStart = now;
+          logCountInWindow = 0;
+        }
+        if (logCountInWindow >= 20) return;
+        logCountInWindow++;
+
+        let text = args.map(formatArg).join(' ').slice(0, 1000);
+        if (!text) return;
         const lower = text.toLowerCase();
         if (lower.includes('token') || lower.includes('passphrase') || lower.includes('ciphertext') || lower.includes('veilanon_supabase') || lower.includes('livekit_secret') || lower.includes('authorization')) {
           text = `[redacted ${level}]`;
         }
         invoke('log_client_error', { level, message: text }).catch(() => {});
       };
-      console.debug = bridge(origDebug, 'debug');
-      console.info = bridge(origInfo, 'info');
-      console.log = bridge(origLog, 'info');
       console.warn = bridge(origWarn, 'warn');
       console.error = bridge(origError, 'error');
 
-      listen<string>('tray:set-presence', async (e) => {
+      trackUnlisten(listen<string>('tray:set-presence', async (e) => {
         try {
-          const { presenceApi } = await import('$lib/api/tauri');
+          const { presenceApi } = await getTauriApi();
           const p = e.payload as any;
           await presenceApi.update(p);
           uiStore.setPresence(p);
         } catch { /* ignored */ }
-      }).then((u) => unlistens.push(u)).catch(() => {});
+      }));
 
-      listen('tray:toggle-mute', async () => {
+      trackUnlisten(listen('tray:toggle-mute', async () => {
         try {
-          const { mediaStore } = await import('$lib/stores/media');
-          await mediaStore.toggleMute();
+          const ms = await getMediaStore();
+          await ms.toggleMute();
         } catch { /* ignored */ }
-      }).then((u) => unlistens.push(u)).catch(() => {});
+      }));
 
-      listen('tray:toggle-deafen', async () => {
+      trackUnlisten(listen('tray:toggle-deafen', async () => {
         try {
-          const { mediaStore } = await import('$lib/stores/media');
-          await mediaStore.toggleDeafen();
+          const ms = await getMediaStore();
+          await ms.toggleDeafen();
         } catch { /* ignored */ }
-      }).then((u) => unlistens.push(u)).catch(() => {});
+      }));
 
-      listen('tray:leave-voice', async () => {
+      trackUnlisten(listen('tray:leave-voice', async () => {
         try {
-          const { mediaStore } = await import('$lib/stores/media');
-          await mediaStore.leaveVoice();
+          const ms = await getMediaStore();
+          await ms.leaveVoice();
         } catch { /* ignored */ }
-      }).then((u) => unlistens.push(u)).catch(() => {});
+      }));
 
-      listen<string>('tray:open-settings', (e) => {
+      trackUnlisten(listen<string>('tray:open-settings', (e) => {
         const tab = typeof e.payload === 'string' ? e.payload : 'account';
         uiStore.openModal('settings', { tab });
-      }).then((u) => unlistens.push(u)).catch(() => {});
+      }));
 
       cleanupWebviewGuard = installWebviewGuard();
     }
 
-    // Global Push-to-Talk window listener
-    let pttKeyDown = false;
-    const onWindowKeyDown = async (e: KeyboardEvent) => {
-      if (pttKeyDown) return;
+    // Global Push-to-Talk window listener — synchronous O(1) check, zero IPC on normal typing
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (!pttEnabled || pttKeyDown || e.repeat) return;
+      if (normalizePttKey(e.key) !== pttKey) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
       }
-      try {
-        const { settingsApi } = await import('$lib/api/tauri');
-        const s = await settingsApi.get();
-        if (s.pushToTalk) {
-          const key = (s.pushToTalkKey || 'V').toUpperCase();
-          if (e.key.toUpperCase() === key) {
-            pttKeyDown = true;
-            const { mediaStore } = await import('$lib/stores/media');
-            void mediaStore.pttPress();
-          }
-        }
-      } catch { /* ignored */ }
+      pttKeyDown = true;
+      void getMediaStore().then((ms) => ms.pttPress()).catch(() => {});
     };
 
-    const onWindowKeyUp = async (e: KeyboardEvent) => {
+    const onWindowKeyUp = (e: KeyboardEvent) => {
       if (!pttKeyDown) return;
-      try {
-        const { settingsApi } = await import('$lib/api/tauri');
-        const s = await settingsApi.get();
-        if (s.pushToTalk) {
-          const key = (s.pushToTalkKey || 'V').toUpperCase();
-          if (e.key.toUpperCase() === key) {
-            pttKeyDown = false;
-            const { mediaStore } = await import('$lib/stores/media');
-            void mediaStore.pttRelease();
-          }
-        }
-      } catch { /* ignored */ }
+      if (normalizePttKey(e.key) !== pttKey) return;
+      pttKeyDown = false;
+      void getMediaStore().then((ms) => ms.pttRelease()).catch(() => {});
+    };
+
+    const onWindowBlur = () => {
+      if (!pttKeyDown) return;
+      pttKeyDown = false;
+      void getMediaStore().then((ms) => ms.pttRelease()).catch(() => {});
+    };
+
+    const onSettingsUpdated = () => {
+      void refreshPttCache();
     };
 
     window.addEventListener('keydown', onWindowKeyDown);
     window.addEventListener('keyup', onWindowKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
 
     cleanupPtt = () => {
       window.removeEventListener('keydown', onWindowKeyDown);
       window.removeEventListener('keyup', onWindowKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
     };
 
     const handleOnline = () => {
@@ -286,18 +395,33 @@
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
 
-    // Periodic presence heartbeat: ensures active session stays online and cleans up stale presence
+    // Periodic presence heartbeat: keeps the session inside the 90 s presence
+    // TTL and cleans up stale presence. `presence_update` now writes ONLY the
+    // presence table / online_status column (never profile columns) and no
+    // longer emits `user:updated`, so this tick can no longer feed the
+    // `user:updated` -> `refresh_profile` loop. The in-flight guard keeps slow
+    // IPC/network calls from stacking up heartbeats.
+    let presenceHeartbeatBusy = false;
     const presenceHeartbeat = setInterval(async () => {
-      if ($authStore.isAuthenticated) {
-        try {
-          const { presenceApi } = await import('$lib/api/tauri');
-          const curr = $uiStore.presence;
-          if (curr !== 'invisible' && curr !== 'offline') {
-            await presenceApi.update(curr);
-          }
-        } catch { /* best effort */ }
+      if (presenceHeartbeatBusy || isOffline || !$authStore.isAuthenticated) return;
+      presenceHeartbeatBusy = true;
+      try {
+        const { presenceApi } = await getTauriApi();
+        const curr = $uiStore.presence;
+        if (curr !== 'invisible' && curr !== 'offline') {
+          await presenceApi.update(curr);
+        }
+      } catch { /* best effort */ } finally {
+        presenceHeartbeatBusy = false;
       }
-    }, 20000);
+    }, 30000);
+
+    // "Şu An Dinliyor / Oynuyor": 10 sn'de bir yerel aktivite (SMTC + oyun taraması),
+    // değiştiğinde realtime `presence_activity` yayını ile eşlere iletilir.
+    if ('__TAURI_INTERNALS__' in window) {
+      void startActivityWatcher();
+      void callStore.init();
+    }
 
     const onBeforeUnload = () => {
       if ($authStore.isAuthenticated) {
@@ -317,8 +441,36 @@
     if (splashTimeout) clearTimeout(splashTimeout);
     mounted = true;
 
+    // Silent background OTA update check (reuses cached startup settings).
+    // The store decides whether to show the banner (skipped/snoozed versions stay quiet).
+    if ('__TAURI_INTERNALS__' in window) {
+      void updaterStore.initVersion();
+      updaterTimer = setTimeout(async () => {
+        let shouldCheck = cachedAutoUpdateCheck;
+        try {
+          if (shouldCheck === null) {
+            const { settingsApi } = await getTauriApi();
+            const s = await withTimeout(settingsApi.get(), 3000);
+            shouldCheck = s?.autoUpdateCheck ?? true;
+          }
+        } catch { /* keep default */ }
+        updaterStore.setAutoCheck(shouldCheck !== false);
+        if (shouldCheck !== false && updaterStore.shouldAutoCheck()) {
+          await updaterStore.checkForUpdates(true);
+        }
+        // Re-check periodically while the app stays open (6h).
+        if (updaterInterval) clearInterval(updaterInterval);
+        updaterInterval = setInterval(() => {
+          if (updaterStore.shouldAutoCheck() && navigator.onLine) {
+            void updaterStore.checkForUpdates(true);
+          }
+        }, updaterStore.checkIntervalMs);
+      }, 2500);
+    }
+
     cleanupNetwork = () => {
       clearInterval(presenceHeartbeat);
+      stopActivityWatcher();
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
@@ -329,54 +481,64 @@
   let cleanupNetwork: (() => void) | undefined;
   let isOffline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
   let splashTimeout: ReturnType<typeof setTimeout> | undefined;
+  let updaterTimer: ReturnType<typeof setTimeout> | undefined;
+  let updaterInterval: ReturnType<typeof setInterval> | undefined;
 
   onDestroy(() => {
+    layoutDestroyed = true;
     if (splashTimeout) clearTimeout(splashTimeout);
+    if (updaterTimer) clearTimeout(updaterTimer);
+    if (updaterInterval) clearInterval(updaterInterval);
     cleanupWebviewGuard?.();
     cleanupPtt?.();
     cleanupNetwork?.();
-    for (const u of unlistens) {
-      u();
+    callStore.dispose();
+    for (const u of unlistenHandles) {
+      try { u(); } catch { /* ignore */ }
     }
+    unlistenHandles.length = 0;
   });
 </script>
 
-{#if mounted}
-  {#if isOffline}
-    <div class="veil-offline-banner" role="status" aria-live="polite">
-      <span class="veil-offline-pulse"></span>
-      <span>Bağlantı kesildi. Çevrimdışı mod — internet sağlandığında otomatik senkronize edilecek.</span>
-    </div>
-  {/if}
-  {@render children()}
-{:else}
-  <div class="veil-splash">
-    <div class="veil-splash-content">
-      <AppLogo size={96} radius={28} />
-      <div class="veil-spinner"></div>
-    </div>
+<div class="veil-shell">
+  <Titlebar />
+  <UpdateBanner />
+  <div class="veil-shell-body">
+    {#if mounted}
+      {#if isOffline}
+        <div class="veil-offline-banner" role="status" aria-live="polite">
+          <span class="veil-offline-pulse"></span>
+          <span>Bağlantı kesildi. Çevrimdışı mod — internet sağlandığında otomatik senkronize edilecek.</span>
+        </div>
+      {/if}
+      {@render children()}
+    {:else}
+      <div class="veil-splash">
+        <div class="veil-splash-content">
+          <AppLogo size={88} radius={16} />
+          <div class="veil-spinner"></div>
+        </div>
+      </div>
+    {/if}
   </div>
-{/if}
+</div>
 
+<UpdateModal />
+<IncomingCall />
 <ToastContainer />
 
 <style>
   .veil-splash {
-    position: fixed;
+    position: absolute;
     inset: 0;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    width: 100vw;
-    height: 100vh;
-    height: 100dvh;
+    width: 100%;
+    height: 100%;
     display: grid;
     place-items: center;
     align-content: center;
     justify-content: center;
     background: var(--veil-bg-void);
-    z-index: 99999;
+    z-index: var(--z-toast);
     margin: 0;
     padding: 0;
     text-align: center;
@@ -403,10 +565,10 @@
   }
   .veil-offline-banner {
     position: fixed;
-    top: 0;
+    top: var(--titlebar-height, 36px);
     left: 0;
     right: 0;
-    z-index: 99990;
+    z-index: var(--z-toast);
     background: color-mix(in srgb, var(--veil-warning) 90%, black);
     color: #fff;
     font-size: var(--text-xs);

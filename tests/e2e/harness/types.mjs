@@ -6,10 +6,8 @@
 export const FEATURES = {
   TOR_CHECK: { id: 1, name: 'Tor & Relay Anonymity Check', req: 'ORIGINAL_REQUEST §1' },
   IP_LEAK: { id: 2, name: 'IP Leak & Network Diagnostic', req: 'ORIGINAL_REQUEST §1' },
-  DOH_TEST: { id: 3, name: 'Encrypted DoH Test', req: 'ORIGINAL_REQUEST §1' },
   PASSWORD_CHECK: { id: 4, name: 'k-Anonymity Password Leak Check', req: 'ORIGINAL_REQUEST §1' },
   URL_SCANNER: { id: 5, name: 'Real-Time Malicious URL Scanner', req: 'ORIGINAL_REQUEST §1' },
-  MULTI_DOH_BENCHMARK: { id: 6, name: 'Multi-Resolver DoH & Tamper Benchmark', req: 'ORIGINAL_REQUEST §1' },
   AVATAR_GEN: { id: 7, name: 'Deterministic Privacy Avatar Generator', req: 'ORIGINAL_REQUEST §1' },
   CLOCK_SKEW: { id: 8, name: 'Cryptographic Clock Skew Detector', req: 'ORIGINAL_REQUEST §1' },
   DISAPPEARING_MSGS: { id: 9, name: 'Disappearing Messages Visual Countdown', req: 'ORIGINAL_REQUEST §3' },
@@ -24,9 +22,9 @@ export const FEATURES = {
 };
 
 export const TIERS = {
-  TIER1: { id: 1, name: 'Tier 1: Feature Coverage', minTests: 75 },
-  TIER2: { id: 2, name: 'Tier 2: Boundary & Corner Cases', minTests: 75 },
-  TIER3: { id: 3, name: 'Tier 3: Pairwise Combinations', minTests: 15 },
+  TIER1: { id: 1, name: 'Tier 1: Feature Coverage', minTests: 65 },
+  TIER2: { id: 2, name: 'Tier 2: Boundary & Corner Cases', minTests: 68 },
+  TIER3: { id: 3, name: 'Tier 3: Pairwise Combinations', minTests: 13 },
   TIER4: { id: 4, name: 'Tier 4: Application Scenarios', minTests: 8 },
   TIER5: { id: 5, name: 'Tier 5: DM E2EE & Storage RLS Hardening', minTests: 18 },
 };
@@ -39,8 +37,6 @@ export const DEFAULT_APP_SETTINGS = {
   linkPreviews: false,
   notificationPreview: 'full',
   telemetryEnabled: false,
-  localAiEnabled: false,
-  discordBridgeEnabled: false,
   showJoinDate: false,
   theme: 'dark',
   fontSize: 14,

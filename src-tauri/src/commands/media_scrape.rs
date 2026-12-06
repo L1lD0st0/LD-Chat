@@ -371,7 +371,7 @@ fn pick_largest_srcset(value: &str) -> Option<String> {
             .and_then(|d| d.strip_suffix('w'))
             .and_then(|n| n.parse::<u64>().ok())
             .unwrap_or(0);
-        if best.as_ref().is_none_or(|(w, _)| width > *w) {
+        if best.as_ref().map_or(true, |(w, _)| width > *w) {
             best = Some((width, url.to_string()));
         }
     }

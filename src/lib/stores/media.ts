@@ -7,20 +7,48 @@
  */
 import { writable, get } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
+import { humanizeError } from '$lib/utils/humanizeError';
 import {
   Room,
   RoomEvent,
   ParticipantEvent,
   Track,
+  AudioPresets,
   ExternalE2EEKeyProvider,
   type E2EEOptions,
+  type LocalAudioTrack,
+  type LocalTrackPublication,
+  type Participant,
+  type RemoteParticipant,
   type RemoteTrack,
+  type RemoteTrackPublication,
   type AudioCaptureOptions,
   type VideoCaptureOptions,
+  type ScreenShareCaptureOptions,
+  type TrackPublishOptions,
 } from 'livekit-client';
 import E2EEWorker from 'livekit-client/e2ee-worker?worker';
-import { settingsApi } from '$lib/api/tauri';
+import { settingsApi, mlsApi } from '$lib/api/tauri';
 import { toastStore } from '$lib/stores/notifications';
+import { spaceStore } from '$lib/stores/spaces';
+import {
+  effectiveContentHint,
+  loadScreenShareQuality,
+  resolutionToCapture,
+  saveScreenShareQuality,
+  screenShareMaxBitrate,
+  type ScreenShareQuality as ScreenSharePreset,
+} from '$lib/utils/screenShareQuality';
+import {
+  AiNoiseSuppressionProcessor,
+  buildMicrophoneCaptureOptions,
+  isAiNoiseSuppressionMode,
+  preloadNoiseSuppressionAssets,
+  resolveNoiseSuppressionMode,
+  type MicSettingsLike,
+  type NoiseSuppressionMode,
+} from '$lib/audio';
+import type { SoundEvent } from '$lib/utils/soundEngine';
 
 export interface ScreenShareOptions {
   resolution?: { width: number; height: number };
@@ -36,11 +64,12 @@ export interface ScreenShareQuality {
 }
 
 export const SCREEN_SHARE_PRESETS: ScreenShareQuality[] = [
-  { width: 1920, height: 1080, frameRate: 60, label: '1080p · 60 FPS (Full HD Ultra - Standart)' },
+  { width: 1920, height: 1080, frameRate: 60, label: '1080p · 60 FPS (Yüksek Kalite / Akıcı - Önerilen)' },
   { width: 1920, height: 1080, frameRate: 30, label: '1080p · 30 FPS (Full HD Standart)' },
   { width: 1280, height: 720, frameRate: 60, label: '720p · 60 FPS (Akıcı HD)' },
   { width: 1280, height: 720, frameRate: 30, label: '720p · 30 FPS (Dengeli)' },
-  { width: 854, height: 480, frameRate: 30, label: '480p · 30 FPS (Tasarruf Modu)' },
+  { width: 854, height: 480, frameRate: 30, label: '480p · 30 FPS (Düşük Bant Genişliği)' },
+  { width: 854, height: 480, frameRate: 15, label: '480p · 15 FPS (Tasarruf Modu)' },
 ];
 
 export interface VoiceState {
@@ -57,11 +86,23 @@ export interface VoiceState {
   e2eeScope: string;
   /** Round-trip time to the LiveKit SFU in milliseconds (null while unknown). */
   latencyMs: number | null;
+  /** Currently active microphone noise suppression engine/mode. */
+  activeNoiseSuppression: NoiseSuppressionMode;
   participants: ParticipantInfo[];
 }
 
+/** Meta passed to room-data subscribers alongside the parsed JSON payload. */
+export interface RoomDataMeta {
+  topic: string | null;
+  participantSid: string | null;
+}
+
+/** Handler registered through `mediaStore.onRoomData`. */
+export type RoomDataHandler = (payload: unknown, meta: RoomDataMeta) => void;
+
 export interface ParticipantInfo {
   id: string;
+  userId?: string;
   name: string;
   avatarHash: string | null;
   isMuted: boolean;
@@ -69,6 +110,7 @@ export interface ParticipantInfo {
   isSpeaking: boolean;
   isVideoOn: boolean;
   isScreenSharing: boolean;
+  isBot?: boolean;
 }
 
 /** Minimal structural view of livekit's engine (typing only what we read). */
@@ -76,13 +118,136 @@ interface EngineLike {
   pcManager?: { publisher?: { getStats(): Promise<RTCStatsReport> } } | null;
 }
 
-const DEFAULT_AUDIO_OPTS: AudioCaptureOptions = {
+const DEFAULT_AUDIO_OPTS: AudioCaptureOptions = buildMicrophoneCaptureOptions(null);
+
+const FALLBACK_WEBRTC_AUDIO_OPTS: AudioCaptureOptions = {
   echoCancellation: true,
   noiseSuppression: true,
   autoGainControl: true,
+  channelCount: 1,
+};
+
+/**
+ * High-fidelity capture constraints for system/application screen-share audio.
+ * Explicitly disables WebRTC voice-processing DSP (AEC/NS/AGC/voiceIsolation)
+ * that Chromium applies when bare `audio: true` is passed to getDisplayMedia(),
+ * which otherwise causes muffled/distorted music and game audio and mono downmix.
+ */
+const SCREEN_SHARE_AUDIO_CAPTURE_OPTS: AudioCaptureOptions & {
+  suppressLocalAudioPlayback?: boolean;
+} = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+  voiceIsolation: false,
   channelCount: 2,
   sampleRate: 48000,
+  sampleSize: 16,
+  restrictOwnAudio: true,
+  suppressLocalAudioPlayback: false,
 };
+
+/**
+ * High-quality stereo Opus publish options for Track.Source.ScreenShareAudio.
+ * Explicitly overrides room publishDefaults (which use voice-oriented dtx/red/mono/48kbps).
+ */
+const SCREEN_SHARE_AUDIO_PUBLISH_OPTS: TrackPublishOptions = {
+  source: Track.Source.ScreenShareAudio,
+  audioPreset: AudioPresets.musicHighQualityStereo,
+  dtx: false,
+  red: false,
+  forceStereo: true,
+};
+
+/** Force Opus music parameters (stereo, 160 kbps, no DTX) on the screen-share audio sender. */
+async function forceScreenAudioSenderParams(activeRoom: Room): Promise<void> {
+  try {
+    const pub = activeRoom.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
+    const track = pub?.track as { sender?: RTCRtpSender } | undefined;
+    const sender = track?.sender ?? (pub as { audioTrack?: { sender?: RTCRtpSender } } | undefined)?.audioTrack?.sender;
+    if (!sender || typeof sender.getParameters !== 'function') return;
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{} as RTCRtpEncodingParameters];
+    }
+    for (const encoding of params.encodings) {
+      encoding.maxBitrate = 160_000;
+    }
+    await sender.setParameters(params);
+  } catch {
+    /* sender tuning is best effort */
+  }
+}
+
+/**
+ * MLS-aware variant of LiveKit's `ExternalE2EEKeyProvider`.
+ *
+ * The stock provider always stores its shared key at index 0 and hard-codes
+ * `ratchetWindowSize: 0`. On an MLS epoch change the call key is replaced, so
+ * simply calling `setKey()` again overwrites index 0 while receivers still hold
+ * frames encrypted with the previous epoch key at that same index — those
+ * frames fail to decrypt (one-way / silent audio). The SFrame trailer carries the
+ * key index, and every participant derives the same per-epoch export key, so
+ * installing each epoch key at a monotonically increasing index (the MLS epoch)
+ * lets receivers keep the previous epoch in their keyring and decrypt both old
+ * and new frames.
+ */
+class MlsE2eeKeyProvider extends ExternalE2EEKeyProvider {
+  constructor(ratchetWindowSize = 4) {
+    super();
+    // `ExternalE2EEKeyProvider` forces `ratchetWindowSize: 0`; widen it so the
+    // worker keeps neighbouring epoch keys available while frames are in flight.
+    // `getOptions()` exposes the live options object the room hands to the worker.
+    const options = this.getOptions();
+    if (options) {
+      options.ratchetWindowSize = Math.max(2, Math.trunc(ratchetWindowSize));
+      if (typeof options.keyringSize !== 'number' || options.keyringSize < 16) {
+        options.keyringSize = 16;
+      }
+    }
+  }
+
+  /**
+   * Install `key` at an explicit, monotonically increasing epoch index.
+   * `ExternalE2EEKeyProvider.setKey()` ignores key indices entirely, so the
+   * material is derived exactly like the SDK does (PBKDF2 for strings, HKDF for
+   * raw bytes) and handed to the internal key-registration hook with the index.
+   */
+  override async setKey(
+    key: string | Uint8Array | ArrayBuffer,
+    keyIndex?: number,
+  ): Promise<void> {
+    const raw =
+      typeof key === 'string'
+        ? new TextEncoder().encode(key)
+        : key instanceof Uint8Array
+          ? key
+          : new Uint8Array(key);
+    const material = await crypto.subtle.importKey(
+      'raw',
+      raw,
+      typeof key === 'string' ? { name: 'PBKDF2' } : 'HKDF',
+      false,
+      ['deriveBits', 'deriveKey'],
+    );
+    if (keyIndex === undefined) {
+      // Stock behaviour when no epoch index is supplied.
+      (this as unknown as {
+        onSetEncryptionKey(material: CryptoKey, participantIdentity?: string): void;
+      }).onSetEncryptionKey(material);
+      return;
+    }
+    // `onSetEncryptionKey` is marked @internal in the SDK typings, but it is the
+    // only API that records key material together with its explicit index.
+    (this as unknown as {
+      onSetEncryptionKey(
+        material: CryptoKey,
+        participantIdentity?: string,
+        keyIndex?: number,
+      ): void;
+    }).onSetEncryptionKey(material, undefined, Math.max(0, Math.trunc(keyIndex)));
+  }
+}
 
 function createMediaStore() {
   const { subscribe, update, set } = writable<VoiceState>({
@@ -98,33 +263,220 @@ function createMediaStore() {
     isE2ee: false,
     e2eeScope: '',
     latencyMs: null,
+    activeNoiseSuppression: 'rnnoise',
     participants: [],
   });
 
   let room: Room | null = null;
+  let activeKeyProvider: MlsE2eeKeyProvider | null = null;
+  /** E2EE worker owned by the active room; terminated whenever the room is disposed. */
+  let activeE2eeWorker: Worker | null = null;
+  /** Index of the MLS epoch key currently installed (`0` = first key, monotonic). */
+  let e2eeKeyIndex = 0;
+  /** Last MLS call key installed, so an unchanged epoch does not churn keys. */
+  let e2eeKeyFingerprint: string | null = null;
+  /** Serialises overlapping MLS epoch refreshes; only the newest may install a key. */
+  let e2eeRefreshSeq = 0;
+  /** Human-readable scope of the active MLS media encryption (e.g. group E2EE). */
+  let e2eeScopeLabel = '';
   let audioOpts: AudioCaptureOptions = DEFAULT_AUDIO_OPTS;
+  let currentMicSettings: MicSettingsLike = {};
+  let activeNsProcessor: AiNoiseSuppressionProcessor | null = null;
+  let fallbackTrackAudioCtx: AudioContext | null = null;
+  let nsSyncSeq = 0;
   let latencyTimer: ReturnType<typeof setInterval> | null = null;
   let localAudioCtx: AudioContext | null = null;
   let localAnalyser: AnalyserNode | null = null;
+  let localVadSource: MediaStreamAudioSourceNode | null = null;
   let localVadTimer: ReturnType<typeof setInterval> | null = null;
+  let vadTrackCleanup: (() => void) | null = null;
+  /** Track analysed by the local VAD; reused so track events do not rebuild audio. */
+  let localVadTrack: MediaStreamTrack | null = null;
+  /** Last time each participant was reported as an active speaker (ms). */
+  const speakingSeenAt = new Map<string, number>();
+  let speakingWatchdog: ReturnType<typeof setInterval> | null = null;
+  /** Fallback mode (no local VAD): last time the server reported the local mic as active. */
+  let localSpeakingSeenAt = 0;
   let isJoining = false;
+  /**
+   * Generation counter for connect/disconnect races. Every joinVoice /
+   * switchVoiceChannel / leaveVoice starts a new generation; a connect whose
+   * captured generation is stale must dispose itself instead of becoming a
+   * ghost room or clobbering the newest session.
+   */
+  let joinSeq = 0;
+  /** User's own mute intent — deafen is tracked separately so undeafen restores it. */
+  let mutedByUser = false;
   let previewStream: MediaStream | null = null;
+  /** Peer of the 1:1 call this client initiated (for decline/end filtering). */
+  let callPeerId: string | null = null;
+  let outgoingRingTimer: ReturnType<typeof setTimeout> | null = null;
+  let ringRequestGen = 0;
 
+  const MASTER_VOL_KEY = 'veil_master_vol';
   const participantVolumeMap: Record<string, number> = {};
+  const screenShareVolumeMap: Record<string, number> = {};
+  const screenShareLastNonZeroVolMap: Record<string, number> = {};
+  let masterVolume = (() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const stored = localStorage.getItem(MASTER_VOL_KEY);
+        if (stored !== null) {
+          const val = parseFloat(stored);
+          if (!Number.isNaN(val)) return Math.min(1, Math.max(0, val));
+        }
+      } catch { /* ignored */ }
+    }
+    return 1;
+  })();
+
+  interface RemoteAudioGraph {
+    source: MediaStreamAudioSourceNode;
+    gain: GainNode;
+    trackSid: string;
+    participantId: string;
+    sourceType: Track.Source;
+    trackId: string;
+  }
+  let remoteAudioCtx: AudioContext | null = null;
+  const remoteAudioGraphs = new Map<string, RemoteAudioGraph>();
+
+  function resolveParticipantVolKey(idOrSid: string, targetRoom: Room | null = room): string {
+    if (!idOrSid) return '';
+    if (targetRoom) {
+      let p = targetRoom.remoteParticipants.get(idOrSid);
+      if (!p) {
+        p = Array.from(targetRoom.remoteParticipants.values()).find(
+          (x) =>
+            x.identity === idOrSid ||
+            x.sid === idOrSid ||
+            x.identity.replace(/^bot-/, '') === idOrSid.replace(/^bot-/, '')
+        );
+      }
+      if (p?.identity) {
+        return p.identity.replace(/^bot-/, '');
+      }
+    }
+    return idOrSid.replace(/^bot-/, '');
+  }
+
+  function disconnectRemoteAudioGraph(trackSid: string) {
+    const graph = remoteAudioGraphs.get(trackSid);
+    if (!graph) return;
+    remoteAudioGraphs.delete(trackSid);
+    try { graph.source.disconnect(); } catch { /* already disconnected */ }
+    try { graph.gain.disconnect(); } catch { /* already disconnected */ }
+  }
+
+  function clearAllRemoteAudioGraphs() {
+    for (const key of Array.from(remoteAudioGraphs.keys())) {
+      disconnectRemoteAudioGraph(key);
+    }
+    if (remoteAudioCtx) {
+      const ctx = remoteAudioCtx;
+      remoteAudioCtx = null;
+      if (ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
+    }
+  }
+
+  /** Live data-channel subscribers (soundboard, watch-together, …). */
+  const roomDataHandlers = new Set<RoomDataHandler>();
+
+  /** Parse a raw `RoomEvent.DataReceived` payload and fan it out; malformed data is dropped. */
+  function dispatchRoomData(payload: Uint8Array, participant?: RemoteParticipant, topic?: string) {
+    if (!payload || payload.byteLength === 0) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(payload));
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+    const meta: RoomDataMeta = {
+      topic: typeof topic === 'string' && topic ? topic : null,
+      participantSid: participant?.sid ?? null,
+    };
+    for (const handler of Array.from(roomDataHandlers)) {
+      try {
+        handler(parsed, meta);
+      } catch (err) {
+        console.warn('[media] room-data handler failed:', err);
+      }
+    }
+  }
+
+  /**
+   * Soft UI cue. Lazy import keeps the audio engine out of this store's import
+   * cycle, and a broken/blocked audio stack must never break a voice action.
+   * Only the SFX engine's own enable flag gates this — never `soundCalls`.
+   */
+  function playSfx(event: SoundEvent) {
+    void import('$lib/utils/soundEngine')
+      .then((m) => m.playSound(event))
+      .catch(() => {});
+  }
+
+  function clearOutgoingRingTimer() {
+    if (outgoingRingTimer) {
+      clearTimeout(outgoingRingTimer);
+      outgoingRingTimer = null;
+    }
+  }
+
+  function startRingSfx(direction: 'incoming' | 'outgoing') {
+    const seq = ++ringRequestGen;
+    clearOutgoingRingTimer();
+    void settingsApi
+      .get()
+      .then((s) => s.soundCalls !== false)
+      .catch(() => true)
+      .then((allowed) => {
+        if (!allowed || seq !== ringRequestGen) return;
+        return import('$lib/utils/soundEngine').then((m) => {
+          if (seq !== ringRequestGen) return;
+          m.startRing(direction);
+          if (direction === 'outgoing') {
+            clearOutgoingRingTimer();
+            outgoingRingTimer = setTimeout(() => {
+              outgoingRingTimer = null;
+              stopRingSfx();
+            }, 35_000);
+          }
+        });
+      })
+      .catch(() => {});
+  }
+
+  function stopRingSfx() {
+    ringRequestGen++;
+    clearOutgoingRingTimer();
+    void import('$lib/utils/soundEngine')
+      .then((m) => m.stopRing())
+      .catch(() => {});
+  }
 
   function getParticipantVolumeInternal(participantId: string): number {
     if (!participantId) return 1;
+    const key = resolveParticipantVolKey(participantId);
+    if (participantVolumeMap[key] !== undefined) {
+      return participantVolumeMap[key];
+    }
     if (participantVolumeMap[participantId] !== undefined) {
       return participantVolumeMap[participantId];
     }
     if (typeof window !== 'undefined') {
       try {
-        const stored = localStorage.getItem(`veil_voice_vol_${participantId}`);
-        if (stored) {
+        const stored =
+          localStorage.getItem(`veil_voice_vol_${key}`) ??
+          (key !== participantId ? localStorage.getItem(`veil_voice_vol_${participantId}`) : null);
+        if (stored !== null) {
           const val = parseFloat(stored);
-          if (!isNaN(val)) {
-            participantVolumeMap[participantId] = val;
-            return val;
+          if (!Number.isNaN(val)) {
+            const clamped = Math.min(2, Math.max(0, val));
+            participantVolumeMap[key] = clamped;
+            return clamped;
           }
         }
       } catch { /* ignored */ }
@@ -132,98 +484,507 @@ function createMediaStore() {
     return 1;
   }
 
-  async function loadAudioOpts(): Promise<AudioCaptureOptions> {
-    try {
-      const s = await settingsApi.get();
-      return {
-        deviceId: s.inputDeviceId ? { exact: s.inputDeviceId } : undefined,
-        echoCancellation: s.echoCancellation ?? true,
-        noiseSuppression: s.noiseSuppression ?? true,
-        autoGainControl: true,
-        channelCount: 2,
-        sampleRate: 48000,
-      };
-    } catch {
-      return {
-        ...DEFAULT_AUDIO_OPTS,
-        channelCount: 2,
-        sampleRate: 48000,
-      };
+  function getScreenShareVolumeInternal(participantId: string): number {
+    if (!participantId) return 1;
+    const key = resolveParticipantVolKey(participantId);
+    if (screenShareVolumeMap[key] !== undefined) {
+      return screenShareVolumeMap[key];
+    }
+    if (screenShareVolumeMap[participantId] !== undefined) {
+      return screenShareVolumeMap[participantId];
+    }
+    if (typeof window !== 'undefined') {
+      try {
+        const stored =
+          localStorage.getItem(`veil_screen_vol_${key}`) ??
+          (key !== participantId ? localStorage.getItem(`veil_screen_vol_${participantId}`) : null);
+        if (stored !== null) {
+          const val = parseFloat(stored);
+          if (!Number.isNaN(val)) {
+            const clamped = Math.min(2, Math.max(0, val));
+            screenShareVolumeMap[key] = clamped;
+            return clamped;
+          }
+        }
+      } catch { /* ignored */ }
+    }
+    return 1;
+  }
+
+  function computeEffectiveAudioVolume(source: Track.Source, participantId: string): number {
+    if (get({ subscribe }).isDeafened) return 0;
+    const key = resolveParticipantVolKey(participantId);
+    const baseVol = source === Track.Source.ScreenShareAudio
+      ? getScreenShareVolumeInternal(key)
+      : getParticipantVolumeInternal(key);
+    return Math.min(2, Math.max(0, baseVol * masterVolume));
+  }
+
+  function applyAudioVolumesForRoom(targetRoom: Room | null) {
+    if (!targetRoom) return;
+    const isDeafened = get({ subscribe }).isDeafened;
+    for (const graph of remoteAudioGraphs.values()) {
+      const volKey = resolveParticipantVolKey(graph.participantId, targetRoom);
+      graph.participantId = volKey;
+      const effectiveVol = computeEffectiveAudioVolume(graph.sourceType, volKey);
+      graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
+    }
+    for (const p of targetRoom.remoteParticipants.values()) {
+      const volKey = resolveParticipantVolKey(p.identity || p.sid, targetRoom);
+      const micEffective = computeEffectiveAudioVolume(Track.Source.Microphone, volKey);
+      const screenEffective = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, volKey);
+      try {
+        p.setVolume(Math.min(1, micEffective), Track.Source.Microphone);
+        p.setVolume(Math.min(1, screenEffective), Track.Source.ScreenShareAudio);
+      } catch { /* ignored */ }
+    }
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
+        const trackSid = el.id.replace(/^lk-audio-/, '');
+        if (remoteAudioGraphs.has(trackSid)) {
+          // Keep Chromium WebRTC decoding active while Web Audio GainNode drives output.
+          el.muted = true;
+          el.volume = 0;
+          return;
+        }
+        const source = (el.dataset.source as Track.Source) || Track.Source.Microphone;
+        const pid = el.dataset.participantId || el.dataset.participantSid || '';
+        el.muted = isDeafened;
+        el.volume = Math.min(1, computeEffectiveAudioVolume(source, pid));
+      });
     }
   }
 
+  async function loadAudioOpts(): Promise<AudioCaptureOptions> {
+    try {
+      const s = await settingsApi.get();
+      currentMicSettings = s;
+      const mode = resolveNoiseSuppressionMode(s);
+      preloadNoiseSuppressionAssets(mode);
+      return buildMicrophoneCaptureOptions(s);
+    } catch {
+      return DEFAULT_AUDIO_OPTS;
+    }
+  }
+
+  function destroyActiveNsProcessor() {
+    nsSyncSeq++;
+    const proc = activeNsProcessor;
+    activeNsProcessor = null;
+    if (proc) {
+      void proc.destroy().catch(() => {});
+    }
+    const ctx = fallbackTrackAudioCtx;
+    fallbackTrackAudioCtx = null;
+    if (ctx && ctx.state !== 'closed') {
+      void ctx.close().catch(() => {});
+    }
+  }
+
+  /**
+   * Synchronize the LiveKit microphone LocalAudioTrack with the user's selected
+   * noise suppression mode, AEC, and Post-NS AGC settings.
+   *
+   * Strictly enforces:
+   *   1. Mic -> AEC -> AI NS (DeepFilterNet3 / RNNoise) -> Post-NS AGC + Limiter
+   *   2. 48 kHz / 480-sample framing with AudioWorklet resampler fallback
+   *   3. Browser WebRTC `noiseSuppression: false` & `autoGainControl: false` when AI NS is active
+   *   4. Graceful DeepFilterNet3 -> RNNoise -> WebRTC fallback so mic audio NEVER breaks
+   *
+   * Strictly touches ONLY `Track.Source.Microphone` (never `ScreenShareAudio`).
+   */
+  async function syncMicrophoneNoiseProcessor(
+    targetRoom: Room | null,
+    explicitSettings?: MicSettingsLike,
+  ): Promise<void> {
+    const mySeq = ++nsSyncSeq;
+    let s = explicitSettings;
+    if (!s) {
+      try {
+        s = await settingsApi.get();
+        currentMicSettings = s;
+      } catch {
+        s = currentMicSettings;
+      }
+    } else {
+      currentMicSettings = s;
+    }
+    if (mySeq !== nsSyncSeq) return;
+
+    const mode = resolveNoiseSuppressionMode(s);
+    const aec = s.echoCancellation ?? true;
+    const agc = s.autoGainControl ?? true;
+
+    const micPub = targetRoom?.localParticipant?.getTrackPublication(Track.Source.Microphone);
+    const localAudioTrack = micPub?.audioTrack as LocalAudioTrack | undefined;
+
+    if (!targetRoom || room !== targetRoom || !localAudioTrack) {
+      if (!isAiNoiseSuppressionMode(mode) && activeNsProcessor) {
+        const old = activeNsProcessor;
+        activeNsProcessor = null;
+        await old.destroy().catch(() => {});
+      }
+      update((st) => ({ ...st, activeNoiseSuppression: mode }));
+      return;
+    }
+
+    if (isAiNoiseSuppressionMode(mode)) {
+      // Rules #1 & #3: ensure AEC runs first at capture while browser NS & AGC are OFF
+      await localAudioTrack
+        .applyConstraints({
+          echoCancellation: aec,
+          noiseSuppression: false,
+          autoGainControl: false,
+          voiceIsolation: false,
+        })
+        .catch(() => {});
+      if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+
+      // Fast path: hot-update or hot-swap engine on the already-attached AI processor
+      if (activeNsProcessor && localAudioTrack.getProcessor() === activeNsProcessor) {
+        activeNsProcessor.updateConfig({ agcEnabled: agc });
+        if (activeNsProcessor.getStatus().requestedMode !== mode) {
+          try {
+            await activeNsProcessor.switchEngine(mode);
+          } catch (swapErr) {
+            console.warn('[AI-NS] Engine hot-swap failed, falling back to WebRTC NS:', swapErr);
+            await localAudioTrack.stopProcessor().catch(() => {});
+            await activeNsProcessor.destroy().catch(() => {});
+            activeNsProcessor = null;
+            await localAudioTrack
+              .applyConstraints({
+                echoCancellation: aec,
+                noiseSuppression: true,
+                autoGainControl: agc,
+              })
+              .catch(() => {});
+            update((st) => ({ ...st, activeNoiseSuppression: 'webrtc' }));
+            toastStore.info('AI gürültü bastırma başlatılamadı, standart WebRTC moduna geçildi.');
+            startLocalVad();
+            return;
+          }
+        }
+        if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+        const effective = activeNsProcessor.getStatus().activeEngine;
+        update((st) => ({ ...st, activeNoiseSuppression: effective }));
+        startLocalVad();
+        return;
+      }
+
+      // Ensure LocalAudioTrack has an AudioContext attached before setProcessor()
+      const trackWithCtx = localAudioTrack as unknown as { audioContext?: AudioContext };
+      if (!trackWithCtx.audioContext) {
+        await targetRoom.startAudio().catch(() => {});
+      }
+      if (!trackWithCtx.audioContext) {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          if (!fallbackTrackAudioCtx || fallbackTrackAudioCtx.state === 'closed') {
+            try {
+              fallbackTrackAudioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: 'interactive' });
+            } catch {
+              fallbackTrackAudioCtx = new AudioCtx();
+            }
+          }
+          localAudioTrack.setAudioContext(fallbackTrackAudioCtx);
+        }
+      }
+
+      const processor = new AiNoiseSuppressionProcessor({
+        mode,
+        agcEnabled: agc,
+        onFallback: (_from, to) => {
+          if (room !== targetRoom) return;
+          if (to === 'rnnoise') {
+            update((st) => ({ ...st, activeNoiseSuppression: 'rnnoise' }));
+            toastStore.info('DeepFilterNet3 yüklenemedi, hafif RNNoise AI motoruna geçildi.');
+          } else {
+            // Runtime WebRTC fallback if WASM processor fails mid-call
+            if (activeNsProcessor === processor) {
+              activeNsProcessor = null;
+            }
+            update((st) => ({ ...st, activeNoiseSuppression: 'webrtc' }));
+            toastStore.info('AI gürültü bastırma devre dışı kaldı, standart WebRTC moduna geçildi.');
+            void localAudioTrack
+              .stopProcessor()
+              .catch(() => {})
+              .then(() =>
+                localAudioTrack
+                  .applyConstraints({
+                    echoCancellation: aec,
+                    noiseSuppression: true,
+                    autoGainControl: agc,
+                  })
+                  .catch(() => {}),
+              )
+              .then(() => {
+                if (room === targetRoom) startLocalVad();
+              });
+          }
+        },
+      });
+
+      try {
+        await localAudioTrack.setProcessor(processor);
+        if (mySeq !== nsSyncSeq || room !== targetRoom) {
+          if (localAudioTrack.getProcessor() === processor) {
+            await localAudioTrack.stopProcessor().catch(() => {});
+          }
+          await processor.destroy().catch(() => {});
+          return;
+        }
+        if (activeNsProcessor && activeNsProcessor !== processor) {
+          await activeNsProcessor.destroy().catch(() => {});
+        }
+        activeNsProcessor = processor;
+        const effective = processor.getStatus().activeEngine;
+        update((st) => ({ ...st, activeNoiseSuppression: effective }));
+        startLocalVad();
+      } catch (err) {
+        console.warn('[AI-NS] Failed to attach AI processor, falling back to WebRTC NS:', err);
+        await processor.destroy().catch(() => {});
+        if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+        activeNsProcessor = null;
+        await localAudioTrack
+          .applyConstraints({
+            echoCancellation: aec,
+            noiseSuppression: true,
+            autoGainControl: agc,
+          })
+          .catch(() => {});
+        update((st) => ({ ...st, activeNoiseSuppression: 'webrtc' }));
+        toastStore.info('AI gürültü bastırma başlatılamadı, standart WebRTC moduna geçildi.');
+        startLocalVad();
+      }
+      return;
+    }
+
+    // Non-AI modes ('webrtc' or 'off'): cleanly remove AI processor & apply browser constraints
+    if (localAudioTrack.getProcessor()) {
+      await localAudioTrack.stopProcessor().catch(() => {});
+    }
+    if (activeNsProcessor) {
+      const old = activeNsProcessor;
+      activeNsProcessor = null;
+      await old.destroy().catch(() => {});
+    }
+    if (mySeq !== nsSyncSeq || room !== targetRoom) return;
+
+    await localAudioTrack
+      .applyConstraints({
+        echoCancellation: aec,
+        noiseSuppression: mode === 'webrtc',
+        autoGainControl: agc,
+      })
+      .catch(() => {});
+    update((st) => ({ ...st, activeNoiseSuppression: mode }));
+    startLocalVad();
+  }
+
+  /** Reuse one local VAD AudioContext per call; create it lazily, never per track event. */
+  function ensureLocalAudioContext(): AudioContext | null {
+    if (localAudioCtx && localAudioCtx.state !== 'closed') return localAudioCtx;
+    localAudioCtx = null;
+    localAnalyser = null;
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return null;
+    try {
+      localAudioCtx = new AudioCtx();
+    } catch {
+      localAudioCtx = null;
+    }
+    return localAudioCtx;
+  }
+
   function startLocalVad() {
-    stopLocalVad();
     try {
       const lp = room?.localParticipant;
       const pub = lp?.getTrackPublication(Track.Source.Microphone);
-      const mediaStreamTrack = pub?.audioTrack?.mediaStreamTrack;
-      if (!mediaStreamTrack) return;
+      const localAudioTrack = pub?.audioTrack as LocalAudioTrack | undefined;
+      // Measure the AI-denoised processedTrack when active so background noise never triggers speaking ring
+      const mediaStreamTrack =
+        localAudioTrack?.getProcessor()?.processedTrack ?? localAudioTrack?.mediaStreamTrack;
+      if (!mediaStreamTrack) {
+        stopLocalVad();
+        return;
+      }
+      // Track events fire constantly (publish/mute/unmute). When this exact
+      // track is already analysed there is nothing to rebuild: recreating the
+      // AudioContext on every event caused speaking-ring flicker and leaked
+      // AudioContexts in WebView2.
+      if (localVadTimer && localAnalyser && localVadTrack === mediaStreamTrack) {
+        return;
+      }
+
+      stopLocalVad();
+      localVadTrack = mediaStreamTrack;
+
+      // Safety reset: a dead/ended/muted track must never leave the ring lit.
+      const onTrackGone = () => {
+        if (get({ subscribe }).isSpeaking) {
+          update((s) => ({ ...s, isSpeaking: false }));
+        }
+      };
+      mediaStreamTrack.addEventListener('ended', onTrackGone);
+      mediaStreamTrack.addEventListener('mute', onTrackGone);
+      vadTrackCleanup = () => {
+        mediaStreamTrack.removeEventListener('ended', onTrackGone);
+        mediaStreamTrack.removeEventListener('mute', onTrackGone);
+      };
 
       const stream = new MediaStream([mediaStreamTrack]);
-      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return;
-      localAudioCtx = new AudioCtx();
-      const source = localAudioCtx.createMediaStreamSource(stream);
-      localAnalyser = localAudioCtx.createAnalyser();
-      localAnalyser.fftSize = 512;
-      localAnalyser.smoothingTimeConstant = 0.4;
-      source.connect(localAnalyser);
+      const ctx = ensureLocalAudioContext();
+      if (!ctx) return;
+      // A suspended context yields silence, which used to keep the ring off.
+      if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0;
+      source.connect(analyser);
+      localVadSource = source;
+      localAnalyser = analyser;
 
-      const buffer = new Uint8Array(localAnalyser.frequencyBinCount);
-      let speakingDecay = 0;
+      // Hysteresis VAD: attack above -48 dB, release below -54 dB, 280 ms hold.
+      const ATTACK_DB = -48;
+      const RELEASE_DB = -54;
+      const HOLD_MS = 280;
+      const TICK_MS = 50;
+      const floatBuf = new Float32Array(analyser.fftSize);
+      const byteBuf = new Uint8Array(analyser.fftSize);
+      let holdUntil = 0;
+      let lastFrameAt = Date.now();
+
+      const readLevelDb = (): number | null => {
+        if (typeof analyser.getFloatTimeDomainData === 'function') {
+          analyser.getFloatTimeDomainData(floatBuf);
+          let sum = 0;
+          for (let i = 0; i < floatBuf.length; i++) sum += floatBuf[i] * floatBuf[i];
+          const rms = Math.sqrt(sum / floatBuf.length);
+          if (!Number.isFinite(rms) || rms <= 0) return null;
+          return 20 * Math.log10(rms);
+        }
+        analyser.getByteTimeDomainData(byteBuf);
+        let sum = 0;
+        for (let i = 0; i < byteBuf.length; i++) {
+          const v = (byteBuf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / byteBuf.length);
+        if (!Number.isFinite(rms) || rms <= 0) return null;
+        return 20 * Math.log10(rms);
+      };
 
       localVadTimer = setInterval(() => {
         if (!room || !localAnalyser) return;
         const current = get({ subscribe });
         if (current.isMuted || current.isDeafened) {
-          speakingDecay = 0;
-          if (current.isSpeaking) {
-            update(s => ({ ...s, isSpeaking: false }));
+          holdUntil = 0;
+          if (current.isSpeaking) update((s) => ({ ...s, isSpeaking: false }));
+          return;
+        }
+        if (localAudioCtx?.state === 'suspended') {
+          void localAudioCtx.resume().catch(() => {});
+        }
+
+        const level = readLevelDb();
+        const now = Date.now();
+        if (level === null) {
+          // No usable frames: bail out instead of holding a stale state.
+          if (now - lastFrameAt > 400 && current.isSpeaking) {
+            holdUntil = 0;
+            update((s) => ({ ...s, isSpeaking: false }));
+          }
+          return;
+        }
+        lastFrameAt = now;
+
+        if (level >= ATTACK_DB) {
+          holdUntil = now + HOLD_MS;
+          if (!current.isSpeaking) update((s) => ({ ...s, isSpeaking: true }));
+          return;
+        }
+
+        if (level < RELEASE_DB) {
+          if (holdUntil !== 0 && now >= holdUntil && current.isSpeaking) {
+            holdUntil = 0;
+            update((s) => ({ ...s, isSpeaking: false }));
           }
           return;
         }
 
-        localAnalyser.getByteTimeDomainData(buffer);
-        let maxDelta = 0;
-        let sumSquares = 0;
-        for (let i = 0; i < buffer.length; i++) {
-          const delta = Math.abs(buffer[i] - 128);
-          if (delta > maxDelta) maxDelta = delta;
-          sumSquares += delta * delta;
-        }
-        const rms = Math.sqrt(sumSquares / buffer.length);
-        // Calibrated speech threshold: real human speech gives RMS > 14 and peak > 30.
-        // Ambient background noise (RMS 3-10, peak 8-20) will no longer trigger false speaking state.
-        const isVoiceDetected = maxDelta > 30 && rms > 14;
-
-        if (isVoiceDetected) {
-          speakingDecay = 8; // ~240ms hold time
-          if (!current.isSpeaking) {
-            update(s => ({ ...s, isSpeaking: true }));
-          }
-        } else if (speakingDecay > 0) {
-          speakingDecay--;
-          if (speakingDecay === 0 && current.isSpeaking) {
-            update(s => ({ ...s, isSpeaking: false }));
-          }
-        }
-      }, 30);
+        // Between release and attack: keep the current state (hysteresis band).
+        if (current.isSpeaking) holdUntil = now + HOLD_MS;
+      }, TICK_MS);
     } catch {
       // Local VAD is best-effort
     }
   }
 
-  function stopLocalVad() {
+  function stopLocalVad(closeContext = false) {
     if (localVadTimer) {
       clearInterval(localVadTimer);
       localVadTimer = null;
     }
-    if (localAudioCtx) {
-      localAudioCtx.close().catch(() => {});
+    vadTrackCleanup?.();
+    vadTrackCleanup = null;
+    try {
+      localVadSource?.disconnect();
+    } catch { /* already disconnected */ }
+    localVadSource = null;
+    localAnalyser = null;
+    localVadTrack = null;
+    if (closeContext && localAudioCtx) {
+      // Only call teardown closes the shared context: mute/unmute and track
+      // churn keep reusing it, which is what prevents the AudioContext leak.
+      void localAudioCtx.close().catch(() => {});
       localAudioCtx = null;
     }
-    localAnalyser = null;
+    if (get({ subscribe }).isSpeaking) {
+      update((s) => ({ ...s, isSpeaking: false }));
+    }
+  }
+
+  /**
+   * Remote speaking is event driven: LiveKit only re-emits ActiveSpeakersChanged
+   * when the set changes, so a lost "stopped speaking" event left the green ring
+   * latched on. Clear any speaking flag that has not been refreshed for 2.2s.
+   */
+  function startSpeakingWatchdog() {
+    if (speakingWatchdog) return;
+    const SPEAKING_TTL_MS = 2200;
+    speakingWatchdog = setInterval(() => {
+      const now = Date.now();
+      const state = get({ subscribe });
+      let changed = false;
+      const participants = state.participants.map((p) => {
+        if (!p.isSpeaking) return p;
+        const seen = speakingSeenAt.get(p.id);
+        if (seen !== undefined && now - seen < SPEAKING_TTL_MS) return p;
+        changed = true;
+        return { ...p, isSpeaking: false };
+      });
+      if (changed) update(s => ({ ...s, participants }));
+      if (
+        !localVadTimer &&
+        state.isSpeaking &&
+        !state.isMuted &&
+        localSpeakingSeenAt > 0 &&
+        now - localSpeakingSeenAt > SPEAKING_TTL_MS
+      ) {
+        localSpeakingSeenAt = 0;
+        update(s => ({ ...s, isSpeaking: false }));
+      }
+    }, 400);
+  }
+
+  function stopSpeakingWatchdog() {
+    if (speakingWatchdog) {
+      clearInterval(speakingWatchdog);
+      speakingWatchdog = null;
+    }
   }
 
   /** Refresh the local mic/camera/screen state from the room's real tracks. */
@@ -245,18 +1006,81 @@ function createMediaStore() {
     } else {
       stopLocalVad();
     }
-    const current = get({ subscribe });
-    if (current.isInCall && current.channelId) {
-      void invoke('broadcast_voice_state', {
-        input: {
-          channel_id: current.channelId,
-          is_muted: !isMicEnabled,
-          is_deafened: current.isDeafened,
-          is_camera_on: isCamEnabled,
-          is_screen_sharing: isScreenEnabled,
-          is_speaking: isMicEnabled ? current.isSpeaking : false,
-        },
-      }).catch(() => {});
+  }
+
+  const CAMERA_RESOLUTION = { width: 1280, height: 720, frameRate: 30 };
+
+  function cameraCaptureOptions(deviceId: string | null): VideoCaptureOptions {
+    const opts: VideoCaptureOptions = { resolution: { ...CAMERA_RESOLUTION } };
+    // `{ ideal: 'default' }` is required, not cosmetic: Room.switchActiveDevice
+    // writes the chosen id into videoCaptureDefaults, and mergeDefaultOptions
+    // re-applies it to every later capture that does not set deviceId explicitly.
+    opts.deviceId = deviceId ? { exact: deviceId } : { ideal: 'default' };
+    return opts;
+  }
+
+  function cameraErrorText(err: unknown): string {
+    const name = (err as { name?: string } | null)?.name;
+    if (name === 'OverconstrainedError' || name === 'NotFoundError') {
+      return 'kayıtlı kamera bulunamadı, varsayılan kamera denendi';
+    }
+    if (name === 'NotReadableError') return 'kamera başka bir uygulama tarafından kullanılıyor';
+    if (name === 'NotAllowedError') return 'kamera izni verilmedi';
+    return humanizeError(err, 'kamera erişilemedi');
+  }
+
+  /**
+   * Publish Track.Source.Camera on the active room and prove the result is a
+   * live track. A stale/unplugged saved deviceId (OverconstrainedError,
+   * NotFoundError, NotReadableError) is retried once with the default camera —
+   * otherwise the call silently stays without video. Never swallows an error.
+   */
+  async function enableCamera(preferredDeviceId?: string | null): Promise<LocalTrackPublication> {
+    const activeRoom = room;
+    if (!activeRoom) throw new Error('Ses odasına bağlı değilsiniz.');
+    const lp = activeRoom.localParticipant;
+
+    let deviceId: string | null = preferredDeviceId ?? null;
+    if (preferredDeviceId === undefined) {
+      try {
+        deviceId = (await settingsApi.get()).videoDeviceId ?? null;
+      } catch { /* fall back to the default camera */ }
+    }
+
+    const dropCameraPublication = async () => {
+      const pub = lp.getTrackPublication(Track.Source.Camera);
+      if (pub?.track) await lp.unpublishTrack(pub.track).catch(() => {});
+    };
+
+    const publish = async (id: string | null): Promise<LocalTrackPublication> => {
+      const pub =
+        (await lp.setCameraEnabled(true, cameraCaptureOptions(id))) ??
+        lp.getTrackPublication(Track.Source.Camera);
+      const msTrack = pub?.track?.mediaStreamTrack;
+      if (!pub?.track || msTrack?.readyState !== 'live') {
+        throw new Error('Kamera yayını oluştu ama canlı video track yok');
+      }
+      const activeId = (msTrack.getSettings?.() as MediaTrackSettings | undefined)?.deviceId;
+      console.info('[camera] published local', pub.trackSid, pub.source, activeId ?? id ?? 'default');
+      return pub;
+    };
+
+    let firstError: unknown;
+    if (deviceId) {
+      try {
+        return await publish(deviceId);
+      } catch (err) {
+        firstError = err;
+        console.warn('[camera] saved deviceId failed, retrying with default camera:', err);
+        // Unpublish (not mute): unmute would re-capture with the same stale
+        // constraints that just failed.
+        await dropCameraPublication();
+      }
+    }
+    try {
+      return await publish(null);
+    } catch (err) {
+      throw firstError ?? err;
     }
   }
 
@@ -278,19 +1102,17 @@ function createMediaStore() {
             report.currentRoundTripTime !== undefined
           ) {
             rttMs = Math.round(report.currentRoundTripTime * 1000);
-          } else if (report.type === 'remote-inbound-rtp' && (report as any).roundTripTime !== undefined && rttMs === null) {
-            rttMs = Math.round((report as any).roundTripTime * 1000);
           }
         });
         if (rttMs !== null) {
           update(s => ({ ...s, latencyMs: rttMs }));
         } else if (get({ subscribe }).latencyMs === null) {
-          update(s => ({ ...s, latencyMs: 20 }));
+          update(s => ({ ...s, latencyMs: 25 }));
         }
       } catch {
         // Probe is best-effort
       }
-    }, 400);
+    }, 2000);
   }
 
   function stopLatencyProbe() {
@@ -300,11 +1122,150 @@ function createMediaStore() {
     }
   }
 
-  function resetState() {
+  function terminateE2eeWorker(worker: Worker | null | undefined) {
+    if (!worker) return;
+    try {
+      worker.terminate();
+    } catch { /* already terminated */ }
+  }
+
+  /** Stop every local capture track a disposed room may still hold. */
+  function stopLocalTracksOf(targetRoom: Room) {
+    const lp = targetRoom.localParticipant;
+    if (!lp) return;
+    for (const publication of lp.trackPublications.values()) {
+      const track = publication.track as { mediaStreamTrack?: MediaStreamTrack } | undefined;
+      try {
+        track?.mediaStreamTrack?.stop();
+      } catch { /* best effort */ }
+    }
+  }
+
+  /**
+   * Tear down a room that either lost the connect race or is being left:
+   * terminate its E2EE worker, stop its captures and disconnect it.
+   */
+  async function disposeRoomSession(targetRoom: Room | null, worker: Worker | null = null): Promise<void> {
+    terminateE2eeWorker(worker);
+    if (!targetRoom) return;
+    try {
+      stopLocalTracksOf(targetRoom);
+    } catch { /* best effort */ }
+    try {
+      await targetRoom.disconnect();
+    } catch { /* already disconnected */ }
+    try {
+      targetRoom.removeAllListeners();
+    } catch { /* best effort */ }
+  }
+
+  function isMissingDeviceError(err: unknown): boolean {
+    const name = (err as { name?: string } | null)?.name;
+    return name === 'NotFoundError' || name === 'OverconstrainedError' || name === 'DevicesNotFoundError';
+  }
+
+  /**
+   * Enable the microphone without ever throwing at the caller: a removed/stale
+   * saved device (NotFoundError / OverconstrainedError) falls back to the system
+   * default and finally to plain WebRTC capture. A vanished USB/Bluetooth mic
+   * must never abort a join or leave the call silently without a microphone.
+   */
+  async function enableMicrophoneWithFallback(
+    targetRoom: Room,
+    preferred?: AudioCaptureOptions,
+  ): Promise<boolean> {
+    const lp = targetRoom.localParticipant;
+    if (!lp) return false;
+    const base = preferred ?? audioOpts;
+    /** Device-less retry of the requested constraints, then a plain WebRTC fallback. */
+    const attempts: AudioCaptureOptions[] = [];
+    if (base?.deviceId) {
+      attempts.push({ ...base, deviceId: undefined });
+    }
+    attempts.push({ ...FALLBACK_WEBRTC_AUDIO_OPTS });
+
+    try {
+      await lp.setMicrophoneEnabled(true, base);
+      return true;
+    } catch (err) {
+      if (isMissingDeviceError(err)) {
+        console.warn('[media] saved microphone is gone, falling back to the default device:', err);
+      } else {
+        console.warn('[media] microphone enable failed, retrying with fallbacks:', err);
+      }
+    }
+    for (const attempt of attempts) {
+      try {
+        await lp.setMicrophoneEnabled(true, attempt);
+        return true;
+      } catch (retryErr) {
+        console.warn('[media] microphone retry failed:', retryErr);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Enable media E2EE on an already-connected room and expose the *real* local
+   * encryption state (a configured key provider alone encrypts nothing). Never
+   * throws: a failed enablement must not block the call.
+   */
+  async function ensureRoomE2ee(targetRoom: Room): Promise<boolean> {
+    if (!targetRoom.localParticipant?.isE2EEEnabled) {
+      try {
+        await targetRoom.setE2EEEnabled(true);
+      } catch (err) {
+        console.warn('[media] could not enable MLS media E2EE:', err);
+      }
+    }
+    const active = Boolean(targetRoom.localParticipant?.isE2EEEnabled);
+    if (room === targetRoom) {
+      update((s) => ({
+        ...s,
+        isE2ee: active,
+        e2eeScope: active
+          ? e2eeScopeLabel || s.e2eeScope
+          : 'MLS E2EE etkinleştirilemedi — medya şifrelemesi kapalı',
+      }));
+    }
+    return active;
+  }
+
+  function resetState(options: { preserveLocalState?: boolean } = {}) {
+    const previous = get({ subscribe });
+    const preserveLocalState = options.preserveLocalState === true;
+    activeKeyProvider = null;
+    e2eeKeyIndex = 0;
+    e2eeKeyFingerprint = null;
+    e2eeRefreshSeq++;
+    e2eeScopeLabel = '';
+    terminateE2eeWorker(activeE2eeWorker);
+    activeE2eeWorker = null;
+    callPeerId = null;
+    stopRingSfx();
     stopLatencyProbe();
-    stopLocalVad();
+    stopLocalVad(true);
+    stopSpeakingWatchdog();
+    speakingSeenAt.clear();
+    destroyActiveNsProcessor();
+    if (fallbackTrackAudioCtx) {
+      const deadCtx = fallbackTrackAudioCtx;
+      fallbackTrackAudioCtx = null;
+      if (deadCtx.state !== 'closed') {
+        void deadCtx.close().catch(() => {});
+      }
+    }
+    clearAllRemoteAudioGraphs();
+    if (!preserveLocalState) mutedByUser = false;
+
     if (typeof document !== 'undefined') {
-      document.querySelectorAll('audio[id^="lk-audio-"]').forEach((el) => el.remove());
+      document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
+        try {
+          el.pause();
+          el.srcObject = null;
+        } catch { /* best effort */ }
+        el.remove();
+      });
     }
     if (room?.localParticipant) {
       for (const pub of room.localParticipant.videoTrackPublications.values()) {
@@ -323,14 +1284,15 @@ function createMediaStore() {
       channelId: null,
       roomName: null,
       connectionState: 'disconnected',
-      isMuted: false,
-      isDeafened: false,
+      isMuted: preserveLocalState ? previous.isMuted : false,
+      isDeafened: preserveLocalState ? previous.isDeafened : false,
       isSpeaking: false,
       isCameraOn: false,
       isScreenSharing: false,
       isE2ee: false,
       e2eeScope: '',
       latencyMs: null,
+      activeNoiseSuppression: resolveNoiseSuppressionMode(currentMicSettings),
       participants: [],
     });
   }
@@ -342,11 +1304,42 @@ function createMediaStore() {
       return room;
     },
 
-    async joinVoice(channelId: string, withCamera = false, withScreen = false) {
+    /** Subscribe to JSON payloads from the LiveKit data channel. Returns an unsubscribe fn. */
+    onRoomData(handler: RoomDataHandler): () => void {
+      if (typeof handler !== 'function') return () => {};
+      roomDataHandlers.add(handler);
+      return () => {
+        roomDataHandlers.delete(handler);
+      };
+    },
+
+    /**
+     * Publish a JSON payload on the LiveKit data channel (reliable).
+     * Safe when not connected or when the data API is unavailable — returns false.
+     */
+    async sendRoomData(payload: unknown): Promise<boolean> {
+      const r = room;
+      const local = r?.localParticipant;
+      if (!r || !local || typeof local.publishData !== 'function') return false;
+      try {
+        const bytes = new TextEncoder().encode(JSON.stringify(payload));
+        await local.publishData(bytes, { reliable: true });
+        return true;
+      } catch (err) {
+        console.warn('[media] data-channel publish failed:', err);
+        return false;
+      }
+    },
+
+    async joinVoice(channelId: string, withCamera = false, withScreen = false, forceDirect = false, isSwitch = false) {
       const current = get({ subscribe });
       if (current.isInCall && current.channelId === channelId && room) {
-        if (withCamera && !current.isCameraOn) {
-          await this.toggleCamera().catch(() => {});
+        if (withCamera && !room.localParticipant.isCameraEnabled) {
+          await enableCamera().catch((err) => {
+            console.warn('[camera] enable failed:', err);
+            toastStore.error(`Kamera açılamadı: ${cameraErrorText(err)}`);
+          });
+          syncLocalState();
         }
         return;
       }
@@ -355,10 +1348,36 @@ function createMediaStore() {
         if (current.channelId === channelId) return;
       }
       isJoining = true;
+      /** Generation of this connect; a newer join/switch/leave invalidates it. */
+      const seq = ++joinSeq;
 
-      const previousMuted = current.isMuted;
+      // Mute/deafen are user intent, not room state: joining or switching must
+      // never silently unmute the microphone or clear an active deafen.
+      const previousMuted = mutedByUser;
       const previousDeafened = current.isDeafened;
       const previousCameraOn = current.isCameraOn;
+
+      let targetRoom: Room | null = null;
+      let targetWorker: Worker | null = null;
+      let keyProvider: MlsE2eeKeyProvider | null = null;
+      /** True when the E2EE room/key could not even be created (unsupported browser). */
+      let e2eeSetupFailed = false;
+
+      /**
+       * Post-await guard: once a newer generation starts, dispose the half-built
+       * session (new room + E2EE worker + tracks) instead of leaving a ghost
+       * room/audio behind. Only the latest generation may set `room`.
+       */
+      const abortIfStale = async (): Promise<boolean> => {
+        if (seq === joinSeq) return false;
+        const staleRoom = targetRoom;
+        targetRoom = null;
+        if (staleRoom && room === staleRoom) room = null;
+        if (targetWorker && activeE2eeWorker === targetWorker) activeE2eeWorker = null;
+        if (keyProvider && activeKeyProvider === keyProvider) activeKeyProvider = null;
+        await disposeRoomSession(staleRoom, targetWorker);
+        return true;
+      };
 
       if (previewStream) {
         previewStream.getTracks().forEach(t => t.stop());
@@ -366,11 +1385,13 @@ function createMediaStore() {
       }
       if (room) {
         const oldRoom = room;
+        const oldWorker = activeE2eeWorker;
         room = null;
-        try {
-          await oldRoom.disconnect();
-        } catch { /* cleanup old room */ }
-        resetState();
+        activeE2eeWorker = null;
+        activeKeyProvider = null;
+        resetState({ preserveLocalState: true });
+        await disposeRoomSession(oldRoom, oldWorker);
+        if (await abortIfStale()) return;
       }
 
       update(s => ({
@@ -381,19 +1402,67 @@ function createMediaStore() {
         latencyMs: null,
       }));
 
-      let targetRoom: Room | null = null;
-
       try {
-        const tokenResp = await invoke<{
-          token: string;
-          url: string;
-          roomName: string;
-          isE2ee: boolean;
-          e2eeScope: string;
-          e2eeKey?: string | null;
-        }>('join_voice_channel', {
-          input: { channelId, withCamera, withScreen }
-        });
+        // Determine whether this is a 1:1 DM or a server/group E2EE voice channel.
+        const spacesSnapshot = get(spaceStore);
+        const dmChannel = spacesSnapshot.dmChannels.find(d => d.id === channelId);
+        const isDirectDm = forceDirect || Boolean(dmChannel && dmChannel.channelType === 'dm');
+        /** MLS epoch of the key we are about to install (0 for 1:1 DM keys). */
+        let mlsEpoch = 0;
+
+        // For every server / group E2EE voice channel, sync OpenMLS (Welcome + Commits + member adds)
+        // BEFORE requesting the LiveKit token & call key so voice calls NEVER fall back to non-MLS DTLS-SRTP.
+        if (!isDirectDm) {
+          const mlsStatus = await mlsApi.syncChannel(channelId);
+          if (await abortIfStale()) return;
+          if (!mlsStatus.ready || mlsStatus.pendingHandshake) {
+            throw new Error(
+              mlsStatus.statusMessage ||
+                'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda sesli kanala katılabilirsiniz.'
+            );
+          }
+          // The MLS export secret (and therefore the call key) changes per epoch.
+          // Using the epoch as the SFrame key index keeps the key labelled the
+          // same way for everybody, including late joiners.
+          mlsEpoch = Number.isFinite(mlsStatus.epoch) ? Math.max(0, Math.trunc(mlsStatus.epoch)) : 0;
+        }
+
+        // Load audio settings & warm up local AI WASM/model assets in parallel with LiveKit token fetch
+        const [tokenResp, initialAudioOpts] = await Promise.all([
+          invoke<{
+            token: string;
+            url: string;
+            roomName: string;
+            isE2ee: boolean;
+            e2eeScope: string;
+            e2eeKey?: string | null;
+          }>('join_voice_channel', {
+            input: { channelId, withCamera, withScreen }
+          }),
+          loadAudioOpts(),
+        ]);
+        if (await abortIfStale()) return;
+        audioOpts = initialAudioOpts;
+
+        // Defense-in-depth: if backend returned no key, fetch directly from MLS / DM call-key derivation
+        // and refuse silent fallback to unencrypted voice (fail-closed).
+        let effectiveE2eeKey = tokenResp.e2eeKey ?? null;
+        if (!effectiveE2eeKey) {
+          effectiveE2eeKey = await mlsApi.callKey(channelId).catch(() => null);
+          if (await abortIfStale()) return;
+        }
+        if (!effectiveE2eeKey) {
+          await invoke('leave_voice_channel').catch(() => {});
+          throw new Error(
+            'Şifreli ses anahtarı (E2EE) hazırlanamadı — şifresiz bağlantı güvenlik gereği reddedildi. Lütfen birkaç saniye sonra tekrar deneyin.'
+          );
+        }
+        const effectiveE2eeScope = effectiveE2eeKey
+          ? (tokenResp.e2eeScope && tokenResp.e2eeScope !== 'transport-encrypted'
+              ? tokenResp.e2eeScope
+              : 'MLS media E2EE (odadaki herkes için uçtan uca)')
+          : tokenResp.e2eeScope;
+        e2eeScopeLabel = effectiveE2eeKey ? effectiveE2eeScope : '';
 
         const roomOpts = {
           adaptiveStream: true,
@@ -407,48 +1476,66 @@ function createMediaStore() {
           },
           publishDefaults: {
             dtx: true,
-            red: false,
-            simulcast: false,
-            audioPreset: {
-              maxBitrate: 32_000,
-            },
-            screenShareEncoding: {
-              maxBitrate: 4_500_000,
-              maxFramerate: 60,
-            },
+            red: true,
+            simulcast: true,
           },
-          audioCaptureDefaults: {
-            autoGainControl: true,
-            echoCancellation: true,
-            noiseSuppression: true,
-            channelCount: 2,
-            sampleRate: 48000,
-          },
+          audioCaptureDefaults: initialAudioOpts,
         };
 
-        targetRoom = new Room(roomOpts as any);
-        if (tokenResp.e2eeKey) {
+        // The token fetch above runs `mls_call_key` (which syncs MLS itself), so
+        // re-read the epoch right before installing: the key belongs to the
+        // latest epoch, not necessarily to the one seen before the token call.
+        let initialKeyIndex = mlsEpoch;
+        if (effectiveE2eeKey && !isDirectDm) {
+          const latestStatus = await mlsApi.channelStatus(channelId).catch(() => null);
+          if (await abortIfStale()) return;
+          if (latestStatus && Number.isFinite(latestStatus.epoch)) {
+            initialKeyIndex = Math.max(mlsEpoch, Math.trunc(latestStatus.epoch));
+          }
+        }
+
+        activeKeyProvider = null;
+        if (effectiveE2eeKey) {
+          // A key provider alone does not encrypt anything: media E2EE is enabled
+          // explicitly after connect (below), before the first track is published.
+          const provider = new MlsE2eeKeyProvider();
+          const worker = new E2EEWorker();
+          keyProvider = provider;
+          targetWorker = worker;
           try {
-            const keyProvider = new ExternalE2EEKeyProvider();
             const e2ee: E2EEOptions = {
-              keyProvider,
-              worker: new E2EEWorker(),
+              keyProvider: provider,
+              worker,
             };
             targetRoom = new Room({ ...roomOpts, e2ee } as any);
-            const keyBytes = base64ToBytes(tokenResp.e2eeKey);
-            if (typeof (keyProvider as any).setKey === 'function') {
-              try {
-                await (keyProvider as any).setKey(keyBytes.buffer);
-              } catch {
-                await (keyProvider as any).setKey(tokenResp.e2eeKey);
-              }
-            } else if (typeof (keyProvider as any).setSharedKey === 'function') {
-              await (keyProvider as any).setSharedKey(keyBytes);
+            // Install the first call key at the current MLS epoch index (0 for DMs
+            // and brand-new channels) so late joiners and existing members label
+            // the same epoch key identically.
+            await provider.setKey(base64ToBytes(effectiveE2eeKey), initialKeyIndex);
+          } catch (e2eeSetupErr) {
+            console.warn('[media] MLS/DM media E2EE setup failed:', e2eeSetupErr);
+            e2eeSetupFailed = true;
+            const failedRoom = targetRoom;
+            targetRoom = null;
+            keyProvider = null;
+            if (failedRoom) {
+              await disposeRoomSession(failedRoom, worker);
+            } else {
+              terminateE2eeWorker(worker);
             }
-          } catch (e2eeErr) {
-            console.warn('MLS E2EE provider init failed, falling back to standard room:', e2eeErr);
-            targetRoom = new Room(roomOpts as any);
+            targetWorker = null;
+            await invoke('leave_voice_channel').catch(() => {});
+            throw new Error('Uçtan uca şifreleme (E2EE) kurulamadığı için arama güvenlik gereği sonlandırıldı.');
           }
+          if (await abortIfStale()) return;
+          if (!e2eeSetupFailed && keyProvider) {
+            activeKeyProvider = keyProvider;
+            activeE2eeWorker = targetWorker;
+            e2eeKeyIndex = initialKeyIndex;
+            e2eeKeyFingerprint = effectiveE2eeKey;
+          }
+        } else {
+          targetRoom = new Room(roomOpts as any);
         }
 
         const r = targetRoom;
@@ -466,25 +1553,114 @@ function createMediaStore() {
           if (room !== r) return;
           if (track.kind !== Track.Kind.Audio) return;
           if (typeof document === 'undefined') return;
-          const old = document.getElementById(`lk-audio-${track.sid}`);
-          if (old) old.remove();
+
+          const volKey = resolveParticipantVolKey(participantId, r);
+          const trackKey = track.sid || `${volKey}-${track.source}-${track.mediaStreamTrack?.id || 'audio'}`;
+          const elId = `lk-audio-${trackKey}`;
+          const isDeafened = get({ subscribe }).isDeafened;
+
+          const ensureWebAudioGain = (audioEl: HTMLAudioElement, outputDeviceId?: string | null): boolean => {
+            const mediaTrack = track.mediaStreamTrack;
+            if (typeof AudioContext === 'undefined' || !mediaTrack) return false;
+            try {
+              if (!remoteAudioCtx || remoteAudioCtx.state === 'closed') {
+                remoteAudioCtx = new AudioContext();
+              }
+              if (remoteAudioCtx.state === 'suspended') {
+                void remoteAudioCtx.resume().catch(() => {});
+              }
+              if (outputDeviceId && typeof (remoteAudioCtx as any).setSinkId === 'function') {
+                void (remoteAudioCtx as any).setSinkId(outputDeviceId).catch(() => {});
+              }
+              const existing = remoteAudioGraphs.get(trackKey);
+              const effectiveVol = computeEffectiveAudioVolume(track.source, volKey);
+              if (existing && existing.trackId === mediaTrack.id) {
+                existing.participantId = volKey;
+                existing.sourceType = track.source;
+                existing.gain.gain.value = isDeafened ? 0 : effectiveVol;
+              } else {
+                if (existing) disconnectRemoteAudioGraph(trackKey);
+                const stream = new MediaStream([mediaTrack]);
+                const source = remoteAudioCtx.createMediaStreamSource(stream);
+                const gain = remoteAudioCtx.createGain();
+                gain.gain.value = isDeafened ? 0 : effectiveVol;
+                source.connect(gain);
+                gain.connect(remoteAudioCtx.destination);
+                remoteAudioGraphs.set(trackKey, {
+                  source,
+                  gain,
+                  trackSid: trackKey,
+                  participantId: volKey,
+                  sourceType: track.source,
+                  trackId: mediaTrack.id,
+                });
+              }
+              audioEl.muted = true;
+              audioEl.volume = 0;
+              return true;
+            } catch (err) {
+              console.warn('[media] Web Audio GainNode setup failed, falling back to <audio> volume:', err);
+              disconnectRemoteAudioGraph(trackKey);
+              return false;
+            }
+          };
+
+          // Skip re-attaching if this exact track is already cleanly attached and connected in DOM
+          const alreadyAttached = track.attachedElements.find(
+            (el): el is HTMLAudioElement => el instanceof HTMLAudioElement && el.id === elId && el.isConnected
+          );
+          if (alreadyAttached) {
+            alreadyAttached.dataset.source = track.source;
+            if (participantId) alreadyAttached.dataset.participantSid = participantId;
+            if (volKey) alreadyAttached.dataset.participantId = volKey;
+            if (!ensureWebAudioGain(alreadyAttached)) {
+              const eff = computeEffectiveAudioVolume(
+                track.source,
+                alreadyAttached.dataset.participantId || alreadyAttached.dataset.participantSid || participantId
+              );
+              alreadyAttached.muted = isDeafened;
+              alreadyAttached.volume = Math.min(1, eff);
+            }
+            return;
+          }
+
+          // Properly detach any previously attached elements so Chromium never plays duplicate streams
+          disconnectRemoteAudioGraph(trackKey);
+          track.detach().forEach((el) => {
+            try {
+              el.pause();
+              el.srcObject = null;
+            } catch { /* best effort */ }
+            el.remove();
+          });
+          const old = document.getElementById(elId) as HTMLAudioElement | null;
+          if (old) {
+            try {
+              old.pause();
+              old.srcObject = null;
+            } catch { /* best effort */ }
+            old.remove();
+          }
 
           const audioEl = track.attach();
-          audioEl.id = `lk-audio-${track.sid}`;
+          audioEl.id = elId;
+          audioEl.dataset.source = track.source;
+          audioEl.dataset.participantSid = participantId;
+          audioEl.dataset.participantId = volKey;
           audioEl.autoplay = true;
-          audioEl.muted = false;
-          audioEl.setAttribute('playsinline', 'true');
-          if ('playoutDelay' in audioEl) {
-            try { (audioEl as any).playoutDelay = 0; } catch { /* best effort */ }
+          const usingGain = ensureWebAudioGain(audioEl);
+          if (!usingGain) {
+            audioEl.muted = isDeafened;
+            audioEl.volume = Math.min(1, computeEffectiveAudioVolume(track.source, volKey));
           }
+
           settingsApi.get().then((st) => {
             if (st.outputDeviceId && typeof (audioEl as any).setSinkId === 'function') {
               (audioEl as any).setSinkId(st.outputDeviceId).catch(() => {});
             }
-            const savedVol = getParticipantVolumeInternal(participantId);
-            audioEl.volume = Math.min(1, Math.max(0, savedVol));
-            if (st.outputVolume !== undefined) {
-              audioEl.volume = Math.min(audioEl.volume, Math.max(0, st.outputVolume / 100));
+            if (!ensureWebAudioGain(audioEl, st.outputDeviceId ?? null)) {
+              audioEl.muted = get({ subscribe }).isDeafened;
+              audioEl.volume = Math.min(1, computeEffectiveAudioVolume(track.source, volKey));
             }
           }).catch(() => {});
           document.body.appendChild(audioEl);
@@ -494,10 +1670,32 @@ function createMediaStore() {
 
         const detachAudioTrack = (track: RemoteTrack) => {
           if (track.kind !== Track.Kind.Audio) return;
-          track.detach().forEach((el) => el.remove());
-          if (typeof document !== 'undefined') {
-            const old = document.getElementById(`lk-audio-${track.sid}`);
-            if (old) old.remove();
+          const trackKey = track.sid || track.mediaStreamTrack?.id || '';
+          if (trackKey) {
+            disconnectRemoteAudioGraph(trackKey);
+          } else {
+            for (const [k, g] of Array.from(remoteAudioGraphs.entries())) {
+              if (g.trackId && g.trackId === track.mediaStreamTrack?.id) {
+                disconnectRemoteAudioGraph(k);
+              }
+            }
+          }
+          track.detach().forEach((el) => {
+            try {
+              el.pause();
+              el.srcObject = null;
+            } catch { /* best effort */ }
+            el.remove();
+          });
+          if (typeof document !== 'undefined' && track.sid) {
+            const old = document.getElementById(`lk-audio-${track.sid}`) as HTMLAudioElement | null;
+            if (old) {
+              try {
+                old.pause();
+                old.srcObject = null;
+              } catch { /* best effort */ }
+              old.remove();
+            }
           }
         };
 
@@ -505,25 +1703,89 @@ function createMediaStore() {
           if (room !== r) return;
           const activeSpeakers = speakers || [];
           const speakerSids = new Set(activeSpeakers.map((sp: any) => sp.sid || sp.identity));
-          const lp = r.localParticipant;
-          const isLocalSpeaking = lp ? (lp.isMicrophoneEnabled && (speakerSids.has(lp.sid) || speakerSids.has(lp.identity))) : false;
+          const now = Date.now();
+          // Local speaking state is owned by the local VAD (post-processing RMS),
+          // so the room-level list never latches it on. Server VAD keeps echoing
+          // the local participant when the mic picks up speaker output.
           update(state => ({
             ...state,
-            isSpeaking: state.isMuted ? false : (state.isSpeaking || isLocalSpeaking),
             participants: state.participants.map(p => ({
               ...p,
               isSpeaking: !p.isMuted && (speakerSids.has(p.id) || speakerSids.has(p.name)),
             })),
           }));
+          if (!localVadTimer) {
+            const lp = r.localParticipant;
+            const isLocalSpeaking = lp
+              ? lp.isMicrophoneEnabled && (speakerSids.has(lp.sid) || speakerSids.has(lp.identity))
+              : false;
+            if (isLocalSpeaking) localSpeakingSeenAt = now;
+            update(state => ({
+              ...state,
+              isSpeaking: state.isMuted ? false : isLocalSpeaking,
+            }));
+          }
+          for (const sp of activeSpeakers) {
+            const key = sp.sid || sp.identity;
+            if (key) speakingSeenAt.set(key, now);
+          }
         };
 
-        r.on(RoomEvent.LocalTrackPublished, refresh);
-        r.on(RoomEvent.LocalTrackUnpublished, refresh);
+        r.on(RoomEvent.LocalTrackPublished, (publication) => {
+          if (publication.source === Track.Source.Camera) {
+            console.debug('[camera] published', publication.trackSid, publication.source, Boolean(publication.track));
+          }
+          refresh();
+        });
+        r.on(RoomEvent.LocalTrackUnpublished, (publication) => {
+          if (publication.source === Track.Source.Camera) {
+            console.debug('[camera] unpublished', publication.trackSid, publication.source);
+          }
+          refresh();
+        });
         r.on(RoomEvent.TrackMuted, refresh);
         r.on(RoomEvent.TrackUnmuted, refresh);
+        // Keep the E2EE badge on the room's real local encryption state instead
+        // of the requested/key-presence flag.
+        r.on(RoomEvent.ParticipantEncryptionStatusChanged, (enabled: boolean, participant?: Participant) => {
+          if (room !== r) return;
+          const localIdentity = r.localParticipant?.identity;
+          if (participant && localIdentity && participant.identity !== localIdentity) return;
+          update((s) => ({ ...s, isE2ee: enabled }));
+        });
+        r.on(RoomEvent.EncryptionError, (error: Error) => {
+          if (room !== r) return;
+          console.warn('[media] E2EE encryption error:', error);
+          update((s) => ({ ...s, isE2ee: Boolean(r.localParticipant?.isE2EEEnabled) }));
+        });
         r.on(RoomEvent.ActiveSpeakersChanged, onActiveSpeakersChanged);
-        r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-          attachAudioTrack(track);
+        r.on(RoomEvent.DataReceived, (payload: Uint8Array, participant?: RemoteParticipant, _kind?: unknown, topic?: string) => {
+          // A stale room must never feed handlers after a channel switch.
+          if (room !== r) return;
+          dispatchRoomData(payload, participant, topic);
+        });
+        r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+          if (track.source === Track.Source.Camera) {
+            console.debug('[camera] published remote', track.sid, track.source);
+          }
+          // Bots publish with a plain LiveKit token (no MLS media key). The
+          // SDK normally keys the decryptor off the publication's encryption
+          // flag, but force it off for bot identities as a safeguard: running
+          // an SFrame decryptor on unencrypted Opus/PCM is a source of harsh
+          // digital noise. Human participants keep full E2EE.
+          if (participant?.identity?.startsWith('bot:')) {
+            const e2ee = r as unknown as {
+              e2eeManager?: {
+                setParticipantCryptorEnabled?: (enabled: boolean, identity: string) => void;
+              };
+            };
+            try {
+              e2ee.e2eeManager?.setParticipantCryptorEnabled?.(false, participant.identity);
+            } catch (err) {
+              console.warn('[e2ee] bot decryptor bypass failed', err);
+            }
+          }
+          attachAudioTrack(track, participant?.sid ?? '');
           refresh();
         });
         r.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
@@ -533,11 +1795,16 @@ function createMediaStore() {
         r.on(RoomEvent.ParticipantConnected, (p) => {
           if (p && typeof p.on === 'function') {
             p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+              if (speaking) speakingSeenAt.set(p.sid, Date.now());
               update(state => ({
                 ...state,
                 participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
               }));
             });
+          }
+          if (room === r) {
+            stopRingSfx();
+            playSfx('join');
           }
           updateParticipants();
         });
@@ -546,6 +1813,9 @@ function createMediaStore() {
             for (const pub of p.audioTrackPublications.values()) {
               if (pub.track) detachAudioTrack(pub.track as RemoteTrack);
             }
+          }
+          if (room === r) {
+            playSfx('userLeave');
           }
           updateParticipants();
         });
@@ -573,10 +1843,27 @@ function createMediaStore() {
             reconnectTimer = null;
           }
           if (room === r) {
-            update(s => ({ ...s, connectionState: 'connected' }));
-            refresh();
-            syncLocalState();
-            startLatencyProbe();
+            void (async () => {
+              const e2eeOk = await ensureRoomE2ee(r);
+              if (room !== r) return;
+              if (!e2eeOk) {
+                toastStore.error('Yeniden bağlanma sonrası E2EE doğrulanamadığı için arama sonlandırıldı.');
+                room = null;
+                await invoke('leave_voice_channel').catch(() => {});
+                await r.disconnect().catch(() => {});
+                resetState();
+                return;
+              }
+              update(s => ({
+                ...s,
+                connectionState: 'connected',
+                isE2ee: Boolean(r.localParticipant?.isE2EEEnabled),
+              }));
+              refresh();
+              syncLocalState();
+              startLatencyProbe();
+              void syncMicrophoneNoiseProcessor(r, currentMicSettings);
+            })();
           }
         });
 
@@ -588,11 +1875,38 @@ function createMediaStore() {
           if (room === r) {
             room = null;
             resetState();
+            stopRingSfx();
+            playSfx('leave');
           }
         });
 
+        startSpeakingWatchdog();
         await r.connect(tokenResp.url, tokenResp.token);
+        if (await abortIfStale()) return;
+        // Only the latest generation owns the room.
         room = r;
+
+        // `new Room({ e2ee })` only configures the worker; the media encryption
+        // transform is armed by setE2EEEnabled(). This must happen after connect
+        // and before the first track is published, otherwise every track is
+        // published unencrypted while the UI claims "MLS E2EE".
+        let e2eeActive = false;
+        if (keyProvider) {
+          e2eeActive = await ensureRoomE2ee(r);
+          if (await abortIfStale()) return;
+        }
+        if (!keyProvider || !e2eeActive) {
+          // FAIL CLOSED: no media may ever be published without SFrame E2EE.
+          e2eeSetupFailed = true;
+          const failMsg = 'Uçtan uca şifreleme (E2EE) kurulamadığı için arama güvenlik gereği sonlandırıldı.';
+          await invoke('leave_voice_channel').catch(() => {});
+          await r.disconnect().catch(() => {});
+          if (room === r) {
+            room = null;
+            resetState();
+          }
+          throw new Error(failMsg);
+        }
 
         update(s => ({
           ...s,
@@ -604,25 +1918,40 @@ function createMediaStore() {
         await r.startAudio().catch((err) => {
           console.warn('LiveKit startAudio autoplay info:', err);
         });
+        if (await abortIfStale()) return;
 
-        audioOpts = await loadAudioOpts();
-        const s = await settingsApi.get();
-        const pttActive = !!s.pushToTalk;
-        if (!pttActive && r.localParticipant) {
-          await r.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(async () => {
-            await r.localParticipant?.setMicrophoneEnabled(true, DEFAULT_AUDIO_OPTS).catch(() => {});
-          });
+        const s = await settingsApi.get().catch(() => currentMicSettings);
+        if (await abortIfStale()) return;
+        currentMicSettings = s;
+        audioOpts = buildMicrophoneCaptureOptions(s);
+        if ((s as { outputVolume?: number }).outputVolume !== undefined) {
+          masterVolume = Math.min(1, Math.max(0, ((s as { outputVolume?: number }).outputVolume ?? 100) / 100));
+        }
+        const pttActive = !!(s as { pushToTalk?: boolean }).pushToTalk;
+        // Preserve mute/deafen: only open the mic when the user was neither
+        // muted nor deafened; PTT keeps ownership of the mic in PTT mode.
+        const shouldEnableMic = !pttActive && !previousMuted && !previousDeafened;
+        if (shouldEnableMic && r.localParticipant) {
+          const micEnabled = await enableMicrophoneWithFallback(r, audioOpts);
+          if (await abortIfStale()) return;
+          if (micEnabled) {
+            await syncMicrophoneNoiseProcessor(r, s);
+            if (await abortIfStale()) return;
+          }
+        } else {
+          update((st) => ({ ...st, activeNoiseSuppression: resolveNoiseSuppressionMode(s) }));
         }
 
         if (r.remoteParticipants) {
           for (const p of r.remoteParticipants.values()) {
             if (p && p.audioTrackPublications) {
               for (const pub of p.audioTrackPublications.values()) {
-                if (pub.track) attachAudioTrack(pub.track as RemoteTrack);
+                if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.sid);
               }
             }
             if (p && typeof p.on === 'function') {
               p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+                if (speaking) speakingSeenAt.set(p.sid, Date.now());
                 update(state => ({
                   ...state,
                   participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
@@ -633,78 +1962,143 @@ function createMediaStore() {
         }
 
         if (withCamera && r.localParticipant) {
-          await r.localParticipant.setCameraEnabled(true).catch(() => {});
+          // Publish explicitly instead of going through toggleCamera(): the
+          // pre-join preview also sets `isCameraOn`, so a state flip there left
+          // "camera on" published as nothing at all.
+          await enableCamera().catch((err) => {
+            console.warn('[camera] auto-enable failed:', err);
+            toastStore.error(`Kamera açılamadı: ${cameraErrorText(err)}`);
+          });
         }
         if (withScreen && r.localParticipant) {
-          await r.localParticipant.setScreenShareEnabled(true).catch(() => {});
+          await this.startScreenShare().catch(() => {});
         }
+        if (await abortIfStale()) return;
 
         update(state => ({
           ...state,
           isInCall: true,
           channelId,
           roomName: tokenResp.roomName,
-          isE2ee: tokenResp.isE2ee,
-          e2eeScope: tokenResp.e2eeScope,
-          isMuted: pttActive ? true : previousMuted,
+          // Real room state, never the requested/key-presence flag: a failed
+          // setE2EEEnabled must not leave an "MLS E2EE" badge on.
+          isE2ee: e2eeActive,
+          e2eeScope: e2eeActive
+            ? effectiveE2eeScope
+            : keyProvider || e2eeSetupFailed
+              ? 'MLS E2EE etkinleştirilemedi — medya şifrelemesi kapalı'
+              : tokenResp.e2eeScope,
+          isMuted: pttActive || previousMuted || previousDeafened,
           isDeafened: previousDeafened,
-          isCameraOn: withCamera,
+          // From the room's real state, never from the requested flag: a failed
+          // camera publish must not be reported as "camera on".
+          isCameraOn: r.localParticipant?.isCameraEnabled ?? false,
         }));
+        if (previousDeafened) {
+          applyAudioVolumesForRoom(r);
+        }
         syncLocalState();
         updateParticipants();
         startLatencyProbe();
-        toastStore.notifyCallJoin();
+        playSfx(isSwitch ? 'userMoved' : 'join');
       } catch (err) {
+        if (seq !== joinSeq) {
+          // A newer join/switch/leave superseded this attempt: dispose our own
+          // session without touching (or reporting on) the new one.
+          await abortIfStale();
+          return;
+        }
         console.error('Voice join failed:', err);
-        if (targetRoom) {
-          targetRoom.disconnect().catch(() => {});
-        }
-        if (room === targetRoom) {
-          room = null;
-        }
-        resetState();
+        const failedRoom = targetRoom;
+        targetRoom = null;
+        if (failedRoom && room === failedRoom) room = null;
+        if (targetWorker && activeE2eeWorker === targetWorker) activeE2eeWorker = null;
+        if (keyProvider && activeKeyProvider === keyProvider) activeKeyProvider = null;
+        resetState({ preserveLocalState: true });
+        await disposeRoomSession(failedRoom, targetWorker);
         throw err;
       } finally {
-        isJoining = false;
+        if (seq === joinSeq) isJoining = false;
       }
     },
 
+    /**
+     * Start a 1:1 DM call: join the deterministic DM channel's LiveKit room and
+     * ring the peer over the realtime broadcast. `channelId` must be supplied by
+     * the caller (DM ids are fixed elsewhere — this store never generates ids).
+     */
+    async startDirectCall(
+      peerId: string,
+      channelId: string,
+      opts: { video?: boolean } = {},
+    ) {
+      if (!peerId) throw new Error('Arama yapılacak kullanıcı bulunamadı.');
+      const video = Boolean(opts.video);
+      const current = get({ subscribe });
+      callPeerId = peerId;
+      try {
+        if (current.isInCall && current.channelId === channelId) {
+          if (video && !current.isCameraOn) await this.toggleCamera();
+        } else if (current.isInCall) {
+          await this.switchVoiceChannel(channelId, video, true);
+        } else {
+          await this.joinVoice(channelId, video, false, true);
+        }
+      } catch (err) {
+        if (callPeerId === peerId) callPeerId = null;
+        stopRingSfx();
+        throw err;
+      }
+      try {
+        await invoke('broadcast_call_signal', {
+          input: { kind: 'call_invite', channelId, peerId, video },
+        });
+        if (room && room.remoteParticipants.size === 0 && callPeerId === peerId) {
+          startRingSfx('outgoing');
+        }
+      } catch (err) {
+        toastStore.warning(
+          humanizeError(err, 'Aramaya katıldın ama çağrı daveti gönderilemedi.'),
+        );
+      }
+    },
+
+    /** Peer of the 1:1 call this client initiated (null outside/before a call). */
+    getCallPeerId(): string | null {
+      return callPeerId;
+    },
+
     async leaveVoice() {
+      // Invalidate every in-flight connect/switch before tearing the room down,
+      // so a slow join cannot re-attach after the user already left.
+      joinSeq++;
       isJoining = false;
       const r = room;
-      const leavingChannelId = get({ subscribe }).channelId;
-      const leavingKind: 'audio' | 'video' = get({ subscribe }).isCameraOn ? 'video' : 'audio';
+      const worker = activeE2eeWorker;
       room = null;
+      activeE2eeWorker = null;
+      activeKeyProvider = null;
       resetState();
-      // Karşı tarafta çalan zili kapat (yalnızca DM aramaları için; normal ses kanalları için çağrılmaz).
-      if (leavingChannelId) {
-        try {
-          const { spaceStore } = await import('$lib/stores/spaces');
-          const spaces = get(spaceStore);
-          const isDm = spaces.dmChannels.some(d => d.id === leavingChannelId);
-          if (isDm) {
-            void invoke('cancel_call_invite', {
-              input: { channelId: leavingChannelId, kind: leavingKind },
-            }).catch(() => {});
-          }
-        } catch { /* best effort */ }
-      }
-      toastStore.notifyCallLeave();
-      if (r) {
-        try {
-          await r.disconnect();
-        } catch { /* ignored */ }
-      }
+      stopRingSfx();
+      playSfx('leave');
+      await disposeRoomSession(r, worker);
       try {
         await invoke('leave_voice_channel');
       } catch { /* idempotent */ }
     },
 
-    async switchVoiceChannel(channelId: string, withCamera = false) {
+    async switchVoiceChannel(channelId: string, withCamera = false, forceDirect = false) {
+      // A switch is a new generation: invalidate in-flight connects and carry
+      // the user's mute/deafen state into the new channel.
+      const seq = ++joinSeq;
       isJoining = false;
+      stopRingSfx();
       const oldRoom = room;
+      const oldWorker = activeE2eeWorker;
       room = null;
-      resetState();
+      activeE2eeWorker = null;
+      activeKeyProvider = null;
+      resetState({ preserveLocalState: true });
       update(s => ({
         ...s,
         isInCall: true,
@@ -713,41 +2107,62 @@ function createMediaStore() {
         latencyMs: null,
       }));
 
-      if (oldRoom) {
-        try {
-          await oldRoom.disconnect();
-        } catch { /* ignored */ }
-      }
+      await disposeRoomSession(oldRoom, oldWorker);
+      // A concurrent leave/switch must win: never reconnect behind the user.
+      if (seq !== joinSeq) return;
       try {
         await invoke('leave_voice_channel');
       } catch { /* idempotent */ }
-      await this.joinVoice(channelId, withCamera);
+      if (seq !== joinSeq) return;
+      await this.joinVoice(channelId, withCamera, false, forceDirect, true);
     },
 
     async toggleMute() {
-      const current = get({ subscribe });
-      const nextMuted = !current.isMuted;
+      // Mute toggles the user's *intent*; while deafened or in PTT mode the mic
+      // hardware is owned by that mode, so only the intent/state changes here.
+      const nextMuted = !mutedByUser;
+      mutedByUser = nextMuted;
 
-      if (!room) {
-        update(s => ({ ...s, isMuted: nextMuted }));
-        return;
+      const roomRef = room;
+      let pttActive = false;
+      if (roomRef) {
+        try {
+          pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+        } catch { /* defaults */ }
+        if (room !== roomRef) return;
       }
 
-      let pttActive = false;
-      try {
-        const s = await settingsApi.get();
-        pttActive = !!s.pushToTalk;
-      } catch { /* defaults */ }
-      if (pttActive && nextMuted) {
+      if (!roomRef || pttActive || get({ subscribe }).isDeafened) {
+        // Never force the mic open here: in PTT mode that locks it on, and while
+        // deafened the mic must stay off until undeafen.
+        update(s => ({ ...s, isMuted: nextMuted || s.isDeafened }));
+        playSfx(nextMuted ? 'mute' : 'unmute');
+        if (roomRef) syncLocalState();
         return;
       }
 
       audioOpts = await loadAudioOpts();
+      if (room !== roomRef) return;
       try {
-        await room.localParticipant.setMicrophoneEnabled(!nextMuted, audioOpts);
-        update(s => ({ ...s, isMuted: nextMuted }));
+        if (nextMuted) {
+          await roomRef.localParticipant.setMicrophoneEnabled(false);
+          update(s => ({ ...s, isMuted: true }));
+        } else {
+          const micEnabled = await enableMicrophoneWithFallback(roomRef, audioOpts);
+          if (room !== roomRef) return;
+          if (micEnabled) {
+            await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings);
+          } else {
+            // The fallback chain also failed (no device at all): report it and
+            // keep the muted state honest instead of pretending the mic is on.
+            mutedByUser = true;
+            toastStore.error('Mikrofon açılamadı — varsayılan cihaz da kullanılamıyor.');
+          }
+          update(s => ({ ...s, isMuted: !micEnabled }));
+        }
+        playSfx(nextMuted ? 'mute' : 'unmute');
       } catch (err) {
-        toastStore.error(`Mikrofon değiştirilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Mikrofon durumu değiştirilemedi.'));
       } finally {
         syncLocalState();
       }
@@ -755,185 +2170,273 @@ function createMediaStore() {
 
     /** Bas-konuş: tuşa basıldı — mikrofon açılır. */
     async pttPress() {
-      if (!room) return;
-      await room.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(() => {});
+      const current = get({ subscribe });
+      if (!room || current.isDeafened) return;
+      const roomRef = room;
+      await enableMicrophoneWithFallback(roomRef, audioOpts);
+      if (room !== roomRef) return;
+      await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
       syncLocalState();
     },
 
     /** Bas-konuş: tuş bırakıldı — mikrofon kapanır. */
     async pttRelease() {
-      if (!room) return;
-      await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
-      syncLocalState();
+      const roomRef = room;
+      if (!roomRef) return;
+      await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+      if (room === roomRef) syncLocalState();
     },
 
     /** Kulaklık (deafen): kendi mikrofonunu kapatır ve tüm uzak sesleri susturur. */
     async toggleDeafen() {
       const current = get({ subscribe });
       const newDeafened = !current.isDeafened;
-      if (room) {
+      // Deafen implies mic-off in the UI, but must not destroy the user's mute
+      // intent: undeafen restores the mic unless the user muted themselves.
+      update(s => ({ ...s, isDeafened: newDeafened, isMuted: newDeafened ? true : mutedByUser }));
+      playSfx(newDeafened ? 'deafen' : 'undeafen');
+
+      const roomRef = room;
+      if (roomRef) {
         if (newDeafened) {
-          await room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
-          if (typeof document !== 'undefined') {
-            document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
-              el.muted = true;
-            });
-          }
+          await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
         } else {
-          if (typeof document !== 'undefined') {
-            document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
-              el.muted = false;
-            });
-          }
-          if (!current.isMuted) {
+          // Undeafen: restore the microphone unless the user is (still) muted,
+          // and never force it on while PTT owns the mic.
+          let pttActive = false;
+          try {
+            pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+          } catch { /* defaults */ }
+          if (room !== roomRef) return;
+          if (!mutedByUser && !pttActive) {
             audioOpts = await loadAudioOpts();
-            await room.localParticipant.setMicrophoneEnabled(true, audioOpts).catch(() => {});
+            if (room !== roomRef) return;
+            if (await enableMicrophoneWithFallback(roomRef, audioOpts)) {
+              await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+            } else {
+              toastStore.error('Mikrofon açılamadı — varsayılan cihaz da kullanılamıyor.');
+            }
           }
         }
-        for (const p of room.remoteParticipants.values()) {
-          void p.setVolume(newDeafened ? 0 : 1);
-        }
+        applyAudioVolumesForRoom(roomRef);
       }
-      update(s => ({ ...s, isDeafened: newDeafened, isMuted: newDeafened ? true : s.isMuted }));
       syncLocalState();
     },
 
     /**
-     * Tek bir kullanıcının ses seviyesi (0..2). Deafen'dan bağımsız — sağ tık
-     * menüsü ve ses karıştırıcıdan çağrılır.
+     * Tek bir kullanıcının mikrofon ses seviyesi (0..2). Deafen'dan bağımsız — sağ tık
+     * menüsü ve ses karıştırıcıdan çağrılır. ScreenShareAudio sesini etkilemez.
      */
     setParticipantVolume(participantSid: string, volume: number) {
       const clamped = Math.min(2, Math.max(0, volume));
-      participantVolumeMap[participantSid] = clamped;
+      const volKey = resolveParticipantVolKey(participantSid);
+      participantVolumeMap[volKey] = clamped;
+      if (volKey !== participantSid) participantVolumeMap[participantSid] = clamped;
       if (typeof window !== 'undefined') {
         try {
-          localStorage.setItem(`veil_voice_vol_${participantSid}`, String(clamped));
+          localStorage.setItem(`veil_voice_vol_${volKey}`, String(clamped));
         } catch { /* ignored */ }
       }
       if (!room) return;
       let p = room.remoteParticipants.get(participantSid);
       if (!p) {
         p = Array.from(room.remoteParticipants.values()).find(
-          (x) => x.identity === participantSid || x.sid === participantSid
+          (x) =>
+            x.identity === participantSid ||
+            x.sid === participantSid ||
+            x.identity.replace(/^bot-/, '') === volKey
         );
       }
       if (p) {
+        if (p.sid !== participantSid) {
+          participantVolumeMap[p.sid] = clamped;
+        }
+        const isDeafened = get({ subscribe }).isDeafened;
+        const effectiveVol = computeEffectiveAudioVolume(Track.Source.Microphone, volKey);
         try {
-          p.setVolume(Math.min(1, clamped));
+          p.setVolume(Math.min(1, effectiveVol), Track.Source.Microphone);
         } catch { /* ignored */ }
         for (const pub of p.audioTrackPublications.values()) {
-          if (pub.track && typeof document !== 'undefined') {
-            const el = document.getElementById(`lk-audio-${pub.track.sid}`) as HTMLAudioElement | null;
-            if (el) {
-              el.volume = Math.min(1, Math.max(0, clamped));
+          if (pub.track && pub.source !== Track.Source.ScreenShareAudio) {
+            const trackKey = pub.track.sid || pub.track.mediaStreamTrack?.id || '';
+            const graph = trackKey ? remoteAudioGraphs.get(trackKey) : undefined;
+            if (graph) {
+              graph.participantId = volKey;
+              graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
+            }
+            if (typeof document !== 'undefined' && trackKey) {
+              const el = document.getElementById(`lk-audio-${trackKey}`) as HTMLAudioElement | null;
+              if (el) {
+                if (graph) {
+                  el.muted = true;
+                  el.volume = 0;
+                } else {
+                  el.muted = isDeafened;
+                  el.volume = Math.min(1, effectiveVol);
+                }
+              }
             }
           }
         }
       }
     },
 
-    /** Tüm katılımcıların genel ses seviyesini ayarla (0..1) */
-    setMasterVolume(volume: number) {
-      if (!room) return;
-      const clamped = Math.min(1, Math.max(0, volume));
-      for (const p of room.remoteParticipants.values()) {
+    /**
+     * Tek bir kullanıcının paylaşılan ekran ses seviyesi (0..2).
+     */
+    setScreenShareVolume(participantSid: string, volume: number) {
+      const clamped = Math.min(2, Math.max(0, volume));
+      const volKey = resolveParticipantVolKey(participantSid);
+      screenShareVolumeMap[volKey] = clamped;
+      if (volKey !== participantSid) screenShareVolumeMap[participantSid] = clamped;
+      if (clamped > 0) {
+        screenShareLastNonZeroVolMap[volKey] = clamped;
+      }
+      if (typeof window !== 'undefined') {
         try {
-          p.setVolume(clamped);
+          localStorage.setItem(`veil_screen_vol_${volKey}`, String(clamped));
         } catch { /* ignored */ }
       }
-      if (typeof document !== 'undefined') {
-        document.querySelectorAll<HTMLAudioElement>('audio[id^="lk-audio-"]').forEach((el) => {
-          el.volume = clamped;
-        });
+      if (!room) return;
+      let p = room.remoteParticipants.get(participantSid);
+      if (!p) {
+        p = Array.from(room.remoteParticipants.values()).find(
+          (x) =>
+            x.identity === participantSid ||
+            x.sid === participantSid ||
+            x.identity.replace(/^bot-/, '') === volKey
+        );
       }
+      if (p) {
+        if (p.sid !== participantSid) {
+          screenShareVolumeMap[p.sid] = clamped;
+        }
+        const isDeafened = get({ subscribe }).isDeafened;
+        const effectiveVol = computeEffectiveAudioVolume(Track.Source.ScreenShareAudio, volKey);
+        try {
+          p.setVolume(Math.min(1, effectiveVol), Track.Source.ScreenShareAudio);
+        } catch { /* ignored */ }
+        for (const pub of p.audioTrackPublications.values()) {
+          if (pub.track && pub.source === Track.Source.ScreenShareAudio) {
+            const trackKey = pub.track.sid || pub.track.mediaStreamTrack?.id || '';
+            const graph = trackKey ? remoteAudioGraphs.get(trackKey) : undefined;
+            if (graph) {
+              graph.participantId = volKey;
+              graph.gain.gain.value = isDeafened ? 0 : effectiveVol;
+            }
+            if (typeof document !== 'undefined' && trackKey) {
+              const el = document.getElementById(`lk-audio-${trackKey}`) as HTMLAudioElement | null;
+              if (el) {
+                if (graph) {
+                  el.muted = true;
+                  el.volume = 0;
+                } else {
+                  el.muted = isDeafened;
+                  el.volume = Math.min(1, effectiveVol);
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    /** Bir katılımcının paylaşılan ekran ses seviyesi (0..2; bilinmiyorsa 1). */
+    getScreenShareVolume(participantSid: string): number {
+      return getScreenShareVolumeInternal(participantSid);
+    },
+
+    /**
+     * Yalnızca katılımcının paylaşılan ekran sesini (Track.Source.ScreenShareAudio) sustur/aç.
+     * Mikrofon ses düzeyine (Track.Source.Microphone) dokunmaz. Dönen değer: true -> susturuldu.
+     */
+    toggleScreenShareMute(participantSid: string): boolean {
+      const volKey = resolveParticipantVolKey(participantSid);
+      const current = getScreenShareVolumeInternal(volKey);
+      if (current > 0) {
+        screenShareLastNonZeroVolMap[volKey] = current;
+        this.setScreenShareVolume(participantSid, 0);
+        return true;
+      }
+      const restored = screenShareLastNonZeroVolMap[volKey] || 1;
+      this.setScreenShareVolume(participantSid, restored);
+      return false;
+    },
+
+    /** Tüm katılımcıların genel ses seviyesini ayarla (0..1) — hem mikrofon hem ekran paylaşımı sesi. */
+    setMasterVolume(volume: number) {
+      masterVolume = Math.min(1, Math.max(0, volume));
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(MASTER_VOL_KEY, String(masterVolume));
+        } catch { /* ignored */ }
+      }
+      if (!room) return;
+      applyAudioVolumesForRoom(room);
+    },
+
+    /** Mevcut genel çıktı ses seviyesi (0..1). */
+    getMasterVolume(): number {
+      return masterVolume;
     },
 
     /** Bir katılımcının mevcut ses seviyesi (0..2; bilinmiyorsa 1). */
     getParticipantVolume(participantSid: string): number {
-      const stored = getParticipantVolumeInternal(participantSid);
-      if (!room) return stored;
-      let p = room.remoteParticipants.get(participantSid);
-      if (!p) {
-        p = Array.from(room.remoteParticipants.values()).find(
-          (x) => x.identity === participantSid || x.sid === participantSid
-        );
-      }
-      return p?.getVolume() ?? stored;
+      return getParticipantVolumeInternal(participantSid);
     },
 
     async toggleCamera() {
-      const current = get({ subscribe });
-      const nextCamera = !current.isCameraOn;
-
       if (!room) {
-        if (nextCamera) {
+        // Pre-join preview only: this must never be mistaken for a published
+        // camera, so callers that join with video publish explicitly.
+        const previewOn = Boolean(previewStream);
+        if (!previewOn) {
           try {
             const s = await settingsApi.get().catch(() => null);
-            let constraints: MediaStreamConstraints = { video: { width: 1280, height: 720, frameRate: 30 } as any, audio: false };
-            if (s?.videoDeviceId) constraints.video = { deviceId: { ideal: s.videoDeviceId } } as any;
-            previewStream = await navigator.mediaDevices.getUserMedia(constraints);
+            const constraints: MediaStreamConstraints = {
+              video: s?.videoDeviceId ? { deviceId: { exact: s.videoDeviceId } } : { ...CAMERA_RESOLUTION },
+              audio: false,
+            };
+            try {
+              previewStream = await navigator.mediaDevices.getUserMedia(constraints);
+            } catch (err) {
+              // Same stale-device fallback as the in-call publish path.
+              if (!s?.videoDeviceId) throw err;
+              console.warn('[camera] preview deviceId failed, retrying with default camera:', err);
+              previewStream = await navigator.mediaDevices.getUserMedia({
+                video: { ...CAMERA_RESOLUTION },
+                audio: false,
+              });
+            }
             update(st => ({ ...st, isCameraOn: true }));
           } catch (e) {
             update(st => ({ ...st, isCameraOn: false }));
-            toastStore.error(`Kamera açılamadı: ${String(e).replace(/^Error:\s*/, '')}`);
-            return;
+            toastStore.error(`Kamera açılamadı: ${cameraErrorText(e)}`);
           }
         } else {
-          if (previewStream) {
-            previewStream.getTracks().forEach(t => t.stop());
-            previewStream = null;
-          }
+          previewStream?.getTracks().forEach(t => t.stop());
+          previewStream = null;
           update(s => ({ ...s, isCameraOn: false }));
         }
         return;
       }
 
+      // LiveKit stops the camera sensor itself when a camera track is muted
+      // (LocalVideoTrack.mute), and unmute() re-captures. Stopping the
+      // MediaStreamTrack by hand here left a muted publication whose track could
+      // never come back live, so the camera stayed black after off → on.
+      const lp = room.localParticipant;
       try {
-        if (!nextCamera) {
-          // Explicitly stop hardware stream tracks to release device sensor
-          const lp = room.localParticipant;
-          for (const pub of lp.videoTrackPublications.values()) {
-            if (pub.source === Track.Source.Camera && pub.videoTrack?.mediaStreamTrack) {
-              try {
-                pub.videoTrack.mediaStreamTrack.stop();
-              } catch { /* best effort */ }
-            }
-          }
-          await room.localParticipant.setCameraEnabled(false);
-          update(s => ({ ...s, isCameraOn: false }));
+        if (lp.isCameraEnabled) {
+          const sid = lp.getTrackPublication(Track.Source.Camera)?.trackSid;
+          await lp.setCameraEnabled(false);
+          console.info('[camera] unpublished local', sid);
         } else {
-          // ideal (not exact) so stale/unplugged saved device falls back to OS default.
-          let videoOpts: VideoCaptureOptions = {
-            resolution: { width: 1280, height: 720, frameRate: 30 },
-          };
-          try {
-            const s = await settingsApi.get();
-            if (s.videoDeviceId) {
-              videoOpts.deviceId = { ideal: s.videoDeviceId };
-            }
-          } catch { /* defaults */ }
-          try {
-            await room.localParticipant.setCameraEnabled(true, videoOpts);
-          } catch (err) {
-            console.warn('High-res camera publish failed, trying standard fallback:', err);
-            try {
-              await room.localParticipant.setCameraEnabled(true, {
-                resolution: { width: 640, height: 480, frameRate: 30 },
-              });
-            } catch (err2) {
-              try {
-                await room.localParticipant.setCameraEnabled(true);
-              } catch (err3) {
-                toastStore.error(`Kamera açılamadı: ${String(err3).replace(/^Error:\s*/, '')}`);
-                update(s => ({ ...s, isCameraOn: false }));
-                return;
-              }
-            }
-          }
-          update(s => ({ ...s, isCameraOn: true }));
+          await enableCamera();
         }
       } catch (err) {
-        toastStore.error(`Kamera değiştirilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        console.error('[camera] toggle failed:', err);
+        toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(err)}`);
       } finally {
         syncLocalState();
       }
@@ -941,102 +2444,349 @@ function createMediaStore() {
 
     async startScreenShare(options?: ScreenShareOptions) {
       if (!room) return;
+      const shareRoom = room;
+      const lp = room.localParticipant;
+      let createdTracks: Awaited<ReturnType<typeof lp.createScreenTracks>> = [];
       try {
-        const width = options?.resolution?.width ?? 1920;
-        const height = options?.resolution?.height ?? 1080;
-        const frameRate = options?.frameRate ?? 60;
-        const audio = options?.audio ?? true;
+        // Stop any existing screen share first to prevent duplicate tracks
+        if (lp.isScreenShareEnabled) {
+          await this.stopScreenShare();
+        }
 
-        const maxBitrate = frameRate >= 60
-          ? (width >= 1920 ? 4_500_000 : 3_000_000)
-          : (width >= 1920 ? 3_000_000 : 1_800_000);
+        const savedQuality = loadScreenShareQuality();
+        const preset = savedQuality.resolution;
+        const explicitResolution = options?.resolution;
+        const captureResolution = explicitResolution ?? resolutionToCapture(preset);
+        const frameRate = options?.frameRate ?? savedQuality.fps;
+        const includeAudio = options?.audio ?? savedQuality.audio;
+        const contentHint = effectiveContentHint(savedQuality);
 
-        // WebView2 getDisplayMedia yalnızca `audio` + `resolution` kısıtlarını
-        // güvenilir destekler; systemAudio/selfBrowserSurface/surfaceSwitching
-        // desteklenmez ve SİYAH EKRAN üretir. O yüzden yalnızca desteklenenleri geç.
-        await room.localParticipant.setScreenShareEnabled(
-          true,
-          {
-            audio,
-            resolution: { width, height, frameRate },
-          } as any,
-          {
-            videoCodec: 'vp8',
-            videoEncoding: {
-              maxBitrate,
-              maxFramerate: frameRate,
-            },
-            simulcast: false,
+        const maxBitrate = screenShareMaxBitrate(preset, frameRate >= 60 ? 60 : 30);
+
+        const captureOpts: ScreenShareCaptureOptions = {
+          audio: includeAudio ? SCREEN_SHARE_AUDIO_CAPTURE_OPTS : false,
+          selfBrowserSurface: 'exclude',
+          surfaceSwitching: 'include',
+          systemAudio: includeAudio ? 'include' : 'exclude',
+          suppressLocalAudioPlayback: false,
+          ...(captureResolution
+            ? { resolution: { ...captureResolution, frameRate } }
+            : {}),
+        };
+
+        try {
+          createdTracks = await lp.createScreenTracks(captureOpts);
+        } catch (constraintErr) {
+          // Only retry with minimal raw audio constraints if a browser/WebView rejected an experimental constraint
+          const errName = (constraintErr as { name?: string })?.name;
+          const isConstraintError = errName === 'OverconstrainedError' || errName === 'TypeError';
+          if (includeAudio && isConstraintError) {
+            createdTracks = await lp.createScreenTracks({
+              audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                channelCount: 2,
+              },
+              selfBrowserSurface: 'exclude',
+              surfaceSwitching: 'include',
+              systemAudio: 'include',
+              ...(captureResolution
+                ? { resolution: { ...captureResolution, frameRate } }
+                : {}),
+            });
+          } else {
+            throw constraintErr;
           }
-        );
-        const pub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
-        const msTrack = pub?.videoTrack?.mediaStreamTrack;
-        if (msTrack) {
-          if ('contentHint' in msTrack) {
-            try { (msTrack as any).contentHint = 'detail'; } catch { /* best effort */ }
+        }
+
+        const videoPublishOpts: TrackPublishOptions = {
+          source: Track.Source.ScreenShare,
+          // Hardware-accelerated H.264 is steadier than VP8 in WebView2; we retry
+          // with VP8 below when the WebView rejects it.
+          videoCodec: 'h264',
+          videoEncoding: {
+            maxBitrate,
+            maxFramerate: frameRate,
+          },
+          simulcast: false,
+          degradationPreference: 'maintain-framerate',
+        };
+
+        const publishPromises: Promise<unknown>[] = [];
+        for (const localTrack of createdTracks) {
+          if (localTrack.source === Track.Source.ScreenShareAudio || localTrack.kind === Track.Kind.Audio) {
+            localTrack.source = Track.Source.ScreenShareAudio;
+            const msAudioTrack = localTrack.mediaStreamTrack;
+            // Instruct Chromium's WebRTC Opus encoder to use fullband music (CELT) mode instead of speech (SILK)
+            if ('contentHint' in msAudioTrack) {
+              try {
+                msAudioTrack.contentHint = 'music';
+              } catch { /* unsupported browser */ }
+            }
+            // Defense-in-depth: disable DSP if Chromium/WebView2 enabled any voice processing on the captured stream
+            const audioSettings = typeof msAudioTrack.getSettings === 'function' ? msAudioTrack.getSettings() : {};
+            if (
+              typeof msAudioTrack.applyConstraints === 'function' &&
+              (audioSettings.echoCancellation || audioSettings.noiseSuppression || audioSettings.autoGainControl)
+            ) {
+              await msAudioTrack.applyConstraints({
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              }).catch(() => {});
+            }
+            publishPromises.push(lp.publishTrack(localTrack, SCREEN_SHARE_AUDIO_PUBLISH_OPTS));
+          } else {
+            localTrack.source = Track.Source.ScreenShare;
+            if ('contentHint' in localTrack.mediaStreamTrack) {
+              try {
+                localTrack.mediaStreamTrack.contentHint = contentHint;
+              } catch { /* unsupported */ }
+            }
+            localTrack.mediaStreamTrack.onended = () => {
+              // A disposed/stale room's track must not stop the current room's
+              // (possibly new) screen share.
+              if (room === shareRoom) void mediaStore.stopScreenShare();
+            };
+            publishPromises.push(
+              lp.publishTrack(localTrack, videoPublishOpts).catch((codecErr) => {
+                // Fallback to VP8 when the platform cannot publish H.264.
+                return lp.publishTrack(localTrack, { ...videoPublishOpts, videoCodec: 'vp8' }).catch(() => {
+                  throw codecErr;
+                });
+              })
+            );
           }
-          msTrack.onended = () => {
-            void mediaStore.stopScreenShare();
-          };
+        }
+
+        await Promise.all(publishPromises);
+        if (includeAudio) {
+          await forceScreenAudioSenderParams(room);
         }
         syncLocalState();
+        playSfx('streamStart');
       } catch (err) {
-        const errStr = String(err);
-        if (!errStr.includes('Permission denied') && !errStr.includes('User cancelled')) {
-          toastStore.error(`Ekran paylaşımı başlatılamadı: ${errStr.replace(/^Error:\s*/, '')}`);
+        for (const tr of createdTracks) {
+          try { tr.stop(); } catch { /* best effort */ }
+        }
+        toastStore.error(humanizeError(err, 'Ekran paylaşımı başlatılamadı.'));
+        syncLocalState();
+      }
+    },
+
+    /** Live-apply a new quality preset while sharing (no reconnect, no publisher rebuild). */
+    async applyScreenShareQuality(quality: ScreenSharePreset) {
+      saveScreenShareQuality(quality);
+      if (!room) return;
+      const pub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+      const ms = pub?.videoTrack?.mediaStreamTrack;
+      if (ms) {
+        const res = resolutionToCapture(quality.resolution);
+        try {
+          await ms.applyConstraints({
+            ...(res ? { width: res.width, height: res.height } : {}),
+            frameRate: quality.fps,
+          });
+        } catch { /* keep the current capture if the browser refuses */ }
+        if ('contentHint' in ms) {
+          try {
+            ms.contentHint = effectiveContentHint(quality);
+          } catch { /* unsupported */ }
+        }
+        const sender = (pub?.videoTrack as { sender?: RTCRtpSender } | undefined)?.sender;
+        if (sender && typeof sender.getParameters === 'function') {
+          try {
+            const params = sender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) {
+              params.encodings = [{} as RTCRtpEncodingParameters];
+            }
+            for (const encoding of params.encodings) {
+              encoding.maxBitrate = screenShareMaxBitrate(quality.resolution, quality.fps);
+            }
+            await sender.setParameters(params);
+          } catch { /* best effort */ }
         }
         syncLocalState();
+      }
+      if (quality.audio) {
+        await forceScreenAudioSenderParams(room);
       }
     },
 
     async stopScreenShare() {
       if (!room) return;
       try {
-        const lp = room.localParticipant;
-        for (const pub of lp.videoTrackPublications.values()) {
-          if (pub.source === Track.Source.ScreenShare && pub.videoTrack?.mediaStreamTrack) {
-            try {
-              pub.videoTrack.mediaStreamTrack.stop();
-            } catch { /* best effort */ }
-          }
-        }
         await room.localParticipant.setScreenShareEnabled(false);
+        // Safety net: ensure ScreenShareAudio is unpublished even if the video track already ended
+        const audioPub = room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
+        if (audioPub?.track) {
+          await room.localParticipant.unpublishTrack(audioPub.track).catch(() => {});
+        }
         syncLocalState();
+        playSfx('streamStop');
       } catch (err) {
-        toastStore.error(`Ekran paylaşımı durdurulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Ekran paylaşımı durdurulamadı.'));
         syncLocalState();
       }
     },
 
     async switchActiveDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string) {
       if (!room) return;
-      try {
-        const lp = room.localParticipant;
-        if (kind === 'videoinput') {
-          if (!lp || !lp.isCameraEnabled) {
-            return;
-          }
+      // Selecting a camera while it is off must only persist the choice — never
+      // silently turn the camera light on.
+      if (kind === 'videoinput' && !get({ subscribe }).isCameraOn) return;
+      const applyOutputSink = async () => {
+        if (kind !== 'audiooutput') return;
+        if (remoteAudioCtx && typeof (remoteAudioCtx as any).setSinkId === 'function') {
           try {
-            await room.switchActiveDevice(kind, deviceId);
-          } catch (err) {
-            console.warn('LiveKit switchActiveDevice video failed, re-publishing with new device:', err);
-            await lp.setCameraEnabled(false).catch(() => {});
-            await lp.setCameraEnabled(true, {
-              deviceId: { ideal: deviceId },
-              resolution: { width: 1280, height: 720, frameRate: 30 },
-            }).catch(() => {});
-          }
-        } else if (kind === 'audioinput') {
-          if (!lp || !lp.isMicrophoneEnabled) {
-            return;
-          }
-          await room.switchActiveDevice(kind, deviceId);
-        } else {
-          await room.switchActiveDevice(kind, deviceId);
+            await (remoteAudioCtx as any).setSinkId(deviceId);
+          } catch { /* AudioContext may not support setSinkId */ }
         }
+        if (typeof document === 'undefined') return;
+        const elements = document.querySelectorAll<HTMLAudioElement>('audio');
+        for (const el of Array.from(elements)) {
+          try {
+            if (typeof (el as any).setSinkId === 'function') {
+              await (el as any).setSinkId(deviceId);
+            }
+          } catch { /* element may not support sink selection */ }
+        }
+      };
+
+      try {
+        await room.switchActiveDevice(kind, deviceId);
+        if (kind === 'audioinput') {
+          audioOpts = await loadAudioOpts();
+          await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+          startLocalVad();
+        }
+        if (kind === 'videoinput') {
+          await new Promise(r => setTimeout(r, 100));
+          syncLocalState();
+        }
+        await applyOutputSink();
       } catch (err) {
         console.warn(`LiveKit switchActiveDevice failed (${kind}):`, err);
+        // Fallback: replace the published track ourselves so the device really changes.
+        try {
+          const lp = room.localParticipant;
+          if (kind === 'audioinput') {
+            audioOpts = await loadAudioOpts();
+            const cur = get({ subscribe });
+            let pttActive = false;
+            try {
+              pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+            } catch { /* default off */ }
+            if (cur.isMuted || cur.isDeafened || pttActive) {
+              return;
+            }
+            const switched = await enableMicrophoneWithFallback(room, {
+              ...audioOpts,
+              deviceId: { exact: deviceId },
+            });
+            if (switched) {
+              await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+            } else {
+              toastStore.error('Mikrofon değiştirilemedi — varsayılan cihaz da kullanılamıyor.');
+            }
+            startLocalVad();
+          } else if (kind === 'videoinput') {
+            // Real re-capture with the new device: unmuting an existing camera
+            // publication restarts it with the OLD constraints, so drop it first.
+            const camPub = lp.getTrackPublication(Track.Source.Camera);
+            if (camPub?.track) await lp.unpublishTrack(camPub.track).catch(() => {});
+            await enableCamera(deviceId).catch((cameraErr) => {
+              console.warn('[camera] device switch failed:', cameraErr);
+              toastStore.error(`Kamera değiştirilemedi: ${cameraErrorText(cameraErr)}`);
+            });
+            syncLocalState();
+          }
+        } catch (fallbackErr) {
+          console.warn(`Device switch fallback failed (${kind}):`, fallbackErr);
+        }
+        await applyOutputSink();
       }
+    },
+
+    /**
+     * Reload noise suppression, AEC, and Post-NS AGC settings and apply them
+     * live to the active microphone track without disconnecting the call.
+     */
+    async applyAudioProcessingSettings() {
+      // Re-read settings first so quick-dock toggles take effect immediately.
+      const fresh = await settingsApi.get().catch(() => currentMicSettings);
+      currentMicSettings = fresh;
+      audioOpts = await loadAudioOpts();
+      update((st) => ({ ...st, activeNoiseSuppression: resolveNoiseSuppressionMode(fresh) }));
+      await syncMicrophoneNoiseProcessor(room, currentMicSettings);
+    },
+
+    /**
+     * Rotate the media key when the voice channel's MLS epoch advances (e.g. a
+     * new member joins mid-call, a Welcome/Commit lands, or the app receives an
+     * `mls:commit` / `mls:welcome` / `mls:session-updated` event).
+     *
+     * The new call key is installed at a *new* key index. Keeping the previous
+     * epoch key at its old index is what lets receivers decrypt frames that were
+     * already in flight, instead of the hard cut that caused one-way/silent audio.
+     */
+    async refreshE2eeKey(channelId: string) {
+      const current = get({ subscribe });
+      const r = room;
+      const provider = activeKeyProvider;
+      if (!r || !provider || !current.isInCall || current.channelId !== channelId) {
+        return;
+      }
+      // Epoch events can arrive in bursts (welcome + commit + session-updated).
+      // Only the newest refresh may install a key, so an older/slower response
+      // can never roll the sender back to a previous epoch index.
+      const refreshSeq = ++e2eeRefreshSeq;
+      const superseded = () =>
+        refreshSeq !== e2eeRefreshSeq || room !== r || activeKeyProvider !== provider;
+      const delays = [0, 600, 1500];
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < delays.length; attempt++) {
+        if (delays[attempt] > 0) {
+          await new Promise((res) => setTimeout(res, delays[attempt]));
+          if (superseded()) return;
+        }
+        try {
+          const status = await mlsApi.channelStatus(channelId).catch(() => null);
+          if (superseded()) return;
+          const epoch =
+            status && Number.isFinite(status.epoch) ? Math.max(0, Math.trunc(status.epoch)) : null;
+
+          const nextKey = await mlsApi.callKey(channelId);
+          if (!nextKey) {
+            throw new Error('Boş E2EE arama anahtarı döndü.');
+          }
+          if (superseded()) return;
+          if (nextKey === e2eeKeyFingerprint && (epoch === null || epoch <= e2eeKeyIndex)) {
+            const ok = await ensureRoomE2ee(r);
+            if (!ok) throw new Error('E2EE room arm check failed');
+            return;
+          }
+          const nextKeyIndex = Math.max(e2eeKeyIndex + 1, epoch ?? 0);
+          await provider.setKey(base64ToBytes(nextKey), nextKeyIndex);
+          if (superseded()) return;
+          e2eeKeyIndex = nextKeyIndex;
+          e2eeKeyFingerprint = nextKey;
+          const ok = await ensureRoomE2ee(r);
+          if (!ok) throw new Error('E2EE room arm check failed');
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (superseded()) return;
+        }
+      }
+      console.error('MLS voice E2EE key rotation failed after retries — disconnecting', lastErr);
+      toastStore.error('Uçtan uca şifreleme (E2EE) anahtarı yenilenemediği için arama sonlandırıldı.');
+      await invoke('leave_voice_channel').catch(() => {});
+      const active = room;
+      room = null;
+      if (active) await active.disconnect().catch(() => {});
+      resetState();
     },
   };
 
@@ -1044,20 +2794,24 @@ function createMediaStore() {
     if (!room) return;
     const parts: ParticipantInfo[] = Array.from(room.remoteParticipants.values()).map(p => {
       let avatarHash: string | null = null;
+      let isBot = p.identity?.startsWith('bot-') ?? false;
       try {
         if (p.metadata) {
           const meta = JSON.parse(p.metadata);
           avatarHash = meta.avatarHash || meta.avatar_hash || null;
+          if (meta.isBot === true || meta.is_bot === true) isBot = true;
         }
       } catch { /* ignore */ }
       return {
         id: p.sid,
+        userId: p.identity ? p.identity.replace(/^bot-/, '') : p.sid,
         name: p.name ?? p.identity,
         avatarHash,
         isMuted: !p.isMicrophoneEnabled,
         isSpeaking: p.isSpeaking,
         isVideoOn: p.isCameraEnabled,
         isScreenSharing: p.isScreenShareEnabled,
+        isBot,
       };
     });
     update(s => ({ ...s, participants: parts }));

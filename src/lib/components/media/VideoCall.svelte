@@ -1,26 +1,34 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import type { Room, RemoteParticipant } from 'livekit-client';
-  import { Track } from 'livekit-client';
+  import { RoomEvent, Track } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { authStore } from '$lib/stores/auth';
   import { spaceStore } from '$lib/stores/spaces';
   import { uiStore } from '$lib/stores/ui';
   import { channelNameFor } from '$lib/utils/channel';
   import Icon from '../ui/Icon.svelte';
-  import ParticipantGrid from './ParticipantGrid.svelte';
+  import ParticipantGrid, { type ScreenShareEntry } from './ParticipantGrid.svelte';
+  import DevicePopover from './DevicePopover.svelte';
+  import AudioProcessingControls from './AudioProcessingControls.svelte';
+  import ScreenShareQualityPopover from './ScreenShareQualityPopover.svelte';
+  import SoundboardPopover from './SoundboardPopover.svelte';
   import ScreenShare from './ScreenShare.svelte';
-  import E2eeCallBadge from './E2eeCallBadge.svelte';
-  import ScreenShareModal from './ScreenShareModal.svelte';
-  import EffectsPanel from './EffectsPanel.svelte';
-  import { effectsStore } from '$lib/effects/store';
-  import { toastStore } from '$lib/stores/notifications';
-  import type { EffectBroadcastPayload } from '$lib/effects/types';
-  import { onEffectBroadcast, startBroadcastLoop, stopBroadcastLoop } from '$lib/effects/broadcast';
+  import WatchTogether from './WatchTogether.svelte';
+  import { initSoundboard } from '$lib/stores/soundboard';
+  import {
+    loadScreenShareQuality,
+    saveScreenShareQuality,
+    type ScreenShareQuality,
+  } from '$lib/utils/screenShareQuality';
+  import { callStore } from '$lib/stores/call';
+  import { settingsApi } from '$lib/api/tauri';
+
+  let { hideTopbar = false }: { hideTopbar?: boolean } = $props();
 
   const media = $derived($mediaStore);
   const spaces = $derived($spaceStore);
   const ui = $derived($uiStore);
-  const fx = $derived($effectsStore);
 
   const resolvedChannelName = $derived(
     (function() {
@@ -33,140 +41,291 @@
   let containerEl = $state<HTMLDivElement | null>(null);
   let room = $state<Room | null>(null);
   let remotes = $state<RemoteParticipant[]>([]);
-  let remoteScreenSharer = $state<RemoteParticipant | null>(null);
-  let screenShareModalOpen = $state(false);
-  let isFullscreen = $state(false);
-  let viewMode = $state<'grid' | 'speaker' | 'stage' | 'focus'>('grid');
-
-  function setViewMode(mode: 'grid' | 'speaker' | 'stage' | 'focus') {
-    viewMode = mode;
-  }
+  let screenQuality = $state<ScreenShareQuality>(loadScreenShareQuality());
   let audioPopOpen = $state(false);
-  let masterVolume = $state(100);
+  let masterVolume = $state(Math.round(mediaStore.getMasterVolume() * 100));
+  let deviceMenu = $state<'mic' | 'camera' | 'screen' | 'soundboard' | null>(null);
+  let pendingWatchSync = $state<Record<string, unknown> | null>(null);
+  const watchOpen = $derived(media.isInCall && ui.watchTogetherOpen);
+  let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
+    input: null,
+    output: null,
+    video: null,
+  });
 
-  // Katılım bildirimi state
-  let joinedHint = $state(false);
-  let joinedHintTimer: ReturnType<typeof setTimeout> | null = null;
+  // Discord-style focus & fullscreen stage state
+  let focusedTileId = $state<string | null>(null);
+  let hideOthers = $state(false);
+  let isNativeFullscreen = $state(false);
+  let isCssFullscreen = $state(false);
+  let fsChromeVisible = $state(true);
+  let fsIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Remote participant effect broadcasts (identity → payload)
-  let remoteEffects = $state<Map<string, EffectBroadcastPayload>>(new Map());
-  let broadcastCleanup = $state<(() => void) | null>(null);
+  // Watch Together + Screen Share co-viewing stage state
+  let stageMode = $state<'watch' | 'screen' | 'split'>('watch');
+  let activeScreenTileId = $state<string | null>(null);
+  let prevScreenShareCount = 0;
+
+  const isFullscreen = $derived(isNativeFullscreen || isCssFullscreen);
+
+  // Track revision counter bumped on LiveKit room events so derived screenShares stays reactive.
+  let trackRevCounter = 0;
+  let trackRev = $state(0);
+  let wiredRoom: Room | null = null;
+  let lastSyncRequestedRoom: Room | null = null;
+
+  $effect(() => {
+    const r = room;
+    const connState = media.connectionState;
+    if (!r) {
+      lastSyncRequestedRoom = null;
+      return;
+    }
+    if (connState === 'connected' && r !== lastSyncRequestedRoom) {
+      lastSyncRequestedRoom = r;
+      const myId = $authStore.identity?.id;
+      void mediaStore.sendRoomData({ type: 'WATCH_SYNC_REQUEST', senderUserId: myId });
+    }
+  });
 
   function syncParticipantsAndTracks() {
     const r = mediaStore.getRoom();
-    room = r;
+    if (r !== wiredRoom) {
+      room = r;
+    }
     if (!r) {
       remotes = [];
-      remoteScreenSharer = null;
+      trackRev = ++trackRevCounter;
+      return;
+    }
+    remotes = Array.from(r.remoteParticipants.values());
+    trackRev = ++trackRevCounter;
+  }
+
+  $effect(() => {
+    void media.connectionState;
+    void media.participants;
+    void media.isScreenSharing;
+    void media.isCameraOn;
+
+    const currentRoom = mediaStore.getRoom();
+    if (currentRoom !== wiredRoom) {
+      wiredRoom = currentRoom;
+      room = currentRoom;
+    }
+
+    syncParticipantsAndTracks();
+  });
+
+  $effect(() => {
+    const r = room;
+    if (!r) return;
+
+    const onRoomUpdate = () => {
+      syncParticipantsAndTracks();
+    };
+
+    r.on(RoomEvent.ParticipantConnected, onRoomUpdate);
+    r.on(RoomEvent.ParticipantDisconnected, onRoomUpdate);
+    r.on(RoomEvent.TrackPublished, onRoomUpdate);
+    r.on(RoomEvent.TrackUnpublished, onRoomUpdate);
+    r.on(RoomEvent.TrackSubscribed, onRoomUpdate);
+    r.on(RoomEvent.TrackUnsubscribed, onRoomUpdate);
+    r.on(RoomEvent.TrackMuted, onRoomUpdate);
+    r.on(RoomEvent.TrackUnmuted, onRoomUpdate);
+    r.on(RoomEvent.LocalTrackPublished, onRoomUpdate);
+    r.on(RoomEvent.LocalTrackUnpublished, onRoomUpdate);
+    r.on(RoomEvent.ConnectionStateChanged, onRoomUpdate);
+
+    return () => {
+      r.off(RoomEvent.ParticipantConnected, onRoomUpdate);
+      r.off(RoomEvent.ParticipantDisconnected, onRoomUpdate);
+      r.off(RoomEvent.TrackPublished, onRoomUpdate);
+      r.off(RoomEvent.TrackUnpublished, onRoomUpdate);
+      r.off(RoomEvent.TrackSubscribed, onRoomUpdate);
+      r.off(RoomEvent.TrackUnsubscribed, onRoomUpdate);
+      r.off(RoomEvent.TrackMuted, onRoomUpdate);
+      r.off(RoomEvent.TrackUnmuted, onRoomUpdate);
+      r.off(RoomEvent.LocalTrackPublished, onRoomUpdate);
+      r.off(RoomEvent.LocalTrackUnpublished, onRoomUpdate);
+      r.off(RoomEvent.ConnectionStateChanged, onRoomUpdate);
+    };
+  });
+
+  const activeScreenShares = $derived.by((): ScreenShareEntry[] => {
+    void trackRev;
+    const list: ScreenShareEntry[] = [];
+
+    if (media.isScreenSharing && room?.localParticipant) {
+      list.push({
+        tileId: 's:local',
+        participant: room.localParticipant,
+        isLocal: true,
+        identity: room.localParticipant.identity || 'local',
+      });
+    }
+
+    for (const p of remotes) {
+      const pub = p.getTrackPublication(Track.Source.ScreenShare);
+      if (pub && pub.isSubscribed && !pub.isMuted && pub.track) {
+        const identity = p.identity || p.sid;
+        list.push({
+          tileId: `s:${identity}`,
+          participant: p,
+          isLocal: false,
+          identity,
+        });
+      }
+    }
+
+    return list;
+  });
+
+  const validTileIds = $derived.by(() => {
+    const ids = new Set<string>();
+    ids.add('p:local');
+    for (const p of remotes) {
+      ids.add(`p:${p.identity || p.sid}`);
+    }
+    for (const s of activeScreenShares) {
+      ids.add(s.tileId);
+    }
+    return ids;
+  });
+
+  const isFocused = $derived(focusedTileId !== null && validTileIds.has(focusedTileId));
+  const otherTileCount = $derived(isFocused ? Math.max(0, validTileIds.size - 1) : 0);
+
+  const hasActiveScreenShare = $derived(activeScreenShares.length > 0);
+  const activeScreenShare = $derived.by(() =>
+    !hasActiveScreenShare
+      ? null
+      : (activeScreenShares.find((s) => s.tileId === activeScreenTileId) ?? activeScreenShares[0])
+  );
+  const coViewingActive = $derived(watchOpen && hasActiveScreenShare);
+  const effectiveStageMode = $derived<'watch' | 'screen' | 'split'>(
+    coViewingActive ? stageMode : 'watch'
+  );
+  const stripScreenShares = $derived(
+    coViewingActive && effectiveStageMode !== 'watch' && activeScreenShare
+      ? activeScreenShares.filter((s) => s.tileId !== activeScreenShare.tileId)
+      : activeScreenShares
+  );
+
+  $effect(() => {
+    const shares = activeScreenShares;
+    const isWatch = watchOpen;
+    if (!isWatch) {
+      stageMode = 'watch';
+      prevScreenShareCount = shares.length;
+      return;
+    }
+    if (shares.length === 0) {
+      activeScreenTileId = null;
+      stageMode = 'watch';
+      prevScreenShareCount = 0;
+      return;
+    }
+    if (!activeScreenTileId || !shares.some((s) => s.tileId === activeScreenTileId)) {
+      activeScreenTileId = shares[0].tileId;
+    }
+    if (shares.length > prevScreenShareCount) {
+      activeScreenTileId = shares[shares.length - 1].tileId;
+      if (stageMode === 'watch') {
+        stageMode = 'split';
+      }
+    }
+    prevScreenShareCount = shares.length;
+  });
+
+  $effect(() => {
+    if (focusedTileId !== null && !validTileIds.has(focusedTileId)) {
+      focusedTileId = null;
+      hideOthers = false;
+    }
+  });
+
+  function clearFsIdleTimer() {
+    if (fsIdleTimer) {
+      clearTimeout(fsIdleTimer);
+      fsIdleTimer = null;
+    }
+  }
+
+  function bumpFullscreenChrome() {
+    if (!isFullscreen) {
+      fsChromeVisible = true;
+      clearFsIdleTimer();
+      return;
+    }
+    fsChromeVisible = true;
+    clearFsIdleTimer();
+    fsIdleTimer = setTimeout(() => {
+      // Keep the dock/chrome up while a device/menu popover is still open, no
+      // matter which dock button it belongs to.
+      if (isFullscreen && !audioPopOpen && !deviceMenu) {
+        fsChromeVisible = false;
+      }
+    }, 2600);
+  }
+
+  $effect(() => {
+    const popoverOpen = !!(deviceMenu || audioPopOpen);
+    if (!isFullscreen) {
+      clearFsIdleTimer();
+      fsChromeVisible = true;
+      return;
+    }
+    if (popoverOpen) {
+      // Opening a popover cancels the idle countdown; closing it restarts it.
+      clearFsIdleTimer();
+      fsChromeVisible = true;
+      return;
+    }
+    bumpFullscreenChrome();
+  });
+
+  function focusTile(tileId: string) {
+    if (watchOpen && tileId.startsWith('s:')) {
+      activeScreenTileId = tileId;
+      stageMode = 'screen';
+      focusedTileId = null;
+      return;
+    }
+    focusedTileId = tileId;
+  }
+
+  function exitFocus() {
+    focusedTileId = null;
+    hideOthers = false;
+  }
+
+  function toggleHideOthers() {
+    if (!isFocused) return;
+    hideOthers = !hideOthers;
+  }
+
+  export async function toggleFullscreen() {
+    if (!containerEl) return;
+    if (isNativeFullscreen || isCssFullscreen) {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      isCssFullscreen = false;
       return;
     }
 
-    remotes = Array.from(r.remoteParticipants.values());
-    const sharer = remotes.find(p => {
-      const pub = p.getTrackPublication(Track.Source.ScreenShare);
-      return pub && (pub.isSubscribed || !pub.isMuted) && pub.track;
-    });
-    remoteScreenSharer = sharer ?? null;
-  }
-
-  // Reactive effect to watch room and participant updates + DataChannel wiring
-  $effect(() => {
-    const currentRoom = mediaStore.getRoom();
-    if (currentRoom !== room) {
-      broadcastCleanup?.();
-      broadcastCleanup = null;
-      remoteEffects = new Map();
-
-      room = currentRoom;
-      syncParticipantsAndTracks();
-
-      if (currentRoom) {
-        startBroadcastLoop(currentRoom);
-        const unsub = onEffectBroadcast(currentRoom, (payload) => {
-          remoteEffects = new Map(remoteEffects).set(payload.userId, payload);
-        });
-
-        const onParticipantChanged = () => {
-          syncParticipantsAndTracks();
-        };
-        currentRoom.on('participantConnected', onParticipantChanged);
-        currentRoom.on('participantDisconnected', onParticipantChanged);
-        currentRoom.on('activeSpeakersChanged', onParticipantChanged);
-        currentRoom.on('trackPublished', onParticipantChanged);
-        currentRoom.on('trackUnpublished', onParticipantChanged);
-        currentRoom.on('trackSubscribed', onParticipantChanged);
-        currentRoom.on('trackUnsubscribed', onParticipantChanged);
-
-        broadcastCleanup = () => {
-          unsub();
-          stopBroadcastLoop();
-          currentRoom.off('participantConnected', onParticipantChanged);
-          currentRoom.off('participantDisconnected', onParticipantChanged);
-          currentRoom.off('activeSpeakersChanged', onParticipantChanged);
-          currentRoom.off('trackPublished', onParticipantChanged);
-          currentRoom.off('trackUnpublished', onParticipantChanged);
-          currentRoom.off('trackSubscribed', onParticipantChanged);
-          currentRoom.off('trackUnsubscribed', onParticipantChanged);
-        };
+    try {
+      if (typeof containerEl.requestFullscreen === 'function') {
+        await containerEl.requestFullscreen();
+        if (document.fullscreenElement !== containerEl) {
+          isCssFullscreen = true;
+        }
+      } else {
+        isCssFullscreen = true;
       }
-    }
-  });
-
-  onMount(() => {
-    effectsStore.resetSession();
-    syncParticipantsAndTracks();
-
-    // Katılım bildirimi: CSS animasyonu 3sn'de bitiyor, 3.5sn sonra state değiştir
-    joinedHint = true;
-    if (joinedHintTimer) clearTimeout(joinedHintTimer);
-    joinedHintTimer = setTimeout(() => { joinedHint = false; }, 3500);
-
-    const interval = setInterval(syncParticipantsAndTracks, 500);
-
-    const onFullscreenChange = () => {
-      isFullscreen = !!document.fullscreenElement;
-    };
-    document.addEventListener('fullscreenchange', onFullscreenChange);
-
-    return () => {
-      clearInterval(interval);
-      document.removeEventListener('fullscreenchange', onFullscreenChange);
-      if (joinedHintTimer) clearTimeout(joinedHintTimer);
-      broadcastCleanup?.();
-      stopBroadcastLoop();
-      effectsStore.resetSession();
-    };
-  });
-
-  const localHasScreenTrack = $derived(
-    media.isScreenSharing && (room?.localParticipant.isScreenShareEnabled ?? false)
-  );
-
-  const hasAnyScreenShare = $derived(
-    localHasScreenTrack || !!remoteScreenSharer
-  );
-
-  let prevHasScreenShare = $state(false);
-  // Auto-switch to stage when a new screen share starts, or back to grid when it ends
-  $effect(() => {
-    if (hasAnyScreenShare && !prevHasScreenShare) {
-      if (viewMode === 'grid') {
-        viewMode = 'stage';
-      }
-    } else if (!hasAnyScreenShare && prevHasScreenShare) {
-      if (viewMode === 'stage' || viewMode === 'focus') {
-        viewMode = 'grid';
-      }
-    }
-    prevHasScreenShare = hasAnyScreenShare;
-  });
-
-  async function toggleFullscreen() {
-    if (!containerEl) return;
-    if (!document.fullscreenElement) {
-      await containerEl.requestFullscreen().catch(() => {});
-    } else {
-      await document.exitFullscreen().catch(() => {});
+    } catch {
+      isCssFullscreen = true;
     }
   }
 
@@ -174,270 +333,681 @@
     masterVolume = val;
     mediaStore.setMasterVolume(val / 100);
   }
+
+  onMount(() => {
+    syncParticipantsAndTracks();
+    void loadDeviceIds();
+    // Receiving soundboard sounds must work even if the popover was never opened.
+    initSoundboard();
+
+    const onFullscreenChange = () => {
+      isNativeFullscreen = !!containerEl && document.fullscreenElement === containerEl;
+      if (isNativeFullscreen) {
+        isCssFullscreen = false;
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'f' || e.key === 'F') {
+        if (e.ctrlKey || e.metaKey || e.altKey || $uiStore.openModal) return;
+        const el = e.target as HTMLElement | null;
+        const tag = el?.tagName?.toLowerCase();
+        if (el?.isContentEditable || (tag && ['input', 'textarea', 'select'].includes(tag))) return;
+        e.preventDefault();
+        void toggleFullscreen();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (audioPopOpen) { audioPopOpen = false; return; }
+        if (deviceMenu) { deviceMenu = null; return; }
+        if (watchOpen) { uiStore.setWatchTogetherOpen(false); return; }
+        if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); return; }
+        if (isCssFullscreen) {
+          e.preventDefault();
+          isCssFullscreen = false;
+        }
+      }
+    };
+
+    const onPointerDown = (e: MouseEvent) => {
+      if (!deviceMenu) return;
+      const target = e.target as Element | null;
+      if (!target) return;
+      if (target.closest('[data-popover-root]')) return;
+      if (target.closest('.ld-dock-anchor')) return;
+      deviceMenu = null;
+    };
+
+    const onSettingsUpdated = () => { void loadDeviceIds(); };
+    const unlistenWatchAutoOpen = mediaStore.onRoomData((payload) => {
+      if (!payload || typeof payload !== 'object') return;
+      const msg = payload as { type?: string; url?: string; senderUserId?: string };
+      if ((msg.type === 'WATCH_START' || msg.type === 'WATCH_SYNC_STATE') && msg.url) {
+        const myId = $authStore.identity?.id;
+        if (msg.senderUserId && myId && msg.senderUserId === myId) return;
+        if (!ui.watchTogetherOpen) {
+          pendingWatchSync = payload as Record<string, unknown>;
+          uiStore.setWatchTogetherOpen(true);
+        }
+      }
+    });
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
+    document.addEventListener('mousedown', onPointerDown, true);
+
+    return () => {
+      clearFsIdleTimer();
+      unlistenWatchAutoOpen();
+      document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
+      document.removeEventListener('mousedown', onPointerDown, true);
+    };
+  });
+
+  async function loadDeviceIds() {
+    try {
+      const s = await settingsApi.get();
+      deviceIds = {
+        input: s.inputDeviceId ?? null,
+        output: s.outputDeviceId ?? null,
+        video: s.videoDeviceId ?? null,
+      };
+      const outVol = (s as { outputVolume?: number }).outputVolume;
+      if (outVol !== undefined) {
+        const clampedVol = Math.min(100, Math.max(0, Math.round(outVol)));
+        masterVolume = clampedVol;
+        mediaStore.setMasterVolume(clampedVol / 100);
+      }
+    } catch { /* defaults */ }
+  }
+
+  async function pickDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string) {
+    deviceIds = {
+      input: kind === 'audioinput' ? deviceId : deviceIds.input,
+      output: kind === 'audiooutput' ? deviceId : deviceIds.output,
+      video: kind === 'videoinput' ? deviceId : deviceIds.video,
+    };
+    // Persist FIRST: mediaStore.switchActiveDevice re-reads settings through
+    // loadAudioOpts(), so switching before the save made it read the old device
+    // and could unmute/enable fallback capture with the previous constraints.
+    try {
+      const s = await settingsApi.get();
+      const patch =
+        kind === 'audioinput'
+          ? { inputDeviceId: deviceId }
+          : kind === 'audiooutput'
+            ? { outputDeviceId: deviceId }
+            : { videoDeviceId: deviceId };
+      await settingsApi.update({ ...s, ...patch });
+      window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
+    } catch { /* persistence best effort */ }
+    try {
+      await mediaStore.switchActiveDevice(kind, deviceId);
+    } catch { /* best effort */ }
+  }
+
+  async function updateScreenQuality(next: ScreenShareQuality) {
+    screenQuality = next;
+    // Persist even when not currently sharing: the next share must start with
+    // this preset instead of silently keeping the previous one.
+    saveScreenShareQuality(next);
+    if (media.isScreenSharing) await mediaStore.applyScreenShareQuality(next);
+  }
+
+  async function toggleScreenShareDirect() {
+    if (media.isScreenSharing) {
+      await mediaStore.stopScreenShare();
+    } else {
+      await mediaStore.startScreenShare();
+    }
+  }
+
+  function toggleDeviceMenu(menu: 'mic' | 'camera' | 'screen' | 'soundboard') {
+    deviceMenu = deviceMenu === menu ? null : menu;
+  }
+
+  onDestroy(() => {
+    clearFsIdleTimer();
+  });
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="veil-video-call"
+  class:is-fullscreen={isFullscreen}
+  class:css-fullscreen={isCssFullscreen}
+  class:is-focused={isFocused}
+  class:fs-chrome-hidden={isFullscreen && !fsChromeVisible}
   bind:this={containerEl}
+  onmousemove={bumpFullscreenChrome}
+  onmousedown={bumpFullscreenChrome}
   role="region"
   aria-label="Görüntülü görüşme"
 >
-  <!-- Top Bar -->
-  <header class="veil-vc-topbar">
-    <div class="veil-vc-topbar-left">
-      <E2eeCallBadge />
-      <span class="veil-vc-room">
-        <Icon name="volume" size={14} />
-        <span class="veil-vc-room-title">{resolvedChannelName}</span>
-        <span class="veil-vc-count">· {Math.max(1, remotes.length + 1)} kişi</span>
-      </span>
-    </div>
+  <!-- Top Bar (Shown in DM/floating stage or fullscreen; hidden inside voice channels where ChatView provides the single 48px header) -->
+  {#if (!hideTopbar || isFullscreen) && !(isFullscreen && isFocused)}
+    <header class="veil-vc-topbar">
+      <div class="veil-vc-topbar-left">
+        <span class="veil-vc-room">
+          <Icon name="volume" size={14} />
+          <span class="veil-vc-room-title">{resolvedChannelName}</span>
+        </span>
+        <span
+          class="veil-vc-e2ee-lock"
+          title={media.isE2ee ? 'Uçtan Uca Şifreli (E2EE)' : 'E2EE Bekleniyor'}
+          aria-label="Uçtan Uca Şifreli (E2EE)"
+          role="status"
+        >
+          <Icon name="lock" size={13} />
+        </span>
+      </div>
 
-    <div class="veil-vc-topbar-right">
-      <!-- Interactive View Switcher -->
-      <div class="veil-view-switcher" role="group" aria-label="Görünüm modu">
-        {#if hasAnyScreenShare}
+      <div class="veil-vc-topbar-right">
+        {#if isFocused}
+          {#if otherTileCount > 0}
+            <button
+              type="button"
+              class="veil-topbar-pill-btn"
+              class:active={hideOthers}
+              onclick={toggleHideOthers}
+              title={hideOthers ? 'Diğer Katılımcıları Göster' : 'Diğer Katılımcıları Gizle'}
+              aria-label={hideOthers ? 'Diğer katılımcıları göster' : 'Diğer katılımcıları gizle'}
+              aria-pressed={hideOthers}
+            >
+              <Icon name={hideOthers ? 'eye' : 'eye-off'} size={13} />
+              <span>{hideOthers ? `Katılımcıları Göster (${otherTileCount})` : 'Diğerlerini Gizle'}</span>
+            </button>
+          {/if}
+
           <button
-            class="veil-view-btn"
-            class:active={viewMode === 'stage'}
-            onclick={() => setViewMode('stage')}
-            title="Sahne Modu (Yayın + Katılımcılar)"
+            type="button"
+            class="veil-topbar-pill-btn"
+            onclick={exitFocus}
+            title="Odaktan Çık (Eşit Görünüm)"
+            aria-label="Odaktan çık"
           >
-            <Icon name="layout" size={13} />
-            <span>Sahne</span>
-          </button>
-          <button
-            class="veil-view-btn"
-            class:active={viewMode === 'focus'}
-            onclick={() => setViewMode('focus')}
-            title="Yayın Odak Modu"
-          >
-            <Icon name="monitor" size={13} />
-            <span>Yayın</span>
+            <Icon name="grid" size={13} />
+            <span>Odaktan Çık</span>
           </button>
         {/if}
 
-        <button
-          class="veil-view-btn"
-          class:active={viewMode === 'grid'}
-          onclick={() => setViewMode('grid')}
-          title="Izgara Modu"
-        >
-          <Icon name="grid" size={13} />
-          <span>Izgara</span>
-        </button>
-
-        <button
-          class="veil-view-btn"
-          class:active={viewMode === 'speaker'}
-          onclick={() => setViewMode('speaker')}
-          title="Konuşmacı / Odak Modu"
-        >
-          <Icon name="user" size={13} />
-          <span>Konuşmacı</span>
-        </button>
       </div>
+    </header>
+  {/if}
 
-      <button
-        class="veil-topbar-action-btn"
-        onclick={toggleFullscreen}
-        title={isFullscreen ? 'Tam Ekrandan Çık' : 'Tam Ekran Yap'}
-        aria-label="Tam ekran"
-      >
-        <Icon name={isFullscreen ? 'minimize-2' : 'maximize-2'} size={15} />
-      </button>
-    </div>
-  </header>
+  <!-- Main Unified Discord Call & Stream Stage -->
+  <main class="veil-vc-content" class:watch-active={watchOpen}>
+    {#if watchOpen}
+      {#if coViewingActive}
+        <div class="veil-vc-stage-bar" role="toolbar" aria-label="Sahne görünüm modu">
+          <div class="veil-vc-stage-modes">
+            <button
+              type="button"
+              class="veil-stage-mode-btn"
+              class:active={effectiveStageMode === 'watch'}
+              onclick={() => (stageMode = 'watch')}
+            >
+              Birlikte İzle
+            </button>
+            <button
+              type="button"
+              class="veil-stage-mode-btn"
+              class:active={effectiveStageMode === 'split'}
+              onclick={() => (stageMode = 'split')}
+            >
+              Yan Yana
+            </button>
+            <button
+              type="button"
+              class="veil-stage-mode-btn"
+              class:active={effectiveStageMode === 'screen'}
+              onclick={() => (stageMode = 'screen')}
+            >
+              Ekran Paylaşımı
+            </button>
+          </div>
 
-  <!-- Main Stage Content -->
-  <main class="veil-vc-content">
-    {#if viewMode === 'stage' && hasAnyScreenShare}
-      <div class="veil-vc-stage">
-        <div class="veil-vc-stage-main">
-          {#if localHasScreenTrack}
-            <ScreenShare participant={room?.localParticipant ?? null} isLocal />
-          {:else if remoteScreenSharer}
-            <ScreenShare participant={remoteScreenSharer} />
+          <div class="veil-vc-stage-bar-right">
+            {#if activeScreenShares.length > 1}
+              <div class="veil-vc-stream-chips" role="group" aria-label="Aktif ekran paylaşımları">
+                {#each activeScreenShares as share (share.tileId)}
+                  <button
+                    type="button"
+                    class="veil-stage-chip"
+                    class:active={activeScreenShare?.tileId === share.tileId}
+                    onclick={() => {
+                      activeScreenTileId = share.tileId;
+                      if (stageMode === 'watch') stageMode = 'split';
+                    }}
+                  >
+                    {share.isLocal ? 'Senin Yayının' : (share.participant.name ?? share.participant.identity)}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            <button
+              type="button"
+              class="veil-stage-split-toggle"
+              class:active={effectiveStageMode === 'split'}
+              onclick={() => (stageMode = effectiveStageMode === 'split' ? 'screen' : 'split')}
+              title={effectiveStageMode === 'split' ? 'Tek Ekran Moduna Geç' : 'Yan Yana İzle'}
+            >
+              <Icon name={effectiveStageMode === 'split' ? 'maximize-2' : 'grid'} size={13} />
+              <span>{effectiveStageMode === 'split' ? 'Tek Ekran' : 'Yan Yana'}</span>
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      <div class="veil-vc-stage-grid mode-{effectiveStageMode}">
+        <div
+          class="veil-vc-watch-slot"
+          class:is-minimized={effectiveStageMode === 'screen'}
+        >
+          <WatchTogether
+            initialSync={pendingWatchSync}
+            onclose={() => {
+              pendingWatchSync = null;
+              uiStore.setWatchTogetherOpen(false);
+            }}
+          />
+          {#if effectiveStageMode === 'screen'}
+            <button
+              type="button"
+              class="veil-vc-watch-mini-overlay"
+              onclick={() => (stageMode = 'watch')}
+              title="Birlikte İzle'yi ana sahneye getir"
+              aria-label="Birlikte İzle'yi ana sahneye getir"
+            >
+              <span class="veil-vc-watch-mini-pill">
+                <Icon name="maximize-2" size={12} />
+                <span>Birlikte İzle</span>
+              </span>
+            </button>
           {/if}
         </div>
-        <div class="veil-vc-stage-side">
+
+        {#if coViewingActive && effectiveStageMode !== 'watch' && activeScreenShare}
+          <div class="veil-vc-screen-slot">
+            <ScreenShare
+              participant={activeScreenShare.participant}
+              isLocal={activeScreenShare.isLocal}
+              {room}
+              focused
+              isStageFullscreen={isFullscreen}
+              onExitFocus={() => (stageMode = 'watch')}
+              onDoubleClick={toggleFullscreen}
+              onToggleFullscreen={toggleFullscreen}
+            />
+          </div>
+        {/if}
+
+        <div class="veil-vc-grid is-strip">
           <ParticipantGrid
             participants={remotes}
             localParticipant={room?.localParticipant ?? null}
+            screenShares={stripScreenShares}
             {room}
-            compact
-            {remoteEffects}
+            focusedTileId={null}
+            {hideOthers}
+            {isFullscreen}
+            stripMode={true}
+            onFocusTile={focusTile}
+            onExitFocus={exitFocus}
+            onToggleHideOthers={toggleHideOthers}
+            onToggleFullscreen={toggleFullscreen}
           />
         </div>
       </div>
-    {:else if viewMode === 'focus' && hasAnyScreenShare}
-      <div class="veil-vc-focus">
-        {#if localHasScreenTrack}
-          <ScreenShare participant={room?.localParticipant ?? null} isLocal />
-        {:else if remoteScreenSharer}
-          <ScreenShare participant={remoteScreenSharer} />
-        {/if}
-      </div>
     {:else}
-      <div class="veil-vc-grid-wrap">
+      <div class="veil-vc-grid">
         <ParticipantGrid
           participants={remotes}
           localParticipant={room?.localParticipant ?? null}
+          screenShares={activeScreenShares}
           {room}
-          viewMode={viewMode === 'speaker' ? 'speaker' : 'grid'}
-          {remoteEffects}
+          focusedTileId={isFocused ? focusedTileId : null}
+          {hideOthers}
+          {isFullscreen}
+          stripMode={false}
+          onFocusTile={focusTile}
+          onExitFocus={exitFocus}
+          onToggleHideOthers={toggleHideOthers}
+          onToggleFullscreen={toggleFullscreen}
         />
-        {#if joinedHint && remotes.length === 0 && media.connectionState === 'connected'}
-          <div class="veil-vc-empty-hint joined-hint" role="status">
-            Ses kanalına bağlandın — diğer üyeler katıldığında burada görünür.
-          </div>
-        {/if}
       </div>
     {/if}
   </main>
 
-  <!-- Centered Floating Glass Controls Dock -->
-  <div class="veil-voice-controls" role="toolbar" aria-label="Arama kontrolleri">
-    <!-- Mic Toggle -->
-    <button
-      class="veil-voice-btn"
-      class:active={!media.isMuted}
-      class:danger={media.isMuted}
-      class:speaking={media.isSpeaking && !media.isMuted}
-      onclick={() => mediaStore.toggleMute()}
-      title={media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat'}
-      aria-label={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
-      aria-pressed={!media.isMuted}
-    >
-      <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={19} />
-    </button>
 
-    <!-- Deafen Toggle -->
-    <button
-      class="veil-voice-btn"
-      class:active={!media.isDeafened}
-      class:danger={media.isDeafened}
-      onclick={() => mediaStore.toggleDeafen()}
-      title={media.isDeafened ? 'Kulaklığı Aç' : 'Kulaklığı Kapat'}
-      aria-label={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
-      aria-pressed={!media.isDeafened}
-    >
-      <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={19} />
-    </button>
-
-    <!-- Camera Toggle -->
-    <button
-      class="veil-voice-btn"
-      class:active={media.isCameraOn}
-      class:danger={!media.isCameraOn}
-      onclick={() => mediaStore.toggleCamera()}
-      title={media.isCameraOn ? 'Kamerayı Kapat' : 'Kamerayı Aç'}
-      aria-label="Kamerayı aç/kapat"
-      aria-pressed={media.isCameraOn}
-    >
-      <Icon name={media.isCameraOn ? 'camera' : 'camera-off'} size={19} />
-    </button>
-
-    <!-- Screen Share Toggle -->
-    <button
-      class="veil-voice-btn"
-      class:active={media.isScreenSharing}
-      class:danger={!media.isScreenSharing}
-      onclick={() => {
-        if (media.isScreenSharing) {
-          mediaStore.stopScreenShare();
-        } else {
-          screenShareModalOpen = true;
-        }
-      }}
-      title="Ekran Paylaşımı"
-      aria-label="Ekran paylaşımını aç/kapat"
-      aria-pressed={media.isScreenSharing}
-    >
-      <Icon name="monitor" size={19} />
-    </button>
-
-    <!-- Effects Toggle -->
-    <button
-      class="veil-voice-btn"
-      class:active={fx.activeEffects.length > 0 || fx.activeEffect !== null}
-      onclick={() => {
-        if (!media.isCameraOn) {
-          toastStore.info('Efekt kullanmak için kamerayı açman gerekiyor');
-          return;
-        }
-        effectsStore.togglePanel();
-      }}
-      title={media.isCameraOn ? (fx.activeEffects.length > 0 ? `${fx.activeEffects.length} Efekt Aktif` : 'Efektler') : 'Efektler (Kamera Kapalı)'}
-      aria-label="Efektleri aç/kapat"
-      aria-pressed={fx.activeEffects.length > 0 || fx.activeEffect !== null}
-    >
-      <Icon name="sparkle" size={19} />
-    </button>
-
-    <!-- Master Volume Popover -->
-    <div class="veil-vc-popover-wrap">
+  <!-- 3-Region Minimalist Discord Voice Footer -->
+  <div class="veil-vc-dock-wrap">
+    {#if ui.activeSpaceId}
       <button
-        class="veil-voice-btn"
-        class:active={audioPopOpen}
-        onclick={() => (audioPopOpen = !audioPopOpen)}
-        title="Ses Düzeyi & Ayarları"
-        aria-label="Ses düzeyi ve ayarları"
+        type="button"
+        class="ld-dock-circle-btn"
+        onclick={() => uiStore.openModal('invite', { spaceId: ui.activeSpaceId, channelId: media.channelId })}
+        title="Sesli Sohbete Davet Et"
+        aria-label="Sesli sohbete davet et"
       >
-        <Icon name="volume" size={19} />
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+          <circle cx="8.5" cy="7" r="4" />
+          <line x1="20" y1="8" x2="20" y2="14" />
+          <line x1="23" y1="11" x2="17" y2="11" />
+        </svg>
       </button>
+    {:else}
+      <div class="ld-dock-side-spacer" aria-hidden="true"></div>
+    {/if}
 
-      {#if audioPopOpen}
-        <div class="veil-audio-pop-backdrop" onclick={() => (audioPopOpen = false)} aria-hidden="true"></div>
-        <div class="veil-audio-pop" role="dialog" aria-label="Genel ses düzeyi">
-          <div class="veil-audio-pop-header">
-            <span class="veil-audio-pop-title">Genel Ses Düzeyi</span>
-            <span class="veil-audio-pop-val">%{masterVolume}</span>
-          </div>
-          <div class="veil-audio-pop-row">
-            <Icon name={masterVolume === 0 ? 'volume-x' : 'volume'} size={15} />
-            <input
-              type="range"
-              min="0"
-              max="100"
-              value={masterVolume}
-              oninput={(e) => applyMasterVolume(Number((e.target as HTMLInputElement).value))}
-              class="veil-slider"
-              aria-label="Genel ses düzeyi"
+    <div class="ld-voice-dock-center" role="toolbar" aria-label="Arama kontrolleri">
+      <!-- Group 1: Mic + Camera -->
+      <div class="ld-dock-group">
+        <div class="ld-dock-split">
+          <button
+            type="button"
+            class="ld-dock-btn"
+            class:muted={media.isMuted}
+            class:speaking={media.isSpeaking && !media.isMuted}
+            onclick={() => mediaStore.toggleMute()}
+            title={media.isMuted ? 'Mikrofonu Aç' : 'Mikrofonu Kapat'}
+            aria-label={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            aria-pressed={!media.isMuted}
+          >
+            <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={18} />
+          </button>
+          <div class="ld-dock-anchor">
+            <button
+              type="button"
+              class="ld-dock-arrow"
+              class:active={deviceMenu === 'mic'}
+              title="Mikrofon cihazı seç"
+              aria-label="Mikrofon cihazı seç"
+              onclick={() => toggleDeviceMenu('mic')}
+            >
+              <Icon name={deviceMenu === 'mic' ? 'chevron-down' : 'chevron-up'} size={12} />
+            </button>
+            <DevicePopover
+              open={deviceMenu === 'mic'}
+              kind="audioinput"
+              currentDeviceId={deviceIds.input}
+              onselect={(id) => void pickDevice('audioinput', id)}
+              onclose={() => (deviceMenu = null)}
             />
           </div>
-          <button
-            class="btn btn-secondary btn-sm"
-            style="width:100%; font-size: var(--text-xs); margin-top:4px;"
-            onclick={() => { audioPopOpen = false; uiStore.openModal('settings', { tab: 'audio-video' }); }}
-          >
-            <Icon name="settings" size={13} />
-            Gelişmiş Ses Ayarları
-          </button>
         </div>
-      {/if}
+
+        <span class="ld-dock-group-sep" aria-hidden="true"></span>
+
+        <div class="ld-dock-split">
+          <button
+            type="button"
+            class="ld-dock-btn"
+            class:feature-on={media.isCameraOn}
+            onclick={() => mediaStore.toggleCamera()}
+            title={media.isCameraOn ? 'Kamerayı Kapat' : 'Kamerayı Aç'}
+            aria-label="Kamerayı aç/kapat"
+            aria-pressed={media.isCameraOn}
+          >
+            <Icon name={media.isCameraOn ? 'camera' : 'camera-off'} size={18} />
+          </button>
+          <div class="ld-dock-anchor">
+            <button
+              type="button"
+              class="ld-dock-arrow"
+              class:active={deviceMenu === 'camera'}
+              title="Kamera cihazı seç"
+              aria-label="Kamera cihazı seç"
+              onclick={() => toggleDeviceMenu('camera')}
+            >
+              <Icon name={deviceMenu === 'camera' ? 'chevron-down' : 'chevron-up'} size={12} />
+            </button>
+            <DevicePopover
+              open={deviceMenu === 'camera'}
+              kind="videoinput"
+              currentDeviceId={deviceIds.video}
+              onselect={(id) => void pickDevice('videoinput', id)}
+              onclose={() => (deviceMenu = null)}
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- Group 2: Screen Share | Watch Together | Soundboard | More -->
+      <div class="ld-dock-group">
+        <div class="ld-dock-split">
+          <button
+            type="button"
+            class="ld-dock-btn"
+            class:feature-on={media.isScreenSharing}
+            onclick={() => void toggleScreenShareDirect()}
+            title={media.isScreenSharing ? 'Ekran Paylaşımını Durdur' : 'Ekran Paylaş'}
+            aria-label="Ekran paylaşımını aç/kapat"
+            aria-pressed={media.isScreenSharing}
+          >
+            <Icon name="monitor" size={18} />
+          </button>
+          <div class="ld-dock-anchor">
+            <button
+              type="button"
+              class="ld-dock-arrow"
+              class:active={deviceMenu === 'screen'}
+              title="Yayın kalitesi"
+              aria-label="Yayın kalitesi seçenekleri"
+              onclick={() => toggleDeviceMenu('screen')}
+            >
+              <Icon name={deviceMenu === 'screen' ? 'chevron-down' : 'chevron-up'} size={12} />
+            </button>
+            <ScreenShareQualityPopover
+              open={deviceMenu === 'screen'}
+              quality={screenQuality}
+              onchange={(q) => void updateScreenQuality(q)}
+            />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="ld-dock-btn"
+          class:feature-on={watchOpen}
+          disabled={!media.isInCall}
+          onclick={() => uiStore.toggleWatchTogether()}
+          title="Birlikte İzle"
+          aria-label="Birlikte izle"
+          aria-pressed={watchOpen}
+        >
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z" />
+            <path d="m6.2 5.3 3.1 3.9" />
+            <path d="m12.4 3.4 3.1 4" />
+            <path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+          </svg>
+        </button>
+
+        <div class="ld-dock-anchor ld-dock-anchor-bare">
+          <button
+            type="button"
+            class="ld-dock-btn"
+            data-soundboard-trigger
+            class:feature-on={deviceMenu === 'soundboard'}
+            disabled={!media.isInCall}
+            onclick={() => toggleDeviceMenu('soundboard')}
+            title={media.isInCall ? 'Ses Tahtası' : 'Ses tahtası için aramaya katıl'}
+            aria-label="Ses tahtası"
+            aria-expanded={deviceMenu === 'soundboard'}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 18V5l12-2v13" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="16" r="3" />
+            </svg>
+          </button>
+          <SoundboardPopover
+            open={deviceMenu === 'soundboard'}
+            align="center"
+            onclose={() => (deviceMenu = null)}
+          />
+        </div>
+
+        <div class="veil-vc-popover-wrap">
+          <button
+            type="button"
+            class="ld-dock-btn"
+            class:feature-on={audioPopOpen}
+            onclick={() => (audioPopOpen = !audioPopOpen)}
+            title="Ses Düzeyi & Gelişmiş Ayarlar"
+            aria-label="Diğer ses ayarları"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <circle cx="5" cy="12" r="2" />
+              <circle cx="12" cy="12" r="2" />
+              <circle cx="19" cy="12" r="2" />
+            </svg>
+          </button>
+
+          {#if audioPopOpen}
+            <div class="veil-audio-pop-backdrop" onclick={() => (audioPopOpen = false)} aria-hidden="true"></div>
+            <div class="veil-audio-pop" role="dialog" aria-label="Genel ses düzeyi">
+              <div class="veil-audio-pop-header">
+                <span class="veil-audio-pop-title">Genel Ses Düzeyi</span>
+                <span class="veil-audio-pop-val">%{masterVolume}</span>
+              </div>
+              <div class="veil-audio-pop-row">
+                <Icon name={masterVolume === 0 ? 'volume-x' : 'volume'} size={15} />
+                <input
+                  type="range"
+                  min="0"
+                  max="100"
+                  value={masterVolume}
+                  oninput={(e) => applyMasterVolume(Number((e.target as HTMLInputElement).value))}
+                  class="veil-slider"
+                  aria-label="Genel ses düzeyi"
+                />
+              </div>
+              <div class="veil-audio-pop-processing">
+                <AudioProcessingControls open={audioPopOpen} inline />
+              </div>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                style="width:100%; font-size: var(--text-xs); margin-top:4px;"
+                onclick={() => { audioPopOpen = false; uiStore.openModal('settings', { tab: 'audio-video' }); }}
+              >
+                <Icon name="settings" size={13} />
+                Gelişmiş Ses Ayarları
+              </button>
+            </div>
+          {/if}
+        </div>
+
+        {#if isFocused && otherTileCount > 0}
+          <button
+            type="button"
+            class="ld-dock-btn"
+            class:feature-on={hideOthers}
+            onclick={toggleHideOthers}
+            title={hideOthers ? 'Diğer Katılımcıları Göster' : 'Diğer Katılımcıları Gizle'}
+            aria-label={hideOthers ? 'Diğer katılımcıları göster' : 'Diğer katılımcıları gizle'}
+            aria-pressed={hideOthers}
+          >
+            <Icon name={hideOthers ? 'eye' : 'eye-off'} size={17} />
+          </button>
+        {/if}
+      </div>
+
+      <!-- Disconnect Pill -->
+      <button
+        type="button"
+        class="ld-dock-disconnect"
+        onclick={() => {
+          if (mediaStore.getCallPeerId()) void callStore.end();
+          else void mediaStore.leaveVoice();
+        }}
+        title="Bağlantıyı Kes"
+        aria-label="Sesli aramadan ayrıl"
+      >
+        <Icon name="phone-off" size={19} />
+      </button>
     </div>
 
-    <!-- Disconnect / End Call Button -->
     <button
-      class="veil-voice-btn danger end-call"
-      onclick={() => mediaStore.leaveVoice()}
-      title="Aramayı Bitir"
-      aria-label="Sesli aramadan ayrıl"
+      type="button"
+      class="ld-dock-circle-btn"
+      onclick={() => void toggleFullscreen()}
+      title={isFullscreen ? 'Tam Ekrandan Çık (F)' : 'Tam Ekran (F)'}
+      aria-label={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}
     >
-      <Icon name="phone-off" size={19} />
+      <Icon name={isFullscreen ? 'minimize-2' : 'maximize-2'} size={17} />
     </button>
   </div>
 
-  <ScreenShareModal
-    open={screenShareModalOpen}
-    onClose={() => (screenShareModalOpen = false)}
-  />
-
-  <EffectsPanel />
 </div>
 
 <style>
+  .ld-dock-split {
+    display: inline-flex;
+    align-items: stretch;
+    background: transparent;
+    border: none;
+    border-radius: 10px;
+    overflow: visible;
+  }
+  .ld-dock-split .ld-dock-btn {
+    border: 0;
+    border-radius: 10px 0 0 10px;
+    background: transparent;
+  }
+  .ld-dock-split .ld-dock-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .ld-dock-anchor {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+  }
+  .ld-dock-anchor-bare {
+    border-left: 0;
+  }
+  .ld-dock-arrow {
+    width: 18px;
+    min-height: 30px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 0 8px 8px 0;
+    background: transparent;
+    color: #949ba4;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .ld-dock-arrow:hover,
+  .ld-dock-arrow.active {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+  }
+
+  .veil-vc-dock-wrap {
+    z-index: var(--z-popover);
+    flex-shrink: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 20px;
+    box-sizing: border-box;
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+  .veil-audio-pop-processing {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid #1e232d;
+  }
+
   .veil-video-call {
     display: flex;
     flex-direction: column;
@@ -445,109 +1015,124 @@
     width: 100%;
     min-height: 0;
     min-width: 0;
-    background: var(--veil-bg-void, #08090f);
+    background: #0b0c0e;
     position: relative;
     overflow: hidden;
   }
 
+  .veil-video-call.css-fullscreen {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: var(--z-modal);
+  }
+
   .veil-vc-topbar {
+    height: 48px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-3, 12px);
-    padding: 8px 16px;
-    border-bottom: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.08));
-    background: color-mix(in srgb, var(--veil-bg-surface, #0f121d) 94%, transparent);
-    backdrop-filter: blur(12px);
+    gap: 12px;
+    padding: 0 16px;
+    border-bottom: none;
+    background: transparent;
     flex-shrink: 0;
-    z-index: 10;
+    z-index: var(--z-dock);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+  }
+
+  .veil-video-call.is-fullscreen .veil-vc-topbar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    background: linear-gradient(to bottom, rgba(11, 12, 14, 0.85) 0%, rgba(11, 12, 14, 0.3) 75%, transparent 100%);
+    border-bottom: none;
+  }
+
+  .veil-video-call.is-fullscreen.fs-chrome-hidden .veil-vc-topbar {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-6px);
+  }
+
+  .veil-video-call.is-fullscreen:not(.fs-chrome-hidden) :global(.veil-focus-overlay),
+  .veil-video-call.is-fullscreen:not(.fs-chrome-hidden) :global(.veil-screen-overlay) {
+    opacity: 1;
+  }
+
+  .veil-video-call.is-fullscreen.fs-chrome-hidden :global(.veil-focus-overlay),
+  .veil-video-call.is-fullscreen.fs-chrome-hidden :global(.veil-screen-overlay),
+  .veil-video-call.is-fullscreen.fs-chrome-hidden :global(.veil-reveal-others-pill) {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+
+  .veil-video-call.is-fullscreen.fs-chrome-hidden .veil-vc-content {
+    cursor: none;
   }
 
   .veil-vc-topbar-left {
     display: flex;
     align-items: center;
-    gap: var(--space-3, 12px);
+    gap: 8px;
     min-width: 0;
   }
 
   .veil-vc-topbar-right {
     display: flex;
     align-items: center;
-    gap: var(--space-2, 8px);
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .veil-vc-room {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: var(--text-sm, 13px);
+    gap: 7px;
+    font-size: 13.5px;
     font-weight: 600;
-    color: var(--veil-text-primary, #f8fafc);
+    color: #f3f4f6;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .veil-vc-count {
-    color: var(--veil-text-muted, #94a3b8);
-    font-weight: 500;
-    font-size: var(--text-xs, 12px);
-  }
-
-  .veil-view-switcher {
+  .veil-vc-e2ee-lock {
+    color: #949ba4;
     display: inline-flex;
     align-items: center;
-    background: var(--veil-bg-elevated, #161b2a);
-    border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.1));
-    border-radius: var(--radius-md, 8px);
-    padding: 3px;
-    gap: 3px;
+    flex-shrink: 0;
   }
 
-  .veil-view-btn {
+  .veil-topbar-pill-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
-    border-radius: 6px;
-    font-size: var(--text-xs, 12px);
-    font-weight: 600;
-    color: var(--veil-text-secondary, #94a3b8);
-    background: transparent;
-    border: none;
-    cursor: pointer;
-    transition: all 0.15s cubic-bezier(0.2, 0, 0, 1);
-  }
-
-  .veil-view-btn:hover {
-    color: var(--veil-text-primary, #f8fafc);
-    background: rgba(255, 255, 255, 0.08);
-  }
-
-  .veil-view-btn.active {
-    color: #fff;
-    background: var(--veil-brand, #7c3aed);
-    box-shadow: 0 2px 8px color-mix(in srgb, var(--veil-brand, #7c3aed) 40%, transparent);
-  }
-
-  .veil-topbar-action-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 30px;
+    gap: 6px;
     height: 30px;
-    border-radius: var(--radius-md, 8px);
-    border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.1));
-    background: var(--veil-bg-elevated, #161b2a);
-    color: var(--veil-text-secondary, #94a3b8);
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid #222732;
+    background: #14181f;
+    color: #9ca3af;
+    font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    white-space: nowrap;
   }
 
-  .veil-topbar-action-btn:hover {
-    color: var(--veil-text-primary, #f8fafc);
-    border-color: var(--veil-border-prominent, rgba(255, 255, 255, 0.2));
-    background: var(--veil-bg-surface, #1e2438);
+  .veil-topbar-pill-btn:hover {
+    color: #f3f4f6;
+    border-color: #323946;
+    background: #1a1f28;
+  }
+
+  .veil-topbar-pill-btn.active {
+    background: #f3f4f6;
+    border-color: #f3f4f6;
+    color: #0b0d11;
   }
 
   .veil-vc-content {
@@ -555,249 +1140,495 @@
     min-height: 0;
     min-width: 0;
     display: flex;
+    flex-direction: column;
     width: 100%;
-    height: 100%;
+    height: auto;
     position: relative;
     overflow: hidden;
   }
 
-  .veil-vc-grid-wrap,
-  .veil-vc-focus {
-    flex: 1;
-    min-height: 0;
-    min-width: 0;
-    display: flex;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    padding: var(--space-2, 8px);
+  .veil-vc-content.watch-active {
+    padding: 8px 16px 4px;
+    gap: 10px;
     box-sizing: border-box;
   }
 
-  .veil-vc-empty-hint {
-    position: absolute;
-    bottom: 84px;
-    top: auto;
-    left: 50%;
-    transform: translateX(-50%);
-    max-width: 90%;
-    padding: 8px 18px;
-    border-radius: var(--radius-full, 9999px);
-    font-size: var(--text-xs, 12px);
-    font-weight: 500;
-    color: var(--veil-text-secondary, #cbd5e1);
-    background: color-mix(in srgb, var(--veil-bg-elevated, #111420) 90%, transparent);
-    border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.15));
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    text-align: center;
+  .veil-video-call.is-fullscreen .veil-vc-content.watch-active {
+    padding-bottom: 76px;
+  }
+
+  .veil-vc-watch-stage,
+  .veil-vc-stage-grid {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) 114px;
+    gap: 10px;
+    overflow: hidden;
+  }
+
+  .veil-vc-stage-grid.mode-watch .veil-vc-watch-slot {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .veil-vc-stage-grid.mode-watch .veil-vc-grid.is-strip {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .veil-vc-stage-grid.mode-split {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) 114px;
+  }
+
+  .veil-vc-stage-grid.mode-split .veil-vc-watch-slot {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .veil-vc-stage-grid.mode-split .veil-vc-screen-slot {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .veil-vc-stage-grid.mode-split .veil-vc-grid.is-strip {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .veil-vc-stage-grid.mode-screen {
+    grid-template-columns: 204px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) 114px;
+  }
+
+  .veil-vc-stage-grid.mode-screen .veil-vc-screen-slot {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+
+  .veil-vc-stage-grid.mode-screen .veil-vc-watch-slot {
+    grid-column: 1;
+    grid-row: 2;
+    width: 204px;
+    height: 114px;
+    border-radius: 10px;
+  }
+
+  .veil-vc-stage-grid.mode-screen .veil-vc-grid.is-strip {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  .veil-vc-watch-slot,
+  .veil-vc-screen-slot {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .veil-vc-watch-slot.is-minimized {
+    border: 1.5px solid rgba(255, 255, 255, 0.14);
+    box-sizing: border-box;
+    background: #111318;
+    transition: border-color 0.15s ease;
+  }
+
+  .veil-vc-watch-slot.is-minimized:hover {
+    border-color: color-mix(in srgb, var(--veil-brand, #7c3aed) 75%, white);
+  }
+
+  .veil-vc-watch-slot.is-minimized :global(.wt) {
     pointer-events: none;
-    z-index: 25;
+    border: none;
+    border-radius: 0;
   }
 
-  .veil-vc-empty-hint.joined-hint {
-    animation: veil-hint-enter 0.3s cubic-bezier(0.16, 1, 0.3, 1), veil-hint-fadeout 0.7s cubic-bezier(0.16, 1, 0.3, 1) 2.3s forwards;
-    transform: translateX(-50%) translateY(0);
+  .veil-vc-watch-slot.is-minimized :global(.wt-controls),
+  .veil-vc-watch-slot.is-minimized :global(.wt-player-topbar),
+  .veil-vc-watch-slot.is-minimized :global(.wt-empty-top-right),
+  .veil-vc-watch-slot.is-minimized :global(.wt-hero-input),
+  .veil-vc-watch-slot.is-minimized :global(.wt-empty-hero p),
+  .veil-vc-watch-slot.is-minimized :global(.wt-empty-badge) {
+    display: none;
   }
 
-  .veil-vc-empty-hint.faded {
-    opacity: 0;
-    visibility: hidden;
+  .veil-vc-watch-slot.is-minimized :global(.wt-empty-hero h3) {
+    font-size: 12px;
   }
 
-  @keyframes veil-hint-enter {
-    from { opacity: 0; transform: translateX(-50%) translateY(10px); }
-    to { opacity: 1; transform: translateX(-50%) translateY(0); }
-  }
-
-  @keyframes veil-hint-fadeout {
-    0% { opacity: 1; transform: translateX(-50%) translateY(0); }
-    100% { opacity: 0; transform: translateX(-50%) translateY(-8px); visibility: hidden; pointer-events: none; }
-  }
-
-  @keyframes veil-ring-pulse {
-    0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 color-mix(in srgb, var(--veil-brand, #8b5cf6) 30%, transparent); }
-    50% { transform: scale(1.06); box-shadow: 0 0 0 12px transparent; }
-  }
-
-  .veil-vc-stage {
-    display: flex;
-    flex: 1;
-    min-height: 0;
-    min-width: 0;
-    gap: var(--space-3, 12px);
-    padding: var(--space-3, 12px);
-    box-sizing: border-box;
-    overflow: hidden;
-    width: 100%;
-    height: 100%;
-  }
-
-  .veil-vc-stage-main {
-    flex: 3;
-    min-width: 0;
-    min-height: 0;
-    display: flex;
-    border-radius: var(--radius-xl, 14px);
-    overflow: hidden;
-    background: #000;
-  }
-
-  .veil-vc-stage-side {
-    flex: 1;
-    min-width: 240px;
-    max-width: 380px;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    background: var(--veil-bg-elevated, #111420);
-    border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.1));
-    border-radius: var(--radius-xl, 14px);
-    overflow-y: auto;
-    overflow-x: hidden;
-    box-sizing: border-box;
-  }
-
-  /* Centered Floating Glass Controls Dock */
-  .veil-voice-controls {
+  .veil-vc-watch-mini-overlay {
     position: absolute;
-    bottom: 20px;
-    left: 50%;
-    transform: translateX(-50%);
+    inset: 0;
+    z-index: 4;
+    border: none;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.08) 55%, transparent 100%);
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-start;
+    padding: 6px;
+    cursor: pointer;
+    color: #ffffff;
+    transition: background-color 0.15s ease;
+  }
+
+  .veil-vc-watch-mini-overlay:hover {
+    background: rgba(0, 0, 0, 0.28);
+  }
+
+  .veil-vc-watch-mini-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 9999px;
+    background: rgba(11, 13, 18, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #f3f4f6;
+  }
+
+  .veil-vc-stage-bar {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 8px 16px;
-    background: color-mix(in srgb, var(--veil-bg-elevated, #111420) 90%, transparent);
-    backdrop-filter: blur(20px) saturate(1.8);
-    -webkit-backdrop-filter: blur(20px) saturate(1.8);
-    border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.15));
-    border-radius: var(--radius-full, 9999px);
-    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
-    z-index: 40;
-    will-change: opacity;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+    min-height: 32px;
+    padding: 2px 4px;
+    transition: opacity 0.2s ease;
   }
 
-  .veil-voice-btn {
-    width: 44px;
-    height: 44px;
+  .veil-video-call.is-fullscreen.fs-chrome-hidden .veil-vc-stage-bar {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .veil-vc-stage-modes {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 9px;
+    background: #14171f;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .veil-stage-mode-btn {
+    height: 26px;
+    padding: 0 11px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: #9ca3af;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .veil-stage-mode-btn:hover {
+    color: #f3f4f6;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .veil-stage-mode-btn.active {
+    background: var(--veil-brand, #7c3aed);
+    color: #ffffff;
+  }
+
+  .veil-vc-stage-bar-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .veil-vc-stream-chips {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    max-width: 320px;
+  }
+
+  .veil-stage-chip {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 9999px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: #14171f;
+    color: #cbd5e1;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .veil-stage-chip.active {
+    border-color: var(--veil-brand, #7c3aed);
+    background: rgba(124, 58, 237, 0.22);
+    color: #ffffff;
+  }
+
+  .veil-stage-split-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: #161922;
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .veil-stage-split-toggle:hover {
+    background: #1f2430;
+    border-color: rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+  }
+
+  .veil-stage-split-toggle.active {
+    background: rgba(124, 58, 237, 0.22);
+    border-color: color-mix(in srgb, var(--veil-brand, #7c3aed) 75%, white);
+    color: #ffffff;
+  }
+
+  .veil-video-call.is-fullscreen .veil-vc-grid:not(.is-strip) { padding-bottom: 88px; }
+  .veil-vc-grid {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    width: 100%;
+  }
+
+  .veil-vc-grid.is-strip {
+    flex: 0 0 114px;
+    height: 114px;
+    min-height: 114px;
+    max-height: 114px;
+    width: 100%;
+  }
+
+  .veil-video-call.is-fullscreen .veil-vc-dock-wrap {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    width: 100%;
+    padding: 12px 20px;
+  }
+
+  .veil-video-call.is-fullscreen.fs-chrome-hidden .veil-vc-dock-wrap {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .ld-dock-side-spacer {
+    width: 40px;
+    height: 40px;
+    flex-shrink: 0;
+  }
+
+  .ld-dock-circle-btn {
+    width: 40px;
+    height: 40px;
     border-radius: 50%;
+    border: none;
+    background: #1e1f22;
+    color: #dbdee1;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: var(--veil-bg-surface, #1e2438);
-    color: var(--veil-text-primary, #f1f5f9);
-    border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.1));
     cursor: pointer;
-    transition: all 0.15s cubic-bezier(0.2, 0, 0, 1);
+    flex-shrink: 0;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+  .ld-dock-circle-btn:hover {
+    background: #2b2d31;
+    color: #ffffff;
   }
 
-  .veil-voice-btn:hover {
-    transform: translateY(-2px) scale(1.05);
-    background: color-mix(in srgb, var(--veil-bg-surface, #1e2438) 80%, white);
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  .ld-voice-dock-center {
+    display: flex;
+    align-items: center;
+    gap: 10px;
   }
 
-  .veil-voice-btn.active {
-    background: var(--veil-brand, #7c3aed);
-    color: #fff;
-    border-color: var(--veil-brand, #7c3aed);
-    box-shadow: 0 4px 14px color-mix(in srgb, var(--veil-brand, #7c3aed) 40%, transparent);
+  .ld-dock-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    background: #1e1f22;
+    border-radius: 12px;
   }
 
-  .veil-voice-btn.danger {
-    background: var(--veil-danger, #ef4444);
-    color: #fff;
-    border-color: var(--veil-danger, #ef4444);
+  .ld-dock-group-sep {
+    width: 1px;
+    height: 22px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 0 2px;
   }
 
-  .veil-voice-btn.danger.end-call {
-    background: #ef4444;
-    color: #fff;
-    box-shadow: 0 4px 14px rgba(239, 68, 68, 0.45);
+  .ld-dock-btn {
+    width: 38px;
+    height: 36px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    color: #dbdee1;
+    border: none;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
   }
 
-  .veil-voice-btn.danger.end-call:hover {
-    background: #dc2626;
-    box-shadow: 0 6px 20px rgba(239, 68, 68, 0.6);
+  .ld-dock-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: #ffffff;
+  }
+
+  .ld-dock-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ld-dock-btn.speaking {
+    box-shadow: inset 0 0 0 1.5px #10b981;
+  }
+
+  .ld-dock-btn.feature-on {
+    background: #f3f4f6;
+    color: #0b0d11;
+  }
+
+  .ld-dock-btn.feature-on:hover {
+    background: #ffffff;
+    color: #0b0d11;
+  }
+
+  .ld-dock-btn.muted {
+    background: rgba(242, 63, 66, 0.16);
+    color: #f23f42;
+  }
+
+  .ld-dock-btn.muted:hover {
+    background: rgba(242, 63, 66, 0.25);
+    color: #ff6b6e;
+  }
+
+  .ld-dock-disconnect {
+    width: 52px;
+    height: 44px;
+    border-radius: 12px;
+    border: none;
+    background: #da373c;
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.14s ease;
+  }
+  .ld-dock-disconnect:hover {
+    background: #b82b30;
   }
 
   .veil-vc-popover-wrap {
     position: relative;
     display: inline-flex;
   }
+
   .veil-audio-pop-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 250;
+    z-index: var(--z-modal);
   }
+
   .veil-audio-pop {
     position: absolute;
-    bottom: 58px;
+    bottom: 54px;
     left: 50%;
     transform: translateX(-50%);
     width: 240px;
-    background: color-mix(in srgb, var(--veil-bg-elevated, #131724) 96%, transparent);
-    backdrop-filter: blur(20px);
-    border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.15));
-    border-radius: var(--radius-xl, 14px);
-    padding: var(--space-3, 12px) var(--space-4, 16px);
-    box-shadow: 0 20px 40px rgba(0, 0, 0, 0.65);
-    z-index: 260;
+    background: #14181f;
+    border: 1px solid #252b36;
+    border-radius: 12px;
+    padding: 12px 14px;
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.6);
+    z-index: var(--z-modal);
     display: flex;
     flex-direction: column;
-    gap: var(--space-3, 10px);
+    gap: 10px;
   }
+
   .veil-audio-pop-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
   }
+
   .veil-audio-pop-title {
-    font-size: var(--text-xs, 12px);
+    font-size: 11px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    color: var(--veil-text-muted, #94a3b8);
+    color: #6b7280;
   }
+
   .veil-audio-pop-val {
-    font-size: var(--text-xs, 12px);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
     font-weight: 600;
-    color: var(--veil-text-primary, #f1f5f9);
+    color: #f3f4f6;
     font-variant-numeric: tabular-nums;
   }
+
   .veil-audio-pop-row {
     display: flex;
     align-items: center;
-    gap: var(--space-2, 8px);
-    font-size: var(--text-xs, 12px);
-    color: var(--veil-text-secondary, #cbd5e1);
+    gap: 8px;
+    font-size: 12px;
+    color: #9ca3af;
   }
+
   .veil-audio-pop-row .veil-slider {
     flex: 1;
-    height: 5px;
-    accent-color: var(--veil-brand, #7c3aed);
-    border-radius: var(--radius-full, 9999px);
+    height: 4px;
+    accent-color: #10b981;
+    border-radius: 9999px;
     cursor: pointer;
   }
 
-  @media (max-width: 860px), (orientation: portrait) {
-    .veil-vc-stage {
-      flex-direction: column;
-      gap: var(--space-2, 8px);
-      padding: var(--space-2, 8px);
+  @media (max-width: 720px) {
+    .veil-topbar-pill-btn span {
+      display: none;
     }
-    .veil-vc-stage-main {
-      flex: 2;
-      width: 100%;
+    .ld-voice-dock-center {
+      gap: 6px;
     }
-    .veil-vc-stage-side {
-      flex: 1;
-      width: 100%;
-      min-width: 100%;
-      max-width: 100%;
-      max-height: 40%;
+    .ld-dock-btn {
+      width: 34px;
+      height: 34px;
     }
   }
 </style>

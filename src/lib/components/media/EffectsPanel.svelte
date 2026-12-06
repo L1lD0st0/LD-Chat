@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
   import { effectsStore } from '$lib/effects/store';
   import { addPlugin, addPythonPlugin, removePlugin, downloadSamplePlugin } from '$lib/effects/plugin';
   import type { EffectCategory, EffectParam, ActiveEffect } from '$lib/effects/types';
@@ -640,7 +640,7 @@
     inset: 0;
     background: rgba(0, 0, 0, 0.55);
     backdrop-filter: blur(4px);
-    z-index: 998;
+    z-index: var(--z-popover);
   }
 
   .veil-fx-panel {
@@ -654,7 +654,7 @@
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 16px;
     box-shadow: 0 24px 48px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.05);
-    z-index: 999;
+    z-index: var(--z-popover);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1314,7 +1314,7 @@
     align-items: center;
     justify-content: center;
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5), 0 0 8px rgba(16, 185, 129, 0.5);
-    z-index: 2;
+    z-index: var(--z-base);
   }
 
   .veil-fx-plugin-tag {
