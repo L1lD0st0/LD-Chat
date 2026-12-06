@@ -83,6 +83,7 @@ export async function fetchActivityArtwork(activity: LocalActivity | null | unde
 
 let watcher: ReturnType<typeof setInterval> | null = null;
 let enabled = true;
+let currentLocal: LocalActivity | null = null;
 let lastSignature = '';
 let lastBroadcastAt = 0;
 let inFlight = false;
@@ -95,7 +96,8 @@ function isTauri(): boolean {
 
 function signature(activity: LocalActivity | null): string {
   if (!activity) return '';
-  return [activity.kind, activity.name, activity.detail ?? '', activity.imageUrl ?? '', activity.startedAt ?? ''].join('|');
+  // Exclude `startedAt` so 1-2s Windows SMTC timeline jitter never triggers spurious broadcasts.
+  return [activity.kind, activity.name, activity.detail ?? '', activity.imageUrl ?? ''].join('|');
 }
 
 export function setPeerActivity(userId: string, activity: LocalActivity | null): void {
@@ -136,6 +138,7 @@ async function poll(): Promise<void> {
     const changed = sig !== lastSignature;
     if (changed) {
       lastSignature = sig;
+      currentLocal = next;
       local.set(next);
     }
     // Re-broadcast periodically so peers that joined later still see it.
@@ -156,6 +159,7 @@ function applyEnabled(next: boolean): void {
   if (!next) {
     lastSignature = '';
     lastBroadcastAt = 0;
+    currentLocal = null;
     local.set(null);
     broadcast(null);
   } else {
@@ -180,8 +184,15 @@ export function initPeerActivityListener(): void {
       if (!payload?.user_id) return;
       if (payload.type === 'presence_activity') {
         setPeerActivity(payload.user_id, payload.activity ?? null);
-      } else if (payload.type === 'presence' && payload.status === 'offline') {
-        setPeerActivity(payload.user_id, null);
+      } else if (payload.type === 'presence') {
+        if (payload.status === 'offline') {
+          setPeerActivity(payload.user_id, null);
+        } else if (enabled && currentLocal && Date.now() - lastBroadcastAt >= 3000) {
+          // Promptly share our active status when a peer comes online instead of
+          // making them wait up to 20s for the periodic rebroadcast.
+          lastBroadcastAt = Date.now();
+          broadcast(currentLocal);
+        }
       }
     }
   );
@@ -227,5 +238,6 @@ export function stopActivityWatcher(): void {
   }
   lastSignature = '';
   lastBroadcastAt = 0;
+  currentLocal = null;
   local.set(null);
 }

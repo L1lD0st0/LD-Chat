@@ -178,7 +178,13 @@
               </svg>
             </span>
             <span class="veil-dock-conn-text">
-              <span class="veil-dock-conn-title">Ses Bağlantısı Kuruldu</span>
+              <span class="veil-dock-conn-title">
+                {media.connectionState === 'connecting'
+                  ? 'Bağlanıyor…'
+                  : media.connectionState === 'reconnecting'
+                    ? 'Yeniden Bağlanıyor…'
+                    : 'Ses Bağlantısı Kuruldu'}
+              </span>
               <span class="veil-dock-conn-sub">{callSubtitle}</span>
             </span>
           </button>

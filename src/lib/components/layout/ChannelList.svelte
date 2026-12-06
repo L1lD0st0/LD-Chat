@@ -144,16 +144,23 @@
     }
 
     if (media.isInCall && media.channelId) {
-      const voiceCh = channels.find((c) => c.id === media.channelId);
-      if (voiceCh) {
-        const p = channelPerms(voiceCh);
-        void mediaStore.setSpeakAllowed(p.has('speak'));
-        if (!p.has('view_channel') || !p.has('connect_voice')) {
-          void mediaStore.leaveVoice();
-          toastStore.warning('Bu ses kanalına erişim iznin kaldırıldı.');
-        }
-      } else {
+      const isDmCall = spaces.dmChannels.some((d) => d.id === media.channelId);
+      if (isDmCall) {
         void mediaStore.setSpeakAllowed(true);
+      } else {
+        const allSpaceChannels = Object.values(spaces.channelsBySpace).flat();
+        const voiceCh = allSpaceChannels.find((c) => c.id === media.channelId);
+        // Only evaluate & enforce channel permissions when the active voice channel
+        // belongs to the currently loaded permission cache space; switching to
+        // another space/DM must never silently clear a speak restriction.
+        if (voiceCh && voiceCh.spaceId === $permCache.spaceId) {
+          const p = channelPerms(voiceCh);
+          void mediaStore.setSpeakAllowed(p.has('speak'));
+          if (!p.has('view_channel') || !p.has('connect_voice')) {
+            void mediaStore.leaveVoice();
+            toastStore.warning('Bu ses kanalına erişim iznin kaldırıldı.');
+          }
+        }
       }
     } else {
       void mediaStore.setSpeakAllowed(true);
@@ -256,10 +263,25 @@
   );
 
   let joiningChannelId = $state<string | null>(null);
+  let joiningSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearJoiningSpinner() {
+    joiningChannelId = null;
+    if (joiningSafetyTimer) {
+      clearTimeout(joiningSafetyTimer);
+      joiningSafetyTimer = null;
+    }
+  }
 
   $effect(() => {
-    if (joiningChannelId && media.channelId === joiningChannelId && media.connectionState === 'connected') {
-      joiningChannelId = null;
+    if (!joiningChannelId) return;
+    if (
+      (media.channelId === joiningChannelId && media.connectionState === 'connected') ||
+      !media.isInCall ||
+      media.connectionState === 'disconnected' ||
+      (media.channelId && media.channelId !== joiningChannelId)
+    ) {
+      clearJoiningSpinner();
     }
   });
   interface VoiceUserEntry {
@@ -378,6 +400,7 @@
             next[cid] = [...list, entry];
           }
           remoteVoiceUsers = next;
+          mediaStore.setRemoteDeafened(uid, Boolean(p.is_deafened));
         } else if (p.action === 'leave') {
           const updated: Record<string, VoiceUserEntry[]> = {};
           for (const c in remoteVoiceUsers) {
@@ -385,6 +408,7 @@
             if (remaining.length > 0) updated[c] = remaining;
           }
           remoteVoiceUsers = updated;
+          mediaStore.setRemoteDeafened(uid, false);
         }
       }
     });
@@ -400,6 +424,9 @@
       if (presenceHeartbeatTimer) clearInterval(presenceHeartbeatTimer);
       presencePruneTimer = null;
       presenceHeartbeatTimer = null;
+      clearJoiningSpinner();
+      cleanupPointer();
+      cleanupMemberDragListeners();
       unlisten.then((fn) => fn()).catch(() => {});
     };
   });
@@ -436,16 +463,23 @@
   });
 
   // Broadcast local voice state to space members when active in a channel
+  // (exclude `media.isSpeaking` so VAD ticks do not flood Realtime broadcasts).
   $effect(() => {
-    if (media.isInCall && media.channelId) {
+    const inCall = media.isInCall;
+    const cid = media.channelId;
+    const isMuted = media.isMuted;
+    const isDeafened = media.isDeafened;
+    const isCameraOn = media.isCameraOn;
+    const isScreenSharing = media.isScreenSharing;
+    if (inCall && cid) {
       void invoke('broadcast_voice_state', {
         input: {
-          channel_id: media.channelId,
-          is_muted: media.isMuted,
-          is_deafened: media.isDeafened,
-          is_camera_on: media.isCameraOn,
-          is_screen_sharing: media.isScreenSharing,
-          is_speaking: media.isSpeaking,
+          channel_id: cid,
+          is_muted: isMuted,
+          is_deafened: isDeafened,
+          is_camera_on: isCameraOn,
+          is_screen_sharing: isScreenSharing,
+          is_speaking: false,
         },
       }).catch(() => {});
     }
@@ -469,6 +503,11 @@
       return;
     }
     joiningChannelId = ch.id;
+    if (joiningSafetyTimer) clearTimeout(joiningSafetyTimer);
+    joiningSafetyTimer = setTimeout(() => {
+      joiningSafetyTimer = null;
+      joiningChannelId = null;
+    }, 15_000);
     try {
       if (media.isInCall) {
         await mediaStore.switchVoiceChannel(ch.id);
@@ -476,10 +515,13 @@
         await mediaStore.joinVoice(ch.id);
       }
     } catch {
-      // The join announced presence before connecting; make sure no ghost stays.
-      void invoke('leave_voice_channel').catch(() => {});
+      // The join announced presence before connecting; only clear if no newer
+      // room session has already replaced this attempt.
+      if (!mediaStore.getRoom() || (media.channelId === ch.id && media.connectionState !== 'connected')) {
+        void invoke('leave_voice_channel').catch(() => {});
+      }
     } finally {
-      joiningChannelId = null;
+      clearJoiningSpinner();
     }
   }
 
@@ -994,7 +1036,7 @@
     const dx = Math.abs(event.clientX - pointerStart.x);
     const dy = Math.abs(event.clientY - pointerStart.y);
     if (!dragActive) {
-      if (dx < 5 && dy < 5) return; // a plain click, let it through
+      if (dx < 10 && dy < 10) return; // a plain click, let it through
       dragActive = true;
       console.debug('[channel-reorder] drag start', { channel: dragChannelId });
       if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
@@ -1046,7 +1088,10 @@
   }
 
   function handleChannelClick(ch: Channel) {
-    if (suppressNextClick) return;
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
     if (!channelPerms(ch).has('view_channel')) {
       toastStore.warning('Bu kanalı görüntüleme iznin yok.');
       return;
@@ -1121,7 +1166,7 @@
       const dx = Math.abs(e.clientX - memberDragStart.x);
       const dy = Math.abs(e.clientY - memberDragStart.y);
       if (!memberDragActive) {
-        if (dx < 6 && dy < 6) return;
+        if (dx < 10 && dy < 10) return;
         memberDragActive = true;
         if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
       }
@@ -1645,7 +1690,7 @@
                       onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
                       title={canMoveVoiceMembers && !user.isBot ? `${user.name} (Başka ses kanalına sürükle)` : user.name}
                       onpointerdown={(e) => onVoiceMemberPointerDown(e, rUserId, user.name, ch.id, !!user.isBot)}
-                      oncontextmenu={(e) => openVoiceParticipantMenu(e, user)}
+                      oncontextmenu={(e) => openVoiceParticipantMenu(e, user, ch.id)}
                       onclick={(e) => openVoiceProfile(user, e)}
                     >
                       <Avatar name={user.name} hash={user.avatarHash ?? memberAvatars[user.id] ?? memberAvatars[user.id.replace(/^bot-/, '')] ?? memberAvatarsByName[user.name?.toLowerCase()] ?? null} size="sm" speaking={user.isSpeaking} />

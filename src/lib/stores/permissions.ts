@@ -133,7 +133,13 @@ function createPermissionsStore() {
       return;
     }
 
-    cache.update((c) => ({ ...c, spaceId, channelId, loading: true }));
+    cache.update((c) => ({
+      ...c,
+      spaceId,
+      channelId,
+      channelOverrides: spaceChanged ? {} : c.channelOverrides,
+      loading: true,
+    }));
 
     try {
       const [roles, members] = spaceChanged
@@ -152,18 +158,21 @@ function createPermissionsStore() {
 
       if (gen !== fetchGeneration) return;
 
-      cache.update((c) => ({
-        ...c,
-        spaceId,
-        channelId,
-        roles,
-        members,
-        channelOverrides:
-          channelId && overrides !== null
-            ? { ...c.channelOverrides, [channelId]: overrides }
-            : c.channelOverrides,
-        loading: false,
-      }));
+      cache.update((c) => {
+        const baseOverrides = spaceChanged ? {} : c.channelOverrides;
+        return {
+          ...c,
+          spaceId,
+          channelId,
+          roles,
+          members,
+          channelOverrides:
+            channelId && overrides !== null
+              ? { ...baseOverrides, [channelId]: overrides }
+              : baseOverrides,
+          loading: false,
+        };
+      });
     } catch {
       if (gen === fetchGeneration) {
         cache.update((c) => ({ ...c, loading: false }));

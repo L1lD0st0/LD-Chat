@@ -95,6 +95,13 @@
   }
 
   $effect(() => {
+    if (!media.isInCall || !media.channelId) {
+      audioPopOpen = false;
+      deviceMenu = null;
+    }
+  });
+
+  $effect(() => {
     void media.connectionState;
     void media.participants;
     void media.isScreenSharing;

@@ -373,6 +373,8 @@ function createMediaStore() {
   let localVadTrack: MediaStreamTrack | null = null;
   /** Last time each participant was reported as an active speaker (ms). */
   const speakingSeenAt = new Map<string, number>();
+  /** Remote deafen state keyed by user id (mirrored from voice_presence). */
+  const remoteDeafenedByUserId = new Map<string, boolean>();
   let speakingWatchdog: ReturnType<typeof setInterval> | null = null;
   /** Fallback mode (no local VAD): last time the server reported the local mic as active. */
   let localSpeakingSeenAt = 0;
@@ -1093,6 +1095,16 @@ function createMediaStore() {
   let camHealthyTicks = 0;
   let lastCamAdaptAt = 0;
 
+  function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} zaman aşımına uğradı.`)), ms);
+      promise.then(
+        (v) => { clearTimeout(timer); resolve(v); },
+        (e) => { clearTimeout(timer); reject(e); },
+      );
+    });
+  }
+
   function resetAdaptiveCameraCounters() {
     camCongestedTicks = 0;
     camHealthyTicks = 0;
@@ -1221,12 +1233,16 @@ function createMediaStore() {
     }
   }
 
+  let latencyProbeInFlight = false;
+
   function startLatencyProbe() {
     stopLatencyProbe();
     resetAdaptiveCameraCounters();
     latencyTimer = setInterval(async () => {
+      if (latencyProbeInFlight) return;
       const r = room;
       if (!r || r.state !== 'connected') return;
+      latencyProbeInFlight = true;
       try {
         const engine = r.engine as unknown as EngineLike | undefined;
         const pub = engine?.pcManager?.publisher;
@@ -1327,11 +1343,14 @@ function createMediaStore() {
         }
       } catch {
         // Probe is best-effort
+      } finally {
+        latencyProbeInFlight = false;
       }
     }, 2000);
   }
 
   function stopLatencyProbe() {
+    latencyProbeInFlight = false;
     resetAdaptiveCameraCounters();
     if (latencyTimer) {
       clearInterval(latencyTimer);
@@ -1464,6 +1483,7 @@ function createMediaStore() {
     stopLocalVad(true);
     stopSpeakingWatchdog();
     speakingSeenAt.clear();
+    remoteDeafenedByUserId.clear();
     destroyActiveNsProcessor();
     if (fallbackTrackAudioCtx) {
       const deadCtx = fallbackTrackAudioCtx;
@@ -1964,8 +1984,12 @@ function createMediaStore() {
         };
 
         r.on(RoomEvent.LocalTrackPublished, (publication) => {
+          if (room !== r) return;
           if (publication.source === Track.Source.Camera) {
             console.debug('[camera] published', publication.trackSid, publication.source, Boolean(publication.track));
+          }
+          if (r.state === 'connected' && get({ subscribe }).connectionState !== 'connected') {
+            update(s => ({ ...s, isInCall: true, connectionState: 'connected' }));
           }
           refresh();
         });
@@ -2026,14 +2050,15 @@ function createMediaStore() {
 
         r.on(RoomEvent.ConnectionStateChanged, (lkState) => {
           if (room !== r) return;
+          // Let RoomEvent.Reconnecting + reconnectTimer debounce brief drops instead
+          // of flipping immediately to 'reconnecting' (or mapping signalReconnecting to disconnected).
+          if (lkState === 'reconnecting' || (lkState as string) === 'signalReconnecting') return;
           const mapped =
             lkState === 'connected'
               ? 'connected'
-              : lkState === 'reconnecting'
-                ? 'reconnecting'
-                : lkState === 'connecting'
-                  ? 'connecting'
-                  : 'disconnected';
+              : lkState === 'connecting'
+                ? 'connecting'
+                : 'disconnected';
           update(s => ({
             ...s,
             connectionState: mapped,
@@ -2077,7 +2102,7 @@ function createMediaStore() {
           // flag, but force it off for bot identities as a safeguard: running
           // an SFrame decryptor on unencrypted Opus/PCM is a source of harsh
           // digital noise. Human participants keep full E2EE.
-          if (participant?.identity?.startsWith('bot:')) {
+          if (participant?.identity?.startsWith('bot-') || participant?.identity?.startsWith('bot:')) {
             const e2ee = r as unknown as {
               e2eeManager?: {
                 setParticipantCryptorEnabled?: (enabled: boolean, identity: string) => void;
@@ -2180,10 +2205,11 @@ function createMediaStore() {
         });
 
         startSpeakingWatchdog();
-        await r.connect(tokenResp.url, tokenResp.token);
-        if (await abortIfStale()) return;
-        // Only the latest generation owns the room.
+        // Bind `room` before connect so initial ConnectionStateChanged /
+        // ParticipantConnected / TrackSubscribed events are not dropped.
         room = r;
+        await withTimeout(r.connect(tokenResp.url, tokenResp.token), 20_000, 'Ses sunucusu bağlantısı');
+        if (await abortIfStale()) return;
 
         // `new Room({ e2ee })` only configures the worker; the media encryption
         // transform is armed by setE2EEEnabled(). This must happen after connect
@@ -2191,7 +2217,9 @@ function createMediaStore() {
         // published unencrypted while the UI claims "MLS E2EE".
         let e2eeActive = false;
         if (keyProvider) {
-          e2eeActive = await ensureRoomE2ee(r);
+          e2eeActive = await withTimeout(ensureRoomE2ee(r), 5_000, 'E2EE kurulumu').catch(() =>
+            Boolean(r.localParticipant?.isE2EEEnabled),
+          );
           if (await abortIfStale()) return;
         }
         if (!keyProvider || !e2eeActive) {
@@ -2230,11 +2258,10 @@ function createMediaStore() {
         updateParticipants();
         startLatencyProbe();
 
-        // Unlock browser autoplay audio policy
-        await r.startAudio().catch((err) => {
+        // Unlock browser autoplay audio policy without blocking post-connect UI or releasing isJoining
+        void r.startAudio().catch((err) => {
           console.warn('LiveKit startAudio autoplay info:', err);
         });
-        if (await abortIfStale()) return;
 
         const s = await settingsApi.get().catch(() => currentMicSettings);
         if (await abortIfStale()) return;
@@ -2255,7 +2282,11 @@ function createMediaStore() {
           !stNow.isServerMuted &&
           !stNow.isServerDeafened;
         if (shouldEnableMic && r.localParticipant) {
-          const micEnabled = await enableMicrophoneWithFallback(r, audioOpts);
+          const micEnabled = await withTimeout(
+            enableMicrophoneWithFallback(r, audioOpts),
+            8_000,
+            'Mikrofon başlatma',
+          ).catch(() => false);
           if (await abortIfStale()) return;
           if (micEnabled) {
             void syncMicrophoneNoiseProcessor(r, s).catch(() => {});
@@ -3238,6 +3269,19 @@ function createMediaStore() {
       if (active) await active.disconnect().catch(() => {});
       resetState();
     },
+
+    setRemoteDeafened(userId: string, deafened: boolean) {
+      if (!userId) return;
+      const prev = remoteDeafenedByUserId.get(userId) ?? false;
+      if (deafened) {
+        remoteDeafenedByUserId.set(userId, true);
+      } else {
+        remoteDeafenedByUserId.delete(userId);
+      }
+      if (room && prev !== deafened) {
+        updateParticipants();
+      }
+    },
   };
 
   function updateParticipants() {
@@ -3245,19 +3289,23 @@ function createMediaStore() {
     const parts: ParticipantInfo[] = Array.from(room.remoteParticipants.values()).map(p => {
       let avatarHash: string | null = null;
       let isBot = p.identity?.startsWith('bot-') ?? false;
+      let metaDeafened = false;
       try {
         if (p.metadata) {
           const meta = JSON.parse(p.metadata);
           avatarHash = meta.avatarHash || meta.avatar_hash || null;
           if (meta.isBot === true || meta.is_bot === true) isBot = true;
+          if (meta.isDeafened === true || meta.is_deafened === true) metaDeafened = true;
         }
       } catch { /* ignore */ }
+      const userId = p.identity ? p.identity.replace(/^bot-/, '') : p.sid;
       return {
         id: p.sid,
-        userId: p.identity ? p.identity.replace(/^bot-/, '') : p.sid,
+        userId,
         name: p.name ?? p.identity,
         avatarHash,
         isMuted: !p.isMicrophoneEnabled,
+        isDeafened: remoteDeafenedByUserId.get(userId) ?? metaDeafened,
         isSpeaking: p.isSpeaking,
         isVideoOn: p.isCameraEnabled,
         isScreenSharing: p.isScreenShareEnabled,

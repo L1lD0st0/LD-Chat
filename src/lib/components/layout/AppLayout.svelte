@@ -568,6 +568,7 @@
     onpointermove={onResizePointerMove}
     onpointerup={onResizePointerEnd}
     onpointercancel={onResizePointerEnd}
+    onlostpointercapture={onResizePointerEnd}
     ondblclick={() => resetSidebarWidth('channel')}
   ></div>
 
@@ -618,6 +619,7 @@
       onpointermove={onResizePointerMove}
       onpointerup={onResizePointerEnd}
       onpointercancel={onResizePointerEnd}
+      onlostpointercapture={onResizePointerEnd}
       ondblclick={() => resetSidebarWidth('member')}
     ></div>
     <MemberList />

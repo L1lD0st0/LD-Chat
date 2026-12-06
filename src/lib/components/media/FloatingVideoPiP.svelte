@@ -159,6 +159,8 @@
 
   // LiveKit oda olaylarını dinle ki kamera/yayın açılıp kapandığında PiP anında tepki versin
   $effect(() => {
+    void media.connectionState;
+    void media.channelId;
     const room: Room | null = media.isInCall ? mediaStore.getRoom() : null;
     if (!room) return;
 

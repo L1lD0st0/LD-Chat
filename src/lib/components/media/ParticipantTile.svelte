@@ -201,6 +201,8 @@
     const pub = cameraPublication(p, currentRoom);
     if (!pub) {
       remoteVideoActive = false;
+      subscribeRequestedSid = null;
+      clearSubscribeRetry();
       if (attachedTrack) detachCurrent(node);
       return;
     }
@@ -209,23 +211,29 @@
 
     // A tile mounted before the publisher's camera appeared never gets a
     // TrackSubscribed event for it: request the subscription ourselves, once per
-    // SID, and retry once in case the publication was mid-negotiation.
+    // SID, and retry with bounded backoff in case E2EE / ICE negotiation is still running.
     if (!isLocal && !pub.isSubscribed && !pub.isMuted && pub.trackSid !== subscribeRequestedSid) {
       subscribeRequestedSid = pub.trackSid;
       (pub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
       console.debug('[camera] remote publication', pub.trackSid, p.identity, 'subscription requested');
       clearSubscribeRetry();
       const retryPub = pub;
-      subscribeRetry = {
-        sid: pub.trackSid,
-        timer: setTimeout(() => {
-          subscribeRetry = null;
-          if (!retryPub.isSubscribed && !retryPub.isMuted) {
-            (retryPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
-            console.debug('[camera] remote publication', retryPub.trackSid, 'subscription retried');
-          }
-        }, 1500),
+      const retryDelays = [1500, 3000, 5000];
+      const scheduleRetry = (attempt: number) => {
+        if (attempt >= retryDelays.length) return;
+        subscribeRetry = {
+          sid: retryPub.trackSid,
+          timer: setTimeout(() => {
+            subscribeRetry = null;
+            if (!retryPub.isSubscribed && !retryPub.isMuted) {
+              (retryPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+              console.debug('[camera] remote publication', retryPub.trackSid, `subscription retry #${attempt + 1}`);
+              scheduleRetry(attempt + 1);
+            }
+          }, retryDelays[attempt]),
+        };
       };
+      scheduleRetry(0);
     }
 
     const track = (pub.track ?? (pub as unknown as { videoTrack?: TrackType })?.videoTrack) as
@@ -249,6 +257,10 @@
     remoteVideoActive = !pub.isMuted;
 
     if (!track || track.kind !== Track.Kind.Video || pub.isMuted) {
+      if (pub.isMuted) {
+        subscribeRequestedSid = null;
+        clearSubscribeRetry();
+      }
       if (attachedTrack) detachCurrent(node);
       return;
     }
