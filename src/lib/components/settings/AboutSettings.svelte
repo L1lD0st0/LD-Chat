@@ -10,13 +10,13 @@
   const fallback: AboutInfo = {
     appName: 'LD Chat',
     version: '0.1.0',
-    description: 'LD Chat, gizlilik ve hız odaklı uçtan uca şifreli masaüstü iletişim platformudur. AGPL-3.0 lisanslı veilanon açık kaynak çekirdeği üzerine LD Apps tarafından geliştirilmektedir.',
+    description: 'LD Chat, gizlilik ve hız odaklı uçtan uca şifreli masaüstü iletişim platformudur. Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026 (AGPL-3.0-or-later).',
     developer: 'LD Apps',
     developerUrl: 'https://example.com',
     developerGithub: '',
-    projectGithub: '',
+    projectGithub: 'https://github.com/L1lD0st0/LD-Chat',
     supportUrl: '',
-    license: 'AGPL-3.0',
+    license: 'AGPL-3.0-or-later',
     buildDate: '',
     rustVersion: '',
     platform: '',
@@ -87,20 +87,24 @@
         tag: 'LD Apps',
         url: info.developerUrl || 'https://example.com',
       },
+      {
+        icon: 'users' as IconName,
+        label: githubName(info.projectGithub || 'https://github.com/L1lD0st0/LD-Chat', 'LD-Chat'),
+        tag: 'Kaynak Kodu',
+        url: info.projectGithub || 'https://github.com/L1lD0st0/LD-Chat',
+      },
+      {
+        icon: 'shield' as IconName,
+        label: 'GNU AGPLv3 Lisansı',
+        tag: 'AGPL-3.0',
+        url: 'https://github.com/L1lD0st0/LD-Chat/blob/main/LICENSE',
+      },
       ...(info.developerGithub
         ? [{
             icon: 'user' as IconName,
             label: githubName(info.developerGithub, 'LD Apps'),
             tag: 'GitHub',
             url: info.developerGithub,
-          }]
-        : []),
-      ...(info.projectGithub
-        ? [{
-            icon: 'users' as IconName,
-            label: githubName(info.projectGithub, 'ld-chat'),
-            tag: 'GitHub',
-            url: info.projectGithub,
           }]
         : []),
     ].filter((l) => l.url),
@@ -159,7 +163,7 @@
       <AppLogo size={80} radius={14} />
     </div>
     <h3 class="veil-about-name">{info.appName || 'LD Chat'}</h3>
-    <p class="veil-about-version">v{info.version} — AGPL-3.0</p>
+    <p class="veil-about-version">v{info.version} — {info.license || 'AGPL-3.0-or-later'}</p>
 
     <p class="veil-about-text">{info.description}</p>
 
@@ -251,7 +255,8 @@
     {/if}
 
     <p class="veil-about-text veil-about-footer">
-      LD Chat, AGPL-3.0 lisanslı açık kaynaklı veilanon çekirdeği temel alınarak LD Apps tarafından geliştirilmektedir.
+      Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026.<br />
+      GNU Affero General Public License v3.0 (AGPL-3.0-or-later) altında hiçbir garanti olmaksızın ("AS IS") sunulmaktadır.
     </p>
   </div>
 </section>

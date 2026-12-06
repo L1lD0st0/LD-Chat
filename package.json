@@ -1,12 +1,12 @@
 {
   "name": "ld-chat",
   "version": "0.1.37",
-  "description": "LD Chat Ã¢â‚¬â€ Gizlilik ÃƒÂ¶ncelikli, uÃƒÂ§tan uca Ã…Å¸ifreli masaÃƒÂ¼stÃƒÂ¼ iletiÃ…Å¸im platformu",
+  "description": "LD Chat â€” Gizlilik Ã¶ncelikli, uÃ§tan uca ÅŸifreli masaÃ¼stÃ¼ iletiÅŸim platformu",
   "type": "module",
-  "license": "AGPL-3.0",
+  "license": "AGPL-3.0-or-later",
   "author": {
     "name": "LD Apps",
-    "url": "https://github.com/L1lD0st0/LD-Chat"
+    "url": "https://example.com"
   },
   "scripts": {
     "dev": "vite dev",

@@ -58,6 +58,9 @@ npm run tauri build
 
 ---
 
-## Lisans ve Atıf
+## License & Attribution
 
-- Bu proje **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** tabanlıdır ve aynı **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** lisansı altında dağıtılmaktadır.
+- This project is a modified fork of **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** (`Copyright (C) 2026 aegisSoft`).
+- Modifications and enhancements were made by **L1lD0st0** in **December 2026**.
+- The entire project is licensed and distributed under the **[GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](LICENSE)**.
+- This program is distributed in the hope that it will be useful, **WITHOUT ANY WARRANTY** — it is provided strictly **"AS IS"**, without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for complete terms.
