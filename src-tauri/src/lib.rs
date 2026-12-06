@@ -232,7 +232,6 @@ pub fn run() {
                     )
                     .await;
                     drop(db);
-                    messages::purge_expired(&state).await;
                     messages::flush_pending_dm_messages(&state).await;
                     messages::flush_pending_mls_messages(&state).await;
                 }

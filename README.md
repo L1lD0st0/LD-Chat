@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v0.1.37"><img src="https://img.shields.io/badge/release-v0.1.37-10b981?style=flat-square&logo=github" alt="Release v0.1.37" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v0.1.38"><img src="https://img.shields.io/badge/release-v0.1.38-10b981?style=flat-square&logo=github" alt="Release v0.1.38" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,7 @@
 
 ---
 
-### 🚀 LD Chat v0.1.37 Öne Çıkan Yenilikler
+### 🚀 LD Chat v0.1.38 Öne Çıkan Yenilikler
 
 - **Birlikte İzle (Watch Together) & Yan Yana Mod:** YouTube, Twitch, HLS (`.m3u8`) ve doğrudan video bağlantıları için iki taraflı oynat/duraklat/sar kontrolü, açılır hız ve kalite seçici, geç katılanlar için otomatik senkron (`WATCH_SYNC_REQUEST`), host ayrıldığında kesintisiz devir ve ekran paylaşımıyla aynı anda bölünmüş **Yan Yana (Split View)** sahnesi.
 - **Bağımsız Ekran Paylaşımı Ses Kontrolü:** Ekran paylaşımı kartlarına sağ tıklandığında açılan menü üzerinden mikrofon sesinden tamamen bağımsız `%0 – %200` yayın sesi ayarı ve tek tıkla susturma rozeti.
@@ -61,7 +61,6 @@
 - **Sunucu Kanalları (MLS RFC 9420):** Ağaç tabanlı grup anahtar uzlaşması, `KeyPackage` ve otomatik `Welcome` eşleştirmesi.
 - **Yerel Kasa (SQLite + AES-256-GCM + Argon2id):** Uygulama katmanında AES-256-GCM ile şifrelenen yerel SQLite veritabanı, Argon2id anahtar türetimi ve işletim sistemi anahtarlık (OS keyring) desteği.
 - **Şifreli Dosya Kasası (ChaCha20-Poly1305):** Yükleme öncesi istemci tarafında `ChaCha20-Poly1305` ile şifrelenen medya ve dosya ekleri.
-- **Kaybolan Mesajlar:** Yapılandırılabilir süre sonunda (`disappears_at`) otomatik silme ve temizlik mekanizması.
 
 #### 🎙️ Ses, Video, Ekran Paylaşımı & Birlikte İzle
 - **LiveKit SFU & Medya E2EE:** Düşük gecikmeli HD ses, kamera, `720p / 1080p / Kaynak (Source)` çözünürlükte `30/60 FPS` ekran paylaşımı ve istemci tarafı WebRTC SFrame Medya E2EE (bot yayınları hariç).
@@ -184,7 +183,7 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v0.1.37 Highlights
+### 🚀 LD Chat v0.1.38 Highlights
 
 - **Watch Together & Split View:** Two-way play/pause/seek sync across YouTube, Twitch, HLS (`.m3u8`), and direct URLs, popover speed/quality selectors, automatic late-joiner sync (`WATCH_SYNC_REQUEST`), deterministic host failover, and seamless **Split View** co-viewing alongside active screen shares.
 - **Independent Screen Share Audio Control:** Right-click any screen share tile to adjust stream volume (`0% – 200%`) independently of the sharer's microphone and toggle quick mute badges.
@@ -201,7 +200,6 @@ npm run tauri:build
 - **Server Channels (MLS RFC 9420):** Tree-based group key agreement with `KeyPackage` and `Welcome` handshakes.
 - **Local Vault (SQLite + AES-256-GCM + Argon2id):** Local SQLite database with application-layer AES-256-GCM encryption, Argon2id key derivation, and OS keyring integration.
 - **Encrypted File Vault (ChaCha20-Poly1305):** File and media attachments encrypted client-side with `ChaCha20-Poly1305` before upload.
-- **Disappearing Messages:** Configurable auto-expiration (`disappears_at`) with scheduled cleanup.
 
 #### 🎙️ Voice, Video, Screen Share & Watch Together
 - **LiveKit SFU & Media E2EE:** Low-latency voice, camera, `720p / 1080p / Source (native)` screen sharing at `30/60 FPS`, and client-side WebRTC SFrame Media E2EE (excluding bot streams).

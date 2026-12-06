@@ -456,7 +456,6 @@ export const messageApi = {
     messageId?: string | null;
     messageType?: string | null;
     replyToId?: string | null;
-    disappearSeconds?: number | null;
     attachments?: Array<{
       fileId: string;
       r2Key: string;

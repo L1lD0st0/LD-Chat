@@ -1170,16 +1170,6 @@ async fn decrypt_batch(
     Ok(responses)
 }
 
-/// Purge locally expired disappearing messages; best-effort.
-pub(crate) async fn purge_expired(state: &AppState) {
-    let removed = state.db.read().await.purge_expired_messages();
-    if let Ok(n) = removed {
-        if n > 0 {
-            info!("Purged {} expired message(s)", n);
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)] // message_type part of IPC contract; parsed by client
@@ -1193,6 +1183,8 @@ pub struct SendMessageInput {
     pub message_id: Option<String>,
     pub message_type: Option<String>,
     pub reply_to_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // Legacy ignored IPC field kept for compatibility
     pub disappear_seconds: Option<u64>,
     /// Optional encrypted-file attachments (uploaded via upload_file first).
     #[serde(default)]
@@ -1744,10 +1736,8 @@ pub async fn send_message(
     // Persist the outbound row BEFORE any network / MLS wait. This is the local
     // truth the UI can retry from even if every remote stage below times out.
     // Ciphertext/iv are filled in right after encryption (same row, same id).
-    let disappears_at = input
-        .disappear_seconds
-        .filter(|&secs| secs > 0)
-        .map(|secs| now + chrono::Duration::seconds(secs as i64));
+    // Disappearing messages feature removed; outgoing messages never auto-expire.
+    let disappears_at: Option<chrono::DateTime<chrono::Utc>> = None;
     let msg_type = if let Some(first_att) = input.attachments.first() {
         if let Some(ref mime) = first_att.mime_type_hint {
             if mime.starts_with("image/") {
@@ -2227,8 +2217,6 @@ pub async fn load_messages(
     
     let before_uuid = before_id.as_ref()
         .and_then(|id| Uuid::parse_str(id).ok());
-    
-    purge_expired(&state).await;
 
     let db = state.db.read().await;
     let mut messages = db.get_messages(&channel_uuid, before_uuid.as_ref(), limit.unwrap_or(50))?;
@@ -4079,7 +4067,7 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
             continue;
         }
 
-        for (msg_id, channel_id, content, msg_type_str, reply_to_id, attachments, disappears_at) in pending {
+        for (msg_id, channel_id, content, msg_type_str, reply_to_id, attachments, _disappears_at) in pending {
             // A previous flush may already have encrypted this exact message;
             // its ciphertext and ratchet header are then on the local row. Reuse
             // them instead of encrypting again — every 20 s retry used to burn a
@@ -4118,7 +4106,7 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
             match encrypted {
                 Ok((ciphertext_b64, iv_b64, crypto_meta, created_at)) => {
                     let reply_uuid = reply_to_id.as_ref().and_then(|s| Uuid::parse_str(s).ok());
-                    let disappears_dt = disappears_at.and_then(|ts| chrono::DateTime::from_timestamp(ts, 0));
+                    let disappears_dt: Option<chrono::DateTime<chrono::Utc>> = None;
                     let msg_type = match msg_type_str.as_str() {
                         "image" => MessageType::Image,
                         "video" => MessageType::Video,

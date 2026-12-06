@@ -1,4 +1,4 @@
-<script lang="ts" module>
+﻿<script lang="ts" module>
   import type { LinkPreviewResult } from '$lib/api/tauri';
   import type { MediaCard } from '$lib/api/cards';
 
@@ -167,7 +167,6 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
-  import { clockSeconds } from '$lib/stores/clock';
   import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi } from '$lib/api/tauri';
   import { fetchMediaCard, translateText } from '$lib/api/cards';
   import { permissionsStore } from '$lib/stores/permissions';
@@ -374,7 +373,7 @@
   }
 
   async function copyMessageLink() {
-    await copyText(`https://example.com/message/${message.channelId}/${message.id}`);
+    await copyText(`https://ttmadethat.shop/message/${message.channelId}/${message.id}`);
     toastStore.success('Mesaj bağlantısı kopyalandı.');
   }
 
@@ -624,7 +623,7 @@
         icon: 'link',
         onClick: async () => {
           const u = resolvedAuthor.username || resolvedAuthor.name;
-          await copyText(`https://example.com/u/${u}`);
+          await copyText(`https://ttmadethat.shop/u/${u}`);
           toastStore.success('Profil bağlantısı kopyalandı.');
         },
       },
@@ -748,57 +747,6 @@
     translated = translationCache.get(message.id) ?? null;
   });
 
-  // ── Kaybolan Mesaj Geri Sayım Sayacı (paylaşımlı tek saat deposu) ──────
-  let countdown = $state<number | null>(null);
-
-  $effect(() => {
-    const target = message.disappearsAt;
-    if (!target) {
-      countdown = null;
-      return;
-    }
-
-    const initial = Math.max(0, target - Math.floor(Date.now() / 1000));
-    countdown = initial;
-    if (initial <= 0) return;
-
-    let active = true;
-    let unsub: (() => void) | null = null;
-    unsub = clockSeconds.subscribe((nowSec) => {
-      if (!active) return;
-      const remaining = target - nowSec;
-      if (remaining <= 0) {
-        countdown = 0;
-        active = false;
-        unsub?.();
-        unsub = null;
-      } else {
-        countdown = remaining;
-      }
-    });
-
-    return () => {
-      active = false;
-      unsub?.();
-      unsub = null;
-    };
-  });
-
-  function formatCountdown(secs: number): string {
-    if (secs <= 0) return '0s';
-    if (secs < 60) return `${secs}s`;
-    if (secs < 3600) return `${Math.floor(secs / 60)}d ${secs % 60}s`;
-    if (secs < 86400) return `${Math.floor(secs / 3600)}sa`;
-    return `${Math.floor(secs / 86400)}g`;
-  }
-
-  function getCountdownColor(secs: number): string {
-    if (secs <= 5) return 'var(--veil-danger)';
-    if (secs <= 30) return 'var(--veil-warning)';
-    if (secs <= 300) return 'hsl(36 100% 55%)';
-    return 'var(--veil-text-muted)';
-  }
-
   // ── Link Önizleme ────────────────────────────────────────────────────────
   const detectedUrls = $derived.by<string[]>(() => {
     if (!message.content) return [];
@@ -829,7 +777,7 @@
   let mediaCard = $state<MediaCard | null>(null);
 
   const mediaCardUrl = $derived.by<string | null>(() => {
-    if (isDeleted || message.disappearsAt || gifMessage || botEmbed || isBotAuthor) return null;
+    if (isDeleted || gifMessage || botEmbed || isBotAuthor) return null;
     const url = detectedUrls[0];
     return url && isMediaCardUrl(url) ? url : null;
   });
@@ -868,7 +816,7 @@
     const url: string | undefined = gifMessage || mediaCardUrl || !allowPreviews ? undefined : detectedUrls[0];
     linkPreview = null;
     linkPreviewError = false;
-    if (!url || message.disappearsAt) {
+    if (!url) {
       linkPreviewLoading = false;
       return;
     }
@@ -953,16 +901,6 @@
         {/if}
         {#if message.pinned}
           <span class="veil-message-pinned" title="Sabitlenmiş mesaj"><Icon name="pin" size={11} /></span>
-        {/if}
-        {#if countdown !== null && message.disappearsAt}
-          <span
-            class="veil-disappear-countdown"
-            title="Bu mesaj kaybolacak"
-            style="color:{getCountdownColor(countdown)};"
-          >
-            <Icon name="clock" size={10} />
-            <span>{formatCountdown(countdown)}</span>
-          </span>
         {/if}
         {#if isOwn}
           <span class="veil-message-status" aria-label="Status: {message.status}">
@@ -1261,7 +1199,7 @@
     {/if}
 
     <!-- Link Preview Card -->
-    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt && !gifMessage && !mediaCardUrl}
+    {#if detectedUrls.length > 0 && !isDeleted && !gifMessage && !mediaCardUrl}
       {#if linkPreviewLoading}
         <div class="veil-link-preview-loading">
           <div class="veil-link-preview-skeleton"></div>
@@ -1758,23 +1696,6 @@
     align-items: center;
     justify-content: center;
     color: var(--veil-text-muted);
-  }
-
-  /* ── Disappearing Message Countdown ─────────────────────────── */
-  .veil-disappear-countdown {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    font-family: var(--font-mono);
-    margin-left: var(--space-2);
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: color-mix(in srgb, currentColor 10%, transparent);
-    border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    transition: color var(--t-fast);
-    flex-shrink: 0;
   }
 
   /* ── Link Preview Card ───────────────────────────────────────── */
