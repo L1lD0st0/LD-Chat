@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/release-v1.0.1-10b981?style=flat-square&logo=github" alt="Release v1.0.1" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.2"><img src="https://img.shields.io/badge/release-v1.0.2-10b981?style=flat-square&logo=github" alt="Release v1.0.2" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,13 @@
 
 ---
 
-### 🚀 LD Chat v1.0.1 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.2 Öne Çıkan Yenilikler
+
+- **Ses Bağlantısı ve Kamera Katılımcı Senkronizasyonu:** Ses kanalına bağlandıktan sonra kanal listesinde "Bağlanıyor" durumunun takılı kalması düzeltildi; oda bağlantı durumu ve uzaktan kamera/yayın katılımcı track olayları (`TrackPublished`, `TrackUnpublished`, `ParticipantMetadataChanged`) gerçek zamanlı senkronize edildi.
+- **Uyarlanabilir Kamera Kalitesi Ön Ayarları:** Ağ ve cihaz durumuna göre otomatik (`auto`), yüksek (`high`), dengeli (`balanced`) ve düşük bant genişliği (`low`) kamera kalite profilleri eklendi.
+- **Rich Presence Aktivite Görünürlüğü ve Süre Sayacı:** Yerel kullanıcının kendi oynadığı oyun/aktivite durumu anında üye listesinde ve profilde görünür hale getirildi, canlı oynama süresi sayacı (`dk/sa` ve profil zamanlayıcısı) ve tıklandığında Steam/iTunes kapak görseli çekme desteği eklendi.
+
+### 📦 LD Chat v1.0.1 Öne Çıkan Yenilikler
 
 - **5 Adımlı Discord İzin Motoru & Rol Hiyerarşisi:** Sunucu sahibi/Admin bypass, `@everyone`, rol ve üye overwrite öncelik sırası tüm Rust, Svelte ve `livekit-token` Edge Function katmanlarında birleştirildi; rol pozisyon hiyerarşisi ve kategori izin devri/senkronizasyonu eklendi.
 - **Gizli Kanallar & Ses Moderasyonu:** Özel metin/ses kanallarında kilit rozeti, `connect_voice` / `speak` kapıları, ses kanalları arası sürükle-bırak üye taşıma ve sağ-tık menüsü (`Sunucuda Sustur`, `Sağırlaştır`, `Taşı`, `Bağlantıyı Kes`).
@@ -193,7 +199,13 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.1 Highlights
+### 🚀 LD Chat v1.0.2 Highlights
+
+- **Voice Connection & Camera Participant Sync:** Fixed the "Connecting" spinner getting stuck in the channel list after joining voice; room connection state and remote camera/stream track events (`TrackPublished`, `TrackUnpublished`, `ParticipantMetadataChanged`) now synchronize reliably in real time.
+- **Adaptive Camera Quality Profiles:** Added camera quality presets (`auto`, `high`, `balanced`, `low`) in Audio & Video settings for smoother video across varying network conditions.
+- **Rich Presence Local Visibility, Elapsed Timer & Artwork:** Fixed local user's own playing activity visibility in the member list and profile, added live elapsed playtime indicators, and added Steam/iTunes artwork lookup on click.
+
+### 📦 LD Chat v1.0.1 Highlights
 
 - **5-Step Discord Permission Engine & Role Hierarchy:** Unified Discord-exact permission precedence (`Owner/Admin bypass -> Base roles -> @everyone -> Role overwrites -> Member overwrite`) across Rust, Svelte, and the `livekit-token` Edge Function, plus strict role rank hierarchy and one-click category permission sync.
 - **Private Channel Locks & Voice Moderation:** Lock badges for private text/voice channels, `connect_voice` & `speak` enforcement, admin drag-and-drop member move across voice channels, and right-click voice controls (`Server Mute`, `Server Deafen`, `Move`, `Disconnect`).
