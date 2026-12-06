@@ -17,15 +17,69 @@ export interface LocalActivity {
 type ActivityAwareSettings = AppSettings & { showActivity?: boolean };
 
 const POLL_MS = 10_000;
-const REBROADCAST_MS = 30_000;
+const REBROADCAST_MS = 20_000;
 
 const local = writable<LocalActivity | null>(null);
 const peers = writable<Map<string, LocalActivity>>(new Map());
+const artworkCache = new Map<string, string | null>();
 
 /** My own activity ("Şu An Dinliyor / Oynuyor"). */
 export const localActivity: Readable<LocalActivity | null> = { subscribe: local.subscribe };
 /** Peer activities keyed by user id. */
 export const peerActivity: Readable<Map<string, LocalActivity>> = { subscribe: peers.subscribe };
+
+export function formatActivityElapsedShort(
+  startedAt: number | null | undefined,
+  nowSec: number,
+): string {
+  if (!startedAt || startedAt <= 0) return '';
+  const totalSec = Math.max(0, Math.floor(nowSec - startedAt));
+  if (totalSec < 60) return '< 1 dk';
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) return `${totalMin} dk`;
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return mins > 0 ? `${hours} sa ${mins} dk` : `${hours} sa`;
+}
+
+export function formatActivityElapsedLong(
+  startedAt: number | null | undefined,
+  kind: 'playing' | 'listening',
+  nowSec: number,
+): string {
+  const verb = kind === 'listening' ? 'dinliyor' : 'oynuyor';
+  if (!startedAt || startedAt <= 0) return verb === 'dinliyor' ? 'Şu an dinliyor' : 'Şu an oynuyor';
+  const totalSec = Math.max(0, Math.floor(nowSec - startedAt));
+  if (totalSec < 60) return 'Az önce başladı';
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) return `${totalMin} dakikadır ${verb}`;
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return mins > 0 ? `${hours} sa ${mins} dk · ${verb}` : `${hours} saattir ${verb}`;
+}
+
+export async function fetchActivityArtwork(activity: LocalActivity | null | undefined): Promise<string | null> {
+  if (!activity || !activity.name) return null;
+  if (activity.imageUrl) return activity.imageUrl;
+  const key = `${activity.kind}|${activity.name.trim().toLowerCase()}|${(activity.detail ?? '').trim().toLowerCase()}`;
+  if (artworkCache.has(key)) {
+    return artworkCache.get(key) ?? null;
+  }
+  if (!isTauri()) return null;
+  try {
+    const url = await invoke<string | null>('get_activity_artwork', {
+      kind: activity.kind,
+      name: activity.name,
+      detail: activity.detail ?? null,
+    });
+    const clean = url && url.trim() ? url.trim() : null;
+    artworkCache.set(key, clean);
+    return clean;
+  } catch {
+    artworkCache.set(key, null);
+    return null;
+  }
+}
 
 let watcher: ReturnType<typeof setInterval> | null = null;
 let enabled = true;
@@ -47,8 +101,23 @@ function signature(activity: LocalActivity | null): string {
 export function setPeerActivity(userId: string, activity: LocalActivity | null): void {
   peers.update((map) => {
     const next = new Map(map);
-    if (activity && activity.name) next.set(userId, activity);
-    else next.delete(userId);
+    if (activity && activity.name) {
+      const prev = map.get(userId);
+      const sameItem =
+        prev &&
+        prev.kind === activity.kind &&
+        prev.name === activity.name &&
+        (prev.detail ?? '') === (activity.detail ?? '');
+      const resolvedStart =
+        activity.startedAt && activity.startedAt > 0
+          ? activity.startedAt
+          : sameItem && prev?.startedAt
+            ? prev.startedAt
+            : Math.floor(Date.now() / 1000);
+      next.set(userId, { ...activity, startedAt: resolvedStart });
+    } else {
+      next.delete(userId);
+    }
     return next;
   });
 }

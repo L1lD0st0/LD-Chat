@@ -256,6 +256,12 @@
   );
 
   let joiningChannelId = $state<string | null>(null);
+
+  $effect(() => {
+    if (joiningChannelId && media.channelId === joiningChannelId && media.connectionState === 'connected') {
+      joiningChannelId = null;
+    }
+  });
   interface VoiceUserEntry {
     id: string;
     name: string;
@@ -1468,6 +1474,7 @@
             {@const canEditCh = $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
             {@const chPrivate = isChannelPrivate(ch, $permCache.roles)}
             {@const canConnect = channelPerms(ch).has('connect_voice')}
+            {@const isChJoining = (joiningChannelId === ch.id || (media.channelId === ch.id && media.connectionState === 'connecting')) && !(media.channelId === ch.id && media.connectionState === 'connected')}
             <div
               class="veil-voice-channel"
               class:voice-drop-target={memberDragActive && memberDropChannelId === ch.id}
@@ -1478,8 +1485,8 @@
                   class="veil-channel-item veil-voice-item"
                   class:active={isActiveCh}
                   class:locked={!canConnect}
-                  class:connected={media.isInCall && media.channelId === ch.id}
-                  class:joining={joiningChannelId === ch.id}
+                  class:connected={media.isInCall && media.channelId === ch.id && media.connectionState === 'connected'}
+                  class:joining={isChJoining}
                   class:dragging={dragChannelId === ch.id && dragActive}
                   class:drag-before={dragOverId === ch.id && !dragOverAfter}
                   class:drag-after={dragOverId === ch.id && dragOverAfter}
@@ -1499,7 +1506,7 @@
                     title={!canConnect ? 'Bağlanma izni kapalı' : chPrivate ? 'Özel kanal (@everyone için gizli)' : undefined}
                     aria-hidden="true"
                   >
-                    {#if joiningChannelId === ch.id}
+                    {#if isChJoining}
                       <div class="veil-spinner veil-spinner-sm"></div>
                     {:else}
                       <Icon name="volume" size={17} />

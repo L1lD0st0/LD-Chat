@@ -51,6 +51,71 @@ import {
 } from '$lib/audio';
 import type { SoundEvent } from '$lib/utils/soundEngine';
 
+export type CameraQualityPreset = 'auto' | 'low' | 'balanced' | 'high';
+export type CameraQualityTier = 'low' | 'balanced' | 'high';
+
+export const CAMERA_QUALITY_OPTIONS: Array<{
+  value: CameraQualityPreset;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: 'auto',
+    label: 'Otomatik (Hatta Uyumlu — Önerilen)',
+    desc: '720p dengeli başlar; hat temizse 2.0 Mbps netliğe çıkar, sıkışırsa kopmadan 360p tasarrufa geçer.',
+  },
+  {
+    value: 'high',
+    label: 'Yüksek Netlik (720p · 2.0 Mbps)',
+    desc: 'Güçlü bağlantılar için en keskin 1280×720 / 30 FPS kamera yayını.',
+  },
+  {
+    value: 'balanced',
+    label: 'Dengeli HD (720p · 1.4 Mbps)',
+    desc: 'Çoğu bağlantı için kararlı 1280×720 / 30 FPS standardı.',
+  },
+  {
+    value: 'low',
+    label: 'Zayıf Hat / Tasarruf (360p · 550 kbps)',
+    desc: 'Düşük upload hızlarında takılma ve kare kaybını önleyen 640×360 / 24 FPS modu.',
+  },
+];
+
+const CAMERA_TIERS: Record<
+  CameraQualityTier,
+  { width: number; height: number; frameRate: number; maxBitrate: number; scaleDownBy: number }
+> = {
+  low: { width: 640, height: 360, frameRate: 24, maxBitrate: 550_000, scaleDownBy: 2 },
+  balanced: { width: 1280, height: 720, frameRate: 30, maxBitrate: 1_400_000, scaleDownBy: 1 },
+  high: { width: 1280, height: 720, frameRate: 30, maxBitrate: 2_000_000, scaleDownBy: 1 },
+};
+
+const CAMERA_QUALITY_STORAGE_KEY = 'ldchat_camera_quality';
+
+function loadCameraQualityPref(): CameraQualityPreset {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(CAMERA_QUALITY_STORAGE_KEY);
+      if (saved === 'auto' || saved === 'low' || saved === 'balanced' || saved === 'high') {
+        return saved;
+      }
+    }
+  } catch { /* ignore storage restrictions */ }
+  return 'auto';
+}
+
+function saveCameraQualityPref(preset: CameraQualityPreset): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CAMERA_QUALITY_STORAGE_KEY, preset);
+    }
+  } catch { /* ignore */ }
+}
+
+function initialTierForPreset(preset: CameraQualityPreset): CameraQualityTier {
+  return preset === 'auto' ? 'balanced' : preset;
+}
+
 export interface ScreenShareOptions {
   resolution?: { width: number; height: number };
   frameRate?: number;
@@ -85,6 +150,8 @@ export interface VoiceState {
   canSpeak: boolean;
   isSpeaking: boolean;
   isCameraOn: boolean;
+  cameraQuality: CameraQualityPreset;
+  activeCameraTier: CameraQualityTier;
   isScreenSharing: boolean;
   isE2ee: boolean;
   e2eeScope: string;
@@ -254,6 +321,9 @@ class MlsE2eeKeyProvider extends ExternalE2EEKeyProvider {
 }
 
 function createMediaStore() {
+  const initialCameraQuality = loadCameraQualityPref();
+  const initialCameraTier = initialTierForPreset(initialCameraQuality);
+
   const { subscribe, update, set } = writable<VoiceState>({
     isInCall: false,
     channelId: null,
@@ -266,6 +336,8 @@ function createMediaStore() {
     canSpeak: true,
     isSpeaking: false,
     isCameraOn: false,
+    cameraQuality: initialCameraQuality,
+    activeCameraTier: initialCameraTier,
     isScreenSharing: false,
     isE2ee: false,
     e2eeScope: '',
@@ -1016,22 +1088,68 @@ function createMediaStore() {
   }
 
   const CAMERA_RESOLUTION = VideoPresets.h720.resolution;
-  const CAMERA_PUBLISH_OPTIONS: TrackPublishOptions = {
-    simulcast: false,
-    videoEncoding: {
-      maxBitrate: 1_200_000,
-      maxFramerate: 30,
-    },
-    degradationPreference: 'maintain-resolution',
-  };
+  const CAMERA_LOW_RESOLUTION = { width: 640, height: 360, frameRate: 24 };
+  let camCongestedTicks = 0;
+  let camHealthyTicks = 0;
+  let lastCamAdaptAt = 0;
 
-  function cameraCaptureOptions(deviceId: string | null): VideoCaptureOptions {
-    const opts: VideoCaptureOptions = { resolution: { ...CAMERA_RESOLUTION } };
+  function resetAdaptiveCameraCounters() {
+    camCongestedTicks = 0;
+    camHealthyTicks = 0;
+    lastCamAdaptAt = 0;
+  }
+
+  function cameraPublishOptionsFor(tier: CameraQualityTier): TrackPublishOptions {
+    const cfg = CAMERA_TIERS[tier];
+    return {
+      simulcast: false,
+      videoEncoding: {
+        maxBitrate: cfg.maxBitrate,
+        maxFramerate: cfg.frameRate,
+      },
+      degradationPreference: 'maintain-resolution',
+    };
+  }
+
+  function cameraCaptureOptions(deviceId: string | null, preset = get({ subscribe }).cameraQuality): VideoCaptureOptions {
+    const res =
+      preset === 'low'
+        ? { ...CAMERA_LOW_RESOLUTION }
+        : { width: CAMERA_RESOLUTION.width, height: CAMERA_RESOLUTION.height, frameRate: 30 };
+    const opts: VideoCaptureOptions = { resolution: res };
     // `{ ideal: 'default' }` is required, not cosmetic: Room.switchActiveDevice
     // writes the chosen id into videoCaptureDefaults, and mergeDefaultOptions
     // re-applies it to every later capture that does not set deviceId explicitly.
     opts.deviceId = deviceId ? { exact: deviceId } : { ideal: 'default' };
     return opts;
+  }
+
+  async function applyCameraTierToActiveSender(targetRoom: Room, tier: CameraQualityTier): Promise<boolean> {
+    try {
+      const pub = targetRoom.localParticipant.getTrackPublication(Track.Source.Camera);
+      if (!pub?.track || pub.isMuted) return false;
+      const sender = (pub.track as { sender?: RTCRtpSender } | undefined)?.sender;
+      if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+        return false;
+      }
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) return false;
+
+      const cfg = CAMERA_TIERS[tier];
+      const captureHeight = (pub.track.mediaStreamTrack?.getSettings?.() as MediaTrackSettings | undefined)?.height;
+      // Don't double-downscale if camera already captures at <=400p
+      const scaleDown = captureHeight && captureHeight <= 400 ? 1 : cfg.scaleDownBy;
+      params.encodings[0].maxBitrate = cfg.maxBitrate;
+      params.encodings[0].maxFramerate = cfg.frameRate;
+      params.encodings[0].scaleResolutionDownBy = scaleDown;
+      params.degradationPreference = 'maintain-resolution';
+      await sender.setParameters(params);
+      console.info('[camera] adapted tier ->', tier, `${cfg.maxBitrate}bps/${cfg.frameRate}fps scale=${scaleDown}`);
+      return true;
+    } catch (err) {
+      console.warn('[camera] sender setParameters skipped, keeping active profile:', err);
+      return false;
+    }
   }
 
   function cameraErrorText(err: unknown): string {
@@ -1068,15 +1186,19 @@ function createMediaStore() {
     };
 
     const publish = async (id: string | null): Promise<LocalTrackPublication> => {
+      const preset = get({ subscribe }).cameraQuality;
+      const tier = initialTierForPreset(preset);
+      resetAdaptiveCameraCounters();
+      update(s => ({ ...s, activeCameraTier: tier }));
       const pub =
-        (await lp.setCameraEnabled(true, cameraCaptureOptions(id), CAMERA_PUBLISH_OPTIONS)) ??
+        (await lp.setCameraEnabled(true, cameraCaptureOptions(id, preset), cameraPublishOptionsFor(tier))) ??
         lp.getTrackPublication(Track.Source.Camera);
       const msTrack = pub?.track?.mediaStreamTrack;
       if (!pub?.track || msTrack?.readyState !== 'live') {
         throw new Error('Kamera yayını oluştu ama canlı video track yok');
       }
       const activeId = (msTrack.getSettings?.() as MediaTrackSettings | undefined)?.deviceId;
-      console.info('[camera] published local', pub.trackSid, pub.source, activeId ?? id ?? 'default');
+      console.info('[camera] published local', pub.trackSid, pub.source, `tier=${tier}`, activeId ?? id ?? 'default');
       return pub;
     };
 
@@ -1101,6 +1223,7 @@ function createMediaStore() {
 
   function startLatencyProbe() {
     stopLatencyProbe();
+    resetAdaptiveCameraCounters();
     latencyTimer = setInterval(async () => {
       const r = room;
       if (!r || r.state !== 'connected') return;
@@ -1110,19 +1233,97 @@ function createMediaStore() {
         if (!pub) return;
         const stats = await pub.getStats();
         let rttMs: number | null = null;
-        stats.forEach(report => {
+        let bandwidthLimited = false;
+        let hasNoneLimitation = false;
+        let maxVideoFractionLost = 0;
+
+        stats.forEach((rawReport) => {
+          const report = rawReport as unknown as Record<string, unknown>;
           if (
             (report.type === 'candidate-pair' || report.type === 'remote-candidate') &&
-            (report.state === 'succeeded' || (report as any).selected || (report as any).nominated) &&
-            report.currentRoundTripTime !== undefined
+            (report.state === 'succeeded' || report.selected || report.nominated) &&
+            typeof report.currentRoundTripTime === 'number'
           ) {
             rttMs = Math.round(report.currentRoundTripTime * 1000);
+          }
+          if (report.type === 'outbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+            if (report.qualityLimitationReason === 'bandwidth') {
+              bandwidthLimited = true;
+            } else if (report.qualityLimitationReason === 'none') {
+              hasNoneLimitation = true;
+            }
+          }
+          if (
+            report.type === 'remote-inbound-rtp' &&
+            (report.kind === 'video' || report.mediaType === 'video') &&
+            typeof report.fractionLost === 'number'
+          ) {
+            if (report.fractionLost > maxVideoFractionLost) {
+              maxVideoFractionLost = report.fractionLost;
+            }
           }
         });
         if (rttMs !== null) {
           update(s => ({ ...s, latencyMs: rttMs }));
         } else if (get({ subscribe }).latencyMs === null) {
           update(s => ({ ...s, latencyMs: 25 }));
+        }
+
+        // Safe adaptive bitrate/resolution guard when preset is 'auto'
+        const stNow = get({ subscribe });
+        const camPub = r.localParticipant?.getTrackPublication(Track.Source.Camera);
+        if (stNow.cameraQuality === 'auto' && stNow.isCameraOn && camPub?.track && !camPub.isMuted) {
+          const isCongested =
+            bandwidthLimited ||
+            (rttMs !== null && rttMs >= 260) ||
+            maxVideoFractionLost >= 0.06;
+          const isHealthy =
+            !bandwidthLimited &&
+            (hasNoneLimitation || rttMs !== null) &&
+            (rttMs === null || rttMs < 140) &&
+            maxVideoFractionLost < 0.015;
+
+          const now = Date.now();
+          if (isCongested) {
+            camCongestedTicks++;
+            camHealthyTicks = 0;
+            if (camCongestedTicks >= 3 && now - lastCamAdaptAt >= 8000) {
+              const nextTier: CameraQualityTier | null =
+                stNow.activeCameraTier === 'high'
+                  ? 'balanced'
+                  : stNow.activeCameraTier === 'balanced'
+                    ? 'low'
+                    : null;
+              if (nextTier) {
+                camCongestedTicks = 0;
+                lastCamAdaptAt = now;
+                if (await applyCameraTierToActiveSender(r, nextTier)) {
+                  update(s => ({ ...s, activeCameraTier: nextTier }));
+                }
+              }
+            }
+          } else if (isHealthy) {
+            camHealthyTicks++;
+            camCongestedTicks = 0;
+            if (camHealthyTicks >= 5 && now - lastCamAdaptAt >= 8000) {
+              const nextTier: CameraQualityTier | null =
+                stNow.activeCameraTier === 'low'
+                  ? 'balanced'
+                  : stNow.activeCameraTier === 'balanced'
+                    ? 'high'
+                    : null;
+              if (nextTier) {
+                camHealthyTicks = 0;
+                lastCamAdaptAt = now;
+                if (await applyCameraTierToActiveSender(r, nextTier)) {
+                  update(s => ({ ...s, activeCameraTier: nextTier }));
+                }
+              }
+            }
+          } else {
+            camCongestedTicks = 0;
+            camHealthyTicks = 0;
+          }
         }
       } catch {
         // Probe is best-effort
@@ -1131,6 +1332,7 @@ function createMediaStore() {
   }
 
   function stopLatencyProbe() {
+    resetAdaptiveCameraCounters();
     if (latencyTimer) {
       clearInterval(latencyTimer);
       latencyTimer = null;
@@ -1306,6 +1508,8 @@ function createMediaStore() {
       canSpeak: preserveLocalState ? previous.canSpeak : true,
       isSpeaking: false,
       isCameraOn: false,
+      cameraQuality: previous.cameraQuality,
+      activeCameraTier: initialTierForPreset(previous.cameraQuality),
       isScreenSharing: false,
       isE2ee: false,
       e2eeScope: '',
@@ -1499,15 +1703,13 @@ function createMediaStore() {
           publishDefaults: {
             dtx: true,
             red: true,
-            simulcast: false,
-            videoEncoding: {
-              maxBitrate: 1_200_000,
-              maxFramerate: 30,
-            },
-            degradationPreference: 'maintain-resolution' as RTCDegradationPreference,
+            ...cameraPublishOptionsFor(get({ subscribe }).activeCameraTier),
           },
           videoCaptureDefaults: {
-            resolution: CAMERA_RESOLUTION,
+            resolution:
+              get({ subscribe }).cameraQuality === 'low'
+                ? { ...CAMERA_LOW_RESOLUTION }
+                : { width: CAMERA_RESOLUTION.width, height: CAMERA_RESOLUTION.height, frameRate: 30 },
           },
           audioCaptureDefaults: initialAudioOpts,
         };
@@ -1794,9 +1996,81 @@ function createMediaStore() {
           if (room !== r) return;
           dispatchRoomData(payload, participant, topic);
         });
+        const wireRemoteParticipant = (p: RemoteParticipant) => {
+          if (!p) return;
+          if (p.audioTrackPublications) {
+            for (const pub of p.audioTrackPublications.values()) {
+              if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.sid);
+            }
+          }
+          if (p.videoTrackPublications) {
+            for (const pub of p.videoTrackPublications.values()) {
+              if (!pub.isSubscribed) {
+                try {
+                  (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+                } catch { /* best effort */ }
+              }
+            }
+          }
+          if (typeof p.on === 'function') {
+            p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+              if (room !== r) return;
+              if (speaking) speakingSeenAt.set(p.sid, Date.now());
+              update(state => ({
+                ...state,
+                participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
+              }));
+            });
+          }
+        };
+
+        r.on(RoomEvent.ConnectionStateChanged, (lkState) => {
+          if (room !== r) return;
+          const mapped =
+            lkState === 'connected'
+              ? 'connected'
+              : lkState === 'reconnecting'
+                ? 'reconnecting'
+                : lkState === 'connecting'
+                  ? 'connecting'
+                  : 'disconnected';
+          update(s => ({
+            ...s,
+            connectionState: mapped,
+            ...(mapped === 'connected' ? { isInCall: true } : {}),
+          }));
+          if (mapped === 'connected') {
+            if (reconnectTimer) {
+              clearTimeout(reconnectTimer);
+              reconnectTimer = null;
+            }
+            updateParticipants();
+          }
+        });
+        r.on(RoomEvent.TrackPublished, (pub: RemoteTrackPublication) => {
+          if (room !== r) return;
+          if (pub.kind === Track.Kind.Video && !pub.isSubscribed) {
+            try {
+              (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+            } catch { /* best effort */ }
+          }
+          refresh();
+        });
+        r.on(RoomEvent.TrackUnpublished, () => {
+          if (room !== r) return;
+          refresh();
+        });
+        r.on(RoomEvent.ParticipantMetadataChanged, () => {
+          if (room !== r) return;
+          updateParticipants();
+        });
         r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+          if (room !== r) return;
           if (track.source === Track.Source.Camera) {
             console.debug('[camera] published remote', track.sid, track.source);
+          }
+          if (get({ subscribe }).connectionState !== 'connected') {
+            update(s => ({ ...s, isInCall: true, connectionState: 'connected' }));
           }
           // Bots publish with a plain LiveKit token (no MLS media key). The
           // SDK normally keys the decryptor off the publication's encryption
@@ -1819,23 +2093,18 @@ function createMediaStore() {
           refresh();
         });
         r.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+          if (room !== r) return;
           detachAudioTrack(track);
           refresh();
         });
         r.on(RoomEvent.ParticipantConnected, (p) => {
-          if (p && typeof p.on === 'function') {
-            p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
-              if (speaking) speakingSeenAt.set(p.sid, Date.now());
-              update(state => ({
-                ...state,
-                participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
-              }));
-            });
+          if (room !== r) return;
+          if (get({ subscribe }).connectionState !== 'connected') {
+            update(s => ({ ...s, isInCall: true, connectionState: 'connected' }));
           }
-          if (room === r) {
-            stopRingSfx();
-            playSfx('join');
-          }
+          wireRemoteParticipant(p);
+          stopRingSfx();
+          playSfx('join');
           updateParticipants();
         });
         r.on(RoomEvent.ParticipantDisconnected, (p) => {
@@ -1940,9 +2209,26 @@ function createMediaStore() {
 
         update(s => ({
           ...s,
+          isInCall: true,
+          channelId,
+          roomName: tokenResp.roomName,
           connectionState: 'connected',
+          isE2ee: e2eeActive,
+          e2eeScope: e2eeActive
+            ? effectiveE2eeScope
+            : keyProvider || e2eeSetupFailed
+              ? 'MLS E2EE etkinleştirilemedi — medya şifrelemesi kapalı'
+              : tokenResp.e2eeScope,
           latencyMs: s.latencyMs ?? 20,
         }));
+
+        if (r.remoteParticipants) {
+          for (const p of r.remoteParticipants.values()) {
+            wireRemoteParticipant(p);
+          }
+        }
+        updateParticipants();
+        startLatencyProbe();
 
         // Unlock browser autoplay audio policy
         await r.startAudio().catch((err) => {
@@ -1972,30 +2258,10 @@ function createMediaStore() {
           const micEnabled = await enableMicrophoneWithFallback(r, audioOpts);
           if (await abortIfStale()) return;
           if (micEnabled) {
-            await syncMicrophoneNoiseProcessor(r, s);
-            if (await abortIfStale()) return;
+            void syncMicrophoneNoiseProcessor(r, s).catch(() => {});
           }
         } else {
           update((st) => ({ ...st, activeNoiseSuppression: resolveNoiseSuppressionMode(s) }));
-        }
-
-        if (r.remoteParticipants) {
-          for (const p of r.remoteParticipants.values()) {
-            if (p && p.audioTrackPublications) {
-              for (const pub of p.audioTrackPublications.values()) {
-                if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.sid);
-              }
-            }
-            if (p && typeof p.on === 'function') {
-              p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
-                if (speaking) speakingSeenAt.set(p.sid, Date.now());
-                update(state => ({
-                  ...state,
-                  participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
-                }));
-              });
-            }
-          }
         }
 
         if (withCamera && r.localParticipant) {
@@ -2540,6 +2806,33 @@ function createMediaStore() {
     /** Bir katılımcının mevcut ses seviyesi (0..2; bilinmiyorsa 1). */
     getParticipantVolume(participantSid: string): number {
       return getParticipantVolumeInternal(participantSid);
+    },
+
+    async setCameraQuality(preset: CameraQualityPreset) {
+      const prev = get({ subscribe });
+      const nextTier = initialTierForPreset(preset);
+      saveCameraQualityPref(preset);
+      resetAdaptiveCameraCounters();
+      update(s => ({ ...s, cameraQuality: preset, activeCameraTier: nextTier }));
+
+      const r = room;
+      if (!r || !r.localParticipant?.isCameraEnabled) return;
+
+      const pub = r.localParticipant.getTrackPublication(Track.Source.Camera);
+      const capHeight = (pub?.track?.mediaStreamTrack?.getSettings?.() as MediaTrackSettings | undefined)?.height;
+      // Upgrading out of manual 360p capture requires restarting the capture track at 720p
+      if (prev.cameraQuality === 'low' && preset !== 'low' && capHeight && capHeight <= 400) {
+        if (pub?.track) {
+          await r.localParticipant.unpublishTrack(pub.track).catch(() => {});
+        }
+        await enableCamera().catch((err) => {
+          toastStore.error(`Kamera kalitesi güncellenemedi: ${cameraErrorText(err)}`);
+        });
+        syncLocalState();
+        return;
+      }
+
+      await applyCameraTierToActiveSender(r, nextTier);
     },
 
     async toggleCamera() {

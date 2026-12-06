@@ -13,7 +13,14 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
-  import { peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
+  import {
+    localActivity,
+    peerActivity,
+    initPeerActivityListener,
+    formatActivityElapsedShort,
+    type LocalActivity,
+  } from '$lib/stores/activity';
+  import { clockSeconds } from '$lib/stores/clock';
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -552,9 +559,10 @@
         </div>
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
-          {@const activity = $peerActivity.get(m.userId)}
+          {@const activity = (m.userId === auth.identity?.id ? $localActivity : null) ?? $peerActivity.get(m.userId) ?? null}
           {@const customStatus = (m as MemberInfo & { customStatus?: string | null }).customStatus?.trim() || ''}
-          {@const subText = activity ? activityLabel(activity) : customStatus}
+          {@const elapsed = activity ? formatActivityElapsedShort(activity.startedAt, $clockSeconds) : ''}
+          {@const fullLabel = activity ? (elapsed ? `${activityLabel(activity)} · ${elapsed}` : activityLabel(activity)) : customStatus}
           <button
             class="veil-member-row"
             class:offline={!isMemberActive(m)}
@@ -571,9 +579,18 @@
                   <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
                 {/if}
               </span>
-              {#if subText}
-                <span class="veil-member-activity" title={subText}>
-                  {subText}
+              {#if activity}
+                <span class="veil-member-activity is-rich" title={fullLabel}>
+                  <span class="veil-act-dot" class:listening={activity.kind === 'listening'} aria-hidden="true"></span>
+                  <span class="veil-act-verb">{activity.kind === 'listening' ? 'Dinliyor:' : 'Oynuyor:'}</span>
+                  <span class="veil-act-title">{activity.name}</span>
+                  {#if elapsed}
+                    <span class="veil-act-time">· {elapsed}</span>
+                  {/if}
+                </span>
+              {:else if customStatus}
+                <span class="veil-member-activity" title={customStatus}>
+                  {customStatus}
                 </span>
               {/if}
             </div>
@@ -671,12 +688,43 @@
     text-overflow: ellipsis;
   }
   .veil-member-activity {
-    font-size: 11px;
-    line-height: 1.2;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    line-height: 1.25;
     color: #9CA3AF;
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .veil-act-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: #10B981;
+    flex-shrink: 0;
+  }
+  .veil-act-dot.listening {
+    background: #38BDF8;
+  }
+  .veil-act-verb {
+    color: #8B95A5;
+    flex-shrink: 0;
+  }
+  .veil-act-title {
+    color: #E2E8F0;
+    font-weight: 500;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-act-time {
+    color: #94A3B8;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
   }
   .veil-member-row.offline { opacity: 0.55; }
 

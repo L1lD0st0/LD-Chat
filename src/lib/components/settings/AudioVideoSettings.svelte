@@ -5,7 +5,7 @@
   import Icon from '../ui/Icon.svelte';
   import { settingsApi, voiceApi, type AppSettings, type NoiseSuppressionMode } from '$lib/api/tauri';
   import { toastStore } from '$lib/stores/notifications';
-  import { mediaStore } from '$lib/stores/media';
+  import { mediaStore, CAMERA_QUALITY_OPTIONS, type CameraQualityPreset } from '$lib/stores/media';
   import {
     effectiveContentHint,
     loadScreenShareQuality,
@@ -475,6 +475,20 @@
           label="Kamera"
           disabled={loadingDevices || videoDevices.length === 0}
           onChange={setVideo}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kamera Kalitesi</div>
+          <div class="veil-settings-row-desc">
+            {CAMERA_QUALITY_OPTIONS.find((o) => o.value === $mediaStore.cameraQuality)?.desc ?? ''}
+          </div>
+        </div>
+        <VeilSelect
+          options={CAMERA_QUALITY_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+          value={$mediaStore.cameraQuality}
+          label="Kamera Kalitesi"
+          onChange={(v) => void mediaStore.setCameraQuality(v as CameraQualityPreset)}
         />
       </div>
       <div class="veil-settings-row">

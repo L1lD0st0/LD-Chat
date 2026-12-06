@@ -8,7 +8,14 @@
   import { mediaStore } from '$lib/stores/media';
   import { toastStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
-  import { localActivity, peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
+  import {
+    localActivity,
+    peerActivity,
+    initPeerActivityListener,
+    formatActivityElapsedLong,
+    fetchActivityArtwork,
+    type LocalActivity,
+  } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
   import { socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
@@ -249,21 +256,37 @@
   const description = $derived(isBot ? (bio ?? profile?.botDescription ?? null) : bio);
 
   /** "Şu An Dinliyor / Oynuyor" — kendi aktivitem ya da eşin yayınladığı aktivite. */
+  const isSelfOrMyId = $derived(isSelf || (profile?.userId !== undefined && profile.userId === $authStore.identity?.id));
   const activity = $derived<LocalActivity | null>(
-    isSelf ? $localActivity : ($peerActivity.get(profile?.userId ?? '') ?? null)
+    isSelfOrMyId
+      ? ($localActivity ?? $peerActivity.get(profile?.userId ?? '') ?? null)
+      : ($peerActivity.get(profile?.userId ?? '') ?? null)
   );
 
-  /** mm:ss (1 saatten az) / hh:mm. */
-  function formatElapsed(startedAt: number, now: number): string {
-    const total = Math.max(0, Math.floor(now - startedAt));
-    const minutes = Math.floor(total / 60);
-    if (minutes < 60) return `${minutes}:${String(total % 60).padStart(2, '0')}`;
-    return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
-  }
+  let resolvedActivityArt = $state<string | null>(null);
+  let activityArtFailed = $state(false);
+  const activityArtSrc = $derived(activityArtFailed ? null : (activity?.imageUrl || resolvedActivityArt));
 
-  function activityDetail(a: LocalActivity): string {
-    return a.detail ?? (a.kind === 'listening' ? 'Dinliyor' : 'Oynuyor');
-  }
+  $effect(() => {
+    const act = activity;
+    activityArtFailed = false;
+    if (!act) {
+      resolvedActivityArt = null;
+      return;
+    }
+    if (act.imageUrl) {
+      resolvedActivityArt = act.imageUrl;
+      return;
+    }
+    let cancelled = false;
+    resolvedActivityArt = null;
+    void fetchActivityArtwork(act).then((url) => {
+      if (!cancelled) resolvedActivityArt = url;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   async function addFriend() {
     if (!profile || isSelf || profile.userId === $authStore.identity?.id) return;
@@ -630,12 +653,41 @@
           </div>
         {/if}
 
+        {#if activity}
+          <div class="ldp-activity-card" class:listening={activity.kind === 'listening'}>
+            <div class="ldp-act-art">
+              {#if activityArtSrc}
+                <img
+                  src={activityArtSrc}
+                  alt={activity.name}
+                  onerror={() => { activityArtFailed = true; }}
+                />
+              {:else}
+                <div class="ldp-act-fallback">
+                  <Icon name={activity.kind === 'listening' ? 'music' : 'sparkles'} size={22} />
+                </div>
+              {/if}
+            </div>
+            <div class="ldp-act-body">
+              <div class="ldp-act-kicker">
+                <span class="ldp-act-pulse"></span>
+                {activity.kind === 'listening' ? 'ŞU AN DİNLİYOR' : 'OYNUYOR'}
+              </div>
+              <div class="ldp-act-name">{activity.name}</div>
+              {#if activity.detail}
+                <div class="ldp-act-detail">{activity.detail}</div>
+              {/if}
+              <div class="ldp-act-elapsed">
+                <Icon name="clock" size={11} />
+                <span>{formatActivityElapsedLong(activity.startedAt, activity.kind, $clockSeconds)}</span>
+              </div>
+            </div>
+          </div>
+        {/if}
+
         <div class="ldp-divider"></div>
         <div class="ldp-meta">
           <div class="ldp-meta-row"><span>LD Chat'e Katılım</span><b>{full?.createdAt ? formatJoinDate(full.createdAt) : 'Bilinmiyor'}</b></div>
-          {#if activity}
-            <div class="ldp-meta-row"><span>{activity.kind === 'listening' ? 'Dinliyor' : 'Oynuyor'}</span><b>{activityDetail(activity)}</b></div>
-          {/if}
         </div>
       {:else if activeTab === 'mutual_friends'}
         <div class="ldp-list">
@@ -818,6 +870,98 @@
   .ldp-list-row:hover { background: rgba(255,255,255,.05); }
   .ldp-space-icon { width: 24px; height: 24px; border-radius: 7px; background: #1f2937; color: #9ca3af; display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; }
   .ldp-empty { padding: 18px 0; text-align: center; }
+
+  .ldp-activity-card {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+    border: 1px solid rgba(16, 185, 129, 0.24);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .ldp-activity-card.listening {
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+    border-color: rgba(56, 189, 248, 0.24);
+  }
+  .ldp-act-art {
+    width: 64px;
+    height: 64px;
+    border-radius: 10px;
+    overflow: hidden;
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ldp-act-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .ldp-act-fallback {
+    color: #34d399;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ldp-activity-card.listening .ldp-act-fallback {
+    color: #38bdf8;
+  }
+  .ldp-act-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ldp-act-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.07em;
+    color: #34d399;
+  }
+  .ldp-activity-card.listening .ldp-act-kicker {
+    color: #38bdf8;
+  }
+  .ldp-act-pulse {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: currentColor;
+  }
+  .ldp-act-name {
+    font-size: 14px;
+    font-weight: 700;
+    color: #f4f4f5;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ldp-act-detail {
+    font-size: 11.5px;
+    color: #a1a1aa;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ldp-act-elapsed {
+    margin-top: 2px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: #cbd5e1;
+  }
 
 
 </style>

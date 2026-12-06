@@ -119,6 +119,7 @@
 
     r.on(RoomEvent.ParticipantConnected, onRoomUpdate);
     r.on(RoomEvent.ParticipantDisconnected, onRoomUpdate);
+    r.on(RoomEvent.ParticipantMetadataChanged, onRoomUpdate);
     r.on(RoomEvent.TrackPublished, onRoomUpdate);
     r.on(RoomEvent.TrackUnpublished, onRoomUpdate);
     r.on(RoomEvent.TrackSubscribed, onRoomUpdate);
@@ -132,6 +133,7 @@
     return () => {
       r.off(RoomEvent.ParticipantConnected, onRoomUpdate);
       r.off(RoomEvent.ParticipantDisconnected, onRoomUpdate);
+      r.off(RoomEvent.ParticipantMetadataChanged, onRoomUpdate);
       r.off(RoomEvent.TrackPublished, onRoomUpdate);
       r.off(RoomEvent.TrackUnpublished, onRoomUpdate);
       r.off(RoomEvent.TrackSubscribed, onRoomUpdate);

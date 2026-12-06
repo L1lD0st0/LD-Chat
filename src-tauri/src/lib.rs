@@ -541,6 +541,7 @@ pub fn run() {
             social::presence_update,
             social::typing_set,
             activity::get_local_activity,
+            activity::get_activity_artwork,
             activity::broadcast_activity,
             social::get_user_profile,
             social::refresh_profile,
