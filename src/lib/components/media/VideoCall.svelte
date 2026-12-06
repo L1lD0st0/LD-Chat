@@ -269,7 +269,7 @@
       if (isFullscreen && !audioPopOpen && !deviceMenu) {
         fsChromeVisible = false;
       }
-    }, 2600);
+    }, 1500);
   }
 
   $effect(() => {
@@ -306,6 +306,7 @@
   function toggleHideOthers() {
     if (!isFocused) return;
     hideOthers = !hideOthers;
+    if (isFullscreen) bumpFullscreenChrome();
   }
 
   export async function toggleFullscreen() {
@@ -347,6 +348,9 @@
       isNativeFullscreen = !!containerEl && document.fullscreenElement === containerEl;
       if (isNativeFullscreen) {
         isCssFullscreen = false;
+      } else if (!isCssFullscreen) {
+        clearFsIdleTimer();
+        fsChromeVisible = true;
       }
     };
 
@@ -472,6 +476,7 @@
   class:fs-chrome-hidden={isFullscreen && !fsChromeVisible}
   bind:this={containerEl}
   onmousemove={bumpFullscreenChrome}
+  onpointermove={bumpFullscreenChrome}
   onmousedown={bumpFullscreenChrome}
   role="region"
   aria-label="Görüntülü görüşme"
@@ -496,21 +501,6 @@
 
       <div class="veil-vc-topbar-right">
         {#if isFocused}
-          {#if otherTileCount > 0}
-            <button
-              type="button"
-              class="veil-topbar-pill-btn"
-              class:active={hideOthers}
-              onclick={toggleHideOthers}
-              title={hideOthers ? 'Diğer Katılımcıları Göster' : 'Diğer Katılımcıları Gizle'}
-              aria-label={hideOthers ? 'Diğer katılımcıları göster' : 'Diğer katılımcıları gizle'}
-              aria-pressed={hideOthers}
-            >
-              <Icon name={hideOthers ? 'eye' : 'eye-off'} size={13} />
-              <span>{hideOthers ? `Katılımcıları Göster (${otherTileCount})` : 'Diğerlerini Gizle'}</span>
-            </button>
-          {/if}
-
           <button
             type="button"
             class="veil-topbar-pill-btn"
@@ -896,19 +886,6 @@
           {/if}
         </div>
 
-        {#if isFocused && otherTileCount > 0}
-          <button
-            type="button"
-            class="ld-dock-btn"
-            class:feature-on={hideOthers}
-            onclick={toggleHideOthers}
-            title={hideOthers ? 'Diğer Katılımcıları Göster' : 'Diğer Katılımcıları Gizle'}
-            aria-label={hideOthers ? 'Diğer katılımcıları göster' : 'Diğer katılımcıları gizle'}
-            aria-pressed={hideOthers}
-          >
-            <Icon name={hideOthers ? 'eye' : 'eye-off'} size={17} />
-          </button>
-        {/if}
       </div>
 
       <!-- Disconnect Pill -->
@@ -1012,12 +989,14 @@
     overflow: hidden;
   }
 
-  .veil-video-call.css-fullscreen {
+  .veil-video-call.css-fullscreen,
+  .veil-video-call:fullscreen {
     position: fixed;
     inset: 0;
     width: 100vw;
     height: 100vh;
     z-index: var(--z-modal);
+    background: #000000;
   }
 
   .veil-vc-topbar {
@@ -1050,13 +1029,14 @@
   }
 
   .veil-video-call.is-fullscreen:not(.fs-chrome-hidden) :global(.veil-focus-overlay),
-  .veil-video-call.is-fullscreen:not(.fs-chrome-hidden) :global(.veil-screen-overlay) {
+  .veil-video-call.is-fullscreen:not(.fs-chrome-hidden) :global(.veil-screen-overlay),
+  .veil-video-call.is-fullscreen:not(.fs-chrome-hidden) :global(.veil-strip-chevron-btn) {
     opacity: 1;
   }
 
   .veil-video-call.is-fullscreen.fs-chrome-hidden :global(.veil-focus-overlay),
   .veil-video-call.is-fullscreen.fs-chrome-hidden :global(.veil-screen-overlay),
-  .veil-video-call.is-fullscreen.fs-chrome-hidden :global(.veil-reveal-others-pill) {
+  .veil-video-call.is-fullscreen.fs-chrome-hidden :global(.veil-strip-chevron-btn) {
     opacity: 0 !important;
     pointer-events: none !important;
   }
@@ -1401,7 +1381,6 @@
     color: #ffffff;
   }
 
-  .veil-video-call.is-fullscreen .veil-vc-grid:not(.is-strip) { padding-bottom: 88px; }
   .veil-vc-grid {
     flex: 1;
     min-height: 0;
@@ -1424,12 +1403,15 @@
     left: 0;
     right: 0;
     width: 100%;
-    padding: 12px 20px;
+    padding: 14px 20px;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.24) 68%, transparent 100%);
+    z-index: var(--z-popover);
   }
 
   .veil-video-call.is-fullscreen.fs-chrome-hidden .veil-vc-dock-wrap {
     opacity: 0;
     pointer-events: none;
+    transform: translateY(10px);
   }
 
   .ld-dock-side-spacer {

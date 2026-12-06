@@ -69,6 +69,13 @@
     }
   }
 
+  // Keep optional stage props accepted for caller compatibility when stage-level strip controls handle visibility.
+  $effect(() => {
+    void hideOthers;
+    void otherCount;
+    void onToggleHideOthers;
+  });
+
   onDestroy(() => {
     clearClickTimer();
   });
@@ -393,21 +400,6 @@
             </div>
           {/if}
 
-
-          {#if onToggleHideOthers && otherCount > 0}
-            <button
-              type="button"
-              class="veil-screen-pill-btn"
-              class:active={hideOthers}
-              onclick={(e) => { e.stopPropagation(); onToggleHideOthers(); }}
-              title={hideOthers ? 'Diğer Katılımcıları Göster' : 'Diğer Katılımcıları Gizle'}
-              aria-label={hideOthers ? 'Diğer katılımcıları göster' : 'Diğer katılımcıları gizle'}
-              aria-pressed={hideOthers}
-            >
-              <Icon name={hideOthers ? 'eye' : 'eye-off'} size={13} />
-              <span>{hideOthers ? `Katılımcıları Göster (${otherCount})` : 'Diğerlerini Gizle'}</span>
-            </button>
-          {/if}
 
           {#if onExitFocus}
             <button
@@ -760,12 +752,6 @@
   .veil-screen-pill-btn:hover {
     background: rgba(255, 255, 255, 0.16);
     border-color: rgba(255, 255, 255, 0.28);
-  }
-
-  .veil-screen-pill-btn.active {
-    background: var(--veil-brand, #7c3aed);
-    border-color: var(--veil-brand, #7c3aed);
-    color: #fff;
   }
 
   .veil-screen-grid-top {

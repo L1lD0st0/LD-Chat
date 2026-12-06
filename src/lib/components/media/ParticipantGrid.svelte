@@ -281,21 +281,6 @@
             </div>
 
             <div class="veil-focus-actions">
-              {#if onToggleHideOthers && otherTiles.length > 0}
-                <button
-                  type="button"
-                  class="veil-stage-pill-btn"
-                  class:active={hideOthers}
-                  onclick={(e) => { e.stopPropagation(); onToggleHideOthers(); }}
-                  title={hideOthers ? 'Diğer Katılımcıları Göster' : 'Diğer Katılımcıları Gizle'}
-                  aria-label={hideOthers ? 'Diğer katılımcıları göster' : 'Diğer katılımcıları gizle'}
-                  aria-pressed={hideOthers}
-                >
-                  <Icon name={hideOthers ? 'eye' : 'eye-off'} size={13} />
-                  <span>{hideOthers ? `Katılımcıları Göster (${otherTiles.length})` : 'Diğerlerini Gizle'}</span>
-                </button>
-              {/if}
-
               {#if onExitFocus}
                 <button
                   type="button"
@@ -313,16 +298,17 @@
           </div>
         {/if}
 
-        {#if hideOthers && otherTiles.length > 0 && onToggleHideOthers}
+        {#if onToggleHideOthers && otherTiles.length > 0}
           <button
             type="button"
-            class="veil-reveal-others-pill"
+            class="veil-strip-chevron-btn"
+            class:is-hidden-strip={hideOthers}
             onclick={(e) => { e.stopPropagation(); onToggleHideOthers(); }}
-            title="Gizlenen katılımcıları ve yayınları göster"
-            aria-label="Katılımcıları göster"
+            title={hideOthers ? 'Katılımcıları Göster' : 'Katılımcıları Gizle'}
+            aria-label={hideOthers ? 'Katılımcıları göster' : 'Katılımcıları gizle'}
+            aria-pressed={hideOthers}
           >
-            <Icon name="eye" size={13} />
-            <span>Katılımcıları Göster ({otherTiles.length})</span>
+            <Icon name={hideOthers ? 'chevron-up' : 'chevron-down'} size={15} />
           </button>
         {/if}
       </div>
@@ -488,7 +474,7 @@
     box-sizing: border-box;
   }
 
-  .veil-stage-root.is-fullscreen.hide-others {
+  .veil-stage-root.is-fullscreen {
     padding: 0;
   }
 
@@ -640,7 +626,8 @@
     box-sizing: border-box;
   }
 
-  .veil-focus-layout.no-strip {
+  .veil-focus-layout.no-strip,
+  .veil-stage-root.is-fullscreen .veil-focus-layout {
     gap: 0;
   }
 
@@ -657,12 +644,12 @@
     overflow: hidden;
   }
 
-  .veil-stage-root.is-fullscreen.hide-others .veil-focus-primary {
+  .veil-stage-root.is-fullscreen .veil-focus-primary {
     border-radius: 0;
   }
 
-  .veil-stage-root.is-fullscreen.hide-others .veil-focus-primary :global(.veil-participant-tile),
-  .veil-stage-root.is-fullscreen.hide-others .veil-focus-primary :global(.veil-screen-share) {
+  .veil-stage-root.is-fullscreen .veil-focus-primary :global(.veil-participant-tile),
+  .veil-stage-root.is-fullscreen .veil-focus-primary :global(.veil-screen-share) {
     border-radius: 0;
     border-color: transparent;
   }
@@ -744,42 +731,51 @@
     border-color: rgba(255, 255, 255, 0.28);
   }
 
-  .veil-stage-pill-btn.active {
-    background: #f3f4f6;
-    border-color: #f3f4f6;
-    color: #0b0d11;
-  }
-
-  /* Floating reveal pill when other participants are hidden */
-  .veil-reveal-others-pill {
+  /* Single Discord-style chevron toggle at bottom-center of focused stage */
+  .veil-strip-chevron-btn {
     position: absolute;
-    bottom: 14px;
-    right: 14px;
+    bottom: 10px;
+    left: 50%;
+    transform: translateX(-50%);
     z-index: var(--z-header);
+    width: 36px;
+    height: 26px;
+    padding: 0;
+    border-radius: 9999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(14, 17, 24, 0.82);
+    color: #e5e7eb;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 6px 12px;
-    border-radius: 8px;
-    background: rgba(20, 24, 31, 0.9);
-    border: 1px solid #252b36;
-    color: #f3f4f6;
-    font-size: 12px;
-    font-weight: 500;
+    justify-content: center;
     cursor: pointer;
-    opacity: 0;
-    transition: opacity 0.18s ease, background 0.15s ease, border-color 0.15s ease;
+    backdrop-filter: blur(8px);
+    opacity: 0.82;
+    transition: opacity 0.18s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, bottom 0.18s ease;
   }
 
-  .veil-focus-primary:hover .veil-reveal-others-pill,
-  .veil-focus-primary:focus-within .veil-reveal-others-pill,
-  .veil-reveal-others-pill:focus-visible {
+  .veil-focus-primary:hover .veil-strip-chevron-btn,
+  .veil-focus-primary:focus-within .veil-strip-chevron-btn,
+  .veil-strip-chevron-btn:focus-visible {
     opacity: 1;
   }
 
-  .veil-reveal-others-pill:hover {
-    background: #1d222b;
-    border-color: #343c4a;
+  .veil-strip-chevron-btn:hover {
+    background: rgba(28, 33, 45, 0.94);
+    border-color: rgba(255, 255, 255, 0.28);
+    color: #ffffff;
+  }
+
+  .veil-stage-root.is-fullscreen.hide-others .veil-strip-chevron-btn {
+    bottom: 76px;
+  }
+
+  .veil-stage-root.is-fullscreen:not(.hide-others) .veil-filmstrip-wrap {
+    height: 168px;
+    min-height: 158px;
+    max-height: 184px;
+    padding: 8px 12px 76px;
+    background: #0b0c0e;
   }
 
   /* Compact Horizontal Bottom Filmstrip */

@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/release-v1.0.4-10b981?style=flat-square&logo=github" alt="Release v1.0.4" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/release-v1.0.5-10b981?style=flat-square&logo=github" alt="Release v1.0.5" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,13 @@
 
 ---
 
-### 🚀 LD Chat v1.0.4 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.5 Öne Çıkan Yenilikler
+
+- **Sade Ok İşaretli (Chevron) Katılımcı Şeridi:** Odak/sahne görünümünde metinli "Diğerlerini Gizle / Katılımcıları Göster" ve göz butonları kaldırıldı; yerine katılımcı şeridini açıp kapatan tek ve sade bir ok işareti (`chevron`) yerleştirildi.
+- **Kenarsız Gerçek Tam Ekran & Yüzen Kontroller:** Odak/tam ekran modunda `requestFullscreen()` ve kenarsız `fixed inset-0` yerleşimiyle kenar boşlukları kaldırıldı; üst bar ve kontrol tuşları sahnenin üzerinde yüzen katman (`overlay`) olarak konumlandırıldı.
+- **1.5 sn Fare Hareketsizliğinde Otomatik Gizlenme:** Tam ekran modunda `1500 ms` hareketsizlikte üst/alt kontrol barları, sahne butonları, ok işareti ve imleç otomatik gizlenir; fare hareketinde anında görünür ve tam ekrandan çıkışta zamanlayıcı güvenle temizlenir.
+
+### 📦 LD Chat v1.0.4 Öne Çıkan Yenilikler
 
 - **Ses Girişi Reaktif Döngü & UI Donma Düzeltmesi:** `FloatingVideoPiP.svelte` içindeki `trackRev += 1` okumalı `$effect` döngüsü (`effect_update_depth_exceeded`) kaldırılarak ses kanalına katılımda arayüzün kilitlenmesi ve spinner'ın takılı kalması tamamen giderildi.
 - **Ses Çıkışında `isLocal` Çökmesi & Teardown Koruması:** `ParticipantGrid.svelte` ve `VideoCall.svelte` içinde ses kanalından çıkarken `stageTiles` boşalırken tetiklenen `Cannot read properties of undefined/null (reading 'isLocal')` hatası `soloTile` / `focusedTile?.participant` güvenli kontrolleriyle çözüldü.
@@ -212,7 +218,13 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.4 Highlights
+### 🚀 LD Chat v1.0.5 Highlights
+
+- **Minimal Chevron Participant Strip Toggle:** Removed text-based "Hide Others / Show Participants" and eye toggle buttons from focused stage views, leaving a single clean Discord-style chevron button centered to expand or collapse the bottom participant strip.
+- **Edge-to-Edge True Fullscreen & Floating Overlay Controls:** Switched focused/fullscreen stages to seamless `requestFullscreen()` and edge-to-edge `fixed inset-0` rendering with zero outer margins, floating top/bottom control bars directly over the stage.
+- **1.5s Mouse-Idle Auto-Hide:** Control bars, stage overlays, the chevron toggle, and the cursor automatically fade out after `1500 ms` of mouse inactivity in fullscreen, reappear immediately on pointer movement, and clear the idle timer cleanly on fullscreen exit.
+
+### 📦 LD Chat v1.0.4 Highlights
 
 - **Voice Join Reactive Loop & UI Freeze Fix:** Fixed the self-triggering `$effect` loop (`trackRev += 1`, `effect_update_depth_exceeded`) in `FloatingVideoPiP.svelte` that crashed Svelte 5 scheduling and left the voice channel spinner and UI interactions frozen after joining voice.
 - **Voice Leave `isLocal` Teardown Crash Fix:** Resolved `Cannot read properties of undefined/null (reading 'isLocal')` in `ParticipantGrid.svelte` and `VideoCall.svelte` using `soloTile` and null-safe `focusedTile?.participant` guards during branch teardown.
