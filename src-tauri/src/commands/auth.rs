@@ -2622,30 +2622,6 @@ pub async fn get_recovery_code(
     Ok(format_recovery_code(&rec_entropy))
 }
 
-/// Verify a recovery code (constant-time comparison against stored entropy
-/// when authenticated; pure format validation otherwise — recover_identity is
-/// the authoritative check on the unauthenticated path).
-#[tauri::command]
-pub async fn verify_recovery_code(
-    code: String,
-    state: State<'_, AppState>,
-) -> Result<bool, VeilError> {
-    let supplied = parse_recovery_code(&code)?;
-
-    if let Some(expected) = state.keystore.recovery_entropy() {
-        // Task-mandated ring constant-time comparison (API deprecated upstream;
-        // length is fixed at 24 bytes so timing variance is negligible anyway).
-        #[allow(deprecated)]
-        {
-            return Ok(ring::constant_time::verify_slices_are_equal(&expected, &supplied).is_ok());
-        }
-    }
-
-    // Not authenticated: cannot verify entropy — only recover_identity can
-    // authoritatively check via cryptographic key derivation.
-    Ok(false)
-}
-
 /// Get current device information
 #[tauri::command]
 pub async fn get_device_info(state: State<'_, AppState>) -> Result<DeviceInfo, VeilError> {

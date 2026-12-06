@@ -264,21 +264,6 @@ pub async fn get_livekit_token(
     })
 }
 
-/// Start screen sharing — requires explicit OS permission grant
-#[tauri::command]
-pub async fn start_screen_share(_state: State<'_, AppState>) -> Result<(), VeilError> {
-    info!("Screen share requested — awaiting OS permission");
-    // The JS LiveKit client handles the actual screen capture API
-    Ok(())
-}
-
-/// Stop screen sharing
-#[tauri::command]
-pub async fn stop_screen_share(_state: State<'_, AppState>) -> Result<(), VeilError> {
-    info!("Screen share stopped");
-    Ok(())
-}
-
 /// Set audio input/output device
 #[tauri::command]
 pub async fn set_audio_device(
@@ -309,22 +294,6 @@ pub async fn set_video_device(
     let mut settings = state.settings.write().await;
     settings.video_device_id = input.device_id;
     settings.save(&data_dir)?;
-    Ok(())
-}
-
-/// Toggle microphone mute
-#[tauri::command]
-#[allow(unused_variables)]
-pub async fn toggle_mute(state: State<'_, AppState>) -> Result<(), VeilError> {
-    // Mute state managed by JS LiveKit client; this is for persistence
-    Ok(())
-}
-
-/// Toggle camera
-#[tauri::command]
-#[allow(unused_variables)]
-pub async fn toggle_camera(state: State<'_, AppState>) -> Result<(), VeilError> {
-    // Camera state managed by JS LiveKit client
     Ok(())
 }
 

@@ -80,12 +80,11 @@ pub async fn update_settings(
     Ok(saved)
 }
 
-/// Re-establish the realtime WebSocket connection after a network/proxy change.
-#[tauri::command]
-pub async fn network_reconnect(state: State<'_, AppState>) -> Result<(), VeilError> {
-    let network = state.network.read().await;
-    network.realtime.force_reconnect();
-    Ok(())
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupBehaviorInfo {
+    pub start_on_login: bool,
+    pub minimize_to_tray: bool,
 }
 
 /// Get about information for the About screen
@@ -96,7 +95,7 @@ pub async fn get_about_info() -> Result<AboutInfo, VeilError> {
         version: env!("CARGO_PKG_VERSION").to_string(),
         description: "LD Chat, gizlilik ve hız odaklı uçtan uca şifreli masaüstü iletişim platformudur. Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026 (AGPL-3.0-or-later).".into(),
         developer: "LD Apps".into(),
-        developer_url: "https://example.com".into(),
+        developer_url: "https://ttmadethat.shop".into(),
         developer_github: String::new(),
         project_github: "https://github.com/L1lD0st0/LD-Chat".into(),
         support_url: String::new(),
@@ -107,6 +106,90 @@ pub async fn get_about_info() -> Result<AboutInfo, VeilError> {
     })
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_VALUE: &str = "LD Chat";
+
+#[cfg(target_os = "windows")]
+fn windows_autostart_set(enabled: bool) -> Result<(), VeilError> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if enabled {
+        let exe = std::env::current_exe().map_err(VeilError::FileError)?;
+        let quoted_exe = format!("\"{}\"", exe.to_string_lossy());
+        let output = std::process::Command::new("reg")
+            .args([
+                "add",
+                WINDOWS_RUN_KEY,
+                "/v",
+                WINDOWS_RUN_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &quoted_exe,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(VeilError::FileError)?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(VeilError::InvalidInput(if err.is_empty() {
+                "Windows otomatik başlatma kaydı oluşturulamadı.".into()
+            } else {
+                err
+            }));
+        }
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_autostart_is_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    std::process::Command::new("reg")
+        .args(["query", WINDOWS_RUN_KEY, "/v", WINDOWS_RUN_VALUE])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Read live OS autostart status and tray preference
+#[tauri::command]
+pub async fn get_startup_behavior(state: State<'_, AppState>) -> Result<StartupBehaviorInfo, VeilError> {
+    #[cfg(target_os = "windows")]
+    let os_enabled = windows_autostart_is_enabled();
+    #[cfg(not(target_os = "windows"))]
+    let os_enabled = {
+        use tauri_plugin_autostart::ManagerExt;
+        state.app.autolaunch().is_enabled().unwrap_or(false)
+    };
+
+    let data_dir = state.app.path().app_data_dir()
+        .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
+
+    let mut settings = state.settings.write().await;
+    if settings.start_on_login != os_enabled {
+        settings.start_on_login = os_enabled;
+        let _ = settings.save(&data_dir);
+    }
+
+    Ok(StartupBehaviorInfo {
+        start_on_login: os_enabled,
+        minimize_to_tray: settings.minimize_to_tray,
+    })
+}
+
 /// Configure startup behavior
 #[tauri::command]
 pub async fn set_startup_behavior(
@@ -114,12 +197,24 @@ pub async fn set_startup_behavior(
     minimize_to_tray: bool,
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
-    use tauri_plugin_autostart::ManagerExt;
-    if start_on_login {
-        let _ = state.app.autolaunch().enable();
-    } else {
-        let _ = state.app.autolaunch().disable();
+    #[cfg(target_os = "windows")]
+    {
+        windows_autostart_set(start_on_login)?;
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        if start_on_login {
+            state
+                .app
+                .autolaunch()
+                .enable()
+                .map_err(|e| VeilError::InvalidInput(e.to_string()))?;
+        } else {
+            let _ = state.app.autolaunch().disable();
+        }
+    }
+
     let data_dir = state.app.path().app_data_dir()
         .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
     let mut settings = state.settings.write().await;

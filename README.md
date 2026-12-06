@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v0.1.38"><img src="https://img.shields.io/badge/release-v0.1.38-10b981?style=flat-square&logo=github" alt="Release v0.1.38" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-10b981?style=flat-square&logo=github" alt="Release v1.0.0" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,10 @@
 
 ---
 
-### 🚀 LD Chat v0.1.38 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.0 Öne Çıkan Yenilikler
+
+- **Global Tuş Atamaları (Oyun İçi & Arka Plan):** Ayarlar altındaki **Tuş Atamaları** sekmesinden *Mikrofonu Sustur/Aç*, *Sağırlaştır/Aç* ve basılı tutarak çalışan *Bas-Konuş (Push-to-Talk)* kısayolları atayın (`Ctrl+Shift+M`, `F9`, `Alt+D` vb.).
+- **Windows ile Otomatik Başlat & Hafifletilmiş Paket:** **Windows Ayarları** altında gerçek `HKCU\...\Run` kayıt defteri entegrasyonu ve sistem tepsisine küçültme tercihi; ~21 MB gereksiz statik yük ve 9.700+ satır ölü kod temizliğiyle çok daha küçük ve hızlı kurulum paketi.
 
 - **Birlikte İzle (Watch Together) & Yan Yana Mod:** YouTube, Twitch, HLS (`.m3u8`) ve doğrudan video bağlantıları için iki taraflı oynat/duraklat/sar kontrolü, açılır hız ve kalite seçici, geç katılanlar için otomatik senkron (`WATCH_SYNC_REQUEST`), host ayrıldığında kesintisiz devir ve ekran paylaşımıyla aynı anda bölünmüş **Yan Yana (Split View)** sahnesi.
 - **Bağımsız Ekran Paylaşımı Ses Kontrolü:** Ekran paylaşımı kartlarına sağ tıklandığında açılan menü üzerinden mikrofon sesinden tamamen bağımsız `%0 – %200` yayın sesi ayarı ve tek tıkla susturma rozeti.
@@ -183,7 +186,10 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v0.1.38 Highlights
+### 🚀 LD Chat v1.0.0 Highlights
+
+- **Global Keybinds (In-Game & Background):** Assign system-wide shortcuts for *Toggle Mute*, *Toggle Deafen*, and hold-to-talk *Push-to-Talk* (`Ctrl+Shift+M`, `F9`, `Alt+D`, etc.) from the **Keybinds** tab in Settings.
+- **Windows Autostart & Leaner Footprint:** Native Windows `HKCU\...\Run` startup toggle + tray minimization in **Windows Settings**, alongside ~21 MB of unused static assets and 9,700+ lines of dead code removed.
 
 - **Watch Together & Split View:** Two-way play/pause/seek sync across YouTube, Twitch, HLS (`.m3u8`), and direct URLs, popover speed/quality selectors, automatic late-joiner sync (`WATCH_SYNC_REQUEST`), deterministic host failover, and seamless **Split View** co-viewing alongside active screen shares.
 - **Independent Screen Share Audio Control:** Right-click any screen share tile to adjust stream volume (`0% – 200%`) independently of the sharer's microphone and toggle quick mute badges.

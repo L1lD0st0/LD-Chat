@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, auth, bots, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
+use commands::{activity, auth, bots, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -41,12 +41,9 @@ pub fn run() {
         // â”€â”€ Plugins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -435,7 +432,6 @@ pub fn run() {
             auth::verify_passphrase,
             auth::sign_out,
             auth::get_recovery_code,
-            auth::verify_recovery_code,
             auth::get_device_info,
             auth::list_sessions,
             auth::revoke_session,
@@ -446,10 +442,6 @@ pub fn run() {
             auth::get_avatar,
             auth::reset_identity,
             // Crypto
-            crypto_cmd::generate_keypair,
-            crypto_cmd::sign_message,
-            crypto_cmd::verify_signature,
-            crypto_cmd::get_public_key,
             crypto_cmd::fingerprint,
             // Messages
             messages::send_message,
@@ -470,12 +462,8 @@ pub fn run() {
             media::join_voice_channel,
             media::leave_voice_channel,
             media::get_livekit_token,
-            media::start_screen_share,
-            media::stop_screen_share,
             media::set_audio_device,
             media::set_video_device,
-            media::toggle_mute,
-            media::toggle_camera,
             media::broadcast_voice_state,
             media::broadcast_call_signal,
             media::read_image_as_base64,
@@ -483,16 +471,13 @@ pub fn run() {
             files::upload_file,
             files::upload_bytes,
             files::download_file,
-            files::delete_file,
-            files::get_file_info,
             files::get_file_data_url,
-            files::write_text_file_user,
             // Settings
             settings::get_settings,
             settings::update_settings,
-            settings::network_reconnect,
             bots::bot_api_request,
             settings::get_about_info,
+            settings::get_startup_behavior,
             settings::set_startup_behavior,
             settings::export_data,
             settings::import_data,
@@ -518,10 +503,8 @@ pub fn run() {
             spaces::roles_delete,
             spaces::roles_reorder,
             spaces::space_banner,
-            soundboard::soundboard_stats,
             soundboard::soundboard_register_play,
             soundboard::soundboard_toggle_favorite,
-            soundboard::soundboard_favorites,
             soundboard::fetch_myinstants,
             watch::resolve_watch_media,
             auth::banner_public_url,
@@ -571,7 +554,6 @@ pub fn run() {
             gifs::gif_search,
             gifs::gif_trending,
             // MLS group E2EE
-            mls::mls_init_channel,
             mls::mls_create_key_package,
             mls::mls_add_member,
             mls::mls_consume_welcome,
@@ -581,28 +563,11 @@ pub fn run() {
             mls::mls_sync_space,
             mls::mls_sync_all,
             mls::mls_channel_status,
-            // In-app Updater
-            updater::check_for_updates,
-            updater::download_and_install_update,
             // Privacy Tools & Diagnostics
-            privacy_tools::check_tor_status,
-            privacy_tools::check_ip_leak,
             privacy_tools::check_password_pwned,
             privacy_tools::scan_urlhaus,
             privacy_tools::fetch_link_preview,
-            privacy_tools::generate_qr_svg,
-            privacy_tools::get_network_asn_info,
-            privacy_tools::generate_privacy_avatar,
-            privacy_tools::detect_clock_skew,
-            privacy_tools::test_proxy_connection,
-            privacy_tools::detect_local_tor_services,
-            privacy_tools::detect_system_vpn_services,
-            privacy_tools::validate_wireguard_profile,
             privacy_tools::probe_local_port,
-            privacy_tools::parse_shadowsocks_uri,
-            privacy_tools::get_privacy_endpoints_and_relays,
-            // Media Scrape
-            media_scrape::scrape_url,
             translate::translate_text,
             media_cards::fetch_media_card,
         ])

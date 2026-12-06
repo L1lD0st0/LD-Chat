@@ -326,26 +326,11 @@ const avatarCache = new Map<string, string>();
 const avatarInFlight = new Map<string, Promise<string>>();
 
 export const identityApi = {
-  create(input: { username: string; displayName: string; passphrase: string }) {
-    return invoke<IdentityInfo>('create_identity', { input });
-  },
-  load(passphrase: string) {
-    return invoke<IdentityInfo>('load_identity', { passphrase });
-  },
-  tryAutoUnlock() {
-    return invoke<IdentityInfo | null>('try_auto_unlock');
-  },
   setAutoUnlock(enabled: boolean, passphrase?: string) {
     return invoke<void>('set_auto_unlock', { enabled, passphrase });
   },
   hasAutoUnlock() {
     return invoke<boolean>('has_auto_unlock');
-  },
-  recover(recoveryCode: string, newPassphrase: string) {
-    return invoke<IdentityInfo>('recover_identity', { recoveryCode, newPassphrase });
-  },
-  getIdentityHint() {
-    return invoke<IdentityHint>('get_identity_hint');
   },
   updateProfile(input: {
     displayName: string;
@@ -400,20 +385,11 @@ export const identityApi = {
     avatarInFlight.set(hash, promise);
     return promise;
   },
-  signOut() {
-    return invoke<void>('sign_out');
-  },
-  resetIdentity() {
-    return invoke<void>('reset_identity');
-  },
   verifyPassphrase(passphrase: string) {
     return invoke<boolean>('verify_passphrase', { passphrase });
   },
   getRecoveryCode(passphrase: string) {
     return invoke<string>('get_recovery_code', { passphrase });
-  },
-  verifyRecoveryCode(code: string) {
-    return invoke<boolean>('verify_recovery_code', { code });
   },
   getDeviceInfo() {
     return invoke<DeviceInfo>('get_device_info');
@@ -429,18 +405,6 @@ export const identityApi = {
 // ── Crypto & verification ────────────────────────────────────────
 
 export const cryptoApi = {
-  generateKeypair(keyType?: string) {
-    return invoke<KeyPairResponse>('generate_keypair', keyType !== undefined ? { keyType } : {});
-  },
-  signMessage(input: { message: string }) {
-    return invoke<string>('sign_message', { input });
-  },
-  verifySignature(input: { message: string; signature: string; publicKey: string }) {
-    return invoke<boolean>('verify_signature', { input });
-  },
-  getPublicKey() {
-    return invoke<string>('get_public_key');
-  },
   fingerprint() {
     return invoke<string>('fingerprint');
   },
@@ -449,35 +413,8 @@ export const cryptoApi = {
 // ── Messages ─────────────────────────────────────────────────────
 
 export const messageApi = {
-  send(input: {
-    channelId: string;
-    content: string;
-    /** Optimistic bubble id — shared with the local/server row for id-based reconciliation. */
-    messageId?: string | null;
-    messageType?: string | null;
-    replyToId?: string | null;
-    attachments?: Array<{
-      fileId: string;
-      r2Key: string;
-      sizeBytes: number;
-      contentKeyCiphertext?: string | null;
-      mimeTypeHint?: string | null;
-      fileName?: string | null;
-    }>;
-  }) {
-    return invoke<MessageInfo>('send_message', { input });
-  },
-  load(channelId: string, beforeId?: string, limit = 50) {
-    return invoke<MessageInfo[]>('load_messages', { channelId, beforeId, limit });
-  },
   edit(messageId: string, content: string) {
     return invoke<MessageInfo>('edit_message', { messageId, newContent: content });
-  },
-  delete(messageId: string) {
-    return invoke<void>('delete_message', { messageId });
-  },
-  clearChannel(channelId: string) {
-    return invoke<void>('clear_channel_messages', { channelId });
   },
   addReaction(messageId: string, emoji: string) {
     return invoke<void>('add_reaction', { messageId, emoji });
@@ -491,44 +428,13 @@ export const messageApi = {
   unpin(messageId: string) {
     return invoke<void>('unpin_message', { messageId });
   },
-  markAsRead(channelId: string) {
-    return invoke<void>('mark_as_read', { channelId });
-  },
-  getPinned(channelId: string) {
-    return invoke<MessageInfo[]>('get_pinned_messages', { channelId });
-  },
-  search(query: string, channelId?: string | null, limit?: number | null) {
-    return invoke<MessageInfo[]>('search_messages', {
-      channelId: channelId ?? null,
-      query,
-      limit: limit ?? null,
-    });
-  },
 };
 
 // ── Voice / video (LiveKit) ──────────────────────────────────────
 
 export const voiceApi = {
-  join(input: { channelId: string; withCamera?: boolean; withScreen?: boolean }) {
-    return invoke<VoiceJoinResponse>('join_voice_channel', {
-      input: {
-        channelId: input.channelId,
-        withCamera: input.withCamera ?? false,
-        withScreen: input.withScreen ?? false,
-      },
-    });
-  },
-  leave() {
-    return invoke<void>('leave_voice_channel');
-  },
   getLivekitToken(input: { channelId: string }) {
     return invoke<VoiceJoinResponse>('get_livekit_token', { input });
-  },
-  startScreenShare() {
-    return invoke<void>('start_screen_share');
-  },
-  stopScreenShare() {
-    return invoke<void>('stop_screen_share');
   },
   setAudioDevice(input: { deviceId: string | null; deviceType?: 'input' | 'output' }) {
     return invoke<void>('set_audio_device', {
@@ -537,12 +443,6 @@ export const voiceApi = {
   },
   setVideoDevice(input: { deviceId: string | null }) {
     return invoke<void>('set_video_device', { input });
-  },
-  toggleMute() {
-    return invoke<void>('toggle_mute');
-  },
-  toggleCamera() {
-    return invoke<void>('toggle_camera');
   },
 };
 
@@ -559,18 +459,17 @@ export const fileApi = {
   download(input: { fileId: string; destinationPath: string }) {
     return invoke<string>('download_file', { input });
   },
-  delete(fileId: string) {
-    return invoke<void>('delete_file', { input: { fileId } });
-  },
-  getInfo(fileId: string) {
-    return invoke<FileInfo>('get_file_info', { fileId });
-  },
   getDataUrl(fileId: string) {
     return invoke<string>('get_file_data_url', { fileId });
   },
 };
 
 // ── Settings ─────────────────────────────────────────────────────
+
+export interface StartupBehaviorInfo {
+  startOnLogin: boolean;
+  minimizeToTray: boolean;
+}
 
 export const settingsApi = {
   get() {
@@ -582,11 +481,11 @@ export const settingsApi = {
   getAboutInfo() {
     return invoke<AboutInfo>('get_about_info');
   },
+  getStartupBehavior() {
+    return invoke<StartupBehaviorInfo>('get_startup_behavior');
+  },
   setStartupBehavior(startOnLogin: boolean, minimizeToTray: boolean) {
     return invoke<void>('set_startup_behavior', { startOnLogin, minimizeToTray });
-  },
-  reconnectNetwork() {
-    return invoke<void>('network_reconnect');
   },
 };
 
@@ -753,12 +652,6 @@ export const inviteApi = {
   }) {
     return invoke<InviteInfo>('invites_create', { input });
   },
-  list(spaceId: string) {
-    return invoke<InviteInfo[]>('invites_list', { spaceId });
-  },
-  revoke(spaceId: string, code: string) {
-    return invoke<void>('invites_revoke', { spaceId, code });
-  },
   redeem(code: string) {
     return invoke<SpaceInfo>('invites_redeem', { code });
   },
@@ -913,9 +806,6 @@ export interface MlsChannelStatus {
 }
 
 export const mlsApi = {
-  initChannel(channelId: string) {
-    return invoke<void>('mls_init_channel', { channelId });
-  },
   createKeyPackage(channelId: string) {
     return invoke<MlsKeyPackage>('mls_create_key_package', { channelId });
   },
@@ -978,32 +868,7 @@ export interface UpdateCheckResult {
   detectionMethod: string;
 }
 
-export const updaterApi = {
-  check() {
-    return invoke<UpdateCheckResult>('check_for_updates');
-  },
-  downloadAndInstall(downloadUrl: string, assetName: string) {
-    return invoke<void>('download_and_install_update', { downloadUrl, assetName });
-  },
-};
-
-// ── Privacy Tools & Diagnostics ─────────────────────────────────────────────
-
-export interface TorStatusResult {
-  isTor: boolean;
-  ip: string;
-}
-
-export interface IpLeakResult {
-  ip: string;
-  colo?: string | null;
-  loc?: string | null;
-  tls?: string | null;
-  sni?: string | null;
-  warp?: string | null;
-  gateway?: string | null;
-  rttMs: number;
-}
+// ── Security & Link Utilities ─────────────────────────────────────────────────
 
 export interface PwnedCheckResponse {
   isPwned: boolean;
@@ -1030,90 +895,7 @@ export interface LinkPreviewResult {
   isSafe: boolean;
 }
 
-export interface NetworkAsnResult {
-  ip: string;
-  isp?: string | null;
-  org?: string | null;
-  asn?: string | null;
-  country?: string | null;
-  city?: string | null;
-  tlsVersion?: string | null;
-  httpVersion?: string | null;
-}
-
-export interface ClockSkewResult {
-  localTimestamp: number;
-  serverTimestamp: number;
-  skewSeconds: number;
-  isSkewed: boolean;
-}
-
-export interface ProxyTestResult {
-  connected: boolean;
-  isTor: boolean;
-  exitIp: string | null;
-  latencyMs: number;
-  protocol: string;
-  proxyEndpoint: string;
-  dnsLeakProtected: boolean;
-  errorMessage: string | null;
-}
-
-export interface TorServiceDetectionResult {
-  standaloneTorAvailable: boolean;
-  torBrowserAvailable: boolean;
-  recommendedEndpoint: string | null;
-}
-
-export interface SystemVpnDetectionResult {
-  torStandalone: boolean;
-  torBrowser: boolean;
-  cloudflareWarpRunning: boolean;
-  localSocksRunning: boolean;
-  recommendedMode: string;
-  recommendedEndpoint: string | null;
-  details: string;
-}
-
-export interface WireguardValidationResult {
-  isValid: boolean;
-  interfaceAddress: string | null;
-  peerEndpoint: string | null;
-  peerPublicKey: string | null;
-  allowedIps: string | null;
-  dns: string | null;
-  errorMessage: string | null;
-}
-
-export interface ShadowsocksParseResult {
-  isValid: boolean;
-  server: string;
-  port: number;
-  method: string;
-  password: string;
-  errorMessage: string | null;
-}
-
-export interface PrivacyEndpointInfo {
-  id: string;
-  name: string;
-  category: string;
-  description: string;
-  endpoint: string;
-  defaultPort: number;
-  freeTier: boolean;
-  zeroLog: boolean;
-  dnsLeakProtected: boolean;
-  recommended: boolean;
-}
-
 export const privacyToolsApi = {
-  checkTorStatus() {
-    return invoke<TorStatusResult>('check_tor_status');
-  },
-  checkIpLeak() {
-    return invoke<IpLeakResult>('check_ip_leak');
-  },
   checkPasswordPwned(password: string) {
     return invoke<PwnedCheckResponse>('check_password_pwned', { password });
   },
@@ -1123,38 +905,8 @@ export const privacyToolsApi = {
   fetchLinkPreview(url: string) {
     return invoke<LinkPreviewResult>('fetch_link_preview', { url });
   },
-  generateQrSvg(content: string) {
-    return invoke<string>('generate_qr_svg', { content });
-  },
-  getNetworkAsnInfo() {
-    return invoke<NetworkAsnResult>('get_network_asn_info');
-  },
-  generateAvatar(seed: string) {
-    return invoke<string>('generate_privacy_avatar', { seed });
-  },
-  detectClockSkew() {
-    return invoke<ClockSkewResult>('detect_clock_skew');
-  },
-  testProxyConnection(proxyUrl?: string | null) {
-    return invoke<ProxyTestResult>('test_proxy_connection', { proxyUrl: proxyUrl ?? null });
-  },
-  detectLocalTorServices() {
-    return invoke<TorServiceDetectionResult>('detect_local_tor_services');
-  },
-  detectSystemVpnServices() {
-    return invoke<SystemVpnDetectionResult>('detect_system_vpn_services');
-  },
-  validateWireguardProfile(profileText: string) {
-    return invoke<WireguardValidationResult>('validate_wireguard_profile', { profileText });
-  },
   probeLocalPort(host: string, port: number) {
     return invoke<boolean>('probe_local_port', { host, port });
-  },
-  parseShadowsocksUri(uri: string) {
-    return invoke<ShadowsocksParseResult>('parse_shadowsocks_uri', { uri });
-  },
-  getPrivacyEndpointsAndRelays() {
-    return invoke<PrivacyEndpointInfo[]>('get_privacy_endpoints_and_relays');
   },
 };
 

@@ -6,22 +6,6 @@ use tauri::State;
 use crate::error::VeilResult;
 use crate::state::AppState;
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SoundStat {
-    pub id: String,
-    pub play_count: u32,
-    pub favorite: bool,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SoundFavorite {
-    pub id: String,
-    pub name: String,
-    pub url: String,
-}
-
 fn ensure_table(db: &crate::db::Database) -> VeilResult<()> {
     db.execute(
         "CREATE TABLE IF NOT EXISTS soundboard_stats (
@@ -43,24 +27,6 @@ fn ensure_table(db: &crate::db::Database) -> VeilResult<()> {
 }
 
 #[tauri::command]
-pub async fn soundboard_stats(state: State<'_, AppState>) -> Result<Vec<SoundStat>, crate::error::VeilError> {
-    let db = state.db.read().await;
-    ensure_table(&db)?;
-    let rows = db.query_map(
-        "SELECT id, play_count, favorite FROM soundboard_stats",
-        [],
-        |row| {
-            Ok(SoundStat {
-                id: row.get(0)?,
-                play_count: row.get::<_, i64>(1)?.max(0) as u32,
-                favorite: row.get::<_, i64>(2)? != 0,
-            })
-        },
-    )?;
-    Ok(rows)
-}
-
-#[tauri::command]
 pub async fn soundboard_register_play(
     id: String,
     state: State<'_, AppState>,
@@ -78,26 +44,6 @@ pub async fn soundboard_register_play(
         |row| row.get(0),
     )?;
     Ok(count.max(0) as u32)
-}
-
-#[tauri::command]
-pub async fn soundboard_favorites(
-    state: State<'_, AppState>,
-) -> Result<Vec<SoundFavorite>, crate::error::VeilError> {
-    let db = state.db.read().await;
-    ensure_table(&db)?;
-    let rows = db.query_map(
-        "SELECT id, name, url FROM soundboard_favorites ORDER BY rowid DESC",
-        [],
-        |row| {
-            Ok(SoundFavorite {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                url: row.get(2)?,
-            })
-        },
-    )?;
-    Ok(rows)
 }
 
 #[tauri::command]
@@ -213,7 +159,7 @@ pub async fn fetch_myinstants(
 
     // 1) Our cached VPS proxy.
     let proxy_url = format!(
-        "https://example.com/api/myinstants/{}?q={}&page={}",
+        "https://ttmadethat.shop/api/myinstants/{}?q={}&page={}",
         endpoint,
         enc(&query),
         page

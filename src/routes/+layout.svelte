@@ -444,6 +444,7 @@
     // Silent background OTA update check (reuses cached startup settings).
     // The store decides whether to show the banner (skipped/snoozed versions stay quiet).
     if ('__TAURI_INTERNALS__' in window) {
+      void import('$lib/stores/keybinds').then(({ keybindsStore }) => keybindsStore.init()).catch(() => {});
       void updaterStore.initVersion();
       updaterTimer = setTimeout(async () => {
         let shouldCheck = cachedAutoUpdateCheck;
@@ -492,6 +493,7 @@
     cleanupWebviewGuard?.();
     cleanupPtt?.();
     cleanupNetwork?.();
+    void import('$lib/stores/keybinds').then(({ keybindsStore }) => keybindsStore.destroy()).catch(() => {});
     callStore.dispose();
     for (const u of unlistenHandles) {
       try { u(); } catch { /* ignore */ }

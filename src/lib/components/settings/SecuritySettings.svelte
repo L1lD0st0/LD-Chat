@@ -9,14 +9,12 @@
   import Toggle from '$lib/components/ui/Toggle.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
-  import { enable as enableAutostart, disable as disableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 
   let sessions = $state<SessionInfo[]>([]);
   let loadingSessions = $state(true);
   let recoveryCode = $state<string | null>(null);
   let recoveryError = $state<string | null>(null);
   let autoUnlock = $state(false);
-  let autostart = $state(false);
 
   // Trusted domains management
   const trustedConfig = $derived($trustedDomainsStore);
@@ -44,28 +42,7 @@
     try {
       autoUnlock = await identityApi.hasAutoUnlock();
     } catch { /* ignored */ }
-    if ('__TAURI_INTERNALS__' in window) {
-      try {
-        autostart = await isAutostartEnabled();
-      } catch { /* ignored */ }
-    }
   });
-
-  async function setAutostart(v: boolean) {
-    autostart = v;
-    try {
-      if (v) {
-        await enableAutostart();
-        toastStore.success('Bilgisayar başladığında otomatik başlatma açıldı.');
-      } else {
-        await disableAutostart();
-        toastStore.info('Otomatik başlatma kapatıldı.');
-      }
-    } catch {
-      autostart = !v;
-      toastStore.error('Başlangıç ayarı uygulanamadı.');
-    }
-  }
 
   async function toggleAutoUnlock(enabled: boolean) {
     if (enabled) {
@@ -443,17 +420,6 @@
     <p class="veil-settings-row-desc veil-note">
       Yedekler uçtan uca şifrelidir; arşiv dosyası yalnızca ana hesap parolanla açılabilir.
     </p>
-  </div>
-
-  <div class="veil-settings-group">
-    <div class="veil-settings-group-label">Uygulama Başlangıcı</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Bilgisayar Başlayınca Başlat</div>
-        <div class="veil-settings-row-desc">Windows açıldığında LD Chat'i arka planda otomatik olarak başlatır.</div>
-      </div>
-      <Toggle checked={autostart} onChange={setAutostart} label="Bilgisayar Başlayınca Başlat" />
-    </div>
   </div>
 </section>
 

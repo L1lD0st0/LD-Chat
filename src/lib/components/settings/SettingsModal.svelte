@@ -6,7 +6,9 @@
   import AccountSettings from './AccountSettings.svelte';
   import PrivacySettings from './PrivacySettings.svelte';
   import AudioVideoSettings from './AudioVideoSettings.svelte';
+  import KeybindsSettings from './KeybindsSettings.svelte';
   import NotificationSettings from './NotificationSettings.svelte';
+  import WindowsSettings from './WindowsSettings.svelte';
   import SecuritySettings from './SecuritySettings.svelte';
   import StreamerSettings from './StreamerSettings.svelte';
   import DeveloperSettings from './DeveloperSettings.svelte';
@@ -19,8 +21,10 @@
     { id: 'privacy', label: 'Gizlilik & Güvenlik', icon: 'globe-lock', keywords: ['gizlilik', 'güvenlik', 'şifreleme', 'kalkan', 'dm', 'mesajlaşma', 'varlık', 'çevrimiçi', 'okundu', 'bildirim', 'medya', 'indirme', 'bağlantı', 'ekran paylaşımı'] },
     { id: 'streamer', label: 'Yayıncı Modu', icon: 'broadcast', keywords: ['yayıncı', 'yayın', 'streamer', 'sansür', 'ekran paylaşımı', 'bulanıklaştırma', 'gizleme', 'canlı', 'live', 'stream', 'mask', 'maskeleme'] },
     { id: 'audio-video', label: 'Ses & Görüntü', icon: 'mic', keywords: ['ses', 'görüntü', 'mikrofon', 'kamera', 'kulaklık', 'cihaz', 'bas-konuş', 'girişi', 'çıkışı', 'susturma', 'yankı', 'gürültü', 'audio', 'video', 'device', 'input', 'output', 'push to talk', 'ptt'] },
+    { id: 'keybinds', label: 'Tuş Atamaları', icon: 'key', keywords: ['tuş', 'kısayol', 'keybind', 'atama', 'sustur', 'sağırlaştır', 'bas konuş', 'ptt', 'global', 'shortcut'] },
     { id: 'notifications', label: 'Bildirimler', icon: 'bell', keywords: ['bildirim', 'ses', 'masaüstü', 'mesaj', 'bahsetme', 'susturma', 'gece', 'notification', 'sound', 'alert', 'dnd', 'rahatsız etmeyin'] },
-    { id: 'security', label: 'Güvenlik', icon: 'shield', keywords: ['güvenlik', 'parola', 'oturum', 'cihaz', 'şifreleme', 'kurtarma', 'otomatik', 'başlangıç', 'security', 'password', 'session', 'device', 'recovery', 'lock', 'kilit'] },
+    { id: 'windows', label: 'Windows Ayarları', icon: 'settings', keywords: ['windows', 'otomatik başlat', 'autostart', 'başlangıç', 'tepsi', 'tray', 'sistem'] },
+    { id: 'security', label: 'Güvenlik', icon: 'shield', keywords: ['güvenlik', 'parola', 'oturum', 'cihaz', 'şifreleme', 'kurtarma', 'security', 'password', 'session', 'device', 'recovery', 'lock', 'kilit'] },
     { id: 'developer', label: 'Geliştirici', icon: 'terminal', keywords: ['geliştirici', 'developer', 'bot', 'botlar', 'api', 'token', 'entegrasyon', 'terminal', 'env', 'sunucu id', 'kullanıcı id'] },
     { id: 'about', label: 'Hakkında', icon: 'info', keywords: ['hakkında', 'sürüm', 'lisans', 'versiyon', 'geliştirici', 'aegissoft', 'github', 'destek', 'about', 'version', 'license', 'developer', 'update', 'güncelleme'] },
   ];
@@ -60,8 +64,11 @@
     { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Ses Katılımcıları, Bildirim & Medya Koruması', description: 'Ses kanalı katılımcılarını, bildirim seslerini/balonlarını, medyaları ve sistem log yollarını gizler.', keywords: ['ses kanalı', 'bildirim', 'medya', 'bulanıklaştır', 'log'] },
     { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Maske Stili', description: 'Sansürleme için kullanılacak görsel maske stilini seçin: bulanık, yıldızlar veya gizlendi etiketi.', keywords: ['maske stili', 'mask style', 'bulanık', 'yıldız', 'gizlendi'] },
 
-    // Security (startup)
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Bilgisayar Başlayınca Başlat', description: 'Bilgisayar açıldığında uygulamanın otomatik olarak başlatılmasını sağlar.', keywords: ['otomatik başlat', 'autostart', 'başlangıç', 'sistem açılış', 'boot'] },
+    // Windows
+    { tabId: 'windows', tabLabel: 'Windows Ayarları', tabIcon: 'settings', title: 'Windows ile Otomatik Başlat', description: 'Bilgisayar açıldığında LD Chat uygulamasının otomatik olarak başlatılmasını sağlar.', keywords: ['windows', 'otomatik başlat', 'autostart', 'başlangıç', 'sistem açılış', 'boot'] },
+    { tabId: 'windows', tabLabel: 'Windows Ayarları', tabIcon: 'settings', title: 'Kapatınca Sistem Tepsisine Küçült', description: 'Pencere kapatıldığında uygulamanın sistem tepsisinde çalışmaya devam etmesini sağlar.', keywords: ['tepsi', 'tray', 'küçült', 'arka plan'] },
+    // Keybinds
+    { tabId: 'keybinds', tabLabel: 'Tuş Atamaları', tabIcon: 'key', title: 'Global Susturma / Sağırlaştırma / Bas-Konuş', description: 'Oyun içindeyken veya arka planda çalışan global kısayollar atayın.', keywords: ['tuş atama', 'kısayol', 'keybind', 'global', 'sustur', 'sağırlaştır', 'bas konuş', 'ptt'] },
     // Audio / Video
     { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Giriş & Çıkış Cihazı (Mikrofon / Hoparlör)', description: 'Sesli görüşmelerde kullanılacak mikrofon ve hoparlör/kulaklık aygıtı.', keywords: ['mikrofon', 'hoparlör', 'kulaklık', 'giriş cihazı', 'çıkış cihazı', 'ses aygıtı', 'mic'] },
     { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Kamera Aygıtı & Aynalama', description: 'Görüntülü aramalarda kullanılacak kamera donanımı ve ayna modu tercihi.', keywords: ['kamera', 'video', 'ayna', 'mirror', 'webcam', 'görüntü', 'camera'] },
@@ -118,8 +125,8 @@
 
   const GROUPS: Array<{ label: string; ids: string[] }> = [
     { label: 'Profil', ids: ['account'] },
-    { label: 'Tercihler', ids: ['privacy', 'streamer', 'audio-video', 'notifications'] },
-    { label: 'Sistem', ids: ['security', 'developer', 'about'] },
+    { label: 'Tercihler', ids: ['privacy', 'streamer', 'audio-video', 'keybinds', 'notifications'] },
+    { label: 'Sistem', ids: ['windows', 'security', 'developer', 'about'] },
   ];
 
   let overlayEl = $state<HTMLDivElement | null>(null);
@@ -270,8 +277,12 @@
           <StreamerSettings />
         {:else if ui.settingsTab === 'audio-video'}
           <AudioVideoSettings />
+        {:else if ui.settingsTab === 'keybinds'}
+          <KeybindsSettings />
         {:else if ui.settingsTab === 'notifications'}
           <NotificationSettings />
+        {:else if ui.settingsTab === 'windows'}
+          <WindowsSettings />
         {:else if ui.settingsTab === 'security'}
           <SecuritySettings />
         {:else if ui.settingsTab === 'developer'}
