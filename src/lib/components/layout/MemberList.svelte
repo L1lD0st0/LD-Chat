@@ -34,6 +34,7 @@
   const memberCache = new Map<string, MemberInfo[]>();
   const roleCache = new Map<string, RoleInfo[]>();
   let loadSeq = 0;
+  let destroyed = false;
 
   let menuOpen = $state(false);
   let menuX = $state(0);
@@ -114,7 +115,7 @@
           : Promise.all([dmApi.members(targetGroupDmId!), Promise.resolve([] as RoleInfo[])]),
         8000
       );
-      if (seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return;
       memberCache.set(cacheKey, nextMembers);
       if (targetSpaceId) roleCache.set(targetSpaceId, nextRoles);
       if (!sameMemberList(members, nextMembers)) members = nextMembers;
@@ -122,7 +123,7 @@
     } catch {
       // Keep whatever is on screen; a failed refresh must never blank the list.
     } finally {
-      if (seq === loadSeq) loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
 
@@ -146,6 +147,7 @@
 
     unlisteners.push(
       listen('roles:changed', (e: { payload?: { spaceId?: string } }) => {
+        if (destroyed) return;
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
           void refreshMembers(spaceId);
         }
@@ -154,6 +156,7 @@
 
     unlisteners.push(
       listen('members:changed', (e: { payload?: { spaceId?: string; channelId?: string } }) => {
+        if (destroyed) return;
         if ((spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) || (groupDmId && e.payload?.channelId === groupDmId)) {
           void refreshMembers(spaceId, groupDmId);
         }
@@ -162,6 +165,7 @@
 
     unlisteners.push(
       listen('presence:changed', (e: any) => {
+        if (destroyed) return;
         const p = e.payload;
         if (!p) return;
         const uid = p.user_id || p.userId;
@@ -177,18 +181,21 @@
 
     unlisteners.push(
       listen('veilanon:presence', () => {
+        if (destroyed) return;
         reloadMembers();
       })
     );
 
     unlisteners.push(
       listen('user:updated', () => {
+        if (destroyed) return;
         reloadMembers();
       })
     );
 
     unlisteners.push(
       listen('space:updated', (e: any) => {
+        if (destroyed) return;
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
           reloadMembers();
         }
@@ -197,6 +204,7 @@
 
     unlisteners.push(
       listen('veilanon:broadcast', (e: any) => {
+        if (destroyed) return;
         const payload = e.payload;
         if (payload?.type === 'presence' && payload.user_id && payload.status) {
           members = members.map((m) =>
@@ -207,6 +215,11 @@
     );
 
     return () => {
+      destroyed = true;
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
       unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {}));
     };
   });
@@ -539,10 +552,12 @@
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function reloadMembersImmediate() {
+    if (destroyed) return;
     await refreshMembers(spaceId, groupDmId);
   }
 
   function reloadMembers() {
+    if (destroyed) return;
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(reloadMembersImmediate, 300);
   }
@@ -613,6 +628,7 @@
   .veil-member-list {
     grid-area: members;
     width: var(--member-sidebar-width, 250px);
+    min-width: 0;
     background: var(--veil-channel-bg);
     border-left: 1px solid var(--veil-border-subtle);
     display: flex;
@@ -622,6 +638,7 @@
   .veil-member-scroll {
     flex: 1;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 8px;
     display: flex;
     flex-direction: column;
@@ -642,6 +659,9 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    width: 100%;
+    min-width: 0;
+    overflow: hidden;
     height: 48px;
     min-height: 48px;
     padding: 0 8px;

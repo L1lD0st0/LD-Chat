@@ -140,6 +140,7 @@
   });
 
   const totalCount = $derived(stageTiles.length);
+  const soloTile = $derived(totalCount === 1 ? (stageTiles[0] ?? null) : null);
 
   const focusedTile = $derived(
     focusedTileId ? (stageTiles.find((t) => t.tileId === focusedTileId) ?? null) : null
@@ -244,7 +245,7 @@
   bind:clientHeight={containerHeight}
   aria-label="Görüşme sahnesi"
 >
-  {#if focusedTile}
+  {#if focusedTile?.participant}
     <!-- Discord Focus Stage: Primary Focused Tile + Optional Compact Horizontal Filmstrip -->
     <div class="veil-focus-layout" class:no-strip={hideOthers || otherTiles.length === 0}>
       <div class="veil-focus-primary">
@@ -252,7 +253,7 @@
           <ScreenShare
             participant={focusedTile.participant}
             {room}
-            isLocal={focusedTile.isLocal}
+            isLocal={focusedTile?.isLocal ?? false}
             focused
             isStageFullscreen={isFullscreen}
             {hideOthers}
@@ -265,7 +266,7 @@
         {:else}
           <ParticipantTile
             participant={focusedTile.participant}
-            isLocal={focusedTile.isLocal}
+            isLocal={focusedTile?.isLocal ?? false}
             {room}
             focused
             onSelect={onExitFocus}
@@ -385,23 +386,22 @@
         </div>
       {/each}
     </div>
-  {:else if totalCount === 1 && stageTiles.length === 1}
-    {@const solo = stageTiles[0]}
+  {:else if soloTile?.participant}
     <div class="veil-solo-stage">
       <div class="veil-solo-card" class:animated={mounted}>
-        {#if solo.kind === 'screen'}
+        {#if soloTile.kind === 'screen'}
           <ScreenShare
-            participant={solo.participant}
+            participant={soloTile.participant}
             {room}
-            isLocal={solo.isLocal}
-            onSelect={() => onFocusTile?.(solo.tileId)}
+            isLocal={soloTile?.isLocal ?? false}
+            onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
           />
         {:else}
           <ParticipantTile
-            participant={solo.participant}
-            isLocal={solo.isLocal}
+            participant={soloTile.participant}
+            isLocal={soloTile?.isLocal ?? false}
             {room}
-            onSelect={() => onFocusTile?.(solo.tileId)}
+            onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
           />
         {/if}
       </div>

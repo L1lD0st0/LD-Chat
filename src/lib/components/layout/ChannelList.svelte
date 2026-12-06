@@ -277,9 +277,7 @@
     if (!joiningChannelId) return;
     if (
       (media.channelId === joiningChannelId && media.connectionState === 'connected') ||
-      !media.isInCall ||
-      media.connectionState === 'disconnected' ||
-      (media.channelId && media.channelId !== joiningChannelId)
+      (media.channelId !== null && media.channelId !== joiningChannelId)
     ) {
       clearJoiningSpinner();
     }
@@ -349,7 +347,9 @@
   }
 
   onMount(() => {
+    let destroyed = false;
     const unlisten = listen('veilanon:broadcast', (e: any) => {
+      if (destroyed) return;
       const p = e.payload;
 
       if (isVoicePresenceRequest(p)) {
@@ -413,13 +413,17 @@
       }
     });
 
-    presencePruneTimer = setInterval(pruneStaleVoiceUsers, VOICE_PRESENCE_HEARTBEAT_MS);
+    presencePruneTimer = setInterval(() => {
+      if (!destroyed) pruneStaleVoiceUsers();
+    }, VOICE_PRESENCE_HEARTBEAT_MS);
     presenceHeartbeatTimer = setInterval(() => {
+      if (destroyed) return;
       // Keep our own entry fresh for peers while we are connected.
       if (media.isInCall && media.channelId) broadcastVoiceState(media.channelId);
     }, VOICE_PRESENCE_HEARTBEAT_MS);
 
     return () => {
+      destroyed = true;
       if (presencePruneTimer) clearInterval(presencePruneTimer);
       if (presenceHeartbeatTimer) clearInterval(presenceHeartbeatTimer);
       presencePruneTimer = null;

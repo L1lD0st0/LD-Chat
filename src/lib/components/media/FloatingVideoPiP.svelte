@@ -30,6 +30,7 @@
   const spaces = $derived($spaceStore);
   const auth = $derived($authStore);
 
+  let trackRevCounter = 0;
   let trackRev = $state(0);
   let selectedStreamId = $state<string | null>(null);
   let dismissedChannelId = $state<string | null>(null);
@@ -165,7 +166,7 @@
     if (!room) return;
 
     const bump = () => {
-      trackRev += 1;
+      trackRev = ++trackRevCounter;
     };
     bump();
 
@@ -390,7 +391,7 @@
   <div
     class="veil-pip-card"
     class:dragging
-    class:mirror={activeStream.kind === 'camera' && activeStream.isLocal}
+    class:mirror={activeStream?.kind === 'camera' && Boolean(activeStream?.isLocal)}
     style="left:{pos.left}px; top:{pos.top}px; width:{PIP_W}px; height:{PIP_H}px;"
     role="region"
     aria-label="Yüzen Video Penceresi"

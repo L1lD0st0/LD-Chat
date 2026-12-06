@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.3"><img src="https://img.shields.io/badge/release-v1.0.3-10b981?style=flat-square&logo=github" alt="Release v1.0.3" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/release-v1.0.4-10b981?style=flat-square&logo=github" alt="Release v1.0.4" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,13 @@
 
 ---
 
-### 🚀 LD Chat v1.0.3 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.4 Öne Çıkan Yenilikler
+
+- **Ses Girişi Reaktif Döngü & UI Donma Düzeltmesi:** `FloatingVideoPiP.svelte` içindeki `trackRev += 1` okumalı `$effect` döngüsü (`effect_update_depth_exceeded`) kaldırılarak ses kanalına katılımda arayüzün kilitlenmesi ve spinner'ın takılı kalması tamamen giderildi.
+- **Ses Çıkışında `isLocal` Çökmesi & Teardown Koruması:** `ParticipantGrid.svelte` ve `VideoCall.svelte` içinde ses kanalından çıkarken `stageTiles` boşalırken tetiklenen `Cannot read properties of undefined/null (reading 'isLocal')` hatası `soloTile` / `focusedTile?.participant` güvenli kontrolleriyle çözüldü.
+- **Unmount `derived_inert`, Kanal Geçiş Spinner'ı & Üye Listesi CSS:** `MemberList.svelte` ve `ChannelList.svelte` unmount sonrası `listen()`/`setTimeout` kaynaklı `derived_inert` uyarıları durduruldu; kanal geçişi sırasında spinner'ın erken sıfırlanması düzeltildi, `VideoCall.svelte` co-viewing `$effect`'ine `untrack` koruması eklendi ve `MemberList.svelte` sağ kenar taşma sorunu (`min-width: 0` / `overflow-x: hidden`) giderildi.
+
+### 📦 LD Chat v1.0.3 Öne Çıkan Yenilikler
 
 - **Ses Bağlantısı, "Bağlanıyor" Spinner'ı & UI Tıklanmama Düzeltmeleri:** `r.connect()`, `ensureRoomE2ee()` ve mikrofon açılışı süre sınırlarına bağlandı, `r.startAudio()` non-blocking yapıldı; `ChannelList` içindeki `joiningChannelId` spinner'ı için güvenlik zamanlayıcısı ve otomatik temizleme eklendi. Kanal/üye sürükleme eşiği `10px` yapılarak yanlışlıkla tıklama yutulması giderildi, tam ekran ses popover arka planı ve kenar çubuğu pointer capture takılmaları koruma altına alındı.
 - **Erken Oda Olayları, PiP & Uzak Kamera Senkronizasyonu:** `room` referansı `r.connect()` öncesinde bağlanarak ilk katılımcı/track olaylarının yutulması önlendi; `FloatingVideoPiP` bağlantı hazır olur olmaz oda olaylarına abone olacak şekilde güncellendi; `ParticipantTile` video abonelik denemesi 3 aşamalı backoff ile güçlendirildi ve `latencyProbe` çakışma koruması eklendi.
@@ -206,7 +212,13 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.3 Highlights
+### 🚀 LD Chat v1.0.4 Highlights
+
+- **Voice Join Reactive Loop & UI Freeze Fix:** Fixed the self-triggering `$effect` loop (`trackRev += 1`, `effect_update_depth_exceeded`) in `FloatingVideoPiP.svelte` that crashed Svelte 5 scheduling and left the voice channel spinner and UI interactions frozen after joining voice.
+- **Voice Leave `isLocal` Teardown Crash Fix:** Resolved `Cannot read properties of undefined/null (reading 'isLocal')` in `ParticipantGrid.svelte` and `VideoCall.svelte` using `soloTile` and null-safe `focusedTile?.participant` guards during branch teardown.
+- **`derived_inert` Unmount Fixes, Switch Spinner & Member List Overflow:** Prevented post-unmount listener/timer callbacks from firing `derived_inert` warnings in `MemberList.svelte` and `ChannelList.svelte`, fixed premature spinner resets during voice channel switches, guarded `VideoCall.svelte` co-viewing effects with `untrack`, and fixed right-edge clipping/overflow in `MemberList.svelte`.
+
+### 📦 LD Chat v1.0.3 Highlights
 
 - **Voice Connection, Stuck Spinner & UI Click-Block Fixes:** Added bounded timeouts to `r.connect()`, `ensureRoomE2ee()`, and mic setup while making `r.startAudio()` non-blocking; added safety timer and reliable cleanup for `ChannelList` `joiningChannelId` spinner. Raised pointer drag thresholds to `10px` to stop swallowing clicks, guarded full-screen audio popover backdrops on call exit, and added `onlostpointercapture` to sidebar resize handles.
 - **Early Room Events, PiP & Remote Video Sync:** Bound `room` prior to `r.connect()` so initial participant and track events are never dropped; updated `FloatingVideoPiP` to re-subscribe once the room connects; added bounded 3-step video subscription retries in `ParticipantTile` and overlap protection in `startLatencyProbe()`.

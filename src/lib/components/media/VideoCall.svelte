@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import type { Room, RemoteParticipant } from 'livekit-client';
   import { RoomEvent, Track } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
@@ -227,12 +227,14 @@
       prevScreenShareCount = 0;
       return;
     }
-    if (!activeScreenTileId || !shares.some((s) => s.tileId === activeScreenTileId)) {
+    const curActiveTile = untrack(() => activeScreenTileId);
+    const curStageMode = untrack(() => stageMode);
+    if (!curActiveTile || !shares.some((s) => s.tileId === curActiveTile)) {
       activeScreenTileId = shares[0].tileId;
     }
     if (shares.length > prevScreenShareCount) {
       activeScreenTileId = shares[shares.length - 1].tileId;
-      if (stageMode === 'watch') {
+      if (curStageMode === 'watch') {
         stageMode = 'split';
       }
     }
@@ -618,7 +620,7 @@
           <div class="veil-vc-screen-slot">
             <ScreenShare
               participant={activeScreenShare.participant}
-              isLocal={activeScreenShare.isLocal}
+              isLocal={activeScreenShare?.isLocal ?? false}
               {room}
               focused
               isStageFullscreen={isFullscreen}
