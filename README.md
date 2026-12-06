@@ -1,66 +1,304 @@
-# LD Chat
+<div align="center">
+  <img src="static/brand/ldchat-128.png" alt="LD Chat Logo" width="108" height="108" />
 
-**LD Chat**, gizlilik odaklı, düşük gecikmeli ve modern masaüstü iletişim deneyimi sunan açık kaynaklı bir iletişim platformudur.  
-Bu proje, **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** açık kaynak çekirdeği temel alınarak geliştirilmiş bir fork / masaüstü istemcisidir.
+  # LD Chat
+
+  <p>
+    <strong>Gizlilik Öncelikli, Yüksek Performanslı, Açık Kaynaklı Masaüstü İletişim Platformu</strong><br />
+    <strong>Privacy-First, High-Performance Open-Source Desktop Communication Platform</strong>
+  </p>
+
+  <p>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v0.1.37"><img src="https://img.shields.io/badge/release-v0.1.37-10b981?style=flat-square&logo=github" alt="Release v0.1.37" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
+    <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
+    <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
+    <a href="https://svelte.dev"><img src="https://img.shields.io/badge/Svelte-5-ff3e00?style=flat-square&logo=svelte" alt="Svelte 5" /></a>
+    <a href="https://github.com/MrSpy00/veilanon"><img src="https://img.shields.io/badge/based%20on-veilanon-6366f1?style=flat-square&logo=github" alt="Based on veilanon" /></a>
+  </p>
+
+  <p>
+    <a href="#turkce"><strong>Türkçe</strong></a>
+    &nbsp;&nbsp;•&nbsp;&nbsp;
+    <a href="#english"><strong>English</strong></a>
+    &nbsp;&nbsp;•&nbsp;&nbsp;
+    <a href="https://ttmadethat.shop/ldchat/"><strong>Web Sitesi</strong></a>
+    &nbsp;&nbsp;•&nbsp;&nbsp;
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases"><strong>Releases</strong></a>
+  </p>
+</div>
 
 ---
 
-## Temel Özellikler
+<a id="turkce"></a>
+## 🇹🇷 Türkçe
 
-- **Uçtan Uca Şifreleme (E2EE):**
-  - **1:1 DM'lerde** Double Ratchet mimarisi (iletim gizliliği / forward secrecy).
-  - **Sunucu Kanallarında** Messaging Layer Security (**MLS**, RFC 9420) grup şifrelemesi.
-  - Yerel veri kasasında **Argon2id** + **AES-256-GCM** şifrelemesi.
-- **Ses, Görüntü & Ekran Paylaşımı (LiveKit SFU):**
-  - Düşük gecikmeli HD sesli/görüntülü görüşme ve 1080p 60 FPS ekran paylaşımı.
-  - **Bağımsız Yayın Sesi Kontrolü:** Ekran paylaşımı kartına sağ tıklayarak mikrofon sesinden tamamen bağımsız `%0 – %200` yayın sesi ayarı ve susturma.
-  - Discord tarzı odak sahnesi, sürüklenebilir kenar çubukları, DM profil paneli ve sunucu afişli (banner) kanal düzeni.
-- **Birlikte İzle (Watch Together) + Yan Yana Mod:**
-  - YouTube, Twitch, HLS (`.m3u8`) ve doğrudan video bağlantılarını oda içi senkronize izleme, kalite ve oynatma hızı menüsü.
-  - Ekran paylaşımı ile aynı anda kesintisiz **Yan Yana (Split View)** veya **Tek Ekran** sahne geçişi.
-- **Özel Ses Motoru (`soundEngine`):**
-  - `static/sounds/` altında 13 özel `.mp3` ses efekti (susturma, sağırlaştırma, odaya giriş/çıkış, kanal değiştirme, yayın başlatma/durdurma, bildirimler ve döngülü gelen/giden arama zil sesleri).
-- **Tauri v2 + Rust + SvelteKit 5:**
-  - Electron hantallığı olmadan düşük bellek tüketimi, sistem tepsisi entegrasyonu ve yerel performans.
+### ⚡ Genel Bakış
+
+**LD Chat**, **Tauri 2**, **Rust** ve **Svelte 5 / SvelteKit** üzerine inşa edilmiş; modern masaüstü iletişim deneyimini uçtan uca şifreli güvenlik mimarisiyle birleştiren açık kaynaklı bir istemcidir.
+
+- **Sıfır-Bilgi (Zero-Knowledge) Kriptografi:** Birebir sohbetlerde **Double Ratchet**, sunucu kanallarında **OpenMLS (RFC 9420)** ile iletim öncesinde cihazda şifreleme.
+- **Kör Zarf Yönlendirme:** Kontrol düzlemi ve sunucular yalnızca opak şifreli zarfları taşır; mesaj içeriklerine veya anahtarlara erişemez.
+- **Yerel Güvenlik:** Yerel SQLite veritabanı ve kimlik anahtarları **AES-256-GCM** + **Argon2id** anahtar türetimiyle korunur.
+- **Açık Kaynak Fork:** **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** (`Copyright (C) 2026 aegisSoft`) temel alınarak **L1lD0st0** tarafından geliştirilmektedir.
 
 ---
 
-## Kurulum & Self-Hosting
+### 🚀 LD Chat v0.1.37 Öne Çıkan Yenilikler
 
-### Gereksinimler
-- [Node.js 20+](https://nodejs.org/)
-- [Rust (stable)](https://rustup.rs/) ve [Tauri v2 Sistem Bağımlılıkları](https://v2.tauri.app/start/prerequisites/)
-- Self-hosted veya bulut **Supabase** (kontrol düzlemi / Realtime) + **LiveKit** sunucusu
+- **Birlikte İzle (Watch Together) & Yan Yana Mod:** YouTube, Twitch, HLS (`.m3u8`) ve doğrudan video bağlantıları için iki taraflı oynat/duraklat/sar kontrolü, açılır hız ve kalite seçici, geç katılanlar için otomatik senkron (`WATCH_SYNC_REQUEST`), host ayrıldığında kesintisiz devir ve ekran paylaşımıyla aynı anda bölünmüş **Yan Yana (Split View)** sahnesi.
+- **Bağımsız Ekran Paylaşımı Ses Kontrolü:** Ekran paylaşımı kartlarına sağ tıklandığında açılan menü üzerinden mikrofon sesinden tamamen bağımsız `%0 – %200` yayın sesi ayarı ve tek tıkla susturma rozeti.
+- **Özel Ses Motoru (`soundEngine`):** `AudioBuffer` önbelleği ve çıkış cihazı yönlendirmesiyle 13 özel `.mp3` ses efekti (susturma, sağırlaştırma, odaya katılma/ayrılma, kanal geçişi, ekran paylaşımı başlatma/durdurma, bildirim ve döngülü gelen/giden arama zil sesleri).
+- **Modern Arayüz & Ergonomi:** Sürüklenerek boyutlandırılabilen sol kanal ve sağ üye panelleri, tam yükseklikte hizalı sunucu afişleri (banner), metin ve ses kanallarında varsayılan açık üye listesi, kompakt dairesel karakter sayacı, tutarlı SVG ikon seti ve yenilenen DM profil paneli.
+- **Doğal Türkçe Hata Katmanı & Kararlılık:** Teknik hata kodlarını anlaşılır Türkçe uyarılarla sunan merkezi katman, temiz LiveKit oda/dinleyici sonlandırma ve çoklu kullanıcı güvenilirlik iyileştirmeleri.
 
-### 1. Ortam Değişkenlerini Hazırla
+---
 
-```bash
-cp .env.example .env
+### ✨ Özellik Matrisi
+
+#### 🔒 Kriptografi & Gizlilik Motoru
+- **1:1 DM (Double Ratchet):** `HKDF-SHA256` tabanlı anahtar zinciri ile her mesajda iletim gizliliği (PFS) ve oturum kurtarma (PCS).
+- **Sunucu Kanalları (MLS RFC 9420):** Ağaç tabanlı grup anahtar uzlaşması, `KeyPackage` ve otomatik `Welcome` eşleştirmesi.
+- **Yerel Kasa (AES-256-GCM + Argon2id):** Şifreli mesaj önbelleği, kimlik deposu ve parola kilit koruması.
+- **Şifreli Dosya Kasası:** Yükleme öncesi istemci tarafında şifrelenen medya ve dosya ekleri.
+- **Kaybolan Mesajlar:** Yapılandırılabilir süre sonunda yerel ve uzak otomatik imha.
+
+#### 🎙️ Ses, Video, Ekran Paylaşımı & Birlikte İzle
+- **LiveKit SFU & Medya E2EE:** Düşük gecikmeli HD ses, kamera ve 1080p 60 FPS ekran paylaşımı.
+- **Bağımsız Yayın Sesi:** `Track.Source.ScreenShareAudio` için `GainNode` tabanlı `%0 – %200` ses artırma ve ayrı susturma.
+- **Split View & Odak Sahnesi:** Birlikte İzle ve aktif ekran paylaşımını oynatmayı kesmeden Yan Yana / Tek Ekran modlarında yönetme.
+
+#### 💬 Sosyal & Topluluk Deneyimi
+- **Roller & İzinler:** Sunucu sahibi, yönetici ve kanal bazlı ince ayarlı yetki denetimi.
+- **Satır İçi Düzenleme & Zengin Medya:** Anlık mesaj düzenleme, tepkiler, yanıtlar, GIF/ses tahtası ve özelleştirilebilir tema/arka plan.
+- **Sürüklenebilir Masaüstü Düzeni:** Kalıcı genişlik ayarlı kenar panelleri ve sistem tepsisi entegrasyonu.
+
+---
+
+### 🏛️ Mimari Yapı
+
+```text
++-----------------------------------------------------------------------+
+|                    Svelte 5 / SvelteKit Arayüzü                       |
+|   ChatView · WatchTogether · VideoCall · ChannelList · MemberList     |
++-----------------------------------+-----------------------------------+
+                                    | Tauri v2 IPC (invoke / events)
+                                    v
++-----------------------------------------------------------------------+
+|                       Rust Çekirdek Katmanı                           |
+|  Auth & Keys · Double Ratchet · OpenMLS · Vault (SQLite) · Updater    |
++-------------------+-------------------------------+-------------------+
+                    |                               |
+                    v                               v
++-----------------------------------+ +---------------------------------+
+|   Kontrol & Şifreli Depolama      | |     Gerçek Zamanlı Medya        |
+|   Supabase (Zarf / Realtime) · R2 | |     LiveKit SFU (WebRTC E2EE)   |
++-----------------------------------+ +---------------------------------+
 ```
 
-`.env` dosyasının içine kendi **Supabase** (`VEILANON_SUPABASE_URL`, `VEILANON_SUPABASE_ANON_KEY`, vb.) ve **LiveKit** (`VEILANON_LIVEKIT_URL`, `VEILANON_LIVEKIT_API_KEY`, `VEILANON_LIVEKIT_API_SECRET`) bilgilerinizi girin. İsteğe bağlı R2, Redis, Tenor/Giphy alanlarını da doldurabilirsiniz.
+| Belge | Açıklama |
+| :--- | :--- |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Genel sistem katmanları, IPC köprüsü ve veri akışı |
+| [CRYPTO_DECISIONS.md](docs/CRYPTO_DECISIONS.md) | Double Ratchet, OpenMLS ve yerel anahtar türetme kararları |
+| [THREAT_MODEL.md](docs/THREAT_MODEL.md) | Tehdit modeli, güven sınırları ve saldırı yüzeyi analizi |
+| [DATA_INVENTORY.md](docs/DATA_INVENTORY.md) | Sunucu ve istemcide tutulan şifreli/yerel veri envanteri |
+| [PRIVACY_SCOPE.md](docs/PRIVACY_SCOPE.md) | Gizlilik kapsamı, telemetri yokluğu ve ağ çağrısı ilkeleri |
+| [SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md) | Self-hosting için Supabase şeması, RLS ve edge kurulumu |
+| [BOT_API.md](docs/BOT_API.md) | Sunucu bot entegrasyonu ve slash komut API uçları |
+| [ROADMAP.md](docs/ROADMAP.md) | Sürüm yol haritası ve planlanan geliştirmeler |
 
-> **Not:** `src-tauri/tauri.conf.json` içindeki `plugins.updater` alanları herkese açık depoda temizlenmiştir. Kendi OTA güncelleme sunucunuzu kullanmak isterseniz `endpoints` ve `pubkey` alanlarını kendi minisign anahtarınızla yapılandırabilirsiniz.
+---
 
-### 2. Bağımlılıkları Yükle ve Geliştirme Modunda Çalıştır
+### 🛠️ Kurulum, Geliştirme ve Derleme
+
+#### Gereksinimler
+- **Rust:** `1.80+` (`stable` toolchain)
+- **Node.js:** `22+`
+- **Platform SDK'ları:** [Tauri v2 Ön Koşulları](https://v2.tauri.app/start/prerequisites/) (Windows WebView2 & MSVC Build Tools / Linux `libwebkit2gtk-4.1-dev` / macOS Xcode CLT)
+
+> **Windows Son Kullanıcı İndirmesi:** Derlenmiş kurulum paketini doğrudan **[https://ttmadethat.shop/ldchat/](https://ttmadethat.shop/ldchat/)** veya **[GitHub Releases](https://github.com/L1lD0st0/LD-Chat/releases)** üzerinden edinebilirsiniz.
+
+#### Yerel Geliştirme & Self-Hosting
 
 ```bash
+# 1. Depoyu klonlayın
+git clone https://github.com/L1lD0st0/LD-Chat.git
+cd LD-Chat
+
+# 2. Frontend bağımlılıklarını yükleyin
 npm install
-npm run tauri dev
+
+# 3. Ortam şablonunu kopyalayıp kendi Supabase / LiveKit değerlerinizi girin
+cp .env.example .env
+
+# 4. Masaüstü geliştirme modunda başlatın
+npm run tauri:dev
 ```
 
-### 3. Üretim Derlemesi
+#### Doğrulama & Üretim Derlemesi
+
+```bash
+# Tip ve şablon denetimi (0 hata / 0 uyarı hedefi)
+npm run check
+
+# Rust derleme doğrulaması
+cargo check --manifest-path src-tauri/Cargo.toml
+
+# Üretim masaüstü paketi oluşturma
+npm run tauri:build
+```
+
+---
+
+### 📜 Gizlilik Taahhüdü
+
+1. **İçerikler Cihazda Şifrelenir:** Metinler ve ekler ağa çıkmadan önce yerel cihazda şifrelenir.
+2. **Sıfır Telemetri:** Kullanım analitiği, reklam kimliği veya davranış izleme kodu içermez.
+3. **Kendi Altyapını Kullan (Self-Host):** `.env.example` üzerinden tamamen kendi Supabase ve LiveKit sunucularınızla çalışır.
+4. **Yerel Kasa Koruması:** İstemci veritabanı Argon2id + AES-256-GCM ile şifrelenir.
+5. **Üçüncü Taraf Sızdırması Yoktur:** İsteğe bağlı araçlar ve önizlemeler açık izin ve minimum veri prensibiyle çalışır.
+6. **Denetlenebilir Kaynak Kodu:** Tüm istemci ve Rust çekirdeği açık kaynaklıdır.
+7. **Güçlü Lisans Koruması:** AGPLv3 kapsamında yapılan türev geliştirmeler de açık kalır.
+
+---
+
+### ⚖️ Lisans & Atıf (AGPLv3)
+
+- Bu proje **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** (`Copyright (C) 2026 aegisSoft`) temel alınarak **L1lD0st0** tarafından **2026** yılında değiştirilmiş bir sürümdür (fork).
+- Projenin tamamı **[GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](LICENSE)** lisansı altında dağıtılmaktadır.
+- Bu yazılım faydalı olması umuduyla ancak **HİÇBİR GARANTİ OLMAKSIZIN ("AS IS")**, ticari elverişlilik veya belirli bir amaca uygunluk zımni garantileri dahil olmaksızın sunulmaktadır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
+
+---
+
+<a id="english"></a>
+## 🇬🇧 English
+
+### ⚡ Overview
+
+**LD Chat** is an open-source desktop communication client built on **Tauri 2**, **Rust**, and **Svelte 5 / SvelteKit**, combining a fast desktop interface with end-to-end encrypted messaging and media.
+
+- **Zero-Knowledge Cryptography:** Client-side encryption before network transit using **Double Ratchet** for 1:1 DMs and **OpenMLS (RFC 9420)** for server channels.
+- **Blind Envelope Relaying:** The control plane routes opaque encrypted envelopes without access to plaintext content or keys.
+- **Encrypted Local Vault:** Local SQLite storage and key material protected with **AES-256-GCM** and **Argon2id**.
+- **Open-Source Fork:** Based on **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** (`Copyright (C) 2026 aegisSoft`), modified and maintained by **L1lD0st0**.
+
+---
+
+### 🚀 LD Chat v0.1.37 Highlights
+
+- **Watch Together & Split View:** Two-way play/pause/seek sync across YouTube, Twitch, HLS (`.m3u8`), and direct URLs, popover speed/quality selectors, automatic late-joiner sync (`WATCH_SYNC_REQUEST`), deterministic host failover, and seamless **Split View** co-viewing alongside active screen shares.
+- **Independent Screen Share Audio Control:** Right-click any screen share tile to adjust stream volume (`0% – 200%`) independently of the sharer's microphone and toggle quick mute badges.
+- **Custom Sound Engine (`soundEngine`):** Low-latency `AudioBuffer`-cached playback for 13 bundled `.mp3` cues (mute, deafen, join/leave, channel move, screen share start/stop, notifications, and looping incoming/outgoing call ringtones) with output device routing (`setSinkId`).
+- **Desktop Ergonomics & UI Overhaul:** Resizable channel/member sidebars, full-height server banner headers, member list open by default in text & voice channels, compact circular composer counter, consistent SVG icons, and a Discord-style DM profile panel.
+- **Reliability & Error Layer:** Humanized error reporting, hardened LiveKit listener/track cleanup, and multi-user stability optimizations.
+
+---
+
+### ✨ Feature Matrix
+
+#### 🔒 Cryptography & Privacy Engine
+- **1:1 Direct Messages (Double Ratchet):** Forward secrecy and post-compromise security per message (`HKDF-SHA256`).
+- **Server Channels (MLS RFC 9420):** Tree-based group key agreement with `KeyPackage` and `Welcome` handshakes.
+- **Local Vault (AES-256-GCM + Argon2id):** Encrypted local message history and credential storage.
+- **Encrypted File Vault:** Client-side encrypted file attachments before upload.
+- **Disappearing Messages:** Timed auto-expiration and tombstone synchronization.
+
+#### 🎙️ Voice, Video, Screen Share & Watch Together
+- **LiveKit SFU & Media E2EE:** Low-latency voice, camera, and 1080p 60 FPS screen sharing.
+- **Per-Stream Audio Boost:** Separate `GainNode` gain control (`0% – 200%`) for `Track.Source.ScreenShareAudio`.
+- **Co-Viewing Stage:** Switch between Watch Together, Split View, and focused Screen Share without unmounting playback.
+
+#### 💬 Social & Community Experience
+- **Roles & Permissions:** Owner, admin, and per-channel permission enforcement.
+- **Inline Editing & Rich Media:** Inline message editing, reactions, replies, GIF/soundboard integration, and custom themes.
+- **Desktop Integration:** Persistent resizable panels and clean system tray controls.
+
+---
+
+### 🏛️ Architecture
+
+```text
++-----------------------------------------------------------------------+
+|                    Svelte 5 / SvelteKit Frontend                      |
+|   ChatView · WatchTogether · VideoCall · ChannelList · MemberList     |
++-----------------------------------+-----------------------------------+
+                                    | Tauri v2 IPC (invoke / events)
+                                    v
++-----------------------------------------------------------------------+
+|                         Rust Core Layer                               |
+|  Auth & Keys · Double Ratchet · OpenMLS · Vault (SQLite) · Updater    |
++-------------------+-------------------------------+-------------------+
+                    |                               |
+                    v                               v
++-----------------------------------+ +---------------------------------+
+|   Control Plane & Blob Storage    | |     Real-Time Media             |
+|   Supabase (Envelopes/RT) · R2    | |     LiveKit SFU (WebRTC E2EE)   |
++-----------------------------------+ +---------------------------------+
+```
+
+| Document | Summary |
+| :--- | :--- |
+| [ARCHITECTURE.md](docs/ARCHITECTURE.md) | System layers, IPC bridge, and data flow |
+| [CRYPTO_DECISIONS.md](docs/CRYPTO_DECISIONS.md) | Double Ratchet, OpenMLS, and key derivation design |
+| [THREAT_MODEL.md](docs/THREAT_MODEL.md) | Threat model, trust boundaries, and mitigations |
+| [DATA_INVENTORY.md](docs/DATA_INVENTORY.md) | Inventory of encrypted server envelopes and local state |
+| [PRIVACY_SCOPE.md](docs/PRIVACY_SCOPE.md) | Privacy boundaries, zero-telemetry stance, and network rules |
+| [SUPABASE_SETUP.md](docs/SUPABASE_SETUP.md) | Supabase schema, RLS policies, and edge setup for self-hosting |
+| [BOT_API.md](docs/BOT_API.md) | Server bot API endpoints and slash-command integration |
+| [ROADMAP.md](docs/ROADMAP.md) | Planned features and upcoming milestones |
+
+---
+
+### 🛠️ Setup, Development & Build
+
+#### Prerequisites
+- **Rust:** `1.80+` (`stable` toolchain)
+- **Node.js:** `22+`
+- **Platform SDKs:** [Tauri v2 Prerequisites](https://v2.tauri.app/start/prerequisites/)
+
+> **Windows End-User Download:** Grab the latest installer from **[https://ttmadethat.shop/ldchat/](https://ttmadethat.shop/ldchat/)** or **[GitHub Releases](https://github.com/L1lD0st0/LD-Chat/releases)**.
+
+#### Local Setup & Self-Hosting
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/L1lD0st0/LD-Chat.git
+cd LD-Chat
+
+# 2. Install frontend dependencies
+npm install
+
+# 3. Configure your own Supabase / LiveKit endpoints
+cp .env.example .env
+
+# 4. Run in desktop development mode
+npm run tauri:dev
+```
+
+#### Verification & Production Build
 
 ```bash
 npm run check
-npm run tauri build
+cargo check --manifest-path src-tauri/Cargo.toml
+npm run tauri:build
 ```
 
 ---
 
-## License & Attribution
+### 📜 Privacy Commitments
 
-- This project is a modified fork of **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** (`Copyright (C) 2026 aegisSoft`).
-- Modifications and enhancements were made by **L1lD0st0** in **December 2026**.
-- The entire project is licensed and distributed under the **[GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](LICENSE)**.
-- This program is distributed in the hope that it will be useful, **WITHOUT ANY WARRANTY** — it is provided strictly **"AS IS"**, without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for complete terms.
+1. **Client-Side Encryption:** Message content and attachments are encrypted before leaving the device.
+2. **Zero Telemetry:** No analytics, ad identifiers, or behavioral tracking.
+3. **Self-Hostable Control Plane:** Works with your own Supabase and LiveKit instances via `.env.example`.
+4. **Encrypted Local Vault:** Local SQLite storage protected by Argon2id + AES-256-GCM.
+5. **Minimal Network Surface:** No hidden background reporting or silent data sharing.
+6. **Auditable Codebase:** Full frontend and Rust backend sources are publicly inspectable.
+7. **Copyleft Protection:** AGPLv3 ensures derivative network deployments remain open source.
+
+---
+
+### ⚖️ License & Attribution (AGPLv3)
+
+- This project is a modified fork of **[MrSpy00/veilanon](https://github.com/MrSpy00/veilanon)** (`Copyright (C) 2026 aegisSoft`), modified by **L1lD0st0** in **2026**.
+- The entire project is licensed under the **[GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)](LICENSE)**.
+- Distributed **"AS IS"**, **WITHOUT ANY WARRANTY**, without even the implied warranty of merchantability or fitness for a particular purpose. See [LICENSE](LICENSE) for full terms.
