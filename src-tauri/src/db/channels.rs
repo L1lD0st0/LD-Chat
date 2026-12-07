@@ -2493,4 +2493,18 @@ mod tests {
             .expect("owner is a member");
         assert!(!human.is_bot);
     }
+    #[test]
+    fn profile_gradient_update_overwrites_and_clears() {
+        let db = test_db();
+        let u = me();
+        db.upsert_profile(&u, "alice", "Alice", None, None, None, None, None, None).unwrap();
+        db.set_user_profile_gradient(&u, Some("aurora")).unwrap();
+        assert_eq!(db.get_profile_full_by_id(&u).unwrap().unwrap().7.as_deref(), Some("aurora"));
+        db.set_user_profile_gradient(&u, Some("midnight-ocean")).unwrap();
+        assert_eq!(db.get_profile_full_by_id(&u).unwrap().unwrap().7.as_deref(), Some("midnight-ocean"));
+        db.set_user_profile_gradient(&u, None).unwrap();
+        assert_eq!(db.get_profile_full_by_id(&u).unwrap().unwrap().7, None);
+    }
+
+
 }

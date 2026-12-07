@@ -46,6 +46,9 @@
   let audioPopOpen = $state(false);
   let masterVolume = $state(Math.round(mediaStore.getMasterVolume() * 100));
   let deviceMenu = $state<'mic' | 'camera' | 'screen' | 'soundboard' | null>(null);
+  let micAnchor = $state<HTMLButtonElement | null>(null);
+  let cameraAnchor = $state<HTMLButtonElement | null>(null);
+  let screenAnchor = $state<HTMLButtonElement | null>(null);
   const watchState = $derived($watchTogetherStore);
   const watchOpen = $derived(media.isInCall && (ui.watchTogetherOpen || watchState.isOpen));
 
@@ -711,6 +714,7 @@
               open={deviceMenu === 'mic'}
               kind="audioinput"
               currentDeviceId={deviceIds.input}
+              anchor={micAnchor}
               onselect={(id) => void pickDevice('audioinput', id)}
               onclose={() => (deviceMenu = null)}
             />
@@ -746,6 +750,7 @@
               open={deviceMenu === 'camera'}
               kind="videoinput"
               currentDeviceId={deviceIds.video}
+              anchor={cameraAnchor}
               onselect={(id) => void pickDevice('videoinput', id)}
               onclose={() => (deviceMenu = null)}
             />
@@ -781,6 +786,7 @@
             <ScreenShareQualityPopover
               open={deviceMenu === 'screen'}
               quality={screenQuality}
+              anchor={screenAnchor}
               onchange={(q) => void updateScreenQuality(q)}
             />
           </div>

@@ -2089,8 +2089,18 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
                 let av = u.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                 let ban = u.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                 let cs = u.get("custom_status").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                let grad = u
+                    .get("profile_gradient")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != "none")
+                    .map(str::to_string);
                 let db = state.db.read().await;
                 let _ = db.upsert_profile(&target, uname, disp, av, None, None, None, None, None);
+                // The remote profile is authoritative for gradients: always
+                // overwrite the cache (including NULL, i.e. "Default").
+                if u.get("profile_gradient").is_some() {
+                    let _ = db.set_user_profile_gradient(&target, grad.as_deref());
+                }
                 if let Some(b) = ban {
                     let _ = db.set_user_profile_banner(&target, Some(b));
                 }

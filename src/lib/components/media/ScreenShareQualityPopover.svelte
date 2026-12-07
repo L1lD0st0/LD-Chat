@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
+  import { portal } from '$lib/actions/portal';
   import {
     type ScreenShareQuality,
     type ScreenShareResolution,
@@ -10,10 +11,11 @@
   interface Props {
     open: boolean;
     quality: ScreenShareQuality;
+    anchor?: HTMLElement | null;
     onchange: (quality: ScreenShareQuality) => void;
   }
 
-  let { open, quality, onchange }: Props = $props();
+  let { open, quality, anchor = null, onchange }: Props = $props();
 
   const RESOLUTIONS: Array<{ value: ScreenShareResolution; label: string }> = [
     { value: '720p', label: '720p' },
@@ -26,9 +28,9 @@
   let popStyle = $state('');
 
   function placePopover() {
-    const anchor = popEl?.parentElement;
-    if (!anchor) return;
-    const r = anchor.getBoundingClientRect();
+    const trigger = anchor ?? popEl?.parentElement;
+    if (!trigger) return;
+    const r = trigger.getBoundingClientRect();
     const w = popEl?.offsetWidth || 260;
     const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
     const bottom = Math.max(8, window.innerHeight - r.top + 8);
@@ -51,6 +53,7 @@
   <div
     bind:this={popEl}
     class="ssq-pop"
+    use:portal
     style={popStyle}
     role="dialog"
     aria-label="Yayın Kalitesi"
@@ -118,7 +121,7 @@
     border: 1px solid #252b36;
     border-radius: 12px;
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-    z-index: var(--z-popover);
+    z-index: var(--z-tooltip);
     display: flex;
     flex-direction: column;
     gap: 6px;

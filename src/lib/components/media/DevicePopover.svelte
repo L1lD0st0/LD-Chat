@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
+  import { portal } from '$lib/actions/portal';
   import {
     acquireMediaDevices,
     deviceLabel,
@@ -13,11 +14,12 @@
     open: boolean;
     kind: 'audioinput' | 'audiooutput' | 'videoinput';
     currentDeviceId?: string | null;
+    anchor?: HTMLElement | null;
     onselect: (deviceId: string) => void;
     onclose: () => void;
   }
 
-  let { open, kind, currentDeviceId = null, onselect, onclose }: Props = $props();
+  let { open, kind, currentDeviceId = null, anchor = null, onselect, onclose }: Props = $props();
 
   const devices = $derived($mediaDevicesStore as MediaDeviceLists);
 
@@ -43,9 +45,9 @@
   let popStyle = $state('');
 
   function placePopover() {
-    const anchor = popEl?.parentElement;
-    if (!anchor) return;
-    const r = anchor.getBoundingClientRect();
+    const trigger = anchor ?? popEl?.parentElement;
+    if (!trigger) return;
+    const r = trigger.getBoundingClientRect();
     const w = popEl?.offsetWidth || 260;
     const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
     const bottom = Math.max(8, window.innerHeight - r.top + 8);
@@ -70,6 +72,7 @@
   <div
     bind:this={popEl}
     class="device-pop"
+    use:portal
     style={popStyle}
     role="dialog"
     aria-label={title}
@@ -111,7 +114,7 @@
     border: 1px solid #252b36;
     border-radius: 12px;
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
-    z-index: var(--z-popover);
+    z-index: var(--z-tooltip);
   }
   .device-pop-title {
     font-size: 11px;
