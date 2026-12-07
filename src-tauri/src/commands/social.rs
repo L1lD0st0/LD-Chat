@@ -427,7 +427,7 @@ async fn delete_friendship_pair_remote(
     }
 }
 
-// â”€â”€ Friends â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Friends ─────────────────────────────────────────────────────────────────
 
 #[tauri::command]
 pub async fn friends_add(
@@ -547,7 +547,7 @@ pub async fn friends_add(
         return Err(VeilError::InvalidInput(format!("@{} ile zaten arkadaşsınız.", friend_uname)));
     }
 
-    // Mutual simultaneous request: the peer already sent us a pending request â†’ auto-accept!
+    // Mutual simultaneous request: the peer already sent us a pending request → auto-accept!
     if incoming_pending {
         if config::configured("VEILANON_SUPABASE_URL") {
             update_incoming_friendship_status_remote(&state, &friend_id, &identity.id, "accepted")
@@ -1910,7 +1910,7 @@ pub async fn group_dm_create(
     })
 }
 
-// â”€â”€ Presence / typing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Presence / typing ───────────────────────────────────────────────────────
 
 #[tauri::command]
 pub async fn presence_update(status: String, state: State<'_, AppState>) -> Result<(), VeilError> {
@@ -2073,13 +2073,14 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
 
     // Remote sync for profile if needed
     if !is_self && config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
         let u_filter_full = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient", target);
-        let u_rows_res = match network.api.select::<serde_json::Value>("users", &u_filter_full, None, Some(1)).await {
+        // Use the auth-retry helper: a stale access token must not silently
+        // leave an old gradient in the local cache.
+        let u_rows_res = match select_with_auth_retry::<serde_json::Value>(&state, "users", &u_filter_full, None, Some(1)).await {
             Ok(rows) => Ok(rows),
             Err(_) => {
                 let u_filter_fallback = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status", target);
-                network.api.select::<serde_json::Value>("users", &u_filter_fallback, None, Some(1)).await
+                select_with_auth_retry::<serde_json::Value>(&state, "users", &u_filter_fallback, None, Some(1)).await
             }
         };
         if let Ok(u_rows) = u_rows_res {

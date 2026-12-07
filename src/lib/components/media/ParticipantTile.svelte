@@ -333,7 +333,7 @@
       );
     }
 
-    // Enabled publication â‡’ show the video box even before frames arrive: a
+    // Enabled publication ⇒ show the video box even before frames arrive: a
     // display:none element also keeps adaptiveStream from resuming the stream.
     remoteVideoActive = !pub.isMuted;
 
@@ -347,7 +347,7 @@
     }
 
     // Attach only when the track SID changes, so participant updates never
-    // detach â†’ re-attach (black frame).
+    // detach → re-attach (black frame).
     const sid = track.sid ?? track.mediaStreamTrack?.id ?? null;
     if (attachedTrack !== track || attachedNode !== node || attachedSid !== sid) {
       if (attachedTrack && attachedNode) {
@@ -480,6 +480,7 @@
       username: participant.name ?? rawId,
       displayName: participant.name ?? rawId,
       avatarHash,
+      profileGradient: remoteProfileGradient,
       onlineStatus: 'online',
       isBot: isBotUser,
     });

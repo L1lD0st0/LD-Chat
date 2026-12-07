@@ -1,4 +1,4 @@
-﻿<script lang="ts" module>
+<script lang="ts" module>
   import type { LinkPreviewResult } from '$lib/api/tauri';
   import type { MediaCard } from '$lib/api/cards';
 

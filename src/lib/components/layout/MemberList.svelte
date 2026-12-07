@@ -285,6 +285,7 @@
       username: m.username,
       displayName: m.displayName,
       avatarHash: m.avatarHash,
+      profileGradient: m.profileGradient ?? null,
       onlineStatus: m.isBot ? 'online' : m.onlineStatus,
       // Bots have no friendship/mutual data; tell the modal so it skips those
       // sections instead of querying (or rendering) them.

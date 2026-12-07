@@ -706,7 +706,8 @@
               class:active={deviceMenu === 'mic'}
               title="Mikrofon cihazı seç"
               aria-label="Mikrofon cihazı seç"
-              onclick={() => toggleDeviceMenu('mic')}
+              bind:this={micAnchor}
+              onclick={(e) => { e.stopPropagation(); toggleDeviceMenu('mic'); }}
             >
               <Icon name={deviceMenu === 'mic' ? 'chevron-down' : 'chevron-up'} size={12} />
             </button>
@@ -742,7 +743,8 @@
               class:active={deviceMenu === 'camera'}
               title="Kamera cihazı seç"
               aria-label="Kamera cihazı seç"
-              onclick={() => toggleDeviceMenu('camera')}
+              bind:this={cameraAnchor}
+              onclick={(e) => { e.stopPropagation(); toggleDeviceMenu('camera'); }}
             >
               <Icon name={deviceMenu === 'camera' ? 'chevron-down' : 'chevron-up'} size={12} />
             </button>
@@ -779,7 +781,8 @@
               class:active={deviceMenu === 'screen'}
               title="Yayın kalitesi"
               aria-label="Yayın kalitesi seçenekleri"
-              onclick={() => toggleDeviceMenu('screen')}
+              bind:this={screenAnchor}
+              onclick={(e) => { e.stopPropagation(); toggleDeviceMenu('screen'); }}
             >
               <Icon name={deviceMenu === 'screen' ? 'chevron-down' : 'chevron-up'} size={12} />
             </button>

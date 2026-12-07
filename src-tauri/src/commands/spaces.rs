@@ -21,7 +21,7 @@ use tauri::{Emitter, State};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 
-// â”€â”€ IPC shapes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── IPC shapes ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,7 +104,7 @@ pub struct MemberInfo {
     pub timeout_until: Option<i64>,
 }
 
-// â”€â”€ Inputs (Tauri maps camelCase JS keys onto these snake_case fields) â”€â”€â”€â”€â”€â”€â”€
+// ── Inputs (Tauri maps camelCase JS keys onto these snake_case fields) ───────
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -241,7 +241,7 @@ pub struct TimeoutInput {
     pub until: Option<i64>,
 }
 
-// â”€â”€ Mapping helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Mapping helpers ─────────────────────────────────────────────────────────
 
 fn to_space_info(row: &SpaceRow) -> SpaceInfo {
     SpaceInfo {
@@ -646,7 +646,7 @@ async fn best_effort_delete(state: &AppState, table: &str, filter: &str) {
     }
 }
 
-// â”€â”€ Remote channel/role reconciliation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Remote channel/role reconciliation ─────────────────────────────────────
 
 /// PostgREST caps a select at 500 rows. A page shorter than the cap is
 /// provably complete; a full page is treated as possibly truncated, so a
@@ -844,7 +844,7 @@ async fn remote_ban_guard(
     }
 }
 
-// â”€â”€ Spaces â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Spaces ──────────────────────────────────────────────────────────────────
 
 /// Direct banner hash lookup for a single space. The sidebar uses this when
 /// a list payload arrives without the optional banner field.
@@ -1651,7 +1651,7 @@ pub async fn spaces_leave(space_id: String, state: State<'_, AppState>) -> Resul
     Ok(())
 }
 
-// â”€â”€ Channels â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Channels ────────────────────────────────────────────────────────────────
 
 #[tauri::command]
 pub async fn channels_list(
@@ -2000,7 +2000,7 @@ pub async fn channels_delete(channel_id: String, state: State<'_, AppState>) -> 
     Ok(())
 }
 
-// â”€â”€ Roles â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Roles ───────────────────────────────────────────────────────────────────
 
 #[tauri::command]
 pub async fn roles_list(space_id: String, state: State<'_, AppState>) -> Result<Vec<RoleInfo>, VeilError> {
@@ -2342,7 +2342,7 @@ pub async fn roles_delete(role_id: String, state: State<'_, AppState>) -> Result
     Ok(())
 }
 
-// â”€â”€ Channel Overrides â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Channel Overrides ────────────────────────────────────────────────────────
 
 #[tauri::command]
 pub async fn channels_update_overrides(
@@ -2431,7 +2431,7 @@ pub async fn channels_get_overrides(
     Ok(items)
 }
 
-// â”€â”€ Invites â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Invites ─────────────────────────────────────────────────────────────────
 
 #[tauri::command]
 pub async fn invites_create(
@@ -2462,7 +2462,7 @@ pub async fn invites_create(
         None
     };
 
-    // 8 bytes of entropy â†’ 16 hex chars, uppercase, no ambiguous characters
+    // 8 bytes of entropy → 16 hex chars, uppercase, no ambiguous characters
     let code = hex::encode_upper(crate::crypto::random_bytes(8)?);
     let id = Uuid::new_v4();
 
@@ -3085,7 +3085,7 @@ pub async fn spaces_set_custom_link(
     Ok(to_space_info(&row))
 }
 
-// â”€â”€ Members â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Members ─────────────────────────────────────────────────────────────────
 
 /// Reads the space's installed bots.
 ///
@@ -3650,7 +3650,7 @@ pub async fn members_update(
     Ok(())
 }
 
-// â”€â”€ Moderation (kick / ban / timeout) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ── Moderation (kick / ban / timeout) ────────────────────────────────────────
 
 /// Üyeyi topluluktan çıkarır (sahip veya kick_members izni + hiyerarşi üstünlüğü).
 #[tauri::command]

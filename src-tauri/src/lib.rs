@@ -38,7 +38,7 @@ pub fn run() {
     init_logging();
 
     tauri::Builder::default()
-        // â”€â”€ Plugins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        // ── Plugins ──────────────────────────────────────────────────────────
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -66,7 +66,7 @@ pub fn run() {
                 }
             }
         }))
-        // â”€â”€ Application State â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        // ── Application State ─────────────────────────────────────────────────
         .setup(|app| {
             let app_state = AppState::new(app.handle().clone())?;
             app.manage(app_state);
@@ -86,7 +86,7 @@ pub fn run() {
                 }
             }
 
-            // Ã…Âifreli secrets store (OS keychain korumalÃ„Â±) + bir kerelik .env migration'Ã„Â±.
+            // Şifreli secrets store (OS keychain korumalı) + bir kerelik .env migration'ı.
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -95,7 +95,7 @@ pub fn run() {
 
             // İlk örnek bir deep link URL'siyle başlatıldıysa (Windows/Linux'ta
             // CLI argümanı olarak gelir) arayüze ilet — frontend onOpenUrl ile
-            // yakalar. KÃ„Â±sa gecikme, WebView dinleyicisinin hazÃ„Â±r olmasÃ„Â±nÃ„Â±
+            // yakalar. Kısa gecikme, WebView dinleyicisinin hazır olmasını
             // garanti eder (event kaçarsa kullanıcı bağlantıyı yine de kopyalar).
             let mut first_url: Option<String> = None;
             for arg in std::env::args().skip(1) {
@@ -131,8 +131,8 @@ pub fn run() {
 
                     // webview2-com-sys 0.38.2, ekran yakalama sabitlerini henüz
                     // üretmez (SDK 1.0.2792+); resmi CoreWebView2PermissionKind
-                    // numaralarÃ„Â± kullanÃ„Â±lÃ„Â±r: 15=SCREEN_CAPTURE, 16=WITH_AUDIO,
-                    // 17=WITHOUT_AUDIO. Yeni SDK'larla eÃ…Å¸leÃ…Å¸ir.
+                    // numaraları kullanılır: 15=SCREEN_CAPTURE, 16=WITH_AUDIO,
+                    // 17=WITHOUT_AUDIO. Yeni SDK'larla eşleşir.
                     const COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE: COREWEBVIEW2_PERMISSION_KIND =
                         COREWEBVIEW2_PERMISSION_KIND(15);
                     const COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE_WITH_AUDIO: COREWEBVIEW2_PERMISSION_KIND =
@@ -144,9 +144,9 @@ pub fn run() {
                         let controller = webview.controller();
                         unsafe {
                             if let Ok(core) = controller.CoreWebView2() {
-                                // TarayÃ„Â±cÃ„Â± otomatik doldurma ("kaydedilmiÃ…Å¸ bilgiler")
+                                // Tarayıcı otomatik doldurma ("kaydedilmiş bilgiler")
                                 // ve parola kaydı asla gösterilmez — uygulama kendi
-                                // kimlik akÃ„Â±Ã…Å¸Ã„Â±nÃ„Â± kullanÃ„Â±r.
+                                // kimlik akışını kullanır.
                                 if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
                                     if let Ok(profile) = core13.Profile() {
                                         if let Ok(p6) = profile.cast::<ICoreWebView2Profile6>() {
@@ -291,7 +291,7 @@ pub fn run() {
                 }
             });
 
-            // â”€â”€ System Tray Icon Setup (Tauri v2) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            // ── System Tray Icon Setup (Tauri v2) ──────────────────────────────
             use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 

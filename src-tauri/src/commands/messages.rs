@@ -4638,8 +4638,8 @@ mod tests {
         let actor = Uuid::new_v4();
         let mut reactions: Vec<Reaction> = Vec::new();
 
-        mutate_reactions(&mut reactions, "g���", actor, true);
-        mutate_reactions(&mut reactions, "g���", actor, true);
+        mutate_reactions(&mut reactions, "g", actor, true);
+        mutate_reactions(&mut reactions, "g", actor, true);
 
         assert_eq!(reactions.len(), 1);
         assert_eq!(reactions[0].user_ids, vec![actor]);
@@ -4650,12 +4650,12 @@ mod tests {
     fn remove_reaction_drops_empty_entries() {
         let actor = Uuid::new_v4();
         let mut reactions = vec![Reaction {
-            emoji: "g���".to_string(),
+            emoji: "g".to_string(),
             user_ids: vec![actor],
             count: 1,
         }];
 
-        mutate_reactions(&mut reactions, "g���", actor, false);
+        mutate_reactions(&mut reactions, "g", actor, false);
 
         assert!(reactions.is_empty());
     }
@@ -4665,12 +4665,12 @@ mod tests {
         let actor_a = Uuid::new_v4();
         let actor_b = Uuid::new_v4();
         let mut reactions = vec![Reaction {
-            emoji: "g���".to_string(),
+            emoji: "g".to_string(),
             user_ids: vec![actor_a, actor_b],
             count: 2,
         }];
 
-        mutate_reactions(&mut reactions, "g���", actor_a, false);
+        mutate_reactions(&mut reactions, "g", actor_a, false);
 
         assert_eq!(reactions.len(), 1);
         assert_eq!(reactions[0].user_ids, vec![actor_b]);

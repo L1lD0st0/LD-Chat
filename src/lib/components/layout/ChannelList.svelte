@@ -30,6 +30,8 @@
   const permCache = permissionsStore.cache;
   let memberAvatars = $state<Record<string, string | null>>({});
   let memberAvatarsByName = $state<Record<string, string | null>>({});
+  let memberGradients = $state<Record<string, string | null>>({});
+  let memberGradientsByName = $state<Record<string, string | null>>({});
   const auth = $derived($authStore);
   const media = $derived($mediaStore);
   const friends = $derived($friendsStore);
@@ -57,13 +59,24 @@
       if (cancelled) return;
       const map: Record<string, string | null> = {};
       const byName: Record<string, string | null> = {};
+      const grads: Record<string, string | null> = {};
+      const gradsByName: Record<string, string | null> = {};
       for (const m of rows) {
         map[m.userId] = m.avatarHash ?? null;
-        if (m.username) byName[m.username.toLowerCase()] = m.avatarHash ?? null;
-        if (m.displayName) byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
+        grads[m.userId] = m.profileGradient ?? null;
+        if (m.username) {
+          byName[m.username.toLowerCase()] = m.avatarHash ?? null;
+          gradsByName[m.username.toLowerCase()] = m.profileGradient ?? null;
+        }
+        if (m.displayName) {
+          byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
+          gradsByName[m.displayName.toLowerCase()] = m.profileGradient ?? null;
+        }
       }
       memberAvatars = map;
       memberAvatarsByName = byName;
+      memberGradients = grads;
+      memberGradientsByName = gradsByName;
     }).catch(() => {});
     return () => { cancelled = true; };
   });
@@ -779,11 +792,16 @@
       ?? memberAvatars[userId]
       ?? memberAvatarsByName[p.name?.toLowerCase()]
       ?? null;
+    const gradient = memberGradients[p.id]
+      ?? memberGradients[userId]
+      ?? memberGradientsByName[p.name?.toLowerCase()]
+      ?? null;
     uiStore.openModal('user-profile', {
       userId,
       username: p.name,
       displayName: p.name,
       avatarHash: avatar,
+      profileGradient: gradient,
       onlineStatus: 'online',
       isBot: !!p.isBot || p.id.startsWith('bot-'),
     });
