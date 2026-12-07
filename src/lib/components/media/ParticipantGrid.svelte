@@ -374,22 +374,24 @@
     </div>
   {:else if soloTile?.participant}
     <div class="veil-solo-stage">
-      <div class="veil-solo-card" class:animated={mounted}>
-        {#if soloTile.kind === 'screen'}
-          <ScreenShare
-            participant={soloTile.participant}
-            {room}
-            isLocal={soloTile?.isLocal ?? false}
-            onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
-          />
-        {:else}
-          <ParticipantTile
-            participant={soloTile.participant}
-            isLocal={soloTile?.isLocal ?? false}
-            {room}
-            onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
-          />
-        {/if}
+      <div class="veil-solo-slot">
+        <div class="veil-solo-card" class:animated={mounted}>
+          {#if soloTile.kind === 'screen'}
+            <ScreenShare
+              participant={soloTile.participant}
+              {room}
+              isLocal={soloTile?.isLocal ?? false}
+              onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
+            />
+          {:else}
+            <ParticipantTile
+              participant={soloTile.participant}
+              isLocal={soloTile?.isLocal ?? false}
+              {room}
+              onSelect={() => soloTile && onFocusTile?.(soloTile.tileId)}
+            />
+          {/if}
+        </div>
       </div>
       <div class="veil-solo-actions">
         {#if $uiStore.activeSpaceId}
@@ -498,6 +500,7 @@
 
   .veil-activity-strip-tile {
     height: 100%;
+    width: auto;
     min-height: 64px;
     aspect-ratio: 16 / 9;
     max-width: 196px;
@@ -527,13 +530,26 @@
     box-sizing: border-box;
   }
 
-  .veil-solo-card {
+  .veil-solo-slot {
+    flex: 1 1 0;
     width: 100%;
-    max-width: 780px;
-    aspect-ratio: 16 / 9;
-    max-height: calc(100% - 46px);
     min-width: 0;
     min-height: 88px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    container-type: size;
+  }
+
+  .veil-solo-card {
+    width: min(780px, 100cqw, calc(100cqh * 16 / 9));
+    height: min(439px, 100cqh, calc(100cqw * 9 / 16));
+    aspect-ratio: 16 / 9;
+    min-width: 156px;
+    min-height: 88px;
+    max-width: 100%;
+    max-height: 100%;
+    flex: 0 0 auto;
     display: flex;
     align-items: stretch;
     justify-content: stretch;
@@ -559,9 +575,9 @@
     height: 34px;
     padding: 0 14px;
     border-radius: 20px;
-    border: 1px solid var(--veil-border-subtle);
-    background: var(--veil-bg-surface);
-    color: var(--veil-text-primary);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(22, 25, 32, 0.92);
+    color: #e5e7eb;
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
@@ -569,9 +585,9 @@
   }
 
   .veil-solo-action-btn:hover {
-    background: var(--veil-bg-overlay);
-    color: var(--veil-text-primary);
-    border-color: var(--veil-border);
+    background: rgba(38, 43, 55, 0.96);
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.26);
   }
 
   /* Equal-size balanced grid with centered last row */
@@ -609,6 +625,7 @@
     display: flex;
     align-items: stretch;
     justify-content: stretch;
+    place-self: center;
   }
 
   .veil-equal-tile.animated {
@@ -808,6 +825,7 @@
 
   .veil-filmstrip-card {
     height: 100%;
+    width: auto;
     min-height: 64px;
     aspect-ratio: 16 / 9;
     min-width: 114px;

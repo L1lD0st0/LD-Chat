@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.11"><img src="https://img.shields.io/badge/release-v1.0.11-10b981?style=flat-square&logo=github" alt="Release v1.0.11" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.12"><img src="https://img.shields.io/badge/release-v1.0.12-10b981?style=flat-square&logo=github" alt="Release v1.0.12" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,12 @@
 
 ---
 
-### 🚀 LD Chat v1.0.11 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.12 Öne Çıkan Yenilikler
+- **Saf OLED Siyah Konuşma Sahnesi & Profil Gradyanlı Katılımcı Kartları (`VideoCall.svelte`, `ParticipantTile.svelte`, `ChatView.svelte`)**: Tüm 10 temada (açık temalar dahil) ses kanalları ve DM arama sahneleri `#000000` OLED siyahına alındı; dock ve üst bar yüksek kontrastlı koyu cam/slate stil ile ayrıştırıldı. Kamerası kapalı kartlara kullanıcının seçtiği profil gradyanı (`profileGradients.ts`) veya `#131720` varsayılan yüzey uygulandı; açık tonlu gradyanlarda dahi isim rozeti ve konuşma/sessiz simgeleri yüksek okunurlukla korundu.
+- **16:9 Katılımcı Kartı & Birlikte İzle Sahne Düzeltmesi (`ParticipantGrid.svelte`, `WatchTogether.svelte`)**: Tekli katılımcı kartı, filmstrip şeridi ve Birlikte İzle video/iframe alanı container-tabanlı yükseklik öncelikli `16:9` oranıyla orantılı ölçeklendi; dikeyde dar DM aramalarında yatay ezilme giderildi.
+- **İnce & Net Discord Tarzı Üye Listesi Tipografisi (`MemberList.svelte`)**: Üye isimleri `'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif` fontu, `14.5px` boyut ve `font-weight: 400` (`-webkit-font-smoothing: antialiased`) ile keskinleştirildi.
+
+### 📦 LD Chat v1.0.11 Öne Çıkan Yenilikler
 - **Daha Belirgin İnce Sol Ayırıcı (`app.css`)**: Sunucu şeridi ile kanal listesi arasındaki `1px` dikey ayırıcı tüm 10 temada net görünecek `--veil-rail-divider` token'ına geçirildi (koyu temalarda `rgba(255, 255, 255, 0.09)`, OLED `0.11`, açık temalarda `rgba(15, 23, 42, 0.11)`) ve altta `BottomUserBar` üstünde temiz sonlanır.
 - **`@everyone` Gizli Kanallar İçin Discord Tarzı Kilit Rozeti (`ChannelList.svelte`, `permissions.ts`)**: `isChannelPrivate` kontrolü güçlendirildi; `@everyone` rolünün `view_channel` / `read_messages` izni reddedildiğinde metin, duyuru ve ses kanalı ikonlarının sağ üst köşesinde arka plan kesimli kompakt kilit rozeti sayfa yenilemeden anında güncellenir.
 
@@ -244,7 +249,12 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.11 Highlights
+### 🚀 LD Chat v1.0.12 Highlights
+- **Pure OLED Black Call Stage & Profile-Gradient Participant Cards (`VideoCall.svelte`, `ParticipantTile.svelte`, `ChatView.svelte`)**: Standardized server voice and DM call stages to `#000000` OLED black across all 10 app themes with high-contrast dark-slate dock/header controls; rendered each participant's selected profile gradient (`profileGradients.ts`) or `#131720` fallback on camera-off tiles with high-contrast dark name/status pills even over light gradients.
+- **Proportional 16:9 Cards & Watch Together Stage Sizing (`ParticipantGrid.svelte`, `WatchTogether.svelte`)**: Fixed horizontal over-stretching in solo DM split calls and tight stages using container-query `16:9` media/tile boxes (`100cqw`/`100cqh`) and centered Watch Together empty setup layout.
+- **Crisp Discord-Style Member Nicknames (`MemberList.svelte`)**: Switched `.veil-member-name` to `'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif`, `14.5px`, `font-weight: 400`, `-webkit-font-smoothing: antialiased`.
+
+### 📦 LD Chat v1.0.11 Highlights
 - **Crisper Left Vertical Rail Divider (`app.css`)**: Added `--veil-rail-divider` across all 10 themes (`rgba(255, 255, 255, 0.09)` dark, `0.11` OLED, `rgba(15, 23, 42, 0.11)` light) on `.veil-sidebar` while ending cleanly above `BottomUserBar`.
 - **Discord-Style Lock Badge for `@everyone`-Restricted Channels (`ChannelList.svelte`, `permissions.ts`)**: Hardened `isChannelPrivate` `@everyone` `view_channel` / `read_messages` detection and rendered a compact solid padlock overlay with theme-aware background cutout (`--veil-lock-cutout`) on text, announcement, and voice channel icons that reacts immediately on permission updates.
 

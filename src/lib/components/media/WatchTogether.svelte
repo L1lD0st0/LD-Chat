@@ -929,28 +929,30 @@
         <div class="wt-error wt-error-floating">{error}</div>
       {/if}
 
-      {#if playerModeYoutube}
-        <iframe
-          bind:this={ytFrame}
-          class="wt-frame"
-          src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}`}
-          title="YouTube"
-          allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
-          referrerpolicy="strict-origin-when-cross-origin"
-          allowfullscreen
-        ></iframe>
-      {:else if streamUrl}
-        <video
-          bind:this={videoEl}
-          class="wt-video"
-          controls
-          playsinline
-          onplay={() => onVideoEvent('play')}
-          onpause={() => onVideoEvent('pause')}
-          onseeked={() => onVideoEvent('seeked')}
-          onratechange={() => onVideoEvent('ratechange')}
-        ></video>
-      {/if}
+      <div class="wt-media-box">
+        {#if playerModeYoutube}
+          <iframe
+            bind:this={ytFrame}
+            class="wt-frame"
+            src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}`}
+            title="YouTube"
+            allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allowfullscreen
+          ></iframe>
+        {:else if streamUrl}
+          <video
+            bind:this={videoEl}
+            class="wt-video"
+            controls
+            playsinline
+            onplay={() => onVideoEvent('play')}
+            onpause={() => onVideoEvent('pause')}
+            onseeked={() => onVideoEvent('seeked')}
+            onratechange={() => onVideoEvent('ratechange')}
+          ></video>
+        {/if}
+      </div>
     </div>
 
     <div class="wt-controls">
@@ -1136,8 +1138,8 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    background: #111318;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: #000000;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 12px;
     overflow: hidden;
     isolation: isolate;
@@ -1151,7 +1153,10 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
-    background: radial-gradient(circle at 50% 35%, rgba(16, 185, 129, 0.08) 0%, rgba(17, 19, 24, 0) 62%), #111318;
+    align-items: center;
+    justify-content: center;
+    overflow-y: auto;
+    background: radial-gradient(circle at 50% 35%, rgba(16, 185, 129, 0.09) 0%, rgba(13, 15, 20, 0) 62%), #0d0f14;
   }
 
   .wt-empty-top-right {
@@ -1183,13 +1188,16 @@
   }
 
   .wt-empty-hero {
-    flex: 1;
+    width: 100%;
+    max-width: 700px;
+    margin: auto;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     gap: 10px;
-    padding: 24px;
+    padding: 20px 24px;
     text-align: center;
   }
 
@@ -1274,11 +1282,24 @@
     min-width: 0;
     width: 100%;
     height: 100%;
+    container-type: size;
     background: #000000;
     display: flex;
     align-items: center;
     justify-content: center;
     overflow: hidden;
+  }
+
+  .wt-media-box {
+    width: min(100cqw, calc(100cqh * 16 / 9));
+    height: min(100cqh, calc(100cqw * 9 / 16));
+    max-width: 100%;
+    max-height: 100%;
+    background: #000000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
   }
 
   .wt-player-topbar {

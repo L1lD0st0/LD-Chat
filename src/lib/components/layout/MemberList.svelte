@@ -645,11 +645,13 @@
     gap: 1px;
   }
   .veil-member-category {
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
     font-size: 12px;
     font-weight: 500;
     letter-spacing: 0.01em;
     color: var(--veil-text-muted);
     padding: 14px 8px 4px;
+    -webkit-font-smoothing: antialiased;
   }
   .veil-member-category:first-child {
     padding-top: 6px;
@@ -699,9 +701,12 @@
     min-width: 0;
   }
   .veil-member-name {
-    font-size: 15.5px;
-    font-weight: 500;
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 14.5px;
+    font-weight: 400;
     line-height: 1.25;
+    letter-spacing: 0;
+    -webkit-font-smoothing: antialiased;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

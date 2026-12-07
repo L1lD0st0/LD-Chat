@@ -17,6 +17,8 @@
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { getProfileGradient } from '$lib/constants/profileGradients';
+  import { settingsPrefs } from '$lib/stores/settingsPrefs';
 
   let {
     participant,
@@ -38,6 +40,7 @@
 
   const auth = $derived($authStore);
   const media = $derived($mediaStore);
+  const prefs = $derived($settingsPrefs);
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let menuOpen = $state(false);
@@ -67,17 +70,6 @@
       clearTimeout(subscribeRetry.timer);
       subscribeRetry = null;
     }
-  }
-
-  function computeAmbientGradient(seed: string): string {
-    let hash = 2166136261;
-    for (let i = 0; i < seed.length; i++) {
-      hash ^= seed.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-    const hue = Math.abs(hash) % 360;
-    const hue2 = (hue + 28) % 360;
-    return `radial-gradient(circle at 35% 30%, hsl(${hue} 28% 23%) 0%, hsl(${hue2} 22% 13%) 70%, #0d0f14 100%)`;
   }
 
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -168,6 +160,24 @@
   });
 
   const avatarSize = $derived(compact ? 'md' : '2xl');
+
+  const tileProfileGradient = $derived.by(() => {
+    let gradId: string | null | undefined = isLocal ? prefs.profileGradientId : null;
+    if (!gradId && participant?.metadata) {
+      try {
+        const meta = JSON.parse(participant.metadata) as Record<string, unknown>;
+        const raw = meta.profileGradientId ?? meta.gradientId;
+        if (typeof raw === 'string') gradId = raw;
+      } catch { /* ignored */ }
+    }
+    return getProfileGradient(gradId);
+  });
+
+  const tileBackgroundStyle = $derived.by(() => {
+    if (isVideoOn) return undefined;
+    if (tileProfileGradient) return `background: ${tileProfileGradient.gradient};`;
+    return 'background: #131720;';
+  });
 
   function cameraPublication(p: Participant, currentRoom: Room | null): TrackPublication | undefined {
     const target = (isLocal ? (currentRoom?.localParticipant ?? p) : p) as
@@ -562,8 +572,9 @@
   class:video-on={isVideoOn}
   class:compact
   class:focused
+  class:light-bg={!isVideoOn && tileProfileGradient?.tone === 'light'}
   class:clickable={!!onSelect}
-  style={!isVideoOn && !focused ? `background: ${computeAmbientGradient(avatarHash || participant?.identity || participant?.name || 'user')};` : undefined}
+  style={tileBackgroundStyle}
   onclick={handleTileClick}
   ondblclick={handleTileDblClick}
   onkeydown={handleTileKeydown}
@@ -604,6 +615,11 @@
       {#if !isMicOn}
         <span class="veil-tile-muted" title="Sesi kapalı" aria-label="Sesi kapalı">
           <Icon name="mic-off" size={12} />
+        </span>
+      {/if}
+      {#if isLocal && media.isDeafened}
+        <span class="veil-tile-muted" title="Kulaklık kapalı" aria-label="Kulaklık kapalı">
+          <Icon name="volume-x" size={12} />
         </span>
       {/if}
       {#if !isLocal && userVolume !== 100}
@@ -655,9 +671,9 @@
   .veil-participant-tile {
     position: relative;
     border-radius: 12px;
-    background: #13171e;
+    background: #131720;
     overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     transition: border-color 0.15s ease;
     width: 100%;
     height: 100%;
@@ -671,6 +687,10 @@
     box-shadow: none;
     box-sizing: border-box;
     user-select: none;
+  }
+
+  .veil-participant-tile.light-bg {
+    border-color: rgba(15, 23, 42, 0.16);
   }
 
   .veil-participant-tile.clickable {
@@ -688,11 +708,11 @@
 
   .veil-participant-tile.speaking {
     border: 2px solid #10b981;
-    box-shadow: none;
+    box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.45);
   }
 
-  .veil-participant-tile.focused {
-    background: #0b0d11;
+  .veil-participant-tile.video-on {
+    background: #000000;
   }
 
   .veil-tile-video {
@@ -722,7 +742,7 @@
     justify-content: center;
     width: 100%;
     height: 100%;
-    background: #13171e;
+    background: transparent;
   }
 
   .veil-tile-avatar-wrap {
@@ -731,11 +751,12 @@
     justify-content: center;
     border-radius: 50%;
     border: 2px solid transparent;
-    transition: border-color 0.15s ease;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
 
   .veil-tile-avatar-wrap.speaking {
     border-color: #10b981;
+    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35);
   }
 
   .veil-tile-avatar-wrap.focused-avatar {
@@ -755,14 +776,14 @@
     left: 10px;
     right: auto;
     max-width: calc(100% - 56px);
-    padding: 3px 8px;
-    background: rgba(0, 0, 0, 0.55);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
-    border: none;
+    padding: 3px 9px;
+    background: rgba(9, 11, 14, 0.78);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 6px;
     font-size: 12px;
-    color: #f3f4f6;
+    color: #f8fafc;
     z-index: var(--z-sidebar);
     pointer-events: none;
   }
@@ -773,11 +794,11 @@
     right: 10px;
     width: 28px;
     height: 28px;
-    border: none;
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 6px;
-    background: rgba(0, 0, 0, 0.58);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
+    background: rgba(9, 11, 14, 0.72);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     color: #e5e7eb;
     display: inline-flex;
     align-items: center;

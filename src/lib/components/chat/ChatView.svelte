@@ -1118,11 +1118,26 @@
 
 <style>
   .veil-chat.is-voice-stage {
-    background: var(--veil-bg-base);
+    background: #000000;
+    color: #f3f4f6;
   }
   .veil-chat-header.is-voice {
-    background: transparent !important;
-    border-bottom-color: transparent !important;
+    background: #000000 !important;
+    border-bottom-color: rgba(255, 255, 255, 0.08) !important;
+    color: #f3f4f6;
+  }
+  .veil-chat-header.is-voice :global(.veil-chat-title),
+  .veil-chat-header.is-voice :global(.veil-chat-type-icon),
+  .veil-chat-header.is-voice :global(.veil-chat-dm-name) {
+    color: #f3f4f6;
+  }
+  .veil-chat-header.is-voice :global(.btn-icon) {
+    color: #cbd5e1;
+  }
+  .veil-chat-header.is-voice :global(.btn-icon:hover),
+  .veil-chat-header.is-voice :global(.btn-icon.active) {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
   }
   .veil-voice-stage-full {
     flex: 1;
@@ -1134,6 +1149,7 @@
     flex-direction: row;
     overflow: hidden;
     padding-bottom: 0;
+    background: #000000;
   }
   .veil-voice-stage-main {
     flex: 1;
@@ -1184,12 +1200,12 @@
     text-align: center;
     max-width: 420px;
     padding: var(--space-6, 1.5rem);
-    background: color-mix(in srgb, var(--veil-bg-elevated, #171b26) 80%, transparent);
+    background: rgba(20, 23, 30, 0.9);
     backdrop-filter: blur(24px);
     -webkit-backdrop-filter: blur(24px);
-    border: 1px solid var(--veil-border, rgba(255, 255, 255, 0.1));
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: var(--radius-xl, 1rem);
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
     gap: var(--space-3, 0.75rem);
   }
   .veil-voice-lobby-icon {
@@ -1207,12 +1223,12 @@
   .veil-voice-lobby-card h3 {
     font-size: var(--text-lg, 1.125rem);
     font-weight: 700;
-    color: var(--veil-text-primary, #f1f5f9);
+    color: #f3f4f6;
     margin: 0;
   }
   .veil-voice-lobby-desc {
     font-size: var(--text-sm, 0.875rem);
-    color: var(--veil-text-secondary, #94a3b8);
+    color: #9ca3af;
     line-height: 1.5;
     margin: 0;
   }
@@ -1232,6 +1248,8 @@
     min-height: 0;
     display: flex;
     flex-direction: column;
+    background: #000000;
+    color: #f3f4f6;
   }
   .veil-dm-stage-header {
     position: absolute;
@@ -1241,11 +1259,21 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    background: color-mix(in srgb, var(--veil-bg-elevated) 80%, transparent);
+    background: rgba(22, 25, 32, 0.88);
     backdrop-filter: blur(8px);
     padding: 4px 8px;
     border-radius: var(--radius-lg);
-    border: 1px solid var(--veil-border-subtle);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f3f4f6;
+  }
+  .veil-dm-stage-header :global(.btn-secondary) {
+    background: rgba(34, 39, 50, 0.92);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #f3f4f6;
+  }
+  .veil-dm-stage-header :global(.btn-secondary:hover) {
+    background: rgba(52, 59, 74, 0.96);
+    color: #ffffff;
   }
   .veil-dm-stage-header-mini {
     position: absolute;
@@ -1257,8 +1285,13 @@
     width: 28px;
     height: 28px;
     border-radius: var(--radius-md, 8px);
-    background: var(--veil-bg-elevated, #1a1e2d);
-    border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.1));
+    background: rgba(22, 25, 32, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #e5e7eb;
+  }
+  .veil-dm-expand-btn:hover {
+    background: rgba(38, 43, 55, 0.95);
+    color: #ffffff;
   }
 
   .veil-dm-split-container {
@@ -1281,7 +1314,8 @@
 
   .veil-dm-call-panel {
     min-height: 220px;
-    background: var(--veil-bg-base);
+    background: #000000;
+    color: #f3f4f6;
     display: flex;
     flex-direction: column;
     overflow: hidden;
