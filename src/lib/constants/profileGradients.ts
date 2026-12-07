@@ -128,6 +128,48 @@ export const PROFILE_GRADIENTS: ProfileGradientPreset[] = [
     gradient: 'linear-gradient(165deg, #211810 0%, #523A1E 50%, #8C622B 100%)',
     tone: 'dark',
   },
+  {
+    id: 'volcanic-ash',
+    name: 'Volkanik Kül',
+    gradient: 'linear-gradient(160deg, #161518 0%, #2D262B 55%, #5C3A3A 100%)',
+    tone: 'dark',
+  },
+  {
+    id: 'glacier-tulip',
+    name: 'Buzul Lale',
+    gradient: 'linear-gradient(170deg, #E4D5F5 0%, #F4E6F0 55%, #FAF7FB 100%)',
+    tone: 'light',
+  },
+  {
+    id: 'deep-emerald-steel',
+    name: 'Derin Zümrüt & Çelik',
+    gradient: 'linear-gradient(160deg, #091416 0%, #14363A 55%, #235357 100%)',
+    tone: 'dark',
+  },
+  {
+    id: 'nordic-fog',
+    name: 'Kuzey Sisleri',
+    gradient: 'linear-gradient(170deg, #B8C6D4 0%, #DCE4EC 55%, #F2F5F8 100%)',
+    tone: 'light',
+  },
+  {
+    id: 'copper-night',
+    name: 'Bakır & Gece',
+    gradient: 'linear-gradient(160deg, #171110 0%, #3E241C 55%, #733F2D 100%)',
+    tone: 'dark',
+  },
+  {
+    id: 'lemon-blossom',
+    name: 'Limon Çiçeği',
+    gradient: 'linear-gradient(170deg, #E8E5B5 0%, #F4F2D4 55%, #FCFCF0 100%)',
+    tone: 'light',
+  },
+  {
+    id: 'night-violet',
+    name: 'Gece Menekşesi',
+    gradient: 'linear-gradient(155deg, #120E1E 0%, #2B1F4E 55%, #48327A 100%)',
+    tone: 'dark',
+  },
 ];
 
 export function getProfileGradient(id: string | null | undefined): ProfileGradientPreset | null {

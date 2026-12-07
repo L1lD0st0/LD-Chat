@@ -1353,8 +1353,8 @@
     max-height: 320px;
     overflow-y: auto;
     padding: 6px;
-    background: #14181F;
-    border: 1px solid #252B36;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
     border-radius: 12px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
     z-index: var(--z-popover);
@@ -1365,7 +1365,7 @@
     gap: 8px;
     padding: 10px 12px;
     font-size: 12px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
   }
   .veil-slash-item {
     display: flex;
@@ -1381,7 +1381,7 @@
     cursor: pointer;
   }
   .veil-slash-item.active,
-  .veil-slash-item:hover { background: #1C212B; }
+  .veil-slash-item:hover { background: var(--veil-bg-overlay); }
   .veil-slash-row {
     display: flex;
     align-items: center;
@@ -1391,21 +1391,21 @@
   .veil-slash-name {
     font-size: 13px;
     font-weight: 600;
-    color: #E5E7EB;
+    color: var(--veil-text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-slash-options {
     font-size: 11px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-slash-desc {
     font-size: 12px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
     line-height: 1.35;
     white-space: nowrap;
     overflow: hidden;
@@ -1416,7 +1416,7 @@
     align-items: center;
     gap: 6px;
     font-size: 11px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
   }
   .veil-bot-badge {
     background: rgba(16, 185, 129, 0.15);
@@ -1466,8 +1466,8 @@
     height: 26px;
     border-radius: 999px;
     border: none;
-    background: #1f2530;
-    color: #9ca3af;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-secondary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1475,8 +1475,8 @@
     transition: background var(--t-fast), color var(--t-fast);
   }
   .veil-attach-circle-btn:hover:not(:disabled) {
-    background: #2b3342;
-    color: #ffffff;
+    background: var(--veil-bg-raised);
+    color: var(--veil-text-primary);
   }
   .veil-attach-circle-btn:disabled {
     opacity: 0.45;

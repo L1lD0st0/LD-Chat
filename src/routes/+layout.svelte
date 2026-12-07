@@ -19,6 +19,8 @@
   import { startActivityWatcher, stopActivityWatcher } from '$lib/stores/activity';
   import { callStore } from '$lib/stores/call';
   import IncomingCall from '$lib/components/media/IncomingCall.svelte';
+  import { applyAppTheme } from '$lib/constants/appThemes';
+  import { settingsPrefs } from '$lib/stores/settingsPrefs';
 
   let { children } = $props();
   let mounted = $state(false);
@@ -65,6 +67,13 @@
   $effect(() => {
     if (typeof document === 'undefined') return;
     syncHtmlAttr('data-has-custom-bg', hasCustomBg ? 'true' : null);
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    void $uiStore.theme;
+    void $uiStore.presetThemeId;
+    applyAppTheme($settingsPrefs.appThemeId);
   });
 
   // Cached Push-to-Talk config — updated on startup and whenever the Settings modal closes

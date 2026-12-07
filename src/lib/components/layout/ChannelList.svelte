@@ -2273,9 +2273,9 @@
     gap: 6px;
     padding: 5px 10px;
     border-radius: 999px;
-    background: #181c24;
-    border: 1px solid var(--veil-brand, #10b981);
-    color: #f8fafc;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-brand);
+    color: var(--veil-text-primary);
     font-size: 12.5px;
     font-weight: 600;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
@@ -2347,8 +2347,8 @@
     transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
   }
   .veil-dm-quick-btn:hover {
-    background: #14181f;
-    border-color: #262c38;
+    background: var(--veil-bg-surface);
+    border-color: var(--veil-border);
     color: var(--veil-text-secondary);
   }
 
@@ -2367,18 +2367,18 @@
     padding: 0 10px;
     border-radius: 6px;
     background: transparent;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-size: var(--text-base);
     font-weight: 500;
     transition: background var(--t-fast), color var(--t-fast);
   }
   .veil-home-nav-btn:hover {
-    background: #14181f;
-    color: #e5e7eb;
+    background: var(--veil-channel-hover);
+    color: var(--veil-text-primary);
   }
   .veil-home-nav-btn.active {
-    background: #1a1f28;
-    color: #ffffff;
+    background: var(--veil-channel-active);
+    color: var(--veil-text-primary);
     font-weight: 600;
   }
   .veil-home-nav-icon {
@@ -2387,7 +2387,7 @@
     justify-content: center;
     width: 22px;
     flex-shrink: 0;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-home-nav-btn:hover .veil-home-nav-icon {
     color: #e5e7eb;

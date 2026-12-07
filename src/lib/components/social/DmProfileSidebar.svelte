@@ -216,8 +216,8 @@
     width: 330px;
     height: 100%;
     min-height: 0;
-    background: #0e1116;
-    border-left: 1px solid #1e232b;
+    background: var(--veil-bg-elevated);
+    border-left: 1px solid var(--veil-border-subtle);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -256,7 +256,7 @@
     width: 92px;
     height: 92px;
     border-radius: 50%;
-    background: #0e1116;
+    background: var(--veil-bg-elevated);
     padding: 6px;
     display: inline-flex;
     align-items: center;
@@ -271,7 +271,7 @@
     margin: 0;
     font-size: 18px;
     font-weight: 700;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     line-height: 1.25;
     word-break: break-word;
   }
@@ -279,14 +279,14 @@
   .veil-dmp-handle {
     font-size: 13px;
     font-weight: 500;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     margin-top: 2px;
   }
 
   .veil-dmp-status {
     margin-top: 8px;
     font-size: 12.5px;
-    color: #d1d5db;
+    color: var(--veil-text-secondary);
     line-height: 1.4;
     word-break: break-word;
   }
@@ -294,8 +294,8 @@
   .veil-dmp-card {
     margin: 0 16px;
     padding: 12px;
-    background: #14181f;
-    border: 1px solid #222732;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
     border-radius: 10px;
     display: flex;
     flex-direction: column;
@@ -312,13 +312,13 @@
     font-size: 10.5px;
     font-weight: 700;
     letter-spacing: 0.04em;
-    color: #9ca3af;
+    color: var(--veil-text-muted);
   }
 
   .veil-dmp-bio {
     margin: 0;
     font-size: 13px;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     line-height: 1.45;
     white-space: pre-wrap;
     word-break: break-word;
@@ -326,13 +326,13 @@
 
   .veil-dmp-meta-value {
     font-size: 13px;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     font-weight: 500;
   }
 
   .veil-dmp-divider {
     height: 1px;
-    background: #1e232b;
+    background: var(--veil-border-subtle);
   }
 
   .veil-dmp-mutuals {
@@ -350,7 +350,7 @@
     border-radius: 6px;
     background: transparent;
     border: none;
-    color: #d1d5db;
+    color: var(--veil-text-secondary);
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
@@ -359,8 +359,8 @@
   }
 
   .veil-dmp-mutual-row:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.04);
-    color: #ffffff;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
   }
 
   .veil-dmp-mutual-row:disabled {
@@ -370,8 +370,8 @@
 
   .veil-dmp-footer {
     padding: 12px 16px;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
-    background: #0e1116;
+    border-top: 1px solid var(--veil-border-subtle);
+    background: var(--veil-bg-elevated);
     flex-shrink: 0;
   }
 
@@ -381,10 +381,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    border: none;
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.06);
-    color: #e3e5e8;
+    background: var(--veil-bg-surface);
+    color: var(--veil-text-primary);
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
@@ -392,8 +392,8 @@
   }
 
   .veil-dmp-full-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.12);
-    color: #ffffff;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
   }
 
   .veil-dmp-full-btn:disabled {

@@ -1,4 +1,5 @@
 import { writable } from 'svelte/store';
+import { applyAppTheme } from '$lib/constants/appThemes';
 
 export type ContentFilterLevel = 'show' | 'blur' | 'block';
 export type SpamFilterMode = 'all' | 'non_friends' | 'none';
@@ -22,7 +23,8 @@ export interface CustomKeybindEntry {
 }
 
 export interface SettingsPrefsState {
-  // Profile Theme
+  // App & Profile Theme
+  appThemeId: string;
   profileGradientId: string;
 
   // Privacy additions
@@ -82,7 +84,8 @@ export interface SettingsPrefsState {
 const STORAGE_KEY = 'ldchat_settings_prefs_v1';
 
 export const DEFAULT_SETTINGS_PREFS: SettingsPrefsState = {
-  // Profile Theme
+  // App & Profile Theme
+  appThemeId: 'ld-obsidian',
   profileGradientId: 'none',
 
   // Privacy additions
@@ -187,6 +190,7 @@ function loadPrefs(): SettingsPrefsState {
       : [];
 
     return {
+      appThemeId: isStr(p.appThemeId, d.appThemeId),
       profileGradientId: isStr(p.profileGradientId, d.profileGradientId),
       profileDiscoverability: isEnum(p.profileDiscoverability, ['everyone', 'friends', 'nobody'] as const, d.profileDiscoverability),
       profileActivityShare: isBool(p.profileActivityShare, d.profileActivityShare),
@@ -263,6 +267,9 @@ function createSettingsPrefsStore() {
     subscribe,
 
     update(patch: Partial<SettingsPrefsState>): void {
+      if (patch.appThemeId !== undefined) {
+        applyAppTheme(patch.appThemeId);
+      }
       mutate((s) => ({ ...s, ...patch }));
     },
 

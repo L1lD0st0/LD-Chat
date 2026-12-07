@@ -4,6 +4,7 @@
   import { createFocusTrap, handleEscape } from '$lib/utils/accessibility';
   import Icon, { type IconName } from '$lib/components/ui/Icon.svelte';
   import AccountSettings from './AccountSettings.svelte';
+  import AppearanceSettings from './AppearanceSettings.svelte';
   import PrivacySettings from './PrivacySettings.svelte';
   import MessagingPermissionsSettings from './MessagingPermissionsSettings.svelte';
   import AudioVideoSettings from './AudioVideoSettings.svelte';
@@ -19,6 +20,7 @@
 
   const tabs: Array<{ id: string; label: string; icon: IconName; keywords: string[] }> = [
     { id: 'account', label: 'Hesap', icon: 'user', keywords: ['hesap', 'profil', 'avatar', 'banner', 'ad', 'kullanıcı', 'username', 'görünür ad', 'kullanıcı adı', 'fotoğraf', 'bio', 'cihaz', 'parmak izi', 'hesap durumu'] },
+    { id: 'appearance', label: 'Görünüm', icon: 'palette', keywords: ['görünüm', 'tema', 'renk', 'koyu', 'açık', 'oled', 'nordik', 'okyanus', 'zümrüt', 'ametist', 'kehribar', 'sakura', 'gündüz', 'pastel', 'appearance', 'theme'] },
     { id: 'privacy', label: 'Gizlilik & Güvenlik', icon: 'globe-lock', keywords: ['gizlilik', 'güvenlik', 'şifreleme', 'u2ee', 'arama', 'profil gizliliği', 'kalkan', 'dm', 'varlık', 'çevrimiçi', 'okundu', 'yazıyor', 'medya', 'bağlantı', 'ekran paylaşımı'] },
     { id: 'messaging-permissions', label: 'Mesajlaşma İzinleri', icon: 'chat', keywords: ['mesajlaşma', 'izin', 'içerik filtresi', 'spam', 'direkt mesaj', 'arkadaşlık isteği', 'bağlı oyunlar', 'yoksay', 'engelle'] },
     { id: 'streamer', label: 'Yayıncı Modu', icon: 'broadcast', keywords: ['yayıncı', 'yayın', 'streamer', 'sansür', 'ekran paylaşımı', 'bulanıklaştırma', 'gizleme', 'canlı', 'live', 'stream', 'mask', 'maskeleme'] },
@@ -37,6 +39,10 @@
       { id: 'account-device', label: 'Cihaz & Kimlik' },
       { id: 'account-security', label: 'Güvenlik ve Kimlik' },
       { id: 'account-status', label: 'Hesap Durumu' },
+    ],
+    appearance: [
+      { id: 'appearance-themes', label: 'Uygulama Temaları' },
+      { id: 'appearance-profile-bg', label: 'Profil Arka Planı' },
     ],
     privacy: [
       { id: 'privacy-profile', label: 'Profil Gizliliği' },
@@ -90,7 +96,8 @@
     // Account
     { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Görünen Ad & Benzersiz Kullanıcı Adı', description: 'Profilinizde diğer kullanıcılara görünen adınızı, benzersiz @kullanıcı_adınızı ve profil bağlantınızı yönetin.', keywords: ['görünen ad', 'benzersiz kullanıcı adı', 'profil bağlantısı', 'username', 'display name', 'hesap bilgileri'] },
     { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Profil Fotoğrafı & Banner Görseli', description: 'Hareketli GIF veya görsel avatar ve profil arka plan bannerı yükleyin.', keywords: ['avatar', 'banner', 'afiş', 'fotoğraf', 'gif', 'arka plan'] },
-    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Profil Arka Planı (Gradyan)', description: '20 hazır açık ve koyu gradyan tema ile profil kartınızın arka planını özelleştirin.', keywords: ['profil arka planı', 'gradyan', 'gradient', 'tema', 'renk', 'buzul nane', 'kuzey ışıkları'] },
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Profil Arka Planı (Gradyan)', description: '27 hazır açık ve koyu gradyan tema ile profil kartınızın arka planını özelleştirin.', keywords: ['profil arka planı', 'gradyan', 'gradient', 'tema', 'renk', 'buzul nane', 'kuzey ışıkları', 'volkanik kül', 'kuzey sisleri', 'gece menekşesi'] },
+    { tabId: 'appearance', tabLabel: 'Görünüm', tabIcon: 'palette', sectionId: 'appearance-themes', title: 'Uygulama Temaları (10 Tam Tema)', description: 'LD Obsidian, OLED Siyah, Gece Okyanusu, Nordik Buz, Zümrüt Orman, Ametist Gece, Kehribar Espresso, Sakura Koyu, Temiz Gündüz ve Arktik Pastel temaları.', keywords: ['görünüm', 'tema', 'uygulama teması', 'oled siyah', 'gece okyanusu', 'nordik buz', 'zümrüt orman', 'ametist gece', 'kehribar espresso', 'sakura koyu', 'temiz gündüz', 'arktik pastel', 'açık tema', 'koyu tema'] },
     { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Hakkımda / Biyografi', description: 'Uçtan uca şifreli olarak saklanan kişisel profil tanıtımınız.', keywords: ['bio', 'hakkımda', 'biyografi', 'açıklama'] },
     { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-device', title: 'Cihaz Adı, Platform & Cihaz Kimliği', description: 'Mevcut cihaz bilgileri, platform ve tek tıkla kopyalanabilir cihaz kimliği.', keywords: ['cihaz adı', 'platform', 'cihaz kimliği', 'device id', '5 sn göster', 'kopyala'] },
     { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-security', title: 'Kimlik Parmak İzi & Beni Hatırla', description: '5 sn göster / kopyala destekli kimlik parmak izi doğrulama ve otomatik kilit açma.', keywords: ['kimlik parmak izi', 'fingerprint', '5 sn göster', 'beni hatırla', 'auto unlock', 'oturumu kapat'] },
@@ -162,7 +169,7 @@
 
   const GROUPS: Array<{ label: string; ids: string[] }> = [
     { label: 'Profil', ids: ['account'] },
-    { label: 'Tercihler', ids: ['privacy', 'messaging-permissions', 'streamer', 'audio-video', 'keybinds', 'notifications'] },
+    { label: 'Tercihler', ids: ['appearance', 'privacy', 'messaging-permissions', 'streamer', 'audio-video', 'keybinds', 'notifications'] },
     { label: 'Sistem', ids: ['windows', 'security', 'developer', 'about'] },
   ];
 
@@ -349,6 +356,8 @@
           </div>
         {:else if ui.settingsTab === 'account'}
           <AccountSettings />
+        {:else if ui.settingsTab === 'appearance'}
+          <AppearanceSettings />
         {:else if ui.settingsTab === 'privacy'}
           <PrivacySettings />
         {:else if ui.settingsTab === 'messaging-permissions'}

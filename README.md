@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.6"><img src="https://img.shields.io/badge/release-v1.0.6-10b981?style=flat-square&logo=github" alt="Release v1.0.6" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.7"><img src="https://img.shields.io/badge/release-v1.0.7-10b981?style=flat-square&logo=github" alt="Release v1.0.7" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,11 @@
 
 ---
 
-### 🚀 LD Chat v1.0.6 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.7 Öne Çıkan Yenilikler
+- **10 Tam Uyumlu Uygulama Teması (`Görünüm` Sekmesi)**: `appThemes.ts`, `AppearanceSettings.svelte` ve semantik CSS tema token'ları ile tüm arayüz yüzeylerini uyumlu şekilde dönüştüren 10 tam uygulama teması, canlı önizleme ve sıfır FOUC (`app.html` + `+layout.svelte`) başlangıç desteği.
+- **7 Yeni Profil Arka Planı Gradyanı (Toplam 27)**: `profileGradients.ts` içine eklenen `volcanic-ash`, `glacier-tulip`, `deep-emerald-steel`, `nordic-fog`, `copper-night`, `lemon-blossom` ve `night-violet` gradyanları.
+
+### 📦 LD Chat v1.0.6 Öne Çıkan Yenilikler
 
 - **20 Hazır Gradyan Profil Arka Planı & Otomatik Kontrast:** Profil ayarlarına canlı önizlemeli 20 açık/koyu gradyan arka plan seçici (`Varsayılan` dahil) eklendi; açık tonlu gradyanlarda profil kartı metinleri, çerçeveler ve rozetler otomatik yüksek kontrastlı koyu tonlara geçer.
 - **Discord Tarzı Yenilenen Ayarlar & Mesajlaşma İzinleri:** Sol menüde alt kırılım gezintisi ve tam arama destekli yeni `Mesajlaşma İzinleri` sekmesi (`İçerik Filtreleri`, `Spam Filtreleri`, `Direkt Mesajlar`, `Arkadaşlık İstekleri`, `Bağlı Oyunlar`, `Yoksay ve Engelle`), `Profil Gizliliği` & `Arama Uçtan Uca Şifreleme (SFrame)`, `Bildirimler` (`Genel Görünüm / Sesler / Rozetler / E-posta / Gelişmiş`), `Ses & Görüntü` (`Giriş Profilleri`, `Ses Paneli`, `Gelişmiş` + sıfırlama), `Tuş Atamaları` (`+ Bir Tuş Ata` + `Varsayılan Kısayollar`) ve `Yayıncı Modu` cilaları eklendi.
@@ -224,7 +228,11 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.6 Highlights
+### 🚀 LD Chat v1.0.7 Highlights
+- **10 Full-App Themes (`Appearance` Tab)**: 10 harmonious end-to-end application themes across all UI surfaces (`appThemes.ts`, `AppearanceSettings.svelte`, semantic CSS tokens) with live preview and zero-FOUC startup initialization (`app.html` + `+layout.svelte`).
+- **7 New Profile Background Gradients (27 Total)**: Added `volcanic-ash`, `glacier-tulip`, `deep-emerald-steel`, `nordic-fog`, `copper-night`, `lemon-blossom`, and `night-violet` presets to `profileGradients.ts`.
+
+### 📦 LD Chat v1.0.6 Highlights
 
 - **20 Preset Gradient Profile Backgrounds & Auto-Contrast:** Added a live-preview 20-preset light/dark gradient picker (plus `Default`) in Account Settings; light-tone gradients automatically switch profile card text, badges, borders, and dividers to high-contrast dark tones.
 - **Discord-Style Settings Overhaul & Messaging Permissions:** Added sidebar sub-navigation and deep search across all tabs alongside the new `Messaging Permissions` tab (`Content Filters`, `Spam Filters`, `Direct Messages`, `Friend Requests`, `Connected Games`, `Ignored & Blocked`), `Profile Privacy` & `Call E2EE (SFrame)`, expanded `Notifications`, `Voice & Video` input profiles / soundboard / reset controls, custom `+ Add Keybind` + default shortcuts guide, and `Streamer Mode` polish.

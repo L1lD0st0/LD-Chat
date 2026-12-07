@@ -452,8 +452,8 @@
     grid-area: bottom-user;
     display: flex;
     flex-direction: column;
-    background: var(--veil-bg-void, #090b0e);
-    border-right: 1px solid #1b1f27;
+    background: var(--veil-bg-void);
+    border-right: 1px solid var(--veil-border-subtle);
     width: 100%;
     box-sizing: border-box;
     padding: 0 8px 8px;
@@ -463,8 +463,8 @@
     width: 100%;
     max-width: 100%;
     box-sizing: border-box;
-    background: #1a1d24;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 10px;
     overflow: visible;
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);

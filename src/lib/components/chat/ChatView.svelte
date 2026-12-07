@@ -1009,7 +1009,7 @@
 
 <style>
   .veil-chat.is-voice-stage {
-    background: #0b0c0e;
+    background: var(--veil-bg-base);
   }
   .veil-chat-header.is-voice {
     background: transparent !important;
@@ -1039,8 +1039,8 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
-    background: #12151b;
-    border-left: 1px solid rgba(255, 255, 255, 0.06);
+    background: var(--veil-bg-elevated);
+    border-left: 1px solid var(--veil-border-subtle);
   }
   .veil-voice-chat-drawer-head {
     height: 44px;
@@ -1048,7 +1048,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    border-bottom: 1px solid var(--veil-border-subtle);
     font-size: 13px;
     font-weight: 600;
     color: var(--veil-text-primary, #f2f3f5);
@@ -1290,14 +1290,14 @@
     width: 160px;
     height: 28px;
     padding: 0 8px;
-    background: #090b0e;
-    border: 1px solid #1e232b;
+    background: var(--veil-bg-void);
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 6px;
     transition: width 160ms ease, border-color var(--t-fast);
   }
   .veil-dm-inline-search:focus-within {
     width: 220px;
-    border-color: #303746;
+    border-color: var(--veil-border);
   }
   .veil-space-inline-search {
     width: 180px;
@@ -1308,7 +1308,7 @@
   .veil-header-topic-sep {
     width: 1px;
     height: 16px;
-    background: #252b36;
+    background: var(--veil-border);
     flex-shrink: 0;
   }
   .veil-topic-wrap {
@@ -1321,7 +1321,7 @@
     background: transparent;
     padding: 2px 4px;
     border-radius: 4px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-size: 13px;
     font-weight: 400;
     text-align: left;
@@ -1333,8 +1333,8 @@
     transition: color var(--t-fast), background var(--t-fast);
   }
   .veil-header-topic-btn:hover {
-    color: #e5e7eb;
-    background: rgba(255, 255, 255, 0.04);
+    color: var(--veil-text-primary);
+    background: var(--veil-bg-overlay);
   }
   .veil-topic-popover {
     left: 0;
@@ -1345,7 +1345,7 @@
     padding: 4px 12px 12px;
     font-size: 13px;
     line-height: 1.45;
-    color: #d1d5db;
+    color: var(--veil-text-secondary);
     white-space: pre-wrap;
     word-break: break-word;
   }
@@ -1355,11 +1355,11 @@
     justify-content: space-between;
     gap: 12px;
     padding: 5px 14px;
-    background: #14181f;
-    border-bottom: 1px solid #222732;
+    background: var(--veil-bg-surface);
+    border-bottom: 1px solid var(--veil-border);
     font-size: 12px;
     font-weight: 600;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     flex-shrink: 0;
   }
   .veil-unread-strip-text {

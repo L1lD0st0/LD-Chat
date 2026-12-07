@@ -511,7 +511,7 @@
       <div class="veil-gradient-head">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Profil Arka Planı (Gradyan)</div>
-          <p class="veil-settings-row-desc">Profil kartın için 20 hazır açık veya koyu gradyan temadan birini seç.</p>
+          <p class="veil-settings-row-desc">Profil kartın için 27 hazır açık veya koyu gradyan temadan birini seç.</p>
         </div>
         <span class="veil-gradient-active-name">
           {activeProfileGradient?.name ?? 'Varsayılan (Standart Koyu)'}

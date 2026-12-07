@@ -12,16 +12,24 @@
     <script>
       (function() {
         try {
-          var t = localStorage.getItem('veilanon-theme') || 'dark';
-          var resolved = t === 'system'
-            ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-            : t;
-          document.documentElement.setAttribute('data-theme', resolved);
+          var lightThemes = { 'clean-daylight': true, 'arctic-pastel': true };
+          var appTheme = localStorage.getItem('ldchat_app_theme_v1');
+          var appTone = localStorage.getItem('ldchat_app_theme_tone_v1');
+          if (!appTheme) {
+            var rawPrefs = localStorage.getItem('ldchat_settings_prefs_v1');
+            if (rawPrefs) {
+              var parsed = JSON.parse(rawPrefs);
+              if (parsed && typeof parsed.appThemeId === 'string' && parsed.appThemeId) {
+                appTheme = parsed.appThemeId;
+              }
+            }
+          }
+          appTheme = appTheme || 'ld-obsidian';
+          var resolvedTone = appTone || (lightThemes[appTheme] ? 'light' : 'dark');
+          document.documentElement.setAttribute('data-app-theme', appTheme);
+          document.documentElement.setAttribute('data-theme', resolvedTone);
           var p = localStorage.getItem('veilanon-preset') || 'ld-obsidian';
           document.documentElement.setAttribute('data-preset', p);
-          if (localStorage.getItem('veilanon-amoled') === 'true' && resolved === 'dark') {
-            document.documentElement.setAttribute('data-amoled', 'true');
-          }
         } catch (e) {}
       })();
     </script>

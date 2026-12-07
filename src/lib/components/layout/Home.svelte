@@ -342,7 +342,7 @@
     height: 100%;
     display: flex;
     flex-direction: column;
-    background: #0b0d11;
+    background: var(--veil-bg-base);
     overflow: hidden;
   }
 
@@ -354,8 +354,8 @@
     align-items: center;
     justify-content: space-between;
     padding: 0 16px;
-    border-bottom: 1px solid #1e232d;
-    background: #0b0d11;
+    border-bottom: 1px solid var(--veil-border-subtle);
+    background: var(--veil-bg-base);
     flex-shrink: 0;
     gap: 12px;
   }
@@ -368,19 +368,19 @@
   .veil-discover-header-icon {
     display: inline-flex;
     align-items: center;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-discover-header-title {
     font-size: 15px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     margin: 0;
     white-space: nowrap;
   }
   .veil-discover-sep {
     width: 1px;
     height: 18px;
-    background: #222732;
+    background: var(--veil-border);
     margin: 0 4px;
   }
   .veil-discover-back-btn {
@@ -393,13 +393,13 @@
     background: transparent;
     font-size: 13px;
     font-weight: 500;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     cursor: pointer;
     transition: background 0.12s ease, color 0.12s ease;
   }
   .veil-discover-back-btn:hover {
-    background: #14181f;
-    color: #e5e7eb;
+    background: var(--veil-bg-surface);
+    color: var(--veil-text-primary);
   }
   .veil-discover-header-right {
     display: flex;
@@ -411,8 +411,8 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    background: #10b981;
-    color: #050807;
+    background: var(--veil-brand);
+    color: var(--veil-brand-foreground);
     border: none;
     border-radius: 6px;
     padding: 6px 12px;
@@ -423,7 +423,7 @@
     transition: background 0.12s ease;
   }
   .veil-create-btn:hover {
-    background: #059669;
+    background: var(--veil-brand-hover);
   }
 
   .veil-home-notif-btn {
@@ -433,7 +433,7 @@
     border-radius: 6px;
     background: transparent;
     border: none;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -441,8 +441,8 @@
     transition: background 0.12s ease, color 0.12s ease;
   }
   .veil-home-notif-btn:hover {
-    background: #1d222b;
-    color: #f3f4f6;
+    background: var(--veil-bg-raised);
+    color: var(--veil-text-primary);
   }
   .veil-home-notif-badge {
     position: absolute;
@@ -452,14 +452,14 @@
     height: 15px;
     padding: 0 4px;
     border-radius: 8px;
-    background: #10b981;
-    color: #050807;
+    background: var(--veil-brand);
+    color: var(--veil-brand-foreground);
     font-size: 10px;
     font-weight: 700;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: 2px solid #0b0d11;
+    border: 2px solid var(--veil-bg-base);
   }
 
   /* ---------- scroll area ---------- */
@@ -480,8 +480,8 @@
 
   /* ---------- invite card ---------- */
   .veil-discover-card {
-    background: #13171e;
-    border: 1px solid #222732;
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border);
     border-radius: 12px;
     padding: 20px;
     display: flex;
@@ -491,12 +491,12 @@
   .veil-discover-card-head h3 {
     font-size: 14px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     margin: 0 0 4px;
   }
   .veil-discover-card-head p {
     font-size: 13px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     margin: 0;
   }
   .veil-invite-row {
@@ -508,28 +508,28 @@
     flex: 1;
     min-width: 0;
     height: 40px;
-    background: #0b0d11;
-    border: 1px solid #1e232d;
+    background: var(--veil-bg-base);
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 8px;
     padding: 0 12px;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     font-size: 13px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     outline: none;
     transition: border-color 0.12s ease;
   }
   .veil-invite-input::placeholder {
-    color: #6b7280;
+    color: var(--veil-text-muted);
     font-family: inherit;
   }
   .veil-invite-input:focus {
-    border-color: #10b981;
+    border-color: var(--veil-brand);
   }
   .veil-join-btn {
     height: 40px;
     padding: 0 16px;
-    background: #10b981;
-    color: #050807;
+    background: var(--veil-brand);
+    color: var(--veil-brand-foreground);
     border: none;
     border-radius: 8px;
     font-size: 13px;
@@ -539,11 +539,11 @@
     transition: background 0.12s ease;
   }
   .veil-join-btn:hover:not(:disabled) {
-    background: #059669;
+    background: var(--veil-brand-hover);
   }
   .veil-join-btn:disabled {
-    background: rgba(16, 185, 129, 0.2);
-    color: rgba(16, 185, 129, 0.6);
+    background: var(--veil-brand-subtle);
+    color: var(--veil-text-muted);
     cursor: not-allowed;
   }
 
@@ -564,31 +564,31 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-discover-section-head h3 {
     font-size: 11px;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.08em;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     margin: 0;
   }
   .veil-discover-search-box {
     display: flex;
     align-items: center;
     gap: 8px;
-    background: #0b0d11;
-    border: 1px solid #1e232d;
+    background: var(--veil-bg-base);
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 8px;
     height: 34px;
     padding: 0 10px;
-    color: #6b7280;
+    color: var(--veil-text-muted);
     min-width: 240px;
     transition: border-color 0.12s ease;
   }
   .veil-discover-search-box:focus-within {
-    border-color: #10b981;
+    border-color: var(--veil-brand);
   }
   .veil-discover-search-input {
     flex: 1;
@@ -596,11 +596,11 @@
     background: transparent;
     border: none;
     outline: none;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     font-size: 13px;
   }
   .veil-discover-search-input::placeholder {
-    color: #6b7280;
+    color: var(--veil-text-muted);
   }
 
   /* ---------- user's communities ---------- */
@@ -614,18 +614,18 @@
     align-items: center;
     gap: 12px;
     padding: 8px 12px;
-    background: #13171e;
-    border: 1px solid #222732;
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border);
     border-radius: 8px;
     cursor: pointer;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
     text-align: left;
   }
   .veil-space-row:hover {
-    background: #1a1f28;
-    border-color: #2b3240;
-    color: #e5e7eb;
+    background: var(--veil-bg-overlay);
+    border-color: var(--veil-border);
+    color: var(--veil-text-primary);
   }
   .veil-space-row-icon {
     flex-shrink: 0;
@@ -640,14 +640,14 @@
   .veil-space-row-name {
     font-size: 13px;
     font-weight: 600;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-space-row-meta {
     font-size: 11px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
 
   /* ---------- public community cards ---------- */
@@ -657,15 +657,15 @@
     gap: 16px;
   }
   .veil-community-card {
-    background: #13171e;
-    border: 1px solid #222732;
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border);
     border-radius: 12px;
     display: flex;
     flex-direction: column;
     transition: border-color 0.12s ease;
   }
   .veil-community-card:hover {
-    border-color: #2b3240;
+    border-color: var(--veil-brand-border);
   }
   .veil-community-card-banner {
     position: relative;
@@ -676,7 +676,7 @@
     min-height: 104px;
     overflow: hidden;
     border-radius: 11px 11px 0 0;
-    background: linear-gradient(180deg, #1a202c 0%, #13171e 100%);
+    background: linear-gradient(180deg, var(--veil-bg-overlay) 0%, var(--veil-bg-elevated) 100%);
     flex-shrink: 0;
   }
   :global(.veil-community-banner-img) {
@@ -706,9 +706,9 @@
     height: 56px;
     flex-shrink: 0;
     margin-top: -32px;
-    border: 4px solid #13171e;
+    border: 4px solid var(--veil-bg-elevated);
     border-radius: 50%;
-    background: #13171e;
+    background: var(--veil-bg-elevated);
     overflow: hidden;
   }
   :global(.veil-community-card-avatar-wrap .veil-avatar) {
@@ -732,7 +732,7 @@
     min-width: 0;
     font-size: 14px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -741,15 +741,15 @@
     display: inline-flex;
     align-items: center;
     font-size: 12px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-card-btn {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    background: #1d222b;
-    color: #e5e7eb;
-    border: none;
+    background: var(--veil-bg-raised);
+    color: var(--veil-text-primary);
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 6px;
     padding: 5px 10px;
     font-size: 12px;
@@ -761,7 +761,7 @@
     transition: background 0.12s ease;
   }
   .veil-card-btn:hover:not(:disabled) {
-    background: #262c38;
+    background: var(--veil-bg-overlay);
   }
   .veil-card-btn:disabled {
     opacity: 0.6;
@@ -769,7 +769,7 @@
   }
   .veil-community-desc {
     font-size: 12px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     line-height: 1.5;
     margin: 0;
     display: -webkit-box;
@@ -790,9 +790,9 @@
   .veil-community-link-tag {
     font-size: 11px;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    color: #9ca3af;
-    background: #0b0d11;
-    border: 1px solid #1e232d;
+    color: var(--veil-text-secondary);
+    background: var(--veil-bg-base);
+    border: 1px solid var(--veil-border-subtle);
     padding: 2px 7px;
     border-radius: 4px;
     max-width: 160px;
