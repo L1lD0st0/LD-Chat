@@ -15,7 +15,6 @@
 
   let settings = $state<AppSettings | null>(null);
   let loading = $state(true);
-  let showAdvanced = $state(false);
 
   const previewOptions: Array<{ value: NotificationPreview; label: string }> = [
     { value: 'full', label: 'Tam içerik (Önerilen)' },
@@ -27,13 +26,6 @@
     { value: 'all', label: 'Tüm mesajlar' },
     { value: 'dm_only', label: "Yalnızca DM'ler" },
     { value: 'never', label: 'Asla' },
-  ];
-
-  const timeoutOptions: Array<{ value: '1' | '5' | '10' | '15'; label: string }> = [
-    { value: '1', label: '1 dakika' },
-    { value: '5', label: '5 dakika (Önerilen)' },
-    { value: '10', label: '10 dakika' },
-    { value: '15', label: '15 dakika' },
   ];
 
   onMount(async () => {
@@ -163,7 +155,7 @@
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Çevrimiçi arkadaşlar bildirimi</div>
-          <div class="veil-settings-row-desc">Arkadaşlarından biri çevrimiçi olduğunda sessiz bildirim göster.</div>
+          <div class="veil-settings-row-desc">Arkadaşlarından biri çevrimiçi olduğunda bildirim al.</div>
         </div>
         <Toggle
           checked={$settingsPrefs.notifyFriendsOnline}
@@ -174,32 +166,8 @@
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Yaklaşan etkinlikler</div>
-          <div class="veil-settings-row-desc">Takip ettiğin sunuculardaki planlı etkinlikler başlamadan önce hatırlat.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.notifyUpcomingEvents}
-          label="Yaklaşan etkinlikler"
-          onChange={(v) => settingsPrefs.update({ notifyUpcomingEvents: v })}
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Arkadaş profil güncellemesi</div>
-          <div class="veil-settings-row-desc">Yakın arkadaşlarının avatar veya özel durum değişikliklerini bildir.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.notifyFriendProfileUpdate}
-          label="Arkadaş profil güncellemesi"
-          onChange={(v) => settingsPrefs.update({ notifyFriendProfileUpdate: v })}
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Mesaj tepkisi bildirimleri</div>
-          <div class="veil-settings-row-desc">Mesajlarına emoji tepkisi bırakıldığında bildirim alınacak kapsam.</div>
+          <div class="veil-settings-row-desc">Mesajlarına emoji tepkisi bırakıldığında bildirim al.</div>
         </div>
         <div class="veil-select-wrap">
           <VeilSelect
@@ -209,6 +177,18 @@
             onChange={(val) => settingsPrefs.update({ reactionNotifyMode: val as ReactionNotifyMode })}
           />
         </div>
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Okunmamış mesaj rozeti</div>
+          <div class="veil-settings-row-desc">Sunucu, kanal ve uygulama simgesinde okunmamış sayacı göster.</div>
+        </div>
+        <Toggle
+          checked={$settingsPrefs.unreadBadgeEnabled}
+          label="Okunmamış mesaj rozeti"
+          onChange={(v) => settingsPrefs.update({ unreadBadgeEnabled: v })}
+        />
       </div>
     </div>
 
@@ -388,110 +368,12 @@
       {/if}
     </div>
 
-    <!-- ── ROZETLER ───────────────────────────────────────────────────── -->
-    <div class="veil-settings-group" id="notif-badges">
-      <div class="veil-settings-group-label">Rozetler</div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Okunmamış mesaj rozetini göster</div>
-          <div class="veil-settings-row-desc">
-            Kanal listesinde, sunucu simgelerinde ve uygulama rozetinde okunmamış sayaçları göster.
-          </div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.unreadBadgeEnabled}
-          label="Okunmamış mesaj rozeti"
-          onChange={(v) => settingsPrefs.update({ unreadBadgeEnabled: v })}
-        />
-      </div>
-    </div>
-
-    <!-- ── E-POSTA ────────────────────────────────────────────────────── -->
-    <div class="veil-settings-group" id="notif-email">
-      <div class="veil-settings-group-label">E-posta</div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kaçırılan mesaj özetleri</div>
-          <div class="veil-settings-row-desc">Çevrimdışı olduğun süre boyunca gelen önemli bahsetmeleri özetle.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.emailMissedMessages}
-          label="Kaçırılan mesaj özetleri"
-          onChange={(v) => settingsPrefs.update({ emailMissedMessages: v })}
-        />
-      </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Güvenlik ve yeni cihaz oturum uyarıları</div>
-          <div class="veil-settings-row-desc">Yeni bir cihazdan giriş yapıldığında bilgilendirme al.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.emailSecurityAlerts}
-          label="Güvenlik uyarıları"
-          onChange={(v) => settingsPrefs.update({ emailSecurityAlerts: v })}
-        />
-      </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Ürün ve sürüm güncellemeleri</div>
-          <div class="veil-settings-row-desc">Büyük LD Chat sürüm notları ve yeni özellik duyuruları.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.emailProductUpdates}
-          label="Ürün güncellemeleri"
-          onChange={(v) => settingsPrefs.update({ emailProductUpdates: v })}
-        />
-      </div>
-    </div>
-
-    <!-- ── GELİŞMİŞ & TEST ────────────────────────────────────────────── -->
-    <div class="veil-settings-group" id="notif-advanced">
-      <div class="veil-settings-adv-head">
-        <div class="veil-settings-group-label" style="margin:0;">Gelişmiş</div>
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs"
-          onclick={() => (showAdvanced = !showAdvanced)}
-          aria-expanded={showAdvanced}
-        >
-          <Icon name={showAdvanced ? 'chevron-up' : 'chevron-down'} size={14} />
-          <span>{showAdvanced ? 'Gelişmiş Seçenekleri Gizle' : 'Gelişmiş Seçenekleri Göster'}</span>
-        </button>
-      </div>
-
-      {#if showAdvanced}
-        <div class="veil-settings-row">
-          <div class="veil-settings-row-info">
-            <div class="veil-settings-row-label">Anlık bildirim hareketsizlik bekleme süresi</div>
-            <div class="veil-settings-row-desc">Masaüstünde hareketsiz kaldıktan ne kadar sonra mobil/ikincil cihaza bildirim yönlendirilsin?</div>
-          </div>
-          <div class="veil-select-wrap">
-            <VeilSelect
-              options={timeoutOptions}
-              value={$settingsPrefs.pushInactivityTimeoutMin}
-              label="Bildirim bekleme süresi"
-              onChange={(val) => settingsPrefs.update({ pushInactivityTimeoutMin: val as '1' | '5' | '10' | '15' })}
-            />
-          </div>
-        </div>
-
-        <div class="veil-settings-row">
-          <div class="veil-settings-row-info">
-            <div class="veil-settings-row-label">Alt başlık (thread) yanıt bildirimleri</div>
-            <div class="veil-settings-row-desc">Katıldığın alt başlıklardaki yeni yanıtlar için bildirim al.</div>
-          </div>
-          <Toggle
-            checked={$settingsPrefs.notifyThreadReplies}
-            label="Alt başlık yanıt bildirimleri"
-            onChange={(v) => settingsPrefs.update({ notifyThreadReplies: v })}
-          />
-        </div>
-      {/if}
-
+    <!-- ── TEST ───────────────────────────────────────────────────────── -->
+    <div class="veil-settings-group" id="notif-test">
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Örnek Bildirim Gönder</div>
-          <div class="veil-settings-row-desc">Seçili ses ve masaüstü tercihlerinize göre örnek bir bildirim gönderir.</div>
+          <div class="veil-settings-row-desc">Seçili ses ve masaüstü ayarlarıyla deneme bildirimi gönder.</div>
         </div>
         <button
           type="button"
@@ -499,7 +381,7 @@
           onclick={() => {
             void toastStore.notifyMessage({
               senderName: 'LD Chat Bot',
-              content: `Bildirimleriniz ve ses efektleriniz başarıyla yapılandırıldı! (${new Date().toLocaleTimeString('tr-TR')})`,
+              content: `Bildirimler ve ses efektleri aktif (${new Date().toLocaleTimeString('tr-TR')})`,
               channelName: 'genel',
               isMention: false,
               isDm: false,
@@ -525,12 +407,6 @@
     min-width: 180px;
   }
   .veil-note { margin-top: var(--space-2); }
-  .veil-settings-adv-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: var(--space-3);
-  }
   .veil-volume-slider-wrap {
     display: flex;
     align-items: center;

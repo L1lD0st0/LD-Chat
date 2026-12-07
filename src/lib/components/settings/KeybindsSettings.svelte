@@ -195,8 +195,7 @@
 <section aria-labelledby="keybinds-title">
   <h2 class="veil-settings-title" id="keybinds-title">Tuş Atamaları</h2>
   <p class="veil-keybinds-intro">
-    Global tuş atamaları uygulama arka plandayken veya oyun içindeyken de çalışır. Atama yapmak için
-    <strong>Tuş Ata</strong> butonuna basıp istediğiniz kombinasyonu tuşlayın.
+    Global kısayollar uygulama arka plandayken de çalışır.
   </p>
 
   <!-- ── GLOBAL SES KISAYOLLARI ──────────────────────────────────────── -->
@@ -263,13 +262,13 @@
       <div class="veil-settings-group-label" style="margin:0;">Özel Tuş Atamaları</div>
       <button type="button" class="btn btn-primary btn-sm" onclick={addCustomKeybind}>
         <Icon name="plus" size={14} />
-        <span>+ Bir Tuş Ata</span>
+        <span>+ Kısayol Ekle</span>
       </button>
     </div>
 
     {#if customKeybinds.length === 0}
       <div class="veil-kb-empty">
-        Henüz özel tuş ataması eklenmedi. Yeni bir eylem ve kombinasyon oluşturmak için <strong>+ Bir Tuş Ata</strong> düğmesine tıkla.
+        Henüz özel tuş ataması yok.
       </div>
     {:else}
       {#each customKeybinds as entry (entry.id)}
@@ -331,35 +330,37 @@
     {/if}
   </div>
 
-  <!-- ── VARSAYILAN KISAYOLLAR REHBERİ ────────────────────────────────── -->
-  <div class="veil-settings-group" id="kb-defaults">
-    <div class="veil-settings-group-label">Varsayılan Kısayollar</div>
-    <div class="veil-kb-guide-grid">
-      {#each DEFAULT_SHORTCUT_GROUPS as group (group.category)}
-        <div class="veil-kb-guide-card">
-          <div class="veil-kb-guide-title">{group.category}</div>
-          <div class="veil-kb-guide-list">
-            {#each group.items as item (item.label)}
-              <div class="veil-kb-guide-row">
-                <span class="veil-kb-guide-label">{item.label}</span>
-                <span class="veil-kb-keys">
-                  {#each item.keys as k, i (k + i)}
-                    {#if i > 0}<span class="veil-kb-plus">+</span>{/if}
-                    <kbd class="veil-kbd">{k}</kbd>
-                  {/each}
-                </span>
-              </div>
-            {/each}
+  <!-- ── VARSAYILAN KLAVYE KISAYOLLARI (KAPALI AKORDEON) ─────────────── -->
+  <details class="veil-accordion" id="kb-defaults">
+    <summary class="veil-accordion-summary">
+      <span>Varsayılan Klavye Kısayolları</span>
+      <span class="veil-accordion-chevron" aria-hidden="true">
+        <Icon name="chevron-down" size={16} />
+      </span>
+    </summary>
+    <div class="veil-accordion-body">
+      <div class="veil-kb-guide-grid">
+        {#each DEFAULT_SHORTCUT_GROUPS as group (group.category)}
+          <div class="veil-kb-guide-card">
+            <div class="veil-kb-guide-title">{group.category}</div>
+            <div class="veil-kb-guide-list">
+              {#each group.items as item (item.label)}
+                <div class="veil-kb-guide-row">
+                  <span class="veil-kb-guide-label">{item.label}</span>
+                  <span class="veil-kb-keys">
+                    {#each item.keys as k, i (k + i)}
+                      {#if i > 0}<span class="veil-kb-plus">+</span>{/if}
+                      <kbd class="veil-kbd">{k}</kbd>
+                    {/each}
+                  </span>
+                </div>
+              {/each}
+            </div>
           </div>
-        </div>
-      {/each}
+        {/each}
+      </div>
     </div>
-  </div>
-
-  <p class="veil-settings-row-desc veil-note">
-    İpucu: Tek başına harf yerine <code>Ctrl+Shift+M</code>, <code>Alt+D</code> veya <code>F9</code>
-    gibi kombinasyonlar kullanmanız yazı yazarken çakışmaları önler.
-  </p>
+  </details>
 </section>
 
 <style>

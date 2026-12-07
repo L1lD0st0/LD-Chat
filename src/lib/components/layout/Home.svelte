@@ -808,7 +808,7 @@
     justify-content: center;
     gap: 12px;
     padding: 32px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-size: 13px;
   }
   .veil-home-empty {
@@ -818,16 +818,16 @@
     gap: 6px;
     padding: 48px 16px;
     text-align: center;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-home-empty-icon {
-    color: #4b5563;
+    color: var(--veil-text-muted);
     margin-bottom: 4px;
   }
   .veil-home-empty p {
     font-size: 14px;
     font-weight: 600;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     margin: 0;
   }
   .veil-home-empty span {

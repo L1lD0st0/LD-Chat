@@ -1104,7 +1104,7 @@ textarea,
   gap: var(--space-2);
   overflow-y: auto;
   overflow-x: hidden;
-  border-right: none;
+  border-right: 1px solid var(--veil-border-subtle);
   -webkit-app-region: no-drag;
   contain: layout style;
 }
@@ -2265,6 +2265,58 @@ textarea,
   margin-top: 2px;
 }
 
+.veil-accordion {
+  background: var(--veil-bg-elevated);
+  border: 1px solid var(--veil-border-subtle);
+  border-radius: var(--radius-lg);
+  margin-top: var(--space-3);
+  overflow: hidden;
+  transition: border-color var(--t-fast);
+}
+.veil-accordion:hover,
+.veil-accordion[open] {
+  border-color: var(--veil-border);
+}
+.veil-accordion-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 12px var(--space-4);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--veil-text-primary);
+  background: var(--veil-bg-elevated);
+}
+.veil-accordion-summary::-webkit-details-marker {
+  display: none;
+}
+.veil-accordion-summary:hover {
+  background: var(--veil-bg-surface);
+}
+.veil-accordion-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--veil-text-muted);
+  transition: transform var(--t-fast);
+}
+.veil-accordion[open] .veil-accordion-chevron {
+  transform: rotate(180deg);
+}
+.veil-accordion-body {
+  padding: 0 var(--space-4) var(--space-4);
+  border-top: 1px solid var(--veil-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.veil-accordion-body > :first-child {
+  margin-top: var(--space-3);
+}
+
 /* Toggle switch */
 .veil-toggle {
   position: relative;
@@ -3320,7 +3372,7 @@ select:-webkit-autofill {
   background: color-mix(in srgb, var(--veil-bg-elevated, #121824) 62%, transparent) !important;
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;
-  border-right: none !important;
+  border-right: 1px solid rgba(255, 255, 255, 0.06) !important;
 }
 
 .veil-app.veil-has-custom-bg .veil-channels,
@@ -3401,8 +3453,16 @@ select:-webkit-autofill {
 
 .veil-app.veil-has-custom-bg .veil-home,
 .veil-app[data-has-custom-bg="true"] .veil-home,
-[data-has-custom-bg="true"] .veil-home {
+[data-has-custom-bg="true"] .veil-home,
+[data-has-custom-bg="true"] .veil-friends-manager {
   background: transparent !important;
+}
+
+[data-has-custom-bg="true"] .veil-friends-topbar,
+[data-has-custom-bg="true"] .veil-friends-aside {
+  background: color-mix(in srgb, var(--veil-bg-elevated, #121824) 64%, transparent) !important;
+  backdrop-filter: blur(8px) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
 }
 
 .veil-app.veil-has-custom-bg .veil-bottom-bar,

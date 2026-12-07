@@ -795,7 +795,8 @@
     width: 100%;
     height: 100%;
     min-height: 0;
-    background: #0b0d11;
+    background: var(--veil-bg-base);
+    color: var(--veil-text-primary);
   }
 
   /* ---------- 48px top bar ---------- */
@@ -806,8 +807,8 @@
     align-items: center;
     justify-content: space-between;
     padding: 0 16px;
-    border-bottom: 1px solid #1e232d;
-    background: #0b0d11;
+    border-bottom: 1px solid var(--veil-border-subtle);
+    background: var(--veil-bg-base);
     gap: 12px;
     flex-shrink: 0;
   }
@@ -821,7 +822,7 @@
   .veil-friends-title {
     font-size: 15px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     margin: 0;
     white-space: nowrap;
     flex-shrink: 0;
@@ -829,7 +830,7 @@
   .veil-friends-separator {
     width: 1px;
     height: 18px;
-    background: #222732;
+    background: var(--veil-border);
     margin: 0 4px;
     flex-shrink: 0;
   }
@@ -847,7 +848,7 @@
     border-radius: 6px;
     font-size: 13px;
     font-weight: 500;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     background: transparent;
     border: none;
     cursor: pointer;
@@ -855,17 +856,17 @@
     transition: background 0.12s ease, color 0.12s ease;
   }
   .veil-subnav-tab:hover {
-    background: #14181f;
-    color: #e5e7eb;
+    background: var(--veil-bg-surface);
+    color: var(--veil-text-primary);
   }
   .veil-subnav-tab.active {
-    background: #1d222b;
-    color: #f3f4f6;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
   }
 
   .veil-tab-count {
     font-size: 11px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-weight: 600;
   }
   .veil-tab-badge {
@@ -873,8 +874,8 @@
     height: 17px;
     padding: 0 5px;
     border-radius: 9px;
-    background: #1d222b;
-    color: #e5e7eb;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
     font-size: 11px;
     display: inline-flex;
     align-items: center;
@@ -882,8 +883,8 @@
     font-weight: 700;
   }
   .veil-tab-badge.has-incoming {
-    background: #10b981;
-    color: #050807;
+    background: var(--veil-brand);
+    color: var(--veil-brand-foreground);
   }
 
   .veil-friends-topbar-right {
@@ -893,8 +894,8 @@
     flex-shrink: 0;
   }
   .veil-add-friend-btn {
-    background: #10b981;
-    color: #050807;
+    background: var(--veil-brand);
+    color: var(--veil-brand-foreground);
     font-size: 12px;
     font-weight: 700;
     padding: 4px 12px;
@@ -906,7 +907,7 @@
   }
   .veil-add-friend-btn:hover,
   .veil-add-friend-btn.active {
-    background: #059669;
+    background: var(--veil-brand-hover);
   }
 
   .veil-topbar-icon {
@@ -915,7 +916,7 @@
     border-radius: 6px;
     background: transparent;
     border: none;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -924,8 +925,8 @@
     transition: background 0.12s ease, color 0.12s ease;
   }
   .veil-topbar-icon:hover {
-    background: #1d222b;
-    color: #f3f4f6;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
   }
   .veil-topbar-icon:disabled {
     opacity: 0.5;
@@ -939,14 +940,14 @@
     height: 15px;
     padding: 0 4px;
     border-radius: 8px;
-    background: #10b981;
-    color: #050807;
+    background: var(--veil-brand);
+    color: var(--veil-brand-foreground);
     font-size: 10px;
     font-weight: 700;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border: 2px solid #0b0d11;
+    border: 2px solid var(--veil-bg-base);
   }
 
   /* ---------- body: content + right panel ---------- */
@@ -963,6 +964,7 @@
     min-height: 0;
     overflow-y: auto;
     padding: 20px 24px;
+    background: var(--veil-bg-base);
   }
 
   .veil-list-container {
@@ -978,18 +980,18 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    background: #0b0d11;
-    border: 1px solid #1e232d;
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 8px;
     height: 38px;
     padding: 0 10px;
-    color: #6b7280;
+    color: var(--veil-text-muted);
     max-width: 480px;
     width: 100%;
     transition: border-color 0.12s ease;
   }
   .veil-search-bar:focus-within {
-    border-color: #10b981;
+    border-color: var(--veil-border-focus);
   }
   .veil-search-input {
     flex: 1;
@@ -997,22 +999,22 @@
     background: transparent;
     border: none;
     outline: none;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     font-size: 14px;
   }
   .veil-search-input::placeholder {
-    color: #6b7280;
+    color: var(--veil-text-muted);
   }
   .veil-search-clear {
     background: transparent;
     border: none;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     cursor: pointer;
     display: inline-flex;
     align-items: center;
   }
   .veil-search-clear:hover {
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
   }
 
   .veil-list-header {
@@ -1020,7 +1022,7 @@
     font-weight: 600;
     letter-spacing: 0.08em;
     text-transform: uppercase;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     padding: 4px 2px 0;
     user-select: none;
   }
@@ -1036,15 +1038,16 @@
     justify-content: space-between;
     gap: 12px;
     padding: 8px 10px;
-    background: #0b0d11;
-    border-bottom: 1px solid #1e232d;
+    background: transparent;
+    border-bottom: 1px solid var(--veil-border-subtle);
+    border-radius: 8px;
     transition: background 0.12s ease;
   }
   .veil-friend-row:last-child {
     border-bottom: none;
   }
   .veil-friend-row:hover {
-    background: #14181f;
+    background: var(--veil-bg-surface);
   }
 
   .veil-friend-row-main {
@@ -1074,14 +1077,14 @@
   .veil-friend-display {
     font-size: 14px;
     font-weight: 600;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-friend-handle {
     font-size: 12px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     opacity: 0;
     transition: opacity 0.12s ease;
     white-space: nowrap;
@@ -1091,10 +1094,10 @@
   }
   .veil-friend-status {
     font-size: 12px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-friend-status.online {
-    color: #10b981;
+    color: var(--veil-brand);
   }
 
   .veil-friend-actions {
@@ -1109,7 +1112,7 @@
     border-radius: 8px;
     background: transparent;
     border: none;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1117,23 +1120,23 @@
     transition: background 0.12s ease, color 0.12s ease;
   }
   .veil-circle-action:hover {
-    background: #1d222b;
-    color: #f3f4f6;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
   }
   .veil-circle-action:disabled {
     opacity: 0.5;
     cursor: wait;
   }
   .veil-circle-danger:hover {
-    color: #f87171;
+    color: var(--veil-danger);
   }
 
   .veil-neutral-btn {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    background: #1d222b;
-    color: #e5e7eb;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
     border: none;
     border-radius: 6px;
     padding: 5px 10px;
@@ -1143,12 +1146,12 @@
     transition: background 0.12s ease;
   }
   .veil-neutral-btn:hover {
-    background: #262c38;
+    background: var(--veil-bg-raised);
   }
 
   .veil-primary-btn {
-    background: #10b981;
-    color: #050807;
+    background: var(--veil-brand);
+    color: var(--veil-brand-foreground);
     border: none;
     border-radius: 6px;
     padding: 6px 12px;
@@ -1159,11 +1162,11 @@
     transition: background 0.12s ease;
   }
   .veil-primary-btn:hover:not(:disabled) {
-    background: #059669;
+    background: var(--veil-brand-hover);
   }
   .veil-primary-btn:disabled {
-    background: rgba(16, 185, 129, 0.2);
-    color: rgba(16, 185, 129, 0.6);
+    background: var(--veil-brand-subtle);
+    color: var(--veil-text-muted);
     cursor: not-allowed;
   }
 
@@ -1180,29 +1183,29 @@
     font-weight: 700;
     letter-spacing: 0.08em;
     text-transform: uppercase;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     margin: 0 0 4px;
   }
   .veil-add-header p {
     font-size: 13px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     margin: 0;
   }
   .veil-add-input-box {
     display: flex;
     align-items: center;
-    background: #0b0d11;
-    border: 1px solid #1e232d;
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 8px;
     padding: 6px 8px 6px 12px;
     gap: 8px;
     transition: border-color 0.12s ease;
   }
   .veil-add-input-box:focus-within {
-    border-color: #10b981;
+    border-color: var(--veil-border-focus);
   }
   .veil-add-prefix {
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-weight: 700;
     font-size: 14px;
     user-select: none;
@@ -1212,12 +1215,12 @@
     min-width: 0;
     background: transparent;
     border: none;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     font-size: 14px;
     outline: none;
   }
   .veil-add-input::placeholder {
-    color: #6b7280;
+    color: var(--veil-text-muted);
   }
   .veil-add-tips {
     display: flex;
@@ -1229,13 +1232,13 @@
     align-items: center;
     gap: 8px;
     font-size: 12px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-add-share-box {
     margin-top: 4px;
     padding: 12px 16px;
-    background: #13171e;
-    border: 1px solid #222732;
+    background: var(--veil-bg-elevated);
+    border: 1px solid var(--veil-border);
     border-radius: 8px;
     display: flex;
     flex-direction: column;
@@ -1243,7 +1246,7 @@
   }
   .veil-add-share-label {
     font-size: 12px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-weight: 600;
   }
   .veil-add-share-row {
@@ -1255,7 +1258,7 @@
   .veil-add-share-row code {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 13px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-weight: 600;
   }
 
@@ -1274,7 +1277,7 @@
   }
   .veil-section-empty {
     font-size: 13px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     padding: 12px 2px;
     margin: 0;
   }
@@ -1287,16 +1290,16 @@
     gap: 8px;
     padding: 64px 16px;
     text-align: center;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-empty-state-icon {
-    color: #4b5563;
+    color: var(--veil-text-muted);
     margin-bottom: 4px;
   }
   .veil-empty-title {
     font-size: 14px;
     font-weight: 600;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     margin: 0;
   }
   .veil-empty-hint {
@@ -1319,10 +1322,10 @@
       gap: 8px;
       width: 320px;
       flex-shrink: 0;
-      border-left: 1px solid #1e232d;
+      border-left: 1px solid var(--veil-border-subtle);
       padding: 20px 16px;
       overflow-y: auto;
-      background: #0b0d11;
+      background: var(--veil-bg-elevated);
     }
   }
   .veil-aside-heading {
@@ -1330,7 +1333,7 @@
     font-weight: 600;
     letter-spacing: 0.08em;
     text-transform: uppercase;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     margin: 0 0 2px;
   }
   .veil-aside-list {
@@ -1346,14 +1349,14 @@
     border-radius: 6px;
     border: none;
     background: transparent;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     cursor: pointer;
     text-align: left;
     width: 100%;
     transition: background 0.12s ease;
   }
   .veil-aside-row:hover {
-    background: #14181f;
+    background: var(--veil-bg-surface);
   }
   .veil-aside-meta {
     display: flex;
@@ -1364,18 +1367,18 @@
   .veil-aside-name {
     font-size: 13px;
     font-weight: 600;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-aside-status {
     font-size: 11px;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-aside-empty {
     font-size: 12px;
-    color: #6b7280;
+    color: var(--veil-text-muted);
     margin: 0;
     line-height: 1.5;
   }

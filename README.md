@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/release-v1.0.8-10b981?style=flat-square&logo=github" alt="Release v1.0.8" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.9"><img src="https://img.shields.io/badge/release-v1.0.9-10b981?style=flat-square&logo=github" alt="Release v1.0.9" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,11 @@
 
 ---
 
-### 🚀 LD Chat v1.0.8 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.9 Öne Çıkan Yenilikler
+- **İnce Sol Dikey Ayırıcı & Tema Uyumlu Arkadaşlar Görünümü**: Sunucu şeridi ile kanal listesi arasına alt dock barın hemen üzerinde biten `1px solid var(--veil-border-subtle)` ayırıcı çizgisi geri eklendi; `FriendList.svelte` ve `Home.svelte` içindeki tüm sabit koyu renkler aktif temanın CSS değişkenlerine bağlandı.
+- **Tekrarsız, Sadeleştirilmiş 9 Sekmeli Ayarlar**: `SettingsModal.svelte` 3 net gruba (`KULLANICI`, `UYGULAMA`, `SİSTEM`) ve 9 sekmeye sadeleştirildi; mükerrer ayarlar birleştirildi ve ikincil detaylar kapalı açılır kutulara (akordeon) toplandı.
+
+### 📦 LD Chat v1.0.8 Öne Çıkan Yenilikler
 - **Discord Tarzı Bütünleşik Sol Blok (10 Tema)**: Tüm 10 uygulama temasında (`app.css`) sunucu şeridi (`--veil-sidebar-bg`) ve kanal listesi (`--veil-channel-bg`) aynı yüzey tonuna eşitlendi; iki sütun arasındaki sert dikey kenarlık kaldırıldı ve `Sidebar.svelte` bildirim rozeti sınırı dinamik token'a bağlandı.
 - **Tam Genişlikte Sol Alt Kullanıcı & Ses Dock Barı (`BottomUserBar.svelte`)**: Sol alt profil ve ses bağlantı kartı artık sunucu şeridi + kanal listesinin toplam genişliğine yayılan yuvarlatılmış tek parça bir dock olarak konumlandırıldı; üst satır dinamik esnediği için ses paneli açıldığında dahi listeleri örtmez.
 
@@ -232,7 +236,11 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.8 Highlights
+### 🚀 LD Chat v1.0.9 Highlights
+- **Subtle Left Rail Divider & Theme-Reactive Friends View**: Restored a crisp `1px solid var(--veil-border-subtle)` divider between server rail and channel list stopping cleanly above `BottomUserBar`; replaced all hardcoded dark hex surfaces in `FriendList.svelte` and `Home.svelte` with theme CSS variables across all 10 themes.
+- **Streamlined 9-Tab Settings Architecture**: Consolidated `SettingsModal.svelte` into 3 clean groups (`KULLANICI`, `UYGULAMA`, `SİSTEM`) and 9 non-redundant tabs with closed-by-default accordions for secondary details.
+
+### 📦 LD Chat v1.0.8 Highlights
 - **Discord-Style Seamless Left Block (All 10 Themes)**: Equalized `--veil-sidebar-bg` and `--veil-channel-bg` across all 10 app themes (`app.css`), removed the hard vertical divider between the server rail and channel list, and aligned badge outlines in `Sidebar.svelte`.
 - **Full-Width Bottom-Left User & Voice Dock (`BottomUserBar.svelte`)**: Spanned the bottom-left user/voice control dock across the full width of the server rail + channel list (`"bottom-user bottom-user main"`), with automatic `minmax(0, 1fr)` row sizing so scrollable lists are never covered when voice controls expand.
 

@@ -1,14 +1,12 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import { APP_THEMES, applyAppTheme, getAppTheme } from '$lib/constants/appThemes';
-  import { getProfileGradient } from '$lib/constants/profileGradients';
   import { settingsPrefs } from '$lib/stores/settingsPrefs';
   import { toastStore } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
 
   const activeThemeId = $derived($settingsPrefs.appThemeId || 'ld-obsidian');
   const activeTheme = $derived(getAppTheme(activeThemeId));
-  const activeProfileGradient = $derived(getProfileGradient($settingsPrefs.profileGradientId));
 
   function selectTheme(id: string) {
     const theme = applyAppTheme(id);
@@ -30,8 +28,7 @@
       </span>
     </div>
     <p class="veil-settings-row-desc veil-app-intro">
-      Seçilen tema sunucu şeridi, kanal ve üye listeleri, sohbet alanı, alt kullanıcı barı, başlık çubuğu,
-      menüler, butonlar ve tüm pencereleri tek tıkla anında uyumlu şekilde günceller.
+      Seçtiğin tema tüm uygulama yüzeylerini tek tıkla günceller.
     </p>
 
     <div class="veil-theme-grid" role="radiogroup" aria-label="Uygulama teması seçimi">
@@ -91,33 +88,22 @@
     </div>
   </div>
 
-  <!-- ── PROFİL ARKA PLANI KISAYOLU ──────────────────────────────────── -->
-  <div class="veil-settings-group" id="appearance-profile-bg">
-    <div class="veil-settings-group-label">Profil Arka Planı (27 Gradyan)</div>
-    <div class="veil-settings-row">
-      <div class="veil-profile-shortcut-left">
-        <div
-          class="veil-profile-grad-preview"
-          style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
-        ></div>
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">
-            {activeProfileGradient?.name ?? 'Varsayılan (Standart Koyu)'}
-          </div>
-          <div class="veil-settings-row-desc">
-            Hesap ayarlarından 27 hazır açık ve koyu gradyan profil arka planından birini seçebilirsin.
-          </div>
-        </div>
+  <!-- ── PROFİL ARKA PLANI YÖNLENDİRMESİ ──────────────────────────────── -->
+  <div class="veil-settings-row" id="appearance-profile-bg">
+    <div class="veil-settings-row-info">
+      <div class="veil-settings-row-label">Profil Arka Planı</div>
+      <div class="veil-settings-row-desc">
+        Profil gradyanlarını ve kart görünümünü Hesabım sekmesinden değiştirebilirsin.
       </div>
-      <button
-        type="button"
-        class="btn btn-secondary btn-sm"
-        onclick={() => uiStore.setSettingsTab('account')}
-      >
-        <Icon name="palette" size={14} />
-        <span>Gradyanları Aç</span>
-      </button>
     </div>
+    <button
+      type="button"
+      class="btn btn-secondary btn-sm"
+      onclick={() => uiStore.setSettingsTab('account')}
+    >
+      <Icon name="user" size={14} />
+      <span>Hesabım'a Git</span>
+    </button>
   </div>
 </section>
 
@@ -319,21 +305,5 @@
     font-size: 11px;
     color: var(--veil-text-muted);
     line-height: 1.4;
-  }
-
-  .veil-profile-shortcut-left {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    min-width: 0;
-    flex: 1;
-  }
-  .veil-profile-grad-preview {
-    width: 44px;
-    height: 36px;
-    border-radius: var(--radius-lg);
-    border: 1px solid var(--veil-border);
-    background: linear-gradient(160deg, #1e2028, #111317);
-    flex-shrink: 0;
   }
 </style>

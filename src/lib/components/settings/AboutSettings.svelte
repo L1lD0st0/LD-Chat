@@ -146,10 +146,10 @@
   const statusRows = $derived(
     diagnostics
       ? [
-          { label: 'Kontrol düzlemi (Supabase)', ok: diagnostics.supabaseConfigured && diagnostics.supabaseReachable },
-          { label: 'Ses/Görüntü (LiveKit)', ok: diagnostics.livekitConfigured },
-          { label: 'Blob depolama (R2)', ok: diagnostics.r2Configured },
-          { label: 'Gerçek zamanlı bağlantı', ok: diagnostics.realtimeConnected },
+          { label: 'Sunucu bağlantısı', ok: diagnostics.supabaseConfigured && diagnostics.supabaseReachable },
+          { label: 'Ses ve görüntü', ok: diagnostics.livekitConfigured },
+          { label: 'Medya depolama', ok: diagnostics.r2Configured },
+          { label: 'Anlık iletişim', ok: diagnostics.realtimeConnected },
         ]
       : [],
   );
@@ -163,67 +163,15 @@
       <AppLogo size={80} radius={14} />
     </div>
     <h3 class="veil-about-name">{info.appName || 'LD Chat'}</h3>
-    <p class="veil-about-version">v{info.version} — {info.license || 'AGPL-3.0-or-later'}</p>
-
-    <p class="veil-about-text">{info.description}</p>
-
-    <!-- ── Güvenlik & Gizlilik Mimarisi ──────────────────────────── -->
-    <div class="veil-specs-section">
-      <div class="veil-specs-header">
-        <Icon name="shield" size={14} />
-        <span class="veil-specs-title">Güvenlik & Kriptografi Mimarisi</span>
-      </div>
-      <div class="veil-specs-grid">
-        {#each securityFeatures as feat (feat.title)}
-          <div class="veil-spec-card">
-            <div class="veil-spec-icon-wrap" aria-hidden="true">
-              <Icon name={feat.icon} size={15} />
-            </div>
-            <div class="veil-spec-content">
-              <span class="veil-spec-title">{feat.title}</span>
-              <p class="veil-spec-desc">{feat.desc}</p>
-            </div>
-          </div>
-        {/each}
-      </div>
-    </div>
-
-    {#if facts.length > 0}
-      <dl class="veil-about-facts">
-        {#each facts as fact (fact.label)}
-          <div class="veil-about-fact">
-            <dt>{fact.label}</dt>
-            <dd title={fact.value}>{fact.value}</dd>
-          </div>
-        {/each}
-      </dl>
-    {/if}
+    <p class="veil-about-version">v{info.version}</p>
 
     <UpdateSettings />
-
-    {#if links.length > 0}
-      <div class="veil-about-links">
-        {#each links as link (link.url)}
-          <button
-            class="veil-about-link"
-            type="button"
-            title={link.url}
-            onclick={() => open(link.url)}
-          >
-            <span class="veil-about-link-icon" aria-hidden="true"><Icon name={link.icon} size={16} /></span>
-            <span class="veil-about-link-label">{link.label}</span>
-            <span class="veil-about-link-tag">{link.tag}</span>
-            <span class="veil-about-link-arrow" aria-hidden="true"><Icon name="arrow-right" size={14} /></span>
-          </button>
-        {/each}
-      </div>
-    {/if}
 
     {#if diagnostics}
       <div class="veil-diagnostics">
         <div class="veil-diagnostics-header">
           <Icon name="activity" size={14} />
-          <span class="veil-diagnostics-title">Tanılama & Sistem Durumu</span>
+          <span class="veil-diagnostics-title">Bağlantı Durumu</span>
         </div>
 
         <div class="veil-diagnostics-status-grid">
@@ -233,31 +181,97 @@
                 <span class="veil-diag-dot" class:ok={row.ok} aria-hidden="true"></span>
                 <span class="veil-diag-label">{row.label}</span>
               </div>
-              <span class="veil-diag-badge" class:ok={row.ok}>{row.ok ? 'Bağlı / Aktif' : 'Beklemede'}</span>
+              <span class="veil-diag-badge" class:ok={row.ok}>{row.ok ? 'Bağlı' : 'Beklemede'}</span>
             </div>
           {/each}
         </div>
-
-        <dl class="veil-about-facts">
-          <div class="veil-about-fact"><dt>Mesaj</dt><dd>{diagnostics.messageCount}</dd></div>
-          <div class="veil-about-fact"><dt>Arkadaş</dt><dd>{diagnostics.friendCount}</dd></div>
-          <div class="veil-about-fact"><dt>Topluluk</dt><dd>{diagnostics.spaceCount}</dd></div>
-          <div class="veil-about-fact"><dt>Kuyruk</dt><dd>{diagnostics.queuedCount}</dd></div>
-          <div class="veil-about-fact"><dt>Dosya</dt><dd>{diagnostics.fileCount}</dd></div>
-          <div class="veil-about-fact"><dt>Veritabanı</dt><dd>{formatBytes(diagnostics.databaseSizeBytes)}</dd></div>
-        </dl>
-
-        <button class="btn btn-secondary btn-sm veil-log-btn" type="button" onclick={openLogFolder}>
-          <Icon name="info" size={14} />
-          <span>Log Klasörünü Aç</span>
-        </button>
       </div>
     {/if}
 
-    <p class="veil-about-text veil-about-footer">
-      Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026.<br />
-      GNU Affero General Public License v3.0 (AGPL-3.0-or-later) altında hiçbir garanti olmaksızın ("AS IS") sunulmaktadır.
-    </p>
+    <!-- ── TEKNİK BİLGİLER (KAPALI AKORDEON) ──────────────────────────── -->
+    <details class="veil-accordion veil-about-accordion" id="about-tech">
+      <summary class="veil-accordion-summary">
+        <span>Teknik Bilgiler</span>
+        <span class="veil-accordion-chevron" aria-hidden="true">
+          <Icon name="chevron-down" size={16} />
+        </span>
+      </summary>
+      <div class="veil-accordion-body" style="padding-top:14px;">
+        {#if info.description}
+          <p class="veil-about-text">{info.description}</p>
+        {/if}
+
+        <div class="veil-specs-section">
+          <div class="veil-specs-header">
+            <Icon name="shield" size={14} />
+            <span class="veil-specs-title">Güvenlik ve Şifreleme Mimarisi</span>
+          </div>
+          <div class="veil-specs-grid">
+            {#each securityFeatures as feat (feat.title)}
+              <div class="veil-spec-card">
+                <div class="veil-spec-icon-wrap" aria-hidden="true">
+                  <Icon name={feat.icon} size={15} />
+                </div>
+                <div class="veil-spec-content">
+                  <span class="veil-spec-title">{feat.title}</span>
+                  <p class="veil-spec-desc">{feat.desc}</p>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+
+        {#if facts.length > 0}
+          <dl class="veil-about-facts">
+            {#each facts as fact (fact.label)}
+              <div class="veil-about-fact">
+                <dt>{fact.label}</dt>
+                <dd title={fact.value}>{fact.value}</dd>
+              </div>
+            {/each}
+          </dl>
+        {/if}
+
+        {#if links.length > 0}
+          <div class="veil-about-links">
+            {#each links as link (link.url)}
+              <button
+                class="veil-about-link"
+                type="button"
+                title={link.url}
+                onclick={() => open(link.url)}
+              >
+                <span class="veil-about-link-icon" aria-hidden="true"><Icon name={link.icon} size={16} /></span>
+                <span class="veil-about-link-label">{link.label}</span>
+                <span class="veil-about-link-tag">{link.tag}</span>
+                <span class="veil-about-link-arrow" aria-hidden="true"><Icon name="arrow-right" size={14} /></span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if diagnostics}
+          <dl class="veil-about-facts">
+            <div class="veil-about-fact"><dt>Mesaj</dt><dd>{diagnostics.messageCount}</dd></div>
+            <div class="veil-about-fact"><dt>Arkadaş</dt><dd>{diagnostics.friendCount}</dd></div>
+            <div class="veil-about-fact"><dt>Topluluk</dt><dd>{diagnostics.spaceCount}</dd></div>
+            <div class="veil-about-fact"><dt>Kuyruk</dt><dd>{diagnostics.queuedCount}</dd></div>
+            <div class="veil-about-fact"><dt>Dosya</dt><dd>{diagnostics.fileCount}</dd></div>
+            <div class="veil-about-fact"><dt>Veritabanı</dt><dd>{formatBytes(diagnostics.databaseSizeBytes)}</dd></div>
+          </dl>
+
+          <button class="btn btn-secondary btn-sm veil-log-btn" type="button" onclick={openLogFolder}>
+            <Icon name="info" size={14} />
+            <span>Log Klasörünü Aç</span>
+          </button>
+        {/if}
+
+        <p class="veil-about-text veil-about-footer">
+          Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026.<br />
+          GNU Affero General Public License v3.0 (AGPL-3.0-or-later) altında sunulmaktadır.
+        </p>
+      </div>
+    </details>
   </div>
 </section>
 

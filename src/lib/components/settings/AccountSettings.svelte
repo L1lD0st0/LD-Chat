@@ -15,7 +15,6 @@
   import GifPicker from '$lib/components/chat/GifPicker.svelte';
   import type { GiphyGif } from '$lib/utils/giphy';
   import { addRecentMedia } from '$lib/utils/recentMedia';
-  import Toggle from '$lib/components/ui/Toggle.svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
   import { streamerMode, maskUserId, maskText } from '$lib/stores/streamerMode';
@@ -32,8 +31,6 @@
   let fingerprint = $state('');
   let fingerprintError = $state<string | null>(null);
   let signingOut = $state(false);
-  let autoUnlock = $state(false);
-  let autoUnlockBusy = $state(false);
 
   let nameDraft = $state('');
   let committedName = $state('');
@@ -88,46 +85,7 @@
     } catch {
       fingerprintError = 'Parmak izi alınamadı.';
     }
-    try {
-      autoUnlock = await identityApi.hasAutoUnlock();
-    } catch { /* ignored */ }
   });
-
-  async function toggleAutoUnlock(enabled: boolean) {
-    if (autoUnlockBusy) return;
-    autoUnlockBusy = true;
-    if (enabled) {
-      const pass = await uiStore.promptInput('Açılışta oturumu hatırlamak için parolanı doğrula:', {
-        title: 'Beni Hatırla',
-        secret: true,
-        confirmLabel: 'Kaydet',
-      });
-      if (!pass) {
-        autoUnlockBusy = false;
-        return;
-      }
-      try {
-        await identityApi.setAutoUnlock(true, pass);
-        autoUnlock = true;
-        toastStore.success('Açılışta otomatik kilit açma etkinleştirildi.');
-      } catch {
-        autoUnlock = false;
-        toastStore.error('Parola doğrulanamadı.');
-      } finally {
-        autoUnlockBusy = false;
-      }
-    } else {
-      try {
-        await identityApi.setAutoUnlock(false);
-        autoUnlock = false;
-        toastStore.success('Açılışta otomatik kilit açma kapatıldı.');
-      } catch {
-        toastStore.error('İşlem başarısız.');
-      } finally {
-        autoUnlockBusy = false;
-      }
-    }
-  }
 
   $effect(() => {
     const display = identity?.displayName ?? '';
@@ -666,136 +624,102 @@
     </div>
   </div>
 
-  <div class="veil-settings-group" id="account-device">
-    <div class="veil-settings-group-label">Cihaz</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Cihaz adı</div>
-        <div class="veil-settings-row-desc veil-mono">{deviceName}</div>
-      </div>
-    </div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Platform</div>
-        <div class="veil-settings-row-desc veil-mono">{deviceOs || '—'}</div>
-      </div>
-    </div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Cihaz Kimliği</div>
-        <div
-          class="veil-settings-row-desc veil-mono"
-          data-streamer-mask="id"
-          data-auto-protect="secret"
-          data-revealed={devIdRevealed}
-        >
-          {devIdDisplay}
+  <details class="veil-accordion" id="account-device" style="margin-bottom: var(--space-5);">
+    <summary class="veil-accordion-summary">
+      <span>Cihaz &amp; Kimlik Bilgileri</span>
+      <span class="veil-accordion-chevron" aria-hidden="true">
+        <Icon name="chevron-down" size={16} />
+      </span>
+    </summary>
+    <div class="veil-accordion-body">
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Cihaz adı</div>
+          <div class="veil-settings-row-desc veil-mono">{deviceName}</div>
         </div>
       </div>
-      {#if identity?.deviceId}
-        <div style="display:flex;gap:4px;">
-          <button
-            class="btn-icon"
-            type="button"
-            title={devIdRevealed ? 'Gizle' : '5 saniyeliğine göster'}
-            onclick={() => privacyShield.toggleSecret('device-id', 5)}
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Platform</div>
+          <div class="veil-settings-row-desc veil-mono">{deviceOs || '—'}</div>
+        </div>
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Cihaz Kimliği</div>
+          <div
+            class="veil-settings-row-desc veil-mono"
+            data-streamer-mask="id"
+            data-auto-protect="secret"
+            data-revealed={devIdRevealed}
           >
-            <Icon name={devIdRevealed ? 'eye-off' : 'eye'} size={14} />
-          </button>
-          <button
-            class="btn-icon"
-            type="button"
-            title="Cihaz kimliğini kopyala"
-            aria-label="Cihaz kimliğini kopyala"
-            onclick={() => copyText(identity.deviceId, 'Cihaz kimliği')}
-          >
-            <Icon name="copy" size={14} />
-          </button>
+            {devIdDisplay}
+          </div>
         </div>
-      {/if}
-    </div>
-  </div>
+        {#if identity?.deviceId}
+          <div style="display:flex;gap:4px;">
+            <button
+              class="btn-icon"
+              type="button"
+              title={devIdRevealed ? 'Gizle' : '5 saniyeliğine göster'}
+              onclick={() => privacyShield.toggleSecret('device-id', 5)}
+            >
+              <Icon name={devIdRevealed ? 'eye-off' : 'eye'} size={14} />
+            </button>
+            <button
+              class="btn-icon"
+              type="button"
+              title="Cihaz kimliğini kopyala"
+              aria-label="Cihaz kimliğini kopyala"
+              onclick={() => copyText(identity.deviceId, 'Cihaz kimliği')}
+            >
+              <Icon name="copy" size={14} />
+            </button>
+          </div>
+        {/if}
+      </div>
 
-  <div class="veil-settings-group" id="account-security">
-    <div class="veil-settings-group-label">Parmak İzi</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Kimlik parmak izi</div>
-        <div class="veil-settings-row-desc">
-          Karşı tarafın parmak iziyle eşleştiğinden emin olarak kimliğini doğrula.
+      <div class="veil-settings-row" style="flex-direction:column;align-items:stretch;">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kimlik parmak izi</div>
+          <div class="veil-settings-row-desc">
+            Görüşmelerde kimliğini karşı tarafla eşleştirmek için kullanabilirsin.
+          </div>
         </div>
+        {#if fingerprint}
+          <pre
+            class="veil-fingerprint"
+            aria-label="Kimlik parmak izi"
+            data-streamer-mask="id"
+            data-auto-protect="secret"
+            data-revealed={fpRevealed}
+          >{fpRevealed ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? '•••• •••• •••• •••• •••• •••• •••• ••••' : formatFingerprint(fingerprint))}</pre>
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            <button
+              class="btn btn-secondary btn-sm"
+              type="button"
+              onclick={() => privacyShield.toggleSecret('fingerprint', 5)}
+            >
+              <Icon name={fpRevealed ? 'eye-off' : 'eye'} size={14} />
+              {fpRevealed ? 'Gizle' : '5 sn Göster'}
+            </button>
+            <button
+              class="btn btn-secondary btn-sm"
+              type="button"
+              onclick={() => copyText(fingerprint, 'Parmak izi')}
+            >
+              <Icon name="copy" size={14} />
+              Kopyala
+            </button>
+          </div>
+        {:else if fingerprintError}
+          <p class="veil-form-error">{fingerprintError}</p>
+        {/if}
       </div>
     </div>
-    {#if fingerprint}
-      <pre
-        class="veil-fingerprint"
-        aria-label="Kimlik parmak izi"
-        data-streamer-mask="id"
-        data-auto-protect="secret"
-        data-revealed={fpRevealed}
-      >{fpRevealed ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? '•••• •••• •••• •••• •••• •••• •••• ••••' : formatFingerprint(fingerprint))}</pre>
-      <div style="display:flex;gap:8px;margin-top:4px;">
-        <button
-          class="btn btn-secondary btn-sm"
-          type="button"
-          onclick={() => privacyShield.toggleSecret('fingerprint', 5)}
-        >
-          <Icon name={fpRevealed ? 'eye-off' : 'eye'} size={14} />
-          {fpRevealed ? 'Gizle' : '5 sn Göster'}
-        </button>
-        <button
-          class="btn btn-secondary btn-sm"
-          type="button"
-          onclick={() => copyText(fingerprint, 'Parmak izi')}
-        >
-          <Icon name="copy" size={14} />
-          Kopyala
-        </button>
-      </div>
-    {:else if fingerprintError}
-      <p class="veil-form-error">{fingerprintError}</p>
-    {/if}
-  </div>
-
-  <div class="veil-settings-group">
-    <div class="veil-settings-group-label">Güvenlik & Giriş</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="auto-unlock-toggle">Bu Cihazda Beni Hatırla</label>
-        <p class="veil-settings-row-desc">
-          Uygulama açılışında her seferinde parola sormadan cihazındaki şifreli anahtarlarının kilidini otomatik olarak açar.
-        </p>
-      </div>
-      <Toggle
-        id="auto-unlock-toggle"
-        checked={autoUnlock}
-        disabled={autoUnlockBusy}
-        onChange={toggleAutoUnlock}
-      />
-    </div>
-  </div>
+  </details>
 
   <div class="veil-settings-group" id="account-status">
-    <div class="veil-settings-group-label">Hesap Durumu</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">İyi Durumda — Uçtan Uca Şifreli</div>
-        <div class="veil-settings-row-desc">
-          Kimlik anahtarların, yerel AES-256-GCM kasan ve cihaz doğrulamaların sorunsuz çalışıyor.
-        </div>
-      </div>
-      <button
-        type="button"
-        class="btn btn-secondary btn-sm"
-        onclick={() => uiStore.setSettingsTab('security')}
-      >
-        <Icon name="shield" size={14} />
-        Güvenlik Sekmesi
-      </button>
-    </div>
-  </div>
-
-  <div class="veil-settings-group">
     <div class="veil-settings-group-label">Oturum</div>
     <button
       class="btn btn-danger"
@@ -806,7 +730,7 @@
       {#if !signingOut}<Icon name="logout" size={16} />{/if}
     </button>
     <p class="veil-settings-row-desc veil-settings-footnote">
-      Oturum kapatmak kimliğini silmez — veriler cihazında şifreli olarak kalır.
+      Oturum kapatmak hesabını silmez; verilerin cihazında güvende kalır.
     </p>
   </div>
 

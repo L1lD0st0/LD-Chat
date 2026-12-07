@@ -982,144 +982,143 @@
       </div>
     </div>
 
-    <!-- ── SES PANELİ ─────────────────────────────────────────────────── -->
-    <div class="veil-settings-group" id="av-soundboard">
-      <div class="veil-settings-group-label">Ses Paneli</div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Gelen ses paneli ses seviyesi</div>
-          <div class="veil-settings-row-desc">
-            Ses kanalındaki diğer katılımcıların çaldığı ses paneli efektlerinin düzeyi (%{incomingSbPct}).
+      <details class="veil-accordion" id="av-advanced">
+        <summary class="veil-accordion-summary">
+          <span>Gelişmiş Ayarlar</span>
+          <span class="veil-accordion-chevron" aria-hidden="true">
+            <Icon name="chevron-down" size={16} />
+          </span>
+        </summary>
+        <div class="veil-accordion-body">
+          <div class="veil-settings-group-label" style="margin-top:8px;">Ses Paneli</div>
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Gelen ses paneli ses seviyesi</div>
+              <div class="veil-settings-row-desc">
+                Ses kanalındaki diğer katılımcıların ses efekt düzeyi (%{incomingSbPct}).
+              </div>
+            </div>
+            <div class="veil-range-wrap">
+              <input
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                value={incomingSbPct}
+                aria-label="Gelen ses paneli ses seviyesi"
+                oninput={(e) => {
+                  const pct = Number(e.currentTarget.value);
+                  setIncomingGain(pct / 100);
+                  settingsPrefs.update({ soundboardIncomingVolume: pct });
+                }}
+              />
+              <span class="veil-range-val">%{incomingSbPct}</span>
+            </div>
+          </div>
+
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Sunucu seçici</div>
+              <div class="veil-settings-row-desc">Kanal giriş sesinin uygulanacağı sunucu kapsamı.</div>
+            </div>
+            <VeilSelect
+              options={spaceOptions}
+              value={$settingsPrefs.entranceSoundSpaceId}
+              label="Ses paneli sunucu seçici"
+              onChange={(v) => settingsPrefs.update({ entranceSoundSpaceId: v })}
+            />
+          </div>
+
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Kanal giriş sesi</div>
+              <div class="veil-settings-row-desc">Ses kanalına katıldığında çalacak kısa ses efekti.</div>
+            </div>
+            <VeilSelect
+              options={entranceSoundOptions}
+              value={$settingsPrefs.entranceSoundId}
+              label="Kanal giriş sesi"
+              onChange={(v) => settingsPrefs.update({ entranceSoundId: v })}
+            />
+          </div>
+
+          <div class="veil-settings-group-label" style="margin-top:12px;">Ses İşleme ve Sistem</div>
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Zayıflatma (Konuşurken diğer sesleri kıs)</div>
+              <div class="veil-settings-row-desc">
+                Konuşma sırasında diğer ses efektlerinin kısılma oranı (%{$settingsPrefs.attenuationPercent}).
+              </div>
+            </div>
+            <div class="veil-range-wrap">
+              <input
+                type="range"
+                min="0"
+                max="100"
+                step="5"
+                value={$settingsPrefs.attenuationPercent}
+                aria-label="Ses zayıflatma oranı"
+                oninput={(e) => settingsPrefs.update({ attenuationPercent: Number(e.currentTarget.value) })}
+              />
+              <span class="veil-range-val">%{$settingsPrefs.attenuationPercent}</span>
+            </div>
+          </div>
+
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Video Donanım Hızlandırması</div>
+              <div class="veil-settings-row-desc">Kamera ve ekran paylaşımı kodlamasında GPU kullan.</div>
+            </div>
+            <Toggle
+              checked={$settingsPrefs.hardwareAcceleration}
+              onChange={(v) => settingsPrefs.update({ hardwareAcceleration: v })}
+              label="Donanım hızlandırma"
+            />
+          </div>
+
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Ses / Yayın Tanılaması</div>
+              <div class="veil-settings-row-desc">Bağlantı ve paket kaybı teşhis verilerini yerel olarak tut.</div>
+            </div>
+            <Toggle
+              checked={$settingsPrefs.audioDiagnostics}
+              onChange={(v) => settingsPrefs.update({ audioDiagnostics: v })}
+              label="Hata bulma tanılaması"
+            />
+          </div>
+
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Ses Alt Sistemi</div>
+              <div class="veil-settings-row-desc">Ses yakalama ve oynatma sürücü profili.</div>
+            </div>
+            <VeilSelect
+              options={[
+                { value: 'standard', label: 'Standart (Önerilen)' },
+                { value: 'legacy', label: 'Eski Uyumluluk Modu' },
+                { value: 'experimental', label: 'Deneysel Düşük Gecikme' },
+              ]}
+              value={$settingsPrefs.avSubsystem}
+              label="Ses alt sistemi"
+              onChange={(v) => settingsPrefs.update({ avSubsystem: v as AvSubsystem })}
+            />
+          </div>
+
+          <div class="veil-settings-row">
+            <div class="veil-settings-row-info">
+              <div class="veil-settings-row-label">Tüm Ses ve Görüntü Ayarlarını Sıfırla</div>
+              <div class="veil-settings-row-desc">
+                Mikrofon, kamera, gürültü engelleme ve ses paneli tercihlerini sıfırla.
+              </div>
+            </div>
+            <button type="button" class="btn btn-danger btn-sm" onclick={() => void resetAllAudioVideo()}>
+              <Icon name="refresh-cw" size={14} />
+              Tümünü Sıfırla
+            </button>
           </div>
         </div>
-        <div class="veil-range-wrap">
-          <input
-            type="range"
-            min="0"
-            max="100"
-            step="1"
-            value={incomingSbPct}
-            aria-label="Gelen ses paneli ses seviyesi"
-            oninput={(e) => {
-              const pct = Number(e.currentTarget.value);
-              setIncomingGain(pct / 100);
-              settingsPrefs.update({ soundboardIncomingVolume: pct });
-            }}
-          />
-          <span class="veil-range-val">%{incomingSbPct}</span>
-        </div>
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Sunucu seçici</div>
-          <div class="veil-settings-row-desc">Kanal giriş sesinin uygulanacağı sunucu kapsamı.</div>
-        </div>
-        <VeilSelect
-          options={spaceOptions}
-          value={$settingsPrefs.entranceSoundSpaceId}
-          label="Ses paneli sunucu seçici"
-          onChange={(v) => settingsPrefs.update({ entranceSoundSpaceId: v })}
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kanal giriş sesi</div>
-          <div class="veil-settings-row-desc">Ses kanalına katıldığında otomatik çalınacak kısa ses efekti.</div>
-        </div>
-        <VeilSelect
-          options={entranceSoundOptions}
-          value={$settingsPrefs.entranceSoundId}
-          label="Kanal giriş sesi"
-          onChange={(v) => settingsPrefs.update({ entranceSoundId: v })}
-        />
-      </div>
-    </div>
-
-    <!-- ── GELİŞMİŞ & SIFIRLAMA ───────────────────────────────────────── -->
-    <div class="veil-settings-group" id="av-advanced">
-      <div class="veil-settings-group-label">Gelişmiş</div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Zayıflatma (Konuşurken diğer sesleri kıs)</div>
-          <div class="veil-settings-row-desc">
-            Sen veya başkası konuşurken diğer ses efektlerinin ve medya düzeyinin kısılma oranı (%{$settingsPrefs.attenuationPercent}).
-          </div>
-        </div>
-        <div class="veil-range-wrap">
-          <input
-            type="range"
-            min="0"
-            max="100"
-            step="5"
-            value={$settingsPrefs.attenuationPercent}
-            aria-label="Ses zayıflatma oranı"
-            oninput={(e) => settingsPrefs.update({ attenuationPercent: Number(e.currentTarget.value) })}
-          />
-          <span class="veil-range-val">%{$settingsPrefs.attenuationPercent}</span>
-        </div>
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Video Donanım Hızlandırması (H.264 / VP8)</div>
-          <div class="veil-settings-row-desc">Kamera ve ekran paylaşımı kodlamasında GPU ivmelendirmesini kullan.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.hardwareAcceleration}
-          onChange={(v) => settingsPrefs.update({ hardwareAcceleration: v })}
-          label="Donanım hızlandırma"
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Ses / Yayın Hata Bulma Tanılaması</div>
-          <div class="veil-settings-row-desc">WebRTC istatistik ve paket kaybı teşhis bilgilerini yerel olarak kaydet.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.audioDiagnostics}
-          onChange={(v) => settingsPrefs.update({ audioDiagnostics: v })}
-          label="Hata bulma tanılaması"
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Ses Alt Sistemi</div>
-          <div class="veil-settings-row-desc">Ses yakalama ve oynatma için kullanılacak sürücü profili.</div>
-        </div>
-        <VeilSelect
-          options={[
-            { value: 'standard', label: 'Standart (Önerilen)' },
-            { value: 'legacy', label: 'Eski Uyumluluk Modu' },
-            { value: 'experimental', label: 'Deneysel Düşük Gecikme' },
-          ]}
-          value={$settingsPrefs.avSubsystem}
-          label="Ses alt sistemi"
-          onChange={(v) => settingsPrefs.update({ avSubsystem: v as AvSubsystem })}
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Tüm Ses ve Görüntü Ayarlarını sıfırla</div>
-          <div class="veil-settings-row-desc">
-            Mikrofon, kamera, gürültü bastırma, yayın kalitesi ve ses paneli tercihlerini varsayılana döndürür.
-          </div>
-        </div>
-        <button type="button" class="btn btn-danger btn-sm" onclick={() => void resetAllAudioVideo()}>
-          <Icon name="refresh-cw" size={14} />
-          Tüm Ayarları Sıfırla
-        </button>
-      </div>
-    </div>
-
-    <p class="veil-settings-row-desc veil-note">
-      Cihaz ve ses tercihleri uygulama ayarlarına kaydedilir.
-    </p>
+      </details>
   {/if}
 </section>
 

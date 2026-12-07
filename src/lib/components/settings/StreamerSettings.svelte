@@ -8,8 +8,25 @@
     maskInviteLink,
     maskText,
   } from '$lib/stores/streamerMode';
+  import {
+    privacyShield,
+    isScreenShareActive,
+    revealedSecretsStore,
+  } from '$lib/stores/privacyShield';
+  import { toastStore } from '$lib/stores/notifications';
   import Icon, { type IconName } from '$lib/components/ui/Icon.svelte';
   import Toggle from '$lib/components/ui/Toggle.svelte';
+  import VeilSelect from '$lib/components/ui/VeilSelect.svelte';
+
+  const DEMO_SECRET = 'ldchat-ornek-gizli-anahtar';
+  const demoRevealed = $derived.by(() => {
+    void $revealedSecretsStore;
+    return privacyShield.isSecretRevealed('demo-test-secret');
+  });
+  const demoSecretDisplay = $derived.by(() => {
+    void $revealedSecretsStore;
+    return privacyShield.formatSecret(DEMO_SECRET, 'demo-test-secret');
+  });
 
   const presets: { id: StreamerPreset; title: string; desc: string; icon: IconName }[] = [
     {
@@ -46,62 +63,108 @@
   ];
 </script>
 
-<div class="veil-streamer-pane">
-  <!-- ── Master Toggle Card ───────────────────────────────────── -->
-  <div class="veil-streamer-master" class:enabled={$streamerMode.enabled}>
-    <div class="veil-streamer-master-left">
-      <div class="veil-streamer-master-icon" class:enabled={$streamerMode.enabled}>
-        <Icon name="shield" size={22} />
-      </div>
-      <div class="veil-streamer-master-info">
-        <div class="veil-streamer-master-title">Yayıncı Modu</div>
-        <div class="veil-streamer-master-sub">
-          Canlı yayın ve ekran paylaşımı sırasında kişisel bilgileri otomatik sansürler.
+<section aria-labelledby="yayinci-title">
+  <h2 class="veil-settings-title" id="yayinci-title">Yayıncı Modu</h2>
+
+  <div class="veil-streamer-pane">
+    <!-- ── Master Toggle Card ───────────────────────────────────── -->
+    <div class="veil-streamer-master" class:enabled={$streamerMode.enabled || $isScreenShareActive}>
+      <div class="veil-streamer-master-left">
+        <div class="veil-streamer-master-icon" class:enabled={$streamerMode.enabled || $isScreenShareActive}>
+          <Icon name="shield" size={22} />
+        </div>
+        <div class="veil-streamer-master-info">
+          <div class="veil-streamer-master-title">Yayıncı Modu</div>
+          <div class="veil-streamer-master-sub">
+            Yayın ve ekran paylaşımında kişisel bilgileri otomatik sansürler.
+          </div>
         </div>
       </div>
+      <Toggle
+        checked={$streamerMode.enabled}
+        onChange={(v) => streamerMode.setEnabled(v)}
+        label="Yayıncı Modu"
+      />
     </div>
-    <Toggle
-      checked={$streamerMode.enabled}
-      onChange={(v) => streamerMode.setEnabled(v)}
-      label="Yayıncı Modu"
-    />
-  </div>
 
-  <!-- ── Auto-Enable Row ───────────────────────────────────────── -->
-  <div class="veil-settings-row">
-    <div class="veil-settings-row-info">
-      <div class="veil-settings-row-label">
-        <Icon name="monitor" size={15} />
-        <span>Ekran Paylaşımında Otomatik Başlat</span>
+    <!-- ── Ekran Paylaşımı Otomasyonu ve Kalkanı ────────────────── -->
+    <div class="veil-settings-row">
+      <div class="veil-settings-row-info">
+        <div class="veil-settings-row-label">
+          <Icon name="monitor" size={15} />
+          <span>Ekran Paylaşımında Otomatik Başlat</span>
+        </div>
+        <div class="veil-settings-row-desc">
+          Ekran paylaşımı açıldığında Yayıncı Modu kendiliğinden devreye girer.
+        </div>
       </div>
-      <div class="veil-settings-row-desc">
-        Ekran paylaşımına başladığında Yayıncı Modu kendiliğinden aktif olur.
-      </div>
+      <Toggle
+        checked={$streamerMode.autoEnableOnScreenShare}
+        onChange={(v) => streamerMode.updateSetting('autoEnableOnScreenShare', v)}
+        label="Ekran Paylaşımında Otomatik Başlat"
+      />
     </div>
-    <Toggle
-      checked={$streamerMode.autoEnableOnScreenShare}
-      onChange={(v) => streamerMode.updateSetting('autoEnableOnScreenShare', v)}
-      label="Ekran Paylaşımında Otomatik Başlat"
-    />
-  </div>
 
-  <!-- ── Auto-Disable Row ──────────────────────────────────────── -->
-  <div class="veil-settings-row">
-    <div class="veil-settings-row-info">
-      <div class="veil-settings-row-label">
-        <Icon name="screen" size={15} />
-        <span>Ekran Paylaşımı Bitince Otomatik Kapat</span>
+    <div class="veil-settings-row">
+      <div class="veil-settings-row-info">
+        <div class="veil-settings-row-label">
+          <Icon name="screen" size={15} />
+          <span>Ekran Paylaşımı Bitince Otomatik Kapat</span>
+        </div>
+        <div class="veil-settings-row-desc">
+          Ekran paylaşımı sona erdiğinde otomatik açılan koruma kapanır.
+        </div>
       </div>
-      <div class="veil-settings-row-desc">
-        Ekran paylaşımı sona erdiğinde Yayıncı Modu kendiliğinden kapanır.
-      </div>
+      <Toggle
+        checked={$streamerMode.autoDisableOnScreenShareEnd}
+        onChange={(v) => streamerMode.updateSetting('autoDisableOnScreenShareEnd', v)}
+        label="Ekran Paylaşımı Bitince Otomatik Kapat"
+      />
     </div>
-    <Toggle
-      checked={$streamerMode.autoDisableOnScreenShareEnd}
-      onChange={(v) => streamerMode.updateSetting('autoDisableOnScreenShareEnd', v)}
-      label="Ekran Paylaşımı Bitince Otomatik Kapat"
-    />
-  </div>
+
+    <div class="veil-settings-row">
+      <div class="veil-settings-row-info">
+        <div class="veil-settings-row-label">
+          <Icon name="shield" size={15} />
+          <span>Ekran Paylaşımı Kalkanı</span>
+        </div>
+        <div class="veil-settings-row-desc">
+          Parolaları, kurtarma kodlarını ve cihaz kimliklerini ekranda otomatik gizler.
+        </div>
+      </div>
+      <Toggle
+        checked={$privacyShield.autoShieldEnabled}
+        onChange={(v) => {
+          privacyShield.setMasterToggle(v);
+          toastStore.info(v ? 'Ekran paylaşımı kalkanı açıldı.' : 'Ekran paylaşımı kalkanı kapatıldı.');
+        }}
+        label="Ekran paylaşımı kalkanı"
+      />
+    </div>
+
+    {#if $privacyShield.autoShieldEnabled}
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Açılan Sırları Otomatik Kilitle</div>
+          <div class="veil-settings-row-desc">
+            Geçici olarak gösterilen kimlik ve kodları süre dolunca yeniden gizler.
+          </div>
+        </div>
+        <VeilSelect
+          options={[
+            { value: '0', label: 'Manuel (Kapatma)' },
+            { value: '3', label: '3 saniye' },
+            { value: '5', label: '5 saniye (Önerilen)' },
+            { value: '10', label: '10 saniye' },
+            { value: '15', label: '15 saniye' },
+            { value: '30', label: '30 saniye' },
+          ]}
+          value={String($privacyShield.autoHideTimeoutSeconds)}
+          label="Otomatik kilitleme süresi"
+          onChange={(v) => privacyShield.updateConfig('autoHideTimeoutSeconds', Number(v))}
+        />
+      </div>
+    {/if}
 
   <!-- ── Privacy Profile Presets ──────────────────────────────── -->
   <div class="veil-streamer-section">
@@ -139,14 +202,17 @@
       <span class="veil-section-title">Sansür Stili</span>
       <span class="veil-section-hint">Gizlenen verinin görünüm biçimi</span>
     </div>
-    <div class="veil-mask-pills">
+          <div class="veil-mask-pills">
       {#each maskStyles as style (style.id)}
         {@const isActive = $streamerMode.maskStyle === style.id}
         <button
           type="button"
           class="veil-mask-pill"
           class:active={isActive}
-          onclick={() => streamerMode.setMaskStyle(style.id)}
+          onclick={() => {
+            streamerMode.setMaskStyle(style.id);
+            privacyShield.updateConfig('maskStyle', style.id);
+          }}
         >
           <span class="veil-mask-pill-label">{style.label}</span>
           <span class="veil-mask-pill-preview style-{style.id}">{style.preview}</span>
@@ -195,6 +261,22 @@
           {$streamerMode.enabled && $streamerMode.hideDmContent ? maskText('Gizli: 8941-secret') : 'Gizli: 8941-secret'}
         </span>
       </div>
+      <div class="veil-sim-row">
+        <span class="veil-sim-key">Kalkan Testi</span>
+        <span style="display:inline-flex;align-items:center;gap:8px;justify-content:flex-end;">
+          <span class="veil-sim-val veil-mono" data-auto-protect="secret" data-revealed={demoRevealed}>
+            {demoSecretDisplay}
+          </span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            onclick={() => privacyShield.toggleSecret('demo-test-secret')}
+            title={demoRevealed ? 'Gizle' : 'Geçici olarak göster'}
+          >
+            <Icon name={demoRevealed ? 'eye-off' : 'eye'} size={13} />
+          </button>
+        </span>
+      </div>
     </div>
   </div>
 
@@ -206,20 +288,24 @@
     <div class="veil-toggles-list">
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Hesap & Güvenlik Bilgilerini Gizle</div>
-          <div class="veil-settings-row-desc">E-posta, kurtarma kelimeleri ve hesap tokenları.</div>
+          <div class="veil-settings-row-label">Hesap &amp; Güvenlik Bilgilerini Gizle</div>
+          <div class="veil-settings-row-desc">E-posta, kurtarma kodları ve parolaları gizler.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideAccountDetails}
-          onChange={(v) => streamerMode.updateSetting('hideAccountDetails', v)}
+          onChange={(v) => {
+            streamerMode.updateSetting('hideAccountDetails', v);
+            privacyShield.updateConfig('protectEmailsAndIds', v);
+            privacyShield.updateConfig('protectPasswordsAndKeys', v);
+          }}
           label="Hesap bilgilerini gizle"
         />
       </div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kullanıcı & Cihaz Kimliklerini Gizle</div>
-          <div class="veil-settings-row-desc">Benzersiz kullanıcı ID'leri, parmak izleri ve benzersiz kimlik kodları.</div>
+          <div class="veil-settings-row-label">Kullanıcı &amp; Cihaz Kimliklerini Gizle</div>
+          <div class="veil-settings-row-desc">Kullanıcı ve cihaz kimliği kodlarını sansürler.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideUserIds}
@@ -231,11 +317,14 @@
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Davet Bağlantılarını Gizle</div>
-          <div class="veil-settings-row-desc">Topluluk davet linkleri ve özel bağlantılar.</div>
+          <div class="veil-settings-row-desc">Sunucu davet linklerini yayınlarda gizler.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideInviteLinks}
-          onChange={(v) => streamerMode.updateSetting('hideInviteLinks', v)}
+          onChange={(v) => {
+            streamerMode.updateSetting('hideInviteLinks', v);
+            privacyShield.updateConfig('protectInvites', v);
+          }}
           label="Davet bağlantılarını gizle"
         />
       </div>
@@ -290,20 +379,23 @@
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Medya & Ekleri Bulanıklaştır</div>
-          <div class="veil-settings-row-desc">Resim ve video ekleri fareyle üzerine gelinene kadar sansürlü kalır.</div>
+          <div class="veil-settings-row-label">Medya &amp; Ekleri Bulanıklaştır</div>
+          <div class="veil-settings-row-desc">Görsel ve video ekleri üzerine gelinene kadar bulanık kalır.</div>
         </div>
         <Toggle
           checked={$streamerMode.blurMediaAttachments}
-          onChange={(v) => streamerMode.updateSetting('blurMediaAttachments', v)}
+          onChange={(v) => {
+            streamerMode.updateSetting('blurMediaAttachments', v);
+            privacyShield.updateConfig('blurMediaOnShare', v);
+          }}
           label="Medyaları bulanıklaştır"
         />
       </div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Sistem & Tanılama Log Yollarını Gizle</div>
-          <div class="veil-settings-row-desc">Hata günlükleri, yerel dosya yolları ve IP adresleri.</div>
+          <div class="veil-settings-row-label">Sistem &amp; Tanılama Log Yollarını Gizle</div>
+          <div class="veil-settings-row-desc">Yerel dosya yollarını ve teknik kayıtları gizler.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideSystemDiagnostics}
@@ -315,12 +407,13 @@
   </div>
 
   <div class="veil-reset-footer">
-    <button type="button" class="btn btn-ghost btn-sm" onclick={() => streamerMode.resetToDefaults()}>
+    <button type="button" class="btn btn-ghost btn-sm" onclick={() => { streamerMode.resetToDefaults(); privacyShield.resetToDefaults(); }}>
       <Icon name="arrow-left" size={13} />
       <span>Varsayılana Sıfırla</span>
     </button>
   </div>
-</div>
+  </div>
+</section>
 
 <style>
   .veil-streamer-pane {

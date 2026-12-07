@@ -54,19 +54,19 @@
 </script>
 
 <section aria-labelledby="windows-settings-title">
-  <h2 class="veil-settings-title" id="windows-settings-title">Windows Ayarları</h2>
+  <h2 class="veil-settings-title" id="windows-settings-title">Sistem ve Geliştirici</h2>
 
   {#if loading}
     <div class="veil-spinner" style="margin:2rem auto;"></div>
   {:else}
     <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Sistem Başlangıcı & Tepsi Davranışı</div>
+      <div class="veil-settings-group-label">Sistem Başlangıcı</div>
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Windows ile Otomatik Başlat</div>
           <div class="veil-settings-row-desc">
-            Bilgisayarınızı açtığınızda LD Chat'i otomatik olarak başlatır (HKCU Başlangıç kaydı).
+            Bilgisayar açıldığında LD Chat otomatik başlar.
           </div>
         </div>
         <Toggle
@@ -78,15 +78,15 @@
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kapatınca Sistem Tepsisine Küçült</div>
+          <div class="veil-settings-row-label">Sistem Tepsisine Küçült</div>
           <div class="veil-settings-row-desc">
-            Pencere kapatıldığında uygulamayı tamamen kapatmak yerine sağ alttaki tepside çalışmaya devam ettirir.
+            Pencere kapatıldığında uygulama arka planda çalışmayı sürdürür.
           </div>
         </div>
         <Toggle
           checked={minimizeToTray}
           onChange={(v) => void applyStartup(startOnLogin, v, false)}
-          label="Kapatınca Sistem Tepsisine Küçült"
+          label="Sistem Tepsisine Küçült"
         />
       </div>
     </div>

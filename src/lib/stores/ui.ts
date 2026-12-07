@@ -579,7 +579,13 @@ function createUiStore() {
       const storedOpacity = parseFloat(localStorage.getItem(userBgKey('veilanon-bg-opacity')) || '0.26');
       const customThemeName = localStorage.getItem('veilanon-custom-theme-name') || 'Kişisel Tema';
       const { playlists, activeId } = loadNamedPlaylists(activeUserId);
-      const restoredSettingsTab = localStorage.getItem('veilanon-settings-tab');
+      const normalizeSettingsTab = (tab: string | null | undefined): string => {
+        if (!tab) return 'account';
+        if (tab === 'security' || tab === 'messaging-permissions') return 'privacy';
+        if (tab === 'windows' || tab === 'developer') return 'system';
+        return tab;
+      };
+      const restoredSettingsTab = normalizeSettingsTab(localStorage.getItem('veilanon-settings-tab'));
 
       update(s => {
         const next = {
@@ -676,14 +682,25 @@ function createUiStore() {
 
     openModal(modal: Modal, data?: unknown) {
       update(s => {
+        const normalizeTab = (t: string) =>
+          t === 'security' || t === 'messaging-permissions'
+            ? 'privacy'
+            : t === 'windows' || t === 'developer'
+              ? 'system'
+              : t;
         const tab = (data as { tab?: string } | null)?.tab;
         if (tab && modal === 'settings') {
-          localStorage.setItem('veilanon-settings-tab', tab);
-          return { ...s, openModal: modal, modalData: data ?? null, settingsTab: tab };
+          const normalized = normalizeTab(tab);
+          localStorage.setItem('veilanon-settings-tab', normalized);
+          return { ...s, openModal: modal, modalData: data ?? null, settingsTab: normalized };
         }
         if (modal === 'settings') {
           const restored = localStorage.getItem('veilanon-settings-tab');
-          if (restored) return { ...s, openModal: modal, modalData: data ?? null, settingsTab: restored };
+          if (restored) {
+            const normalized = normalizeTab(restored);
+            if (normalized !== restored) localStorage.setItem('veilanon-settings-tab', normalized);
+            return { ...s, openModal: modal, modalData: data ?? null, settingsTab: normalized };
+          }
         }
         return { ...s, openModal: modal, modalData: data ?? null };
       });
@@ -743,8 +760,14 @@ function createUiStore() {
     },
 
     setSettingsTab(tab: string) {
-      localStorage.setItem('veilanon-settings-tab', tab);
-      update(s => ({ ...s, settingsTab: tab }));
+      const normalized =
+        tab === 'security' || tab === 'messaging-permissions'
+          ? 'privacy'
+          : tab === 'windows' || tab === 'developer'
+            ? 'system'
+            : tab;
+      localStorage.setItem('veilanon-settings-tab', normalized);
+      update(s => ({ ...s, settingsTab: normalized }));
     },
 
     setPresence(presence: Presence) {
