@@ -13,6 +13,7 @@ pub mod media;
 pub mod messages;
 pub mod mls;
 pub mod privacy_tools;
+pub mod saved_accounts;
 pub mod settings;
 pub mod social;
 pub mod soundboard;

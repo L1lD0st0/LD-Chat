@@ -34,6 +34,8 @@ pub struct CreateIdentityInput {
 pub struct LoginCredentialsInput {
     pub username: String,
     pub passphrase: String,
+    /// Save the password in the OS keyring + a saved-account card.
+    pub save_credentials_on_device: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -811,7 +813,7 @@ pub async fn login_with_credentials(
         ).ok().flatten()
     };
 
-    Ok(IdentityResponse {
+    let response = IdentityResponse {
         id: identity.id.to_string(),
         username: identity.username,
         display_name: identity.display_name,
@@ -822,7 +824,15 @@ pub async fn login_with_credentials(
         public_key: public,
         recovery_code: None,
         custom_status,
-    })
+    };
+
+    if input.save_credentials_on_device.unwrap_or(false) {
+        if let Err(err) = super::saved_accounts::remember(state.inner(), &response, &input.passphrase).await {
+            tracing::warn!("Could not save account to OS keyring: {err}");
+        }
+    }
+
+    Ok(response)
 }
 
 /// Update the local identity's display name / avatar hash (profile edit).
@@ -1101,6 +1111,17 @@ pub async fn update_profile(
             let _ = network.api.upsert("presence", &pres_payload, "user_id").await;
         }
     }
+
+    super::saved_accounts::sync_profile(
+        state.inner(),
+        &identity_id.to_string(),
+        &old_username,
+        &target_username,
+        display_name,
+        target_avatar.as_deref(),
+        target_profile_gradient.as_deref(),
+    )
+    .await;
 
     let _ = state.app.emit(
         "user:updated",
@@ -2348,6 +2369,8 @@ pub async fn reset_identity(state: State<'_, AppState>) -> Result<(), VeilError>
     state.keystore.clear_cached_secrets();
     let _ = state.keystore.clear_auto_unlock();
     let _ = state.keystore.delete_keys();
+
+    super::saved_accounts::wipe_all(state.inner()).await;
 
     {
         let db = state.db.read().await;

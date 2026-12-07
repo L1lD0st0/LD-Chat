@@ -144,6 +144,31 @@ function createAuthStore() {
       } catch { /* best-effort: yerel durum korunur */ }
     },
 
+    /** One-click login from an OS-keyring saved account; password stays in Rust. */
+    async loginWithSavedAccount(username: string, rememberSession = false) {
+      update(s => ({ ...s, loading: true, error: null }));
+      try {
+        const response = await invoke<IdentityInfo>('login_with_saved_account', {
+          username,
+          rememberSession,
+        });
+        uiStore.loadUserTheme(response.id);
+        update(s => ({
+          ...s,
+          isAuthenticated: true,
+          identity: response,
+          loading: false,
+          error: null,
+        }));
+        void this.refreshRemoteProfile();
+        return response;
+      } catch (err) {
+        const error = String(err);
+        update(s => ({ ...s, loading: false, error }));
+        throw new Error(error);
+      }
+    },
+
     async createIdentity(username: string, displayName: string, passphrase: string, rememberMe = false) {
       update(s => ({ ...s, loading: true, error: null }));
       try {
@@ -170,11 +195,11 @@ function createAuthStore() {
       }
     },
 
-    async loginWithCredentials(username: string, passphrase: string, rememberMe = false) {
+    async loginWithCredentials(username: string, passphrase: string, rememberMe = false, savePassword = false) {
       update(s => ({ ...s, loading: true, error: null }));
       try {
         const response = await invoke<IdentityInfo>('login_with_credentials', {
-          input: { username, passphrase }
+          input: { username, passphrase, saveCredentialsOnDevice: savePassword }
         });
         if (rememberMe) {
           await invoke('set_auto_unlock', { enabled: true, passphrase }).catch(() => {});

@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, auth, bots, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
+use commands::{activity, auth, bots, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -510,6 +510,9 @@ pub fn run() {
             soundboard::fetch_myinstants,
             watch::resolve_watch_media,
             auth::banner_public_url,
+            saved_accounts::list_saved_accounts,
+            saved_accounts::login_with_saved_account,
+            saved_accounts::forget_saved_account,
             spaces::channels_update_overrides,
             spaces::channels_get_overrides,
             spaces::invites_create,

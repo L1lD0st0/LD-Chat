@@ -1,5 +1,8 @@
-<script lang="ts">
+﻿<script lang="ts">
   import { authStore } from '$lib/stores/auth';
+  import { invoke } from '@tauri-apps/api/core';
+  import { tick } from 'svelte';
+  import { getProfileGradient } from '$lib/constants/profileGradients';
   import type { IdentityHint } from '$lib/api/tauri';
   import Icon from '$lib/components/ui/Icon.svelte';
   import Avatar from '$lib/components/ui/Avatar.svelte';
@@ -36,8 +39,58 @@
   let showNewPass    = $state(false);
   let loading        = $state(false);
   let error          = $state<string | null>(null);
+  let savedAccounts  = $state<Array<{ accountKey: string; username: string; displayName: string; avatarHash: string | null; profileGradient: string | null; hasSavedPassword: boolean }>>([]);
+  let showCredentialForm = $state(true);
+  let savedBusy      = $state<string | null>(null);
+  let rememberPassword = $state(false);
+  let passEl         = $state<HTMLInputElement | null>(null);
 
-  // Identity badge — prefer the prop, fall back to the store hint
+  async function loadSavedAccounts() {
+    try {
+      const rows = await invoke<typeof savedAccounts>('list_saved_accounts');
+      savedAccounts = Array.isArray(rows) ? rows.filter((r) => r.hasSavedPassword) : [];
+      if (savedAccounts.length > 0) { showCredentialForm = false; mode = 'credentials'; }
+    } catch {
+      savedAccounts = [];
+    }
+  }
+
+  async function loginSaved(account: (typeof savedAccounts)[number]) {
+    if (savedBusy) return;
+    savedBusy = account.username;
+    error = null;
+    try {
+      await authStore.loginWithSavedAccount(account.username, rememberMe);
+      recoveryAcknowledged.set(true);
+    } catch (err) {
+      const message = String(err);
+      if (message.includes('INVALID_SAVED_CREDENTIALS')) {
+        showCredentialForm = true;
+        username = account.username;
+        error = 'KayÄ±tlÄ± ÅŸifre artÄ±k geÃ§erli deÄŸil. LÃ¼tfen gÃ¼ncel ÅŸifreni gir.';
+        await tick();
+        passEl?.focus();
+      } else {
+        handleError(err);
+      }
+    } finally {
+      savedBusy = null;
+    }
+  }
+
+  async function forgetSaved(event: MouseEvent, account: (typeof savedAccounts)[number]) {
+    event.stopPropagation();
+    if (!confirm('Bu hesabÄ± cihazdan unutmak istiyor musun?')) return;
+    try {
+      await invoke('forget_saved_account', { username: account.username });
+      savedAccounts = savedAccounts.filter((a) => a.accountKey !== account.accountKey);
+      if (savedAccounts.length === 0) showCredentialForm = true;
+    } catch {
+      toastStore.error('Hesap cihazdan unutulamadÄ±.');
+    }
+  }
+
+  // Identity badge â€” prefer the prop, fall back to the store hint
   let hint        = $state<IdentityHint | null>(null);
   let hintFetched = $state(false);
 
@@ -119,37 +172,37 @@
   function handleError(err: unknown) {
     const raw = String(err).replace(/^Error:\s*/, '');
     const msg = raw.toLowerCase();
-    if (msg.includes('rate limit') || msg.includes('ratelimit') || msg.includes('çok fazla deneme')) {
-      error = 'Çok fazla hatalı deneme yapıldı. Lütfen biraz bekleyip tekrar deneyin.';
+    if (msg.includes('rate limit') || msg.includes('ratelimit') || msg.includes('Ã§ok fazla deneme')) {
+      error = 'Ã‡ok fazla hatalÄ± deneme yapÄ±ldÄ±. LÃ¼tfen biraz bekleyip tekrar deneyin.';
       startCooldown();
     } else if (raw.includes('Invalid input:')) {
       error = raw.replace('Invalid input:', '').trim();
     } else if (
       msg.includes('invalid passphrase') ||
-      msg.includes('parola hatalı') ||
-      msg.includes('hatalı veya geçersiz') ||
+      msg.includes('parola hatalÄ±') ||
+      msg.includes('hatalÄ± veya geÃ§ersiz') ||
       msg.includes('invalid login credentials') ||
       msg.includes('invalid credentials')
     ) {
-      error = 'Kullanıcı adı veya parola hatalı. Lütfen bilgilerinizi kontrol edin.';
+      error = 'KullanÄ±cÄ± adÄ± veya parola hatalÄ±. LÃ¼tfen bilgilerinizi kontrol edin.';
     } else if (
       msg.includes('recovery code invalid') ||
       msg.includes('invalid recovery code') ||
       msg.includes('kurtarma kodu') ||
       msg.includes('expired')
     ) {
-      error = 'Kurtarma kodu geçersiz veya hatalı. Lütfen kurtarma kodunuzu kontrol edip tekrar deneyin.';
-    } else if (msg.includes('identity not found') || msg.includes('kayıtlı bir kimlik bulunamadı')) {
-      error = 'Kayıtlı bir kimlik bulunamadı. Kullanıcı adı ve parolanızla giriş yapabilir veya yeni bir kimlik oluşturabilirsiniz.';
+      error = 'Kurtarma kodu geÃ§ersiz veya hatalÄ±. LÃ¼tfen kurtarma kodunuzu kontrol edip tekrar deneyin.';
+    } else if (msg.includes('identity not found') || msg.includes('kayÄ±tlÄ± bir kimlik bulunamadÄ±')) {
+      error = 'KayÄ±tlÄ± bir kimlik bulunamadÄ±. KullanÄ±cÄ± adÄ± ve parolanÄ±zla giriÅŸ yapabilir veya yeni bir kimlik oluÅŸturabilirsiniz.';
     } else {
-      error = humanizeError(err, 'Giriş işlemi tamamlanamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.');
+      error = humanizeError(err, 'GiriÅŸ iÅŸlemi tamamlanamadÄ±. LÃ¼tfen bilgilerinizi kontrol edip tekrar deneyin.');
     }
   }
 
   async function unlock() {
     if (!canSubmit) return;
     if (mode === 'recover' && newPass !== confirmNewPass) {
-      error = 'Yeni parolalar birbiriyle eşleşmiyor.';
+      error = 'Yeni parolalar birbiriyle eÅŸleÅŸmiyor.';
       return;
     }
     error = null;
@@ -158,7 +211,7 @@
       if (mode === 'pass') {
         await authStore.loadIdentity(pass, rememberMe);
       } else if (mode === 'credentials') {
-        await authStore.loginWithCredentials(username.trim().toLowerCase(), pass, rememberMe);
+        await authStore.loginWithCredentials(username.trim().toLowerCase(), pass, rememberMe, rememberPassword);
       } else {
         const targetUser = username.trim() || hint?.username || undefined;
         await authStore.recoverIdentity(recoveryCode.trim(), newPass, targetUser);
@@ -177,13 +230,13 @@
         const clip = (await navigator.clipboard.readText()).trim();
         if (clip) {
           recoveryCode = clip;
-          toastStore.info('Kurtarma kodu panodan yapıştırıldı.');
+          toastStore.info('Kurtarma kodu panodan yapÄ±ÅŸtÄ±rÄ±ldÄ±.');
         } else {
-          toastStore.warn('Pano boş.');
+          toastStore.warn('Pano boÅŸ.');
         }
       }
     } catch {
-      toastStore.warn('Pano okunamadı — kodu Ctrl+V ile yapıştırabilirsin.');
+      toastStore.warn('Pano okunamadÄ± â€” kodu Ctrl+V ile yapÄ±ÅŸtÄ±rabilirsin.');
     }
   }
 
@@ -218,7 +271,7 @@
     <div class="ld-auth-header">
       <div class="ld-step-kicker">
         <Icon name="lock" size={12} />
-        <span>OTURUM AÇ</span>
+        <span>OTURUM AÃ‡</span>
       </div>
       <div class="ld-local-identity">
         <Avatar name={(hint.displayName || hint.username) ?? 'LD Chat'} size="md" hash={hint.avatarHash ?? null} />
@@ -234,10 +287,10 @@
     <div class="ld-auth-header">
       <div class="ld-step-kicker">
         <Icon name="key" size={12} />
-        <span>OTURUM AÇ</span>
+        <span>OTURUM AÃ‡</span>
       </div>
-      <h2 class="ld-auth-title">Mevcut Kimliğimle Giriş Yap</h2>
-      <p class="ld-auth-desc">Kullanıcı adını ve parolanı girerek hesabını bu cihaza güvenle yükle.</p>
+      <h2 class="ld-auth-title">Mevcut KimliÄŸimle GiriÅŸ Yap</h2>
+      <p class="ld-auth-desc">KullanÄ±cÄ± adÄ±nÄ± ve parolanÄ± girerek hesabÄ±nÄ± bu cihaza gÃ¼venle yÃ¼kle.</p>
     </div>
   {:else}
     <div class="ld-auth-header">
@@ -245,8 +298,8 @@
         <Icon name="shield" size={12} />
         <span>HESABI KURTAR</span>
       </div>
-      <h2 class="ld-auth-title">Hesabı Kurtar</h2>
-      <p class="ld-auth-desc">Kurtarma kodunuzla hesabınıza yeni bir parola belirleyerek erişin.</p>
+      <h2 class="ld-auth-title">HesabÄ± Kurtar</h2>
+      <p class="ld-auth-desc">Kurtarma kodunuzla hesabÄ±nÄ±za yeni bir parola belirleyerek eriÅŸin.</p>
     </div>
   {/if}
 
@@ -262,7 +315,7 @@
       <div class="ld-field">
         <div class="ld-field-head">
           <label class="ld-field-label" for="unlockPass">Parola</label>
-          <span class="ld-field-hint">Yerel kasa şifresi</span>
+          <span class="ld-field-hint">Yerel kasa ÅŸifresi</span>
         </div>
         <div class="ld-input-wrap">
           <!-- svelte-ignore a11y_autofocus -->
@@ -270,8 +323,10 @@
             id="unlockPass"
             class="ld-input has-toggle"
             type={showPass ? 'text' : 'password'}
+            bind:this={passEl}
             bind:value={pass}
-            placeholder="Parolanı gir"
+            bind:this={passEl}
+            placeholder="ParolanÄ± gir"
             autocomplete="current-password"
             spellcheck={false}
             autofocus
@@ -280,8 +335,8 @@
           <button
             type="button"
             class="ld-input-icon-btn"
-            title={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
-            aria-label={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
+            title={showPass ? 'ParolayÄ± gizle' : 'ParolayÄ± gÃ¶ster'}
+            aria-label={showPass ? 'ParolayÄ± gizle' : 'ParolayÄ± gÃ¶ster'}
             onclick={() => (showPass = !showPass)}
           >
             <Icon name={showPass ? 'eye-off' : 'eye'} size={15} />
@@ -291,8 +346,20 @@
 
       <label class="ld-remember-row">
         <input class="ld-checkbox" type="checkbox" bind:checked={rememberMe} />
-        <span>Bu cihazda beni hatırla (Açılışta parola sorma)</span>
+        <span>Bu cihazda beni hatÄ±rla (AÃ§Ä±lÄ±ÅŸta parola sorma)</span>
       </label>
+
+      <label class="ld-remember-row">
+        <input class="ld-checkbox" type="checkbox" bind:checked={rememberPassword} />
+        <span>Bu cihazda ÅŸifreyi hatÄ±rla</span>
+      </label>
+      <p class="ld-saved-hint">Ã‡Ä±kÄ±ÅŸ yapsan bile bu cihazda tek tÄ±kla tekrar giriÅŸ yapabilirsin.</p>
+
+      {#if savedAccounts.length > 0}
+        <button type="button" class="ld-text-link" style="margin-bottom:8px;" onclick={() => { showCredentialForm = false; error = null; }}>
+          <Icon name="arrow-left" size={13} /> KayÄ±tlÄ± hesaplara dÃ¶n
+        </button>
+      {/if}
 
       <div class="ld-form-actions">
         <button type="button" class="ld-btn-back" onclick={onBack}>
@@ -302,13 +369,13 @@
         <button type="submit" class="ld-btn-submit" disabled={!canSubmit}>
           {#if loading}
             <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-            <span>Açılıyor…</span>
+            <span>AÃ§Ä±lÄ±yorâ€¦</span>
           {:else if cooldown > 0}
             <Icon name="lock" size={15} />
             <span>Bekle ({cooldown} sn)</span>
           {:else}
             <Icon name="unlock" size={15} />
-            <span>Kilidi Aç</span>
+            <span>Kilidi AÃ§</span>
           {/if}
         </button>
       </div>
@@ -317,25 +384,61 @@
     <div class="ld-auth-links">
       <button type="button" class="ld-text-link" onclick={switchToCredentials}>
         <Icon name="user" size={13} />
-        <span>Farklı bir hesapla giriş yap</span>
+        <span>FarklÄ± bir hesapla giriÅŸ yap</span>
       </button>
       <button type="button" class="ld-text-link" onclick={switchToRecover}>
         <Icon name="key" size={13} />
-        <span>Parolanı mı unuttun? Kurtarma kodu ile sıfırla</span>
+        <span>ParolanÄ± mÄ± unuttun? Kurtarma kodu ile sÄ±fÄ±rla</span>
       </button>
       {#if onReset}
         <button type="button" class="ld-text-link danger" onclick={onReset}>
           <Icon name="trash" size={13} />
-          <span>Kod da mı yok? Cihazı sıfırla</span>
+          <span>Kod da mÄ± yok? CihazÄ± sÄ±fÄ±rla</span>
         </button>
       {/if}
     </div>
 
   {:else if mode === 'credentials'}
+    {#if savedAccounts.length > 0 && !showCredentialForm}
+      <div class="ld-saved-accounts">
+        <div class="ld-saved-title">KayÄ±tlÄ± Hesaplar</div>
+        {#each savedAccounts as account (account.accountKey)}
+          {@const gradient = getProfileGradient(account.profileGradient)}
+          <div
+            class="ld-saved-card"
+            role="button"
+            tabindex="0"
+            style={gradient ? `background: linear-gradient(180deg, rgba(14,17,22,.55), rgba(14,17,22,.88)), ${gradient.gradient};` : undefined}
+            onclick={() => void loginSaved(account)}
+            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void loginSaved(account); } }}
+          >
+            <Avatar name={account.displayName || account.username} size="md" hash={account.avatarHash} />
+            <div class="ld-saved-info">
+              <strong>{account.displayName || account.username}</strong>
+              <span>@{account.username}</span>
+            </div>
+            {#if savedBusy === account.username}
+              <div class="veil-spinner veil-spinner-sm" aria-label="GiriÅŸ yapÄ±lÄ±yor"></div>
+            {:else}
+              <button
+                type="button"
+                class="ld-saved-forget"
+                title="Bu cihazdan unut"
+                aria-label="Bu cihazdan unut"
+                onclick={(e) => void forgetSaved(e, account)}
+              >Ã—</button>
+            {/if}
+          </div>
+        {/each}
+        <button type="button" class="ld-saved-other" onclick={() => { showCredentialForm = true; error = null; }}>
+          BaÅŸka bir hesapla giriÅŸ yap
+        </button>
+      </div>
+    {:else}
     <form class="ld-form" onsubmit={(e) => { e.preventDefault(); unlock(); }}>
       <div class="ld-field">
         <div class="ld-field-head">
-          <label class="ld-field-label" for="loginUsername">Kullanıcı Adı</label>
+          <label class="ld-field-label" for="loginUsername">KullanÄ±cÄ± AdÄ±</label>
         </div>
         <!-- svelte-ignore a11y_autofocus -->
         <input
@@ -362,7 +465,7 @@
             class="ld-input has-toggle"
             type={showPass ? 'text' : 'password'}
             bind:value={pass}
-            placeholder="••••••••"
+            placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢"
             autocomplete="current-password"
             spellcheck={false}
             required
@@ -370,8 +473,8 @@
           <button
             type="button"
             class="ld-input-icon-btn"
-            title={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
-            aria-label={showPass ? 'Parolayı gizle' : 'Parolayı göster'}
+            title={showPass ? 'ParolayÄ± gizle' : 'ParolayÄ± gÃ¶ster'}
+            aria-label={showPass ? 'ParolayÄ± gizle' : 'ParolayÄ± gÃ¶ster'}
             onclick={() => (showPass = !showPass)}
           >
             <Icon name={showPass ? 'eye-off' : 'eye'} size={15} />
@@ -381,7 +484,7 @@
 
       <label class="ld-remember-row">
         <input class="ld-checkbox" type="checkbox" bind:checked={rememberMe} />
-        <span>Bu cihazda beni hatırla (Açılışta parola sorma)</span>
+        <span>Bu cihazda beni hatÄ±rla (AÃ§Ä±lÄ±ÅŸta parola sorma)</span>
       </label>
 
       <div class="ld-form-actions">
@@ -392,28 +495,29 @@
         <button type="submit" class="ld-btn-submit" disabled={!canSubmit}>
           {#if loading}
             <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-            <span>Giriş Yapılıyor…</span>
+            <span>GiriÅŸ YapÄ±lÄ±yorâ€¦</span>
           {:else if cooldown > 0}
             <Icon name="lock" size={15} />
             <span>Bekle ({cooldown} sn)</span>
           {:else}
-            <span>Giriş Yap</span>
+            <span>GiriÅŸ Yap</span>
             <Icon name="arrow-right" size={15} />
           {/if}
         </button>
       </div>
     </form>
+    {/if}
 
     <div class="ld-auth-links">
       {#if hint?.hasIdentity}
         <button type="button" class="ld-text-link" onclick={switchToPass}>
           <Icon name="arrow-left" size={13} />
-          <span>Cihazdaki kayıtlı hesaba dön</span>
+          <span>Cihazdaki kayÄ±tlÄ± hesaba dÃ¶n</span>
         </button>
       {/if}
       <button type="button" class="ld-text-link" onclick={switchToRecover}>
         <Icon name="shield" size={13} />
-        <span>Parolanı mı unuttun? Kurtarma kodu ile sıfırla</span>
+        <span>ParolanÄ± mÄ± unuttun? Kurtarma kodu ile sÄ±fÄ±rla</span>
       </button>
     </div>
 
@@ -421,8 +525,8 @@
     <form class="ld-form" onsubmit={(e) => { e.preventDefault(); unlock(); }}>
       <div class="ld-field">
         <div class="ld-field-head">
-          <label class="ld-field-label" for="recoveryUser">Kullanıcı Adı</label>
-          <span class="ld-field-hint">Kurtarılacak hesap</span>
+          <label class="ld-field-label" for="recoveryUser">KullanÄ±cÄ± AdÄ±</label>
+          <span class="ld-field-hint">KurtarÄ±lacak hesap</span>
         </div>
         <input
           id="recoveryUser"
@@ -458,9 +562,9 @@
             type="button"
             class="ld-paste-btn"
             onclick={pasteRecoveryCode}
-            title="Panodan kurtarma kodunu yapıştır"
+            title="Panodan kurtarma kodunu yapÄ±ÅŸtÄ±r"
           >
-            Yapıştır
+            YapÄ±ÅŸtÄ±r
           </button>
         </div>
       </div>
@@ -478,7 +582,7 @@
                 class="ld-input has-toggle"
                 type={showNewPass ? 'text' : 'password'}
                 bind:value={newPass}
-                placeholder="••••••••"
+                placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢"
                 autocomplete="new-password"
                 spellcheck={false}
                 required
@@ -486,8 +590,8 @@
               <button
                 type="button"
                 class="ld-input-icon-btn"
-                title={showNewPass ? 'Parolayı gizle' : 'Parolayı göster'}
-                aria-label={showNewPass ? 'Parolayı gizle' : 'Parolayı göster'}
+                title={showNewPass ? 'ParolayÄ± gizle' : 'ParolayÄ± gÃ¶ster'}
+                aria-label={showNewPass ? 'ParolayÄ± gizle' : 'ParolayÄ± gÃ¶ster'}
                 onclick={() => (showNewPass = !showNewPass)}
               >
                 <Icon name={showNewPass ? 'eye-off' : 'eye'} size={15} />
@@ -497,7 +601,7 @@
 
           <div class="ld-field">
             <div class="ld-field-head">
-              <label class="ld-field-label" for="confirmNewPass">Yeni Parolayı Doğrula</label>
+              <label class="ld-field-label" for="confirmNewPass">Yeni ParolayÄ± DoÄŸrula</label>
             </div>
             <input
               id="confirmNewPass"
@@ -505,7 +609,7 @@
               class:error={passMismatch}
               type={showNewPass ? 'text' : 'password'}
               bind:value={confirmNewPass}
-              placeholder="••••••••"
+              placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢"
               autocomplete="new-password"
               spellcheck={false}
               required
@@ -513,9 +617,9 @@
           </div>
         </div>
         {#if passMismatch}
-          <span class="ld-field-error" role="alert">Parolalar eşleşmiyor.</span>
+          <span class="ld-field-error" role="alert">Parolalar eÅŸleÅŸmiyor.</span>
         {/if}
-        <span class="ld-field-subhint">Kurtarma kodu doğrulandığında yeni parolanız kaydedilir ve giriş yapılır.</span>
+        <span class="ld-field-subhint">Kurtarma kodu doÄŸrulandÄ±ÄŸÄ±nda yeni parolanÄ±z kaydedilir ve giriÅŸ yapÄ±lÄ±r.</span>
       </div>
 
       <div class="ld-form-actions">
@@ -526,10 +630,10 @@
         <button type="submit" class="ld-btn-submit" disabled={!canSubmit}>
           {#if loading}
             <div class="veil-spinner veil-spinner-sm" aria-hidden="true"></div>
-            <span>Sıfırlanıyor…</span>
+            <span>SÄ±fÄ±rlanÄ±yorâ€¦</span>
           {:else}
             <Icon name="shield" size={15} />
-            <span>Parolayı Sıfırla ve Giriş Yap</span>
+            <span>ParolayÄ± SÄ±fÄ±rla ve GiriÅŸ Yap</span>
           {/if}
         </button>
       </div>
@@ -568,4 +672,35 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+
+  .ld-saved-accounts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+  .ld-saved-title { font-size: 11px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--veil-text-muted); }
+  .ld-saved-card {
+    position: relative; display: flex; align-items: center; gap: 10px;
+    min-height: 56px; padding: 9px 40px 9px 10px;
+    background: color-mix(in srgb, var(--veil-bg-surface) 88%, transparent);
+    border: 1px solid var(--veil-border-subtle); border-radius: 11px;
+    cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .ld-saved-card:hover { border-color: var(--veil-brand-border); }
+  .ld-saved-info { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
+  .ld-saved-info strong { font-size: 13px; color: var(--veil-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ld-saved-info span { font-size: 11px; color: var(--veil-text-muted); font-family: var(--font-mono); }
+  .ld-saved-forget {
+    position: absolute; top: 6px; right: 7px; width: 22px; height: 22px;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 0; border-radius: 6px; background: transparent;
+    color: var(--veil-text-muted); font-size: 15px; line-height: 1;
+    opacity: 0; cursor: pointer; transition: opacity .15s, color .15s, background .15s;
+  }
+  .ld-saved-card:hover .ld-saved-forget { opacity: 1; }
+  .ld-saved-forget:hover { color: var(--veil-danger); background: rgba(220,38,38,.1); }
+  .ld-saved-other {
+    align-self: flex-start; padding: 6px 0; border: 0; background: transparent;
+    color: var(--veil-brand); font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .ld-saved-other:hover { text-decoration: underline; }
+  .ld-saved-hint { margin: -2px 0 10px; font-size: 10.5px; line-height: 1.4; color: var(--veil-text-muted); }
 </style>
+
+

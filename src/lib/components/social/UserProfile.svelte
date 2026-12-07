@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, onDestroy } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
   import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
   import { authStore } from '$lib/stores/auth';
@@ -59,6 +60,7 @@
   const isBot = $derived(profile?.isBot === true || spaceSaysBot);
 
   let full = $state<UserProfileInfo | null>(null);
+  let profileUnlisten: (() => void) | null = null;
   let loading = $state(false);
 
   type ProfileTab = 'overview' | 'mutual_friends' | 'mutual_spaces';
@@ -225,8 +227,21 @@
       if (!isSelf) {
         void loadMutuals();
       }
+      const unlisten = await listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>(
+        'user:updated',
+        (event) => {
+          const changedId = event.payload?.id ?? event.payload?.userId ?? event.payload?.user_id;
+          if (!changedId || changedId !== profile?.userId) return;
+          // Re-fetch the remote profile so an open modal updates its gradient,
+          // banner and avatar without requiring a close/reopen.
+          void socialApi.getUserProfile(profile!.userId).then((next) => { full = next; }).catch(() => {});
+        },
+      );
+      profileUnlisten = unlisten;
     }
   });
+
+  onDestroy(() => { profileUnlisten?.(); profileUnlisten = null; });
 
   const displayName = $derived(
     isSelf
