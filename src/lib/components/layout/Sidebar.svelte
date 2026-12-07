@@ -606,7 +606,7 @@
     padding: 0 5px;
     border-radius: 999px;
     background: #dc2626;
-    border: 2px solid #090b0e;
+    border: 2px solid var(--veil-sidebar-bg);
     color: #fff;
     font-size: 10px;
     font-weight: 700;

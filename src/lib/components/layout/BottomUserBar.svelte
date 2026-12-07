@@ -450,13 +450,15 @@
 <style>
   .veil-bottom-bar {
     grid-area: bottom-user;
+    position: relative;
+    z-index: var(--z-dock);
     display: flex;
     flex-direction: column;
-    background: var(--veil-bg-void);
-    border-right: 1px solid var(--veil-border-subtle);
+    background: var(--veil-sidebar-bg);
     width: 100%;
+    min-width: 0;
     box-sizing: border-box;
-    padding: 0 8px 8px;
+    padding: 6px 8px 8px;
   }
 
   .veil-dock-unified {
@@ -467,7 +469,7 @@
     border: 1px solid var(--veil-border-subtle);
     border-radius: 10px;
     overflow: visible;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
   }
 
   .veil-dock-voice {
@@ -532,7 +534,7 @@
   .veil-dock-conn-sub {
     font-size: 11.5px;
     line-height: 1.25;
-    color: #949ba4;
+    color: var(--veil-text-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -601,7 +603,7 @@
 
   .veil-dock-line {
     height: 1px;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--veil-border-subtle);
   }
 
   .veil-dock-user {

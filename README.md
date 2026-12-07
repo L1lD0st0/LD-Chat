@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.7"><img src="https://img.shields.io/badge/release-v1.0.7-10b981?style=flat-square&logo=github" alt="Release v1.0.7" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.8"><img src="https://img.shields.io/badge/release-v1.0.8-10b981?style=flat-square&logo=github" alt="Release v1.0.8" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,11 @@
 
 ---
 
-### 🚀 LD Chat v1.0.7 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.8 Öne Çıkan Yenilikler
+- **Discord Tarzı Bütünleşik Sol Blok (10 Tema)**: Tüm 10 uygulama temasında (`app.css`) sunucu şeridi (`--veil-sidebar-bg`) ve kanal listesi (`--veil-channel-bg`) aynı yüzey tonuna eşitlendi; iki sütun arasındaki sert dikey kenarlık kaldırıldı ve `Sidebar.svelte` bildirim rozeti sınırı dinamik token'a bağlandı.
+- **Tam Genişlikte Sol Alt Kullanıcı & Ses Dock Barı (`BottomUserBar.svelte`)**: Sol alt profil ve ses bağlantı kartı artık sunucu şeridi + kanal listesinin toplam genişliğine yayılan yuvarlatılmış tek parça bir dock olarak konumlandırıldı; üst satır dinamik esnediği için ses paneli açıldığında dahi listeleri örtmez.
+
+### 📦 LD Chat v1.0.7 Öne Çıkan Yenilikler
 - **10 Tam Uyumlu Uygulama Teması (`Görünüm` Sekmesi)**: `appThemes.ts`, `AppearanceSettings.svelte` ve semantik CSS tema token'ları ile tüm arayüz yüzeylerini uyumlu şekilde dönüştüren 10 tam uygulama teması, canlı önizleme ve sıfır FOUC (`app.html` + `+layout.svelte`) başlangıç desteği.
 - **7 Yeni Profil Arka Planı Gradyanı (Toplam 27)**: `profileGradients.ts` içine eklenen `volcanic-ash`, `glacier-tulip`, `deep-emerald-steel`, `nordic-fog`, `copper-night`, `lemon-blossom` ve `night-violet` gradyanları.
 
@@ -228,7 +232,11 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.7 Highlights
+### 🚀 LD Chat v1.0.8 Highlights
+- **Discord-Style Seamless Left Block (All 10 Themes)**: Equalized `--veil-sidebar-bg` and `--veil-channel-bg` across all 10 app themes (`app.css`), removed the hard vertical divider between the server rail and channel list, and aligned badge outlines in `Sidebar.svelte`.
+- **Full-Width Bottom-Left User & Voice Dock (`BottomUserBar.svelte`)**: Spanned the bottom-left user/voice control dock across the full width of the server rail + channel list (`"bottom-user bottom-user main"`), with automatic `minmax(0, 1fr)` row sizing so scrollable lists are never covered when voice controls expand.
+
+### 📦 LD Chat v1.0.7 Highlights
 - **10 Full-App Themes (`Appearance` Tab)**: 10 harmonious end-to-end application themes across all UI surfaces (`appThemes.ts`, `AppearanceSettings.svelte`, semantic CSS tokens) with live preview and zero-FOUC startup initialization (`app.html` + `+layout.svelte`).
 - **7 New Profile Background Gradients (27 Total)**: Added `volcanic-ash`, `glacier-tulip`, `deep-emerald-steel`, `nordic-fog`, `copper-night`, `lemon-blossom`, and `night-violet` presets to `profileGradients.ts`.
 

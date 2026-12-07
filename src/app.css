@@ -68,7 +68,7 @@
   --veil-border-focus:   #10b981;
 
   /* Sidebar */
-  --veil-sidebar-bg:     #090b0e;
+  --veil-sidebar-bg:     #0e1116;
   --veil-sidebar-item:   #14181f;
   --veil-sidebar-active: #1a1f28;
   --veil-sidebar-text:   #9ca3af;
@@ -124,6 +124,7 @@ html[data-amoled="true"] {
 [data-amoled="true"]:not([data-has-custom-bg="true"]) .veil-home,
 [data-amoled="true"]:not([data-has-custom-bg="true"]) .veil-chat-header,
 [data-amoled="true"]:not([data-has-custom-bg="true"]) .veil-channel-header:not(.overlay),
+[data-amoled="true"]:not([data-has-custom-bg="true"]) .veil-bottom-bar,
 [data-amoled="true"]:not([data-has-custom-bg="true"]) .veil-bottom-user-unified {
   background-color: #000000 !important;
   background: #000000 !important;
@@ -156,12 +157,12 @@ html[data-amoled="true"] {
   --veil-border:         hsl(220, 13%, 85%);
   --veil-border-subtle:  hsl(220, 13%, 90%);
 
-  --veil-sidebar-bg:     hsl(220, 14%, 92%);
+  --veil-sidebar-bg:     hsl(220, 14%, 93%);
   --veil-sidebar-item:   hsl(220, 14%, 88%);
   --veil-sidebar-active: hsl(262, 72%, 60% / 0.12);
   --veil-sidebar-text:   hsl(220, 15%, 30%);
 
-  --veil-channel-bg:     hsl(220, 14%, 94%);
+  --veil-channel-bg:     hsl(220, 14%, 93%);
   --veil-channel-hover:  hsl(220, 13%, 88%);
   --veil-channel-active: hsl(220, 13%, 84%);
 
@@ -209,7 +210,7 @@ html[data-app-theme="ld-obsidian"] {
   --veil-brand-subtle: rgba(16, 185, 129, 0.12);
   --veil-brand-border: rgba(16, 185, 129, 0.28);
   --veil-brand-foreground: #050807;
-  --veil-sidebar-bg: #090b0e;
+  --veil-sidebar-bg: #0e1116;
   --veil-sidebar-item: #14181f;
   --veil-sidebar-active: #1a1f28;
   --veil-sidebar-text: #9ca3af;
@@ -247,7 +248,7 @@ html[data-app-theme="oled-void"] {
   --veil-brand-subtle: rgba(20, 214, 148, 0.14);
   --veil-brand-border: rgba(20, 214, 148, 0.3);
   --veil-brand-foreground: #030706;
-  --veil-sidebar-bg: #000000;
+  --veil-sidebar-bg: #06080b;
   --veil-sidebar-item: #0d1015;
   --veil-sidebar-active: #141820;
   --veil-sidebar-text: #a1a1aa;
@@ -285,7 +286,7 @@ html[data-app-theme="midnight-ocean"] {
   --veil-brand-subtle: rgba(56, 189, 248, 0.14);
   --veil-brand-border: rgba(56, 189, 248, 0.32);
   --veil-brand-foreground: #041322;
-  --veil-sidebar-bg: #07101c;
+  --veil-sidebar-bg: #0e1c2f;
   --veil-sidebar-item: #14253d;
   --veil-sidebar-active: #1a2f4d;
   --veil-sidebar-text: #9bb4d0;
@@ -323,7 +324,7 @@ html[data-app-theme="nordic-frost"] {
   --veil-brand-subtle: rgba(125, 211, 252, 0.14);
   --veil-brand-border: rgba(125, 211, 252, 0.32);
   --veil-brand-foreground: #0b1926;
-  --veil-sidebar-bg: #161b24;
+  --veil-sidebar-bg: #212836;
   --veil-sidebar-item: #283142;
   --veil-sidebar-active: #313c50;
   --veil-sidebar-text: #b0c0d6;
@@ -361,7 +362,7 @@ html[data-app-theme="emerald-forest"] {
   --veil-brand-subtle: rgba(34, 197, 94, 0.14);
   --veil-brand-border: rgba(34, 197, 94, 0.3);
   --veil-brand-foreground: #03150a;
-  --veil-sidebar-bg: #06100c;
+  --veil-sidebar-bg: #0e1f18;
   --veil-sidebar-item: #142a21;
   --veil-sidebar-active: #1a362b;
   --veil-sidebar-text: #9ac5b2;
@@ -399,7 +400,7 @@ html[data-app-theme="amethyst-dusk"] {
   --veil-brand-subtle: rgba(167, 139, 250, 0.15);
   --veil-brand-border: rgba(167, 139, 250, 0.34);
   --veil-brand-foreground: #120926;
-  --veil-sidebar-bg: #100b18;
+  --veil-sidebar-bg: #1c142b;
   --veil-sidebar-item: #241a37;
   --veil-sidebar-active: #2e2246;
   --veil-sidebar-text: #b9add6;
@@ -437,7 +438,7 @@ html[data-app-theme="amber-espresso"] {
   --veil-brand-subtle: rgba(245, 158, 11, 0.14);
   --veil-brand-border: rgba(245, 158, 11, 0.32);
   --veil-brand-foreground: #191004;
-  --veil-sidebar-bg: #120e0b;
+  --veil-sidebar-bg: #201813;
   --veil-sidebar-item: #2a2019;
   --veil-sidebar-active: #362920;
   --veil-sidebar-text: #d4b998;
@@ -475,7 +476,7 @@ html[data-app-theme="sakura-noir"] {
   --veil-brand-subtle: rgba(244, 114, 182, 0.14);
   --veil-brand-border: rgba(244, 114, 182, 0.32);
   --veil-brand-foreground: #260717;
-  --veil-sidebar-bg: #150b10;
+  --veil-sidebar-bg: #24131b;
   --veil-sidebar-item: #2e1923;
   --veil-sidebar-active: #3a202d;
   --veil-sidebar-text: #d8afc3;
@@ -513,11 +514,11 @@ html[data-app-theme="clean-daylight"] {
   --veil-brand-subtle: rgba(2, 132, 199, 0.11);
   --veil-brand-border: rgba(2, 132, 199, 0.28);
   --veil-brand-foreground: #ffffff;
-  --veil-sidebar-bg: #e6ebf2;
+  --veil-sidebar-bg: #eef2f7;
   --veil-sidebar-item: #dde4ee;
   --veil-sidebar-active: rgba(2, 132, 199, 0.14);
   --veil-sidebar-text: #334155;
-  --veil-channel-bg: #f8fafc;
+  --veil-channel-bg: #eef2f7;
   --veil-channel-hover: #edf2f7;
   --veil-channel-active: #e2e8f0;
   --veil-msg-hover: rgba(15, 23, 42, 0.04);
@@ -551,11 +552,11 @@ html[data-app-theme="arctic-pastel"] {
   --veil-brand-subtle: rgba(13, 148, 136, 0.12);
   --veil-brand-border: rgba(13, 148, 136, 0.28);
   --veil-brand-foreground: #ffffff;
-  --veil-sidebar-bg: #dfecee;
+  --veil-sidebar-bg: #e7f2f4;
   --veil-sidebar-item: #d4e7e9;
   --veil-sidebar-active: rgba(13, 148, 136, 0.15);
   --veil-sidebar-text: #2e4e54;
-  --veil-channel-bg: #f4fafa;
+  --veil-channel-bg: #e7f2f4;
   --veil-channel-hover: #e7f3f4;
   --veil-channel-active: #d7eaec;
   --veil-msg-hover: rgba(15, 36, 40, 0.04);
@@ -783,10 +784,10 @@ textarea,
   position: relative;
   display: grid;
   grid-template-columns: var(--sidebar-width) var(--channel-sidebar-width, 250px) 1fr;
-  grid-template-rows: 1fr auto;
+  grid-template-rows: minmax(0, 1fr) auto;
   grid-template-areas:
     "sidebar channels main"
-    "sidebar bottom-user main";
+    "bottom-user bottom-user main";
   height: 100%;
   width: 100%;
   min-height: 0;
@@ -803,14 +804,14 @@ textarea,
   grid-template-columns: var(--sidebar-width) var(--channel-sidebar-width, 250px) 1fr var(--member-sidebar-width, 250px);
   grid-template-areas:
     "sidebar channels main members"
-    "sidebar bottom-user main members";
+    "bottom-user bottom-user main members";
 }
 
 .veil-app.with-dm-profile {
   grid-template-columns: var(--sidebar-width) var(--channel-sidebar-width, 250px) 1fr 330px;
   grid-template-areas:
     "sidebar channels main members"
-    "sidebar bottom-user main members";
+    "bottom-user bottom-user main members";
 }
 
 .veil-main {
@@ -1099,11 +1100,11 @@ textarea,
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: var(--space-3) 0;
+  padding: var(--space-3) 0 var(--space-4);
   gap: var(--space-2);
   overflow-y: auto;
   overflow-x: hidden;
-  border-right: 1px solid var(--veil-border-subtle);
+  border-right: none;
   -webkit-app-region: no-drag;
   contain: layout style;
 }
@@ -3319,7 +3320,7 @@ select:-webkit-autofill {
   background: color-mix(in srgb, var(--veil-bg-elevated, #121824) 62%, transparent) !important;
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;
-  border-right: 1px solid rgba(255, 255, 255, 0.06) !important;
+  border-right: none !important;
 }
 
 .veil-app.veil-has-custom-bg .veil-channels,
@@ -3331,7 +3332,7 @@ select:-webkit-autofill {
   background: color-mix(in srgb, var(--veil-bg-elevated, #121824) 62%, transparent) !important;
   backdrop-filter: blur(8px) !important;
   -webkit-backdrop-filter: blur(8px) !important;
-  border-right: 1px solid rgba(255, 255, 255, 0.06) !important;
+  border-right: none !important;
 }
 
 .veil-app.veil-has-custom-bg .veil-channel-header:not(.overlay),
@@ -3402,6 +3403,14 @@ select:-webkit-autofill {
 .veil-app[data-has-custom-bg="true"] .veil-home,
 [data-has-custom-bg="true"] .veil-home {
   background: transparent !important;
+}
+
+.veil-app.veil-has-custom-bg .veil-bottom-bar,
+.veil-app[data-has-custom-bg="true"] .veil-bottom-bar,
+[data-has-custom-bg="true"] .veil-bottom-bar {
+  background: color-mix(in srgb, var(--veil-bg-elevated, #121824) 62%, transparent) !important;
+  backdrop-filter: blur(8px) !important;
+  -webkit-backdrop-filter: blur(8px) !important;
 }
 
 .veil-app.veil-has-custom-bg .veil-bottom-user-unified,
