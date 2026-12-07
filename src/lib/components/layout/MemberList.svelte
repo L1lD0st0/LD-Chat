@@ -5,6 +5,7 @@
   import { authStore } from '$lib/stores/auth';
   import { memberApi, roleApi, dmApi, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { permissionsStore } from '$lib/stores/permissions';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
   import Avatar from '../ui/Avatar.svelte';
@@ -12,7 +13,14 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
-  import { peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
+  import {
+    localActivity,
+    peerActivity,
+    initPeerActivityListener,
+    formatActivityElapsedShort,
+    type LocalActivity,
+  } from '$lib/stores/activity';
+  import { clockSeconds } from '$lib/stores/clock';
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -26,6 +34,7 @@
   const memberCache = new Map<string, MemberInfo[]>();
   const roleCache = new Map<string, RoleInfo[]>();
   let loadSeq = 0;
+  let destroyed = false;
 
   let menuOpen = $state(false);
   let menuX = $state(0);
@@ -106,7 +115,7 @@
           : Promise.all([dmApi.members(targetGroupDmId!), Promise.resolve([] as RoleInfo[])]),
         8000
       );
-      if (seq !== loadSeq) return;
+      if (destroyed || seq !== loadSeq) return;
       memberCache.set(cacheKey, nextMembers);
       if (targetSpaceId) roleCache.set(targetSpaceId, nextRoles);
       if (!sameMemberList(members, nextMembers)) members = nextMembers;
@@ -114,7 +123,7 @@
     } catch {
       // Keep whatever is on screen; a failed refresh must never blank the list.
     } finally {
-      if (seq === loadSeq) loading = false;
+      if (!destroyed && seq === loadSeq) loading = false;
     }
   }
 
@@ -138,6 +147,7 @@
 
     unlisteners.push(
       listen('roles:changed', (e: { payload?: { spaceId?: string } }) => {
+        if (destroyed) return;
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
           void refreshMembers(spaceId);
         }
@@ -146,6 +156,7 @@
 
     unlisteners.push(
       listen('members:changed', (e: { payload?: { spaceId?: string; channelId?: string } }) => {
+        if (destroyed) return;
         if ((spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) || (groupDmId && e.payload?.channelId === groupDmId)) {
           void refreshMembers(spaceId, groupDmId);
         }
@@ -154,6 +165,7 @@
 
     unlisteners.push(
       listen('presence:changed', (e: any) => {
+        if (destroyed) return;
         const p = e.payload;
         if (!p) return;
         const uid = p.user_id || p.userId;
@@ -169,18 +181,21 @@
 
     unlisteners.push(
       listen('veilanon:presence', () => {
+        if (destroyed) return;
         reloadMembers();
       })
     );
 
     unlisteners.push(
       listen('user:updated', () => {
+        if (destroyed) return;
         reloadMembers();
       })
     );
 
     unlisteners.push(
       listen('space:updated', (e: any) => {
+        if (destroyed) return;
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
           reloadMembers();
         }
@@ -189,6 +204,7 @@
 
     unlisteners.push(
       listen('veilanon:broadcast', (e: any) => {
+        if (destroyed) return;
         const payload = e.payload;
         if (payload?.type === 'presence' && payload.user_id && payload.status) {
           members = members.map((m) =>
@@ -199,6 +215,11 @@
     );
 
     return () => {
+      destroyed = true;
+      if (reloadTimer) {
+        clearTimeout(reloadTimer);
+        reloadTimer = null;
+      }
       unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {}));
     };
   });
@@ -435,7 +456,7 @@
       toastStore.success('Üye atıldı.');
       reloadMembers();
     } catch (err) {
-      toastStore.error(`Atılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye topluluktan atılamadı.'));
     }
   }
 
@@ -456,7 +477,7 @@
       toastStore.success('Üye yasaklandı.');
       reloadMembers();
     } catch (err) {
-      toastStore.error(`Yasaklanamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye yasaklanamadı.'));
     }
   }
 
@@ -477,7 +498,7 @@
       await memberApi.timeout({ spaceId, userId: m.userId, until });
       toastStore.success(n === 0 ? 'Susturma kaldırıldı.' : `${n} dakikalık susturma uygulandı.`);
     } catch (err) {
-      toastStore.error(`Susturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye susturulamadı.'));
     }
   }
 
@@ -531,10 +552,12 @@
   let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function reloadMembersImmediate() {
+    if (destroyed) return;
     await refreshMembers(spaceId, groupDmId);
   }
 
   function reloadMembers() {
+    if (destroyed) return;
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(reloadMembersImmediate, 300);
   }
@@ -546,14 +569,15 @@
       <div class="veil-member-loading"><div class="veil-spinner veil-spinner-sm"></div></div>
     {:else}
       {#each memberGroups as group (group.name)}
-        <div class="veil-member-category" style={group.color ? `color:${group.color};` : ''}>
+        <div class="veil-member-category">
           {group.name} — {group.count}
         </div>
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
-          {@const activity = $peerActivity.get(m.userId)}
+          {@const activity = (m.userId === auth.identity?.id ? $localActivity : null) ?? $peerActivity.get(m.userId) ?? null}
           {@const customStatus = (m as MemberInfo & { customStatus?: string | null }).customStatus?.trim() || ''}
-          {@const subText = activity ? activityLabel(activity) : customStatus}
+          {@const elapsed = activity ? formatActivityElapsedShort(activity.startedAt, $clockSeconds) : ''}
+          {@const fullLabel = activity ? (elapsed ? `${activityLabel(activity)} · ${elapsed}` : activityLabel(activity)) : customStatus}
           <button
             class="veil-member-row"
             class:offline={!isMemberActive(m)}
@@ -563,16 +587,25 @@
             <Avatar name={myDisplayName(m)} size="md" hash={myAvatar(m)} presence={myPresence(m)} />
             <div class="veil-member-info">
               <span class="veil-member-name-row">
-                <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
+                <span class="veil-member-name" style={roleColor ? `color:${roleColor};` : ''}>
                   {myDisplayName(m)}
                 </span>
                 {#if m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot}
                   <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
                 {/if}
               </span>
-              {#if subText}
-                <span class="veil-member-activity" title={subText}>
-                  {subText}
+              {#if activity}
+                <span class="veil-member-activity is-rich" title={fullLabel}>
+                  <span class="veil-act-dot" class:listening={activity.kind === 'listening'} aria-hidden="true"></span>
+                  <span class="veil-act-verb">{activity.kind === 'listening' ? 'Dinliyor:' : 'Oynuyor:'}</span>
+                  <span class="veil-act-title">{activity.name}</span>
+                  {#if elapsed}
+                    <span class="veil-act-time">· {elapsed}</span>
+                  {/if}
+                </span>
+              {:else if customStatus}
+                <span class="veil-member-activity" title={customStatus}>
+                  {customStatus}
                 </span>
               {/if}
             </div>
@@ -594,7 +627,8 @@
 <style>
   .veil-member-list {
     grid-area: members;
-    width: var(--member-list-width);
+    width: var(--member-sidebar-width, 250px);
+    min-width: 0;
     background: var(--veil-channel-bg);
     border-left: 1px solid var(--veil-border-subtle);
     display: flex;
@@ -604,18 +638,20 @@
   .veil-member-scroll {
     flex: 1;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 8px;
     display: flex;
     flex-direction: column;
     gap: 1px;
   }
   .veil-member-category {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
     color: var(--veil-text-muted);
     padding: 14px 8px 4px;
+    -webkit-font-smoothing: antialiased;
   }
   .veil-member-category:first-child {
     padding-top: 6px;
@@ -624,8 +660,11 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    height: 42px;
-    min-height: 42px;
+    width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    height: 48px;
+    min-height: 48px;
     padding: 0 8px;
     border: none;
     background: transparent;
@@ -634,6 +673,18 @@
     color: var(--veil-text-secondary);
     text-align: left;
     transition: background var(--t-fast), color var(--t-fast);
+  }
+  .veil-member-row :global(.veil-avatar.veil-avatar-md) {
+    width: 38px;
+    height: 38px;
+    font-size: 15px;
+  }
+  .veil-member-row :global(.veil-avatar.veil-avatar-md .veil-presence) {
+    width: 12px;
+    height: 12px;
+    border-width: 2px;
+    bottom: -1px;
+    right: -1px;
   }
   .veil-member-row:hover { background: var(--veil-channel-hover); color: var(--veil-text-primary); }
   .veil-member-info {
@@ -650,22 +701,56 @@
     min-width: 0;
   }
   .veil-member-name {
-    font-size: 14px;
-    font-weight: 500;
-    line-height: 1.2;
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 14.5px;
+    font-weight: 400;
+    line-height: 1.25;
+    letter-spacing: 0;
+    -webkit-font-smoothing: antialiased;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-member-activity {
-    font-size: 11px;
-    line-height: 1.2;
-    color: #9CA3AF;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    line-height: 1.25;
+    color: var(--veil-text-muted);
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .veil-member-row.offline { opacity: 0.55; }
+  .veil-act-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--veil-success);
+    flex-shrink: 0;
+  }
+  .veil-act-dot.listening {
+    background: var(--veil-brand);
+  }
+  .veil-act-verb {
+    color: var(--veil-text-muted);
+    flex-shrink: 0;
+  }
+  .veil-act-title {
+    color: var(--veil-text-secondary);
+    font-weight: 500;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .veil-act-time {
+    color: var(--veil-text-muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+  .veil-member-row.offline { opacity: 0.58; }
 
   .veil-bot-badge {
     background: rgba(16, 185, 129, 0.15);

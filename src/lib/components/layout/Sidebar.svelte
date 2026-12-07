@@ -4,6 +4,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore, mutedChannelsStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
@@ -208,7 +209,7 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluk silindi.');
       } catch (err) {
-        toastStore.error(`Silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluk silinemedi.'));
       }
     } else {
       const ok = await uiStore.confirm(
@@ -222,7 +223,7 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluktan ayrıldın.');
       } catch (err) {
-        toastStore.error(`Ayrılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluktan ayrılınamadı.'));
       }
     }
   }
@@ -605,7 +606,7 @@
     padding: 0 5px;
     border-radius: 999px;
     background: #dc2626;
-    border: 2px solid #090b0e;
+    border: 2px solid var(--veil-sidebar-bg);
     color: #fff;
     font-size: 10px;
     font-weight: 700;

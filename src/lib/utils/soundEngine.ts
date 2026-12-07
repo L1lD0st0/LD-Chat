@@ -18,12 +18,15 @@
 export type SoundEvent =
   | 'join'
   | 'leave'
+  | 'userLeave'
+  | 'userMoved'
   | 'mute'
   | 'unmute'
   | 'deafen'
   | 'undeafen'
   | 'message'
   | 'call_ring'
+  | 'outgoing_ring'
   | 'streamStart'
   | 'streamStop';
 
@@ -76,6 +79,17 @@ const EVENTS: Record<SoundEvent, EventDesign> = {
   join: { level: 0.95, notes: [{ f: 587.33, at: 0, dur: 0.07 }, { f: 880.0, at: 0.07, dur: 0.09 }] },
   // A4 → D4, soft falling fourth (150 ms total)
   leave: { level: 0.85, notes: [{ f: 440.0, at: 0, dur: 0.07 }, { f: 293.66, at: 0.07, dur: 0.08 }] },
+  // G4 → C4, gentle exit cue for remote participant disconnect
+  userLeave: { level: 0.8, notes: [{ f: 392.0, at: 0, dur: 0.06 }, { f: 261.63, at: 0.06, dur: 0.08 }] },
+  // D5 → F#5 → A5, soft channel-switch cue
+  userMoved: {
+    level: 0.85,
+    notes: [
+      { f: 587.33, at: 0, dur: 0.05 },
+      { f: 739.99, at: 0.05, dur: 0.06 },
+      { f: 880.0, at: 0.1, dur: 0.07 },
+    ],
+  },
   // single warm glide down, 80 ms
   mute: { level: 0.8, notes: [{ f: 520, at: 0, dur: 0.08, glideTo: 300 }] },
   // single warm glide up, 90 ms
@@ -89,10 +103,15 @@ const EVENTS: Record<SoundEvent, EventDesign> = {
     level: 0.55,
     notes: [{ f: 659.25, at: 0, dur: 0.06 }, { f: 987.77, at: 0.07, dur: 0.07 }],
   },
-  // fallback only; `/sounds/call_ring.mp3` is preferred when present
+  // fallback only; `/sounds/incoming-ring.mp3` is preferred when present
   call_ring: {
     level: 0.9,
     notes: [{ f: 659.25, at: 0, dur: 0.12 }, { f: 880.0, at: 0.16, dur: 0.16 }],
+  },
+  // fallback only; `/sounds/outgoing-ring.mp3` is preferred when present
+  outgoing_ring: {
+    level: 0.85,
+    notes: [{ f: 523.25, at: 0, dur: 0.14 }, { f: 659.25, at: 0.18, dur: 0.16 }],
   },
   // bright three-note rise related to join (160 ms)
   streamStart: {
@@ -157,6 +176,7 @@ let sinkErrorLogged = false;
 let ctx: AudioContext | null = null;
 let master: GainNode | null = null;
 let fallbackEl: HTMLAudioElement | null = null;
+let ringFallbackEl: HTMLAudioElement | null = null;
 /** Dedicated muted element used only to unlock playback in the first gesture. */
 let primeEl: HTMLAudioElement | null = null;
 let fallbackPrimed = false;
@@ -190,6 +210,13 @@ export function setSoundVolume(volume: number): void {
       master.gain.setValueAtTime(next, ctx.currentTime);
     } catch {
       // closed mid-flight
+    }
+  }
+  if (ringFallbackEl && !ringFallbackEl.paused) {
+    try {
+      ringFallbackEl.volume = next;
+    } catch {
+      // ignore
     }
   }
   if (typeof window !== 'undefined') {
@@ -531,6 +558,15 @@ function ensureFallbackElement(): HTMLAudioElement | null {
   return fallbackEl;
 }
 
+function ensureRingFallbackElement(): HTMLAudioElement | null {
+  if (typeof window === 'undefined' || typeof Audio === 'undefined') return null;
+  if (!ringFallbackEl) {
+    ringFallbackEl = new Audio();
+    ringFallbackEl.preload = 'auto';
+  }
+  return ringFallbackEl;
+}
+
 /**
  * A separate element for the one-time unlock. Priming must never share the
  * playback element: `primeFallback()` mutes and pauses its element, which would
@@ -575,19 +611,31 @@ function primeFallback(): void {
 
 // ── Bundled MP3 cues ───────────────────────────────────────────────────────
 // `static/sounds/*.mp3` is served from `/sounds/...` both in dev and in the
-// packaged build. Missing files simply fall back to the synthesized design,
-// so adding mute.mp3 / deafen.mp3 / undeafen.mp3 later needs no code change.
-const SOUND_FILES: Partial<Record<SoundEvent, string>> = {
-  join: 'voice_join',
-  leave: 'voice_leave',
-  message: 'message',
-  unmute: 'unmute',
-  call_ring: 'call_ring',
+// packaged build. Missing files simply fall back to the synthesized design.
+const SOUND_FILES: Record<SoundEvent, string> = {
+  deafen: 'deaf',
+  undeafen: 'non-deaf',
+  mute: 'muted',
+  unmute: 'non-muted',
+  join: 'incoming-user',
+  userLeave: 'user-leave',
+  userMoved: 'user-moved',
+  leave: 'deconnected',
+  streamStart: 'screen-share-start',
+  streamStop: 'screen-share-cancel',
+  call_ring: 'incoming-ring',
+  outgoing_ring: 'outgoing-ring',
+  message: 'new-message',
 };
+
+function isRingEvent(event: SoundEvent): boolean {
+  return event === 'call_ring' || event === 'outgoing_ring';
+}
 
 const bufferCache = new Map<string, AudioBuffer | null>();
 const bufferLoading = new Map<string, Promise<AudioBuffer | null>>();
 let ringSource: AudioBufferSourceNode | null = null;
+let ringGain: GainNode | null = null;
 let ringGen = 0;
 
 function loadBuffer(c: AudioContext, name: string): Promise<AudioBuffer | null> {
@@ -627,52 +675,97 @@ function warmAssets(c: AudioContext): void {
 }
 
 /** Play the bundled MP3 cue if it exists; returns false to use synthesis. */
-async function playBundled(event: SoundEvent, c: AudioContext, volume: number, expectedRingGen?: number): Promise<boolean> {
+async function playBundled(
+  event: SoundEvent,
+  c: AudioContext,
+  relativeVolume: number,
+  expectedRingGen?: number,
+): Promise<boolean> {
   const name = SOUND_FILES[event];
   if (!name) return false;
   const buffer = await loadBuffer(c, name);
   if (!buffer) return false;
-  if (event === 'call_ring' && expectedRingGen !== undefined && expectedRingGen !== ringGen) {
+  const ring = isRingEvent(event);
+  if (ring && expectedRingGen !== undefined && expectedRingGen !== ringGen) {
     return true; // stopped while awaiting decode/resume
   }
 
-  if (event === 'call_ring') stopSound('call_ring', false);
+  if (ring) stopRingInternal(false);
+  const bus = ensureMaster(c);
+  bus.gain.setValueAtTime(clampVolume(masterVolume), c.currentTime);
+
   const source = c.createBufferSource();
   source.buffer = buffer;
-  source.loop = event === 'call_ring';
+  source.loop = ring;
   const cueGain = c.createGain();
-  cueGain.gain.value = volume;
+  cueGain.gain.value = clampVolume(relativeVolume);
   source.connect(cueGain);
-  cueGain.connect(c.destination);
+  cueGain.connect(bus);
   source.start();
-  if (event === 'call_ring') {
+  if (ring) {
     ringSource = source;
+    ringGain = cueGain;
     source.onended = () => {
-      if (ringSource === source) ringSource = null;
+      if (ringSource === source) {
+        ringSource = null;
+        ringGain = null;
+      }
     };
   }
   console.info('[sfx] scheduled', event, {
     mode: 'bundled-mp3',
     file: `/sounds/${name}.mp3`,
     loop: source.loop,
-    volume,
+    volume: clampVolume(masterVolume * relativeVolume),
     state: c.state,
   });
   return true;
 }
 
-/** Stop a looping cue (currently the incoming-call ring). */
-export function stopSound(event: SoundEvent = 'call_ring', invalidateGen = true): void {
-  if (event !== 'call_ring') return;
+function stopRingInternal(invalidateGen: boolean): void {
   if (invalidateGen) ringGen++;
-  if (!ringSource) return;
-  try {
-    ringSource.stop();
-    ringSource.disconnect();
-  } catch {
-    /* already stopped */
+  if (ringSource) {
+    try {
+      ringSource.stop();
+      ringSource.disconnect();
+    } catch {
+      /* already stopped */
+    }
+    ringSource = null;
   }
-  ringSource = null;
+  if (ringGain) {
+    try {
+      ringGain.disconnect();
+    } catch {
+      /* already disconnected */
+    }
+    ringGain = null;
+  }
+  if (ringFallbackEl) {
+    try {
+      ringFallbackEl.pause();
+      ringFallbackEl.currentTime = 0;
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/** Start a looping call ringtone (`incoming` or `outgoing`). */
+export function startRing(direction: 'incoming' | 'outgoing', opts?: PlaySoundOptions): void {
+  playSound(direction === 'incoming' ? 'call_ring' : 'outgoing_ring', opts);
+}
+
+/** Immediately stop any active looping call ringtone. */
+export function stopRing(): void {
+  stopRingInternal(true);
+  console.info('[sfx] stopped ring');
+}
+
+/** Stop a looping cue (incoming/outgoing ring). */
+export function stopSound(event: SoundEvent = 'call_ring', invalidateGen = true): void {
+  if (!isRingEvent(event)) return;
+  stopRingInternal(invalidateGen);
   console.info('[sfx] stopped', event);
 }
 
@@ -680,34 +773,65 @@ function playFallback(
   event: SoundEvent,
   design: EventDesign,
   opts: PlaySoundOptions | undefined,
-  sinkId: string | null
+  sinkId: string | null,
+  expectedRingGen?: number,
 ): void {
-  const el = ensureFallbackElement();
+  const ring = isRingEvent(event);
+  if (ring && expectedRingGen !== undefined && expectedRingGen !== ringGen) return;
+
+  const el = ring ? ensureRingFallbackElement() : ensureFallbackElement();
   if (!el) {
     console.error('[sfx] yedek ses öğesi oluşturulamadı', event);
     return;
   }
   const note = design.notes[0];
-  const volume = clampVolume(masterVolume * (opts?.volume ?? 1) * design.level);
+  const volume = clampVolume(masterVolume * (opts?.volume ?? 1));
   const setter = (el as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }).setSinkId;
   if (volume <= 0) {
     console.info('[sfx] atlandı: ses seviyesi 0', event);
     return;
   }
 
+  const mp3Name = SOUND_FILES[event];
+  const playWav = () => {
+    try {
+      el.src = wavUrl(note.f);
+      el.loop = false;
+      el.muted = false;
+      el.volume = clampVolume(volume * design.level);
+      void el.play().catch((err) => {
+        console.error('[sfx] yedek ses çalınamadı', err);
+      });
+    } catch (err) {
+      console.error('[sfx] yedek ses hatası', event, err);
+    }
+  };
+
   try {
-    el.src = wavUrl(note.f);
-    el.loop = false;
+    if (ring) stopRingInternal(false);
+    el.src = mp3Name ? `/sounds/${mp3Name}.mp3` : wavUrl(note.f);
+    el.loop = ring && Boolean(mp3Name);
     el.muted = false;
-    el.volume = volume;
+    el.volume = mp3Name ? volume : clampVolume(volume * design.level);
+    el.currentTime = 0;
     if (sinkId && typeof setter === 'function') {
       void setter.call(el, sinkId).catch((err) => {
         console.error('[sfx] yedek çıkış cihazı seçilemedi', err);
       });
     }
-    console.info('[sfx] scheduled', event, { mode: 'wav-fallback', volume, sinkId });
+    console.info('[sfx] scheduled', event, {
+      mode: mp3Name ? 'html-audio-mp3' : 'wav-fallback',
+      volume: el.volume,
+      loop: el.loop,
+      sinkId,
+    });
     void el.play().catch((err) => {
-      console.error('[sfx] yedek ses çalınamadı', err);
+      if (mp3Name) {
+        console.warn('[sfx] HTMLAudio MP3 çalınamadı, WAV yedeğine düşülüyor', event, err);
+        playWav();
+      } else {
+        console.error('[sfx] yedek ses çalınamadı', err);
+      }
     });
   } catch (err) {
     console.error('[sfx] yedek ses hatası', event, err);
@@ -715,10 +839,12 @@ function playFallback(
 }
 
 async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOptions): Promise<void> {
-  const myRingGen = event === 'call_ring' ? ++ringGen : undefined;
+  const ring = isRingEvent(event);
+  const myRingGen = ring ? ++ringGen : undefined;
   // A 0% volume is a legitimate setting: produce no sound, but never throw and
   // never create an AudioContext only to schedule silence.
-  const volume = clampVolume(masterVolume * (opts?.volume ?? 1));
+  const relVol = clampVolume(opts?.volume ?? 1);
+  const volume = clampVolume(masterVolume * relVol);
   if (volume <= 0) {
     console.info('[sfx] atlandı: ses seviyesi 0', event);
     return;
@@ -726,8 +852,8 @@ async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOpti
 
   const c = getContext();
   if (!c) {
-    console.error('[sfx] AudioContext yok — WAV yedeğine geçiliyor', event);
-    playFallback(event, design, opts, null);
+    console.error('[sfx] AudioContext yok — yedek ses yoluna geçiliyor', event);
+    playFallback(event, design, opts, null, myRingGen);
     return;
   }
 
@@ -739,13 +865,13 @@ async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOpti
 
   if (running && c.state === 'running') {
     warmAssets(c);
-    if (await playBundled(event, c, volume, myRingGen)) return;
+    if (await playBundled(event, c, relVol, myRingGen)) return;
   }
 
   if (myRingGen !== undefined && myRingGen !== ringGen) return;
   if (!running || c.state !== 'running') {
-    console.warn('[sfx] AudioContext çalışmıyor — WAV yedeğine geçiliyor', event, { state: c.state });
-    playFallback(event, design, opts, sinkId);
+    console.warn('[sfx] AudioContext çalışmıyor — yedek ses yoluna geçiliyor', event, { state: c.state });
+    playFallback(event, design, opts, sinkId, myRingGen);
     return;
   }
 

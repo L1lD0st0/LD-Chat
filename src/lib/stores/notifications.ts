@@ -10,6 +10,7 @@ import { settingsApi, type NotificationPreview, type AppSettings } from '$lib/ap
 import { uiStore } from '$lib/stores/ui';
 import { streamerMode } from '$lib/stores/streamerMode';
 import { playSound } from '$lib/utils/soundEngine';
+import { sanitizeTechnicalMessage } from '$lib/utils/humanizeError';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
@@ -148,7 +149,10 @@ function normalizeToastKey(msg: string): string {
 
 function addToast(type: ToastType, message: string, duration = 4000, action?: ToastAction) {
   if (!message || !message.trim()) return '';
-  const cleanMsg = message.trim();
+  const cleanMsg =
+    type === 'error' || type === 'warning'
+      ? sanitizeTechnicalMessage(message, 'İşlem tamamlanamadı, lütfen tekrar dene.')
+      : message.trim();
   const key = normalizeToastKey(cleanMsg);
   const now = Date.now();
   // Global throttle: no toast within 900ms of any previous toast

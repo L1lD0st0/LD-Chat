@@ -163,7 +163,7 @@ fn direct_media_from_url(parsed: &url::Url, raw: &str) -> Option<WatchMedia> {
     None
 }
 
-fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str) -> VeilResult<WatchMedia> {
+fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str, max_height: Option<u32>) -> VeilResult<WatchMedia> {
     let json: Value = serde_json::from_slice(stdout).map_err(|_| VeilError::SerializationError)?;
     let url_of = |f: &Value| {
         f.get("url")
@@ -171,47 +171,111 @@ fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str) -> VeilResult<WatchMedia
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
             .map(str::to_string)
     };
+    let height_of = |f: &Value| f.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
     let formats = json.get("formats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let combined = formats.iter().find(|f| {
-        f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
-            && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
-            && url_of(f).is_some()
-    });
-    let manifest = json
-        .get("manifest_url")
-        .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+
     let mut audio_url: Option<String> = None;
-    let stream_url = if let Some(u) = json
-        .get("url")
-        .and_then(|v| v.as_str())
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-    {
-        u.to_string()
-    } else if let Some(f) = combined {
-        url_of(f).unwrap()
-    } else if let Some(m) = manifest {
-        m.to_string()
-    } else {
-        let video = formats
+    let stream_url = if let Some(cap) = max_height.map(|h| h as i64) {
+        let best_combined = formats
+            .iter()
+            .filter(|f| {
+                f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                    && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                    && height_of(f) > 0
+                    && height_of(f) <= cap
+                    && url_of(f).is_some()
+            })
+            .max_by_key(|f| height_of(f));
+        let best_video = formats
             .iter()
             .filter(|f| {
                 f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
                     && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") == "none"
+                    && height_of(f) > 0
+                    && height_of(f) <= cap
+                    && url_of(f).is_some()
             })
-            .max_by_key(|f| f.get("height").and_then(|v| v.as_i64()).unwrap_or(0));
-        let audio = formats
+            .max_by_key(|f| height_of(f));
+        let best_audio = formats
             .iter()
             .filter(|f| {
                 f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") == "none"
                     && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                    && url_of(f).is_some()
             })
             .max_by_key(|f| f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64);
-        let Some(video_url) = video.and_then(url_of) else {
-            return Err(VeilError::Network("Oynatılabilir video akışı bulunamadı.".into()));
-        };
-        audio_url = audio.and_then(url_of);
-        video_url
+
+        if let Some(f) = best_combined {
+            url_of(f).unwrap()
+        } else if let Some(v) = best_video {
+            audio_url = best_audio.and_then(url_of);
+            url_of(v).unwrap()
+        } else {
+            // Fallback to default best stream when requested cap matches no format height.
+            let combined = formats.iter().find(|f| {
+                f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                    && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                    && url_of(f).is_some()
+            });
+            let manifest = json
+                .get("manifest_url")
+                .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+            if let Some(u) = json
+                .get("url")
+                .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                u.to_string()
+            } else if let Some(f) = combined {
+                url_of(f).unwrap()
+            } else if let Some(m) = manifest {
+                m.to_string()
+            } else {
+                return Err(VeilError::Network("Oynatılabilir video akışı bulunamadı.".into()));
+            }
+        }
+    } else {
+        let combined = formats.iter().find(|f| {
+            f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                && url_of(f).is_some()
+        });
+        let manifest = json
+            .get("manifest_url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        if let Some(u) = json
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        {
+            u.to_string()
+        } else if let Some(f) = combined {
+            url_of(f).unwrap()
+        } else if let Some(m) = manifest {
+            m.to_string()
+        } else {
+            let video = formats
+                .iter()
+                .filter(|f| {
+                    f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                        && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") == "none"
+                })
+                .max_by_key(|f| height_of(f));
+            let audio = formats
+                .iter()
+                .filter(|f| {
+                    f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") == "none"
+                        && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                })
+                .max_by_key(|f| f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64);
+            let Some(video_url) = video.and_then(url_of) else {
+                return Err(VeilError::Network("Oynatılabilir video akışı bulunamadı.".into()));
+            };
+            audio_url = audio.and_then(url_of);
+            video_url
+        }
     };
     let title = json
         .get("title")
@@ -231,7 +295,7 @@ fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str) -> VeilResult<WatchMedia
     })
 }
 
-async fn resolve_async(parsed: &url::Url, url: &str) -> VeilResult<WatchMedia> {
+async fn resolve_async(parsed: &url::Url, url: &str, max_height: Option<u32>) -> VeilResult<WatchMedia> {
     if let Some(direct) = direct_media_from_url(parsed, url) {
         return Ok(direct);
     }
@@ -275,59 +339,60 @@ async fn resolve_async(parsed: &url::Url, url: &str) -> VeilResult<WatchMedia> {
         )));
     }
 
-    parse_ytdlp_output(&output.stdout, url)
+    parse_ytdlp_output(&output.stdout, url, max_height)
 }
 
 #[tauri::command]
-pub async fn resolve_watch_media(url: String) -> Result<WatchMedia, VeilError> {
+pub async fn resolve_watch_media(url: String, max_height: Option<u32>) -> Result<WatchMedia, VeilError> {
     let trimmed = url.trim().to_string();
+    let cache_key = format!("{}#{}", trimmed, max_height.unwrap_or(0));
     let key_for_validate = trimmed.clone();
     let parsed = tauri::async_runtime::spawn_blocking(move || validate_watch_url(&key_for_validate))
         .await
         .map_err(|_| VeilError::Network("URL doğrulama iptal edildi.".into()))??;
 
     if let Ok(cache) = CACHE.lock() {
-        if let Some(hit) = cache.get(&trimmed) {
+        if let Some(hit) = cache.get(&cache_key) {
             if hit.at.elapsed() < TTL {
                 return Ok(hit.value.clone());
             }
         }
     }
 
-    // Deduplicate concurrent resolves for the same URL.
+    // Deduplicate concurrent resolves for the same URL + quality cap.
     let already_inflight = {
         let mut inflight = INFLIGHT.lock().unwrap();
-        !inflight.insert(trimmed.clone())
+        !inflight.insert(cache_key.clone())
     };
     if already_inflight {
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(200)).await;
             if let Ok(cache) = CACHE.lock() {
-                if let Some(hit) = cache.get(&trimmed) {
+                if let Some(hit) = cache.get(&cache_key) {
                     if hit.at.elapsed() < TTL {
                         return Ok(hit.value.clone());
                     }
                 }
             }
-            let still_running = INFLIGHT.lock().map(|g| g.contains(&trimmed)).unwrap_or(false);
+            let still_running = INFLIGHT.lock().map(|g| g.contains(&cache_key)).unwrap_or(false);
             if !still_running {
                 break;
             }
         }
-        if !INFLIGHT.lock().unwrap().insert(trimmed.clone()) {
+        if !INFLIGHT.lock().unwrap().insert(cache_key.clone()) {
             return Err(VeilError::Network("Video şu anda başka bir istek tarafından çözümleniyor.".into()));
         }
     }
 
     // Always clean up INFLIGHT even on error or cancellation.
-    let _guard = InflightGuard(trimmed.clone());
-    let resolved = resolve_async(&parsed, &trimmed).await?;
+    let _guard = InflightGuard(cache_key.clone());
+    let resolved = resolve_async(&parsed, &trimmed, max_height).await?;
 
     if let Ok(mut cache) = CACHE.lock() {
         if cache.len() > 100 {
             cache.clear();
         }
-        cache.insert(trimmed, CacheEntry { at: Instant::now(), value: resolved.clone() });
+        cache.insert(cache_key, CacheEntry { at: Instant::now(), value: resolved.clone() });
     }
     Ok(resolved)
 }

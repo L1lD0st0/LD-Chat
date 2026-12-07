@@ -148,6 +148,21 @@ impl Database {
         Ok(())
     }
 
+    /// Update only the local identity profile background gradient preset id.
+    pub fn set_local_identity_gradient(&self, id: &Uuid, profile_gradient: Option<&str>) -> VeilResult<()> {
+        let updated = self.execute(
+            "UPDATE local_identity SET profile_gradient = ?1 WHERE id = ?2",
+            rusqlite::params![profile_gradient, id.to_string()],
+        )?;
+        if updated == 0 {
+            let _ = self.execute(
+                "UPDATE local_identity SET id = ?1, profile_gradient = ?2",
+                rusqlite::params![id.to_string(), profile_gradient],
+            );
+        }
+        Ok(())
+    }
+
     /// Persist the Supabase refresh token so the SAME anonymous control-plane
     /// user is reused across app restarts (no MAU bloat / orphaned rows).
     pub fn save_supabase_refresh_token(&self, id: &Uuid, refresh_token: &str) -> VeilResult<()> {

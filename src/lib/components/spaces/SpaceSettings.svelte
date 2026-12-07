@@ -12,6 +12,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { open } from '@tauri-apps/plugin-dialog';
   import { channelApi, roleApi, memberApi, mlsApi, spaceApi, type ChannelInfo, type RoleInfo, type MemberInfo, type InviteInfo, type BanInfo, type ChannelType } from '$lib/api/tauri';
   import { streamerMode, maskInviteLink, maskUserId } from '$lib/stores/streamerMode';
@@ -126,7 +127,7 @@
       customLinkDraft = '';
       toastStore.success('Özel bağlantın alındı: ldchat://join/' + link);
     } catch (err) {
-      customLinkError = String(err).replace(/^Error:\s*/, '');
+      customLinkError = humanizeError(err, 'Özel bağlantı ayarlanamadı.');
     } finally {
       customLinkBusy = false;
     }
@@ -167,7 +168,7 @@
       roleAssignFor = null;
       await reload();
     } catch (err) {
-      toastStore.error(`Roller kaydedilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Roller kaydedilemedi, lütfen tekrar dene.'));
     } finally {
       roleAssignBusy = false;
     }
@@ -184,7 +185,7 @@
       toastStore.success('Rol silindi.');
       await reload();
     } catch (err) {
-      toastStore.error(`Rol silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol silinemedi, lütfen tekrar dene.'));
     }
   }
 
@@ -267,7 +268,7 @@
       committedName = trimmed;
       toastStore.success('Topluluk adı güncellendi.');
     } catch (err) {
-      toastStore.error(`Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Topluluk adı güncellenemedi.'));
     } finally {
       savingName = false;
     }
@@ -284,7 +285,7 @@
       committedDesc = trimmed;
       toastStore.success('Açıklama güncellendi.');
     } catch (err) {
-      toastStore.error(`Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Açıklama güncellenemedi.'));
     } finally {
       savingDesc = false;
     }
@@ -481,7 +482,7 @@
       roles = updated;
       toastStore.success('Rol hiyerarşisi güncellendi.');
     } catch (err) {
-      toastStore.error(`Hiyerarşi güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol hiyerarşisi güncellenemedi.'));
       await reload();
     }
   }
@@ -498,7 +499,7 @@
       roles = updated;
       toastStore.success('Rol hiyerarşisi güncellendi.');
     } catch (err) {
-      toastStore.error(`Hiyerarşi güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol hiyerarşisi güncellenemedi.'));
       await reload();
     }
   }
@@ -515,7 +516,7 @@
       toastStore.success('Üye atıldı.');
       await reload();
     } catch (err) {
-      toastStore.error(`Atılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye topluluktan atılamadı.'));
     }
   }
 
@@ -531,7 +532,7 @@
       toastStore.success('Üye yasaklandı.');
       await reload();
     } catch (err) {
-      toastStore.error(`Yasaklanamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye yasaklanamadı.'));
     }
   }
 
@@ -552,7 +553,7 @@
       await memberApi.timeout({ spaceId, userId: m.userId, until });
       toastStore.success(n === 0 ? 'Susturma kaldırıldı.' : `${n} dakikalık susturma uygulandı.`);
     } catch (err) {
-      toastStore.error(`Susturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye susturulamadı.'));
     }
   }
 
@@ -563,7 +564,7 @@
       toastStore.success('Yasak kaldırıldı.');
       await reloadBans();
     } catch (err) {
-      toastStore.error(`Kaldırılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Yasak kaldırılamadı.'));
     }
   }
 
@@ -583,7 +584,7 @@
       toastStore.success(`Topluluk sahipliği ${m.displayName || m.username} kullanıcısına devredildi.`);
       await reload();
     } catch (err) {
-      toastStore.error(`Sahiplik aktarılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Topluluk sahipliği aktarılamadı.'));
     }
   }
 
@@ -628,7 +629,7 @@
       myKeyPackage = null;
       mySigner = null;
     } catch (err) {
-      toastStore.error(String(err).replace(/^Error:\s*/, ''));
+      toastStore.error(humanizeError(err, 'Şifreli kanal anahtarı alınamadı.'));
     }
   }
 
@@ -646,7 +647,7 @@
       inviteMemberId = '';
       inviteChannelId = null;
     } catch (err) {
-      toastStore.error(String(err).replace(/^Error:\s*/, ''));
+      toastStore.error(humanizeError(err, 'Üye şifreli kanala eklenemedi.'));
     } finally {
       inviteBusy = false;
     }
@@ -711,7 +712,7 @@
       activeInvites = [created, ...activeInvites.filter(i => i.code !== created.code)];
       toastStore.success('Yeni davet bağlantısı oluşturuldu.');
     } catch (err) {
-      toastStore.error(`Davet oluşturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Davet bağlantısı oluşturulamadı.'));
     } finally {
       creatingInvite = false;
     }
@@ -739,7 +740,7 @@
       activeInvites = activeInvites.filter(i => i.code !== inv.code);
       toastStore.success('Davet bağlantısı silindi.');
     } catch (err) {
-      toastStore.error(`Davet silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Davet bağlantısı silinemedi.'));
     } finally {
       revokingInviteCode = null;
     }
@@ -765,7 +766,7 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluk silindi.');
       } catch (err) {
-        toastStore.error(`Silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluk silinemedi.'));
       }
     } else {
       const ok = await uiStore.confirm(
@@ -779,7 +780,7 @@
         uiStore.navigate(null, null);
         toastStore.success('Topluluktan ayrıldın.');
       } catch (err) {
-        toastStore.error(`Ayrılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Topluluktan ayrılınamadı.'));
       }
     }
   }
@@ -1272,7 +1273,7 @@
                     {ch.name}
                   </div>
                   <div class="veil-settings-row-desc">
-                    {ch.channelType === 'voice' ? 'Ses kanalı' : 'Metin kanalı'} · MLS E2EE
+                    {ch.channelType === 'voice' ? 'Ses kanalı' : 'Metin kanalı'} · Uçtan uca şifreli
                   </div>
                 </div>
                 <div class="veil-e2ee-actions">

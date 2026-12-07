@@ -1,8 +1,10 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { uiStore } from '$lib/stores/ui';
   import { friendsStore } from '$lib/stores/friends';
   import { socialApi, type UserProfileInfo } from '$lib/api/tauri';
+  import { getProfileGradient } from '$lib/constants/profileGradients';
   import type { Channel } from '$lib/stores/spaces';
   import Avatar from '../ui/Avatar.svelte';
   import BannerImage from '../ui/BannerImage.svelte';
@@ -46,23 +48,40 @@
 
     let cancelled = false;
     loading = true;
-    Promise.all([
-      socialApi.getUserProfile(uid).catch(() => null),
-      invoke<Array<{ id: string }>>('get_mutual_spaces', { userId: uid }).catch(() => []),
-      invoke<Array<{ userId: string }>>('get_mutual_friends', { userId: uid }).catch(() => []),
-    ])
-      .then(([profile, spaces, mFriends]) => {
-        if (cancelled) return;
-        fullProfile = profile;
-        mutualSpacesCount = Array.isArray(spaces) ? spaces.length : 0;
-        mutualFriendsCount = Array.isArray(mFriends) ? mFriends.length : 0;
-      })
-      .finally(() => {
-        if (!cancelled) loading = false;
-      });
+    const refreshPeer = () => {
+      Promise.all([
+        socialApi.getUserProfile(uid).catch(() => null),
+        invoke<Array<{ id: string }>>('get_mutual_spaces', { userId: uid }).catch(() => []),
+        invoke<Array<{ userId: string }>>('get_mutual_friends', { userId: uid }).catch(() => []),
+      ])
+        .then(([profile, spaces, mFriends]) => {
+          if (cancelled) return;
+          fullProfile = profile;
+          mutualSpacesCount = Array.isArray(spaces) ? spaces.length : 0;
+          mutualFriendsCount = Array.isArray(mFriends) ? mFriends.length : 0;
+        })
+        .finally(() => {
+          if (!cancelled) loading = false;
+        });
+    };
+    refreshPeer();
+
+    let unlistenUser: (() => void) | null = null;
+    void listen<{ id?: string; userId?: string; user_id?: string }>('user:updated', (e) => {
+      const evId = e.payload?.id ?? e.payload?.userId ?? e.payload?.user_id;
+      if (!cancelled && evId === uid) {
+        socialApi.getUserProfile(uid).then((profile) => {
+          if (!cancelled && profile) fullProfile = profile;
+        }).catch(() => {});
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenUser = fn;
+    }).catch(() => {});
 
     return () => {
       cancelled = true;
+      unlistenUser?.();
     };
   });
 
@@ -79,6 +98,9 @@
     fullProfile?.avatarHash ?? peerFriend?.avatarHash ?? dmChannel.avatarHash ?? null
   );
   const bannerHash = $derived(fullProfile?.bannerHash ?? null);
+  const activeProfileGradient = $derived(
+    getProfileGradient(fullProfile?.profileGradient ?? peerFriend?.profileGradient ?? null)
+  );
   const bio = $derived(fullProfile?.bio?.trim() || '');
   const customStatus = $derived(fullProfile?.customStatus?.trim() || '');
   const onlineStatus = $derived.by(() => {
@@ -118,13 +140,20 @@
       username: username || displayName,
       displayName,
       avatarHash,
+      profileGradient: activeProfileGradient?.id ?? null,
       onlineStatus,
       initialTab,
     });
   }
 </script>
 
-<aside class="veil-dm-profile-sidebar" aria-label="Kullanıcı profili paneli">
+<aside
+  class="veil-dm-profile-sidebar"
+  class:has-gradient={!!activeProfileGradient}
+  class:tone-light={activeProfileGradient?.tone === 'light'}
+  style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
+  aria-label="Kullanıcı profili paneli"
+>
   <div class="veil-dmp-scroll">
     <!-- Banner -->
     <div class="veil-dmp-banner" style="background: {fallbackGradient};">
@@ -216,8 +245,8 @@
     width: 330px;
     height: 100%;
     min-height: 0;
-    background: #0e1116;
-    border-left: 1px solid #1e232b;
+    background: var(--veil-bg-elevated);
+    border-left: 1px solid var(--veil-border-subtle);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -256,7 +285,7 @@
     width: 92px;
     height: 92px;
     border-radius: 50%;
-    background: #0e1116;
+    background: var(--veil-bg-elevated);
     padding: 6px;
     display: inline-flex;
     align-items: center;
@@ -271,7 +300,7 @@
     margin: 0;
     font-size: 18px;
     font-weight: 700;
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
     line-height: 1.25;
     word-break: break-word;
   }
@@ -279,14 +308,14 @@
   .veil-dmp-handle {
     font-size: 13px;
     font-weight: 500;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     margin-top: 2px;
   }
 
   .veil-dmp-status {
     margin-top: 8px;
     font-size: 12.5px;
-    color: #d1d5db;
+    color: var(--veil-text-secondary);
     line-height: 1.4;
     word-break: break-word;
   }
@@ -294,8 +323,8 @@
   .veil-dmp-card {
     margin: 0 16px;
     padding: 12px;
-    background: #14181f;
-    border: 1px solid #222732;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
     border-radius: 10px;
     display: flex;
     flex-direction: column;
@@ -312,13 +341,13 @@
     font-size: 10.5px;
     font-weight: 700;
     letter-spacing: 0.04em;
-    color: #9ca3af;
+    color: var(--veil-text-muted);
   }
 
   .veil-dmp-bio {
     margin: 0;
     font-size: 13px;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     line-height: 1.45;
     white-space: pre-wrap;
     word-break: break-word;
@@ -326,13 +355,13 @@
 
   .veil-dmp-meta-value {
     font-size: 13px;
-    color: #e5e7eb;
+    color: var(--veil-text-primary);
     font-weight: 500;
   }
 
   .veil-dmp-divider {
     height: 1px;
-    background: #1e232b;
+    background: var(--veil-border-subtle);
   }
 
   .veil-dmp-mutuals {
@@ -350,7 +379,7 @@
     border-radius: 6px;
     background: transparent;
     border: none;
-    color: #d1d5db;
+    color: var(--veil-text-secondary);
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
@@ -359,8 +388,8 @@
   }
 
   .veil-dmp-mutual-row:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.04);
-    color: #ffffff;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
   }
 
   .veil-dmp-mutual-row:disabled {
@@ -370,32 +399,109 @@
 
   .veil-dmp-footer {
     padding: 12px 16px;
-    border-top: 1px solid #1e232b;
-    background: #0e1116;
+    border-top: 1px solid var(--veil-border-subtle);
+    background: var(--veil-bg-elevated);
     flex-shrink: 0;
   }
 
   .veil-dmp-full-btn {
     width: 100%;
     height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--veil-border-subtle);
     border-radius: 8px;
-    border: 1px solid #252b36;
-    background: #14181f;
-    color: #e5e7eb;
+    background: var(--veil-bg-surface);
+    color: var(--veil-text-primary);
     font-size: 13px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
-    transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
+    transition: background var(--t-fast), color var(--t-fast);
   }
 
   .veil-dmp-full-btn:hover:not(:disabled) {
-    background: #1a1f28;
-    border-color: #323946;
-    color: #ffffff;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
   }
 
   .veil-dmp-full-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+
+  .veil-dm-profile-sidebar.has-gradient {
+    color: #e4e4e7;
+  }
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-avatar-ring {
+    background: rgba(15, 23, 42, 0.58);
+  }
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-name {
+    color: #f8fafc;
+  }
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-handle,
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-status {
+    color: rgba(241, 245, 249, 0.82);
+  }
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-card {
+    background: rgba(12, 16, 24, 0.56);
+    border-color: rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(10px);
+  }
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-footer {
+    background: rgba(10, 13, 20, 0.42);
+    border-top-color: rgba(255, 255, 255, 0.14);
+  }
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-full-btn {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: #f3f4f6;
+  }
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-full-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.15);
+    color: #ffffff;
+  }
+
+  .veil-dm-profile-sidebar.tone-light {
+    color: #111827;
+    border-left-color: rgba(17, 24, 39, 0.14);
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-avatar-ring {
+    background: rgba(255, 255, 255, 0.78);
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-name,
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-bio,
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-meta-value {
+    color: #111827;
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-handle,
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-status,
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-label,
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-mutual-row {
+    color: #374151;
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-card {
+    background: rgba(255, 255, 255, 0.62);
+    border-color: rgba(17, 24, 39, 0.14);
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-divider {
+    background: rgba(17, 24, 39, 0.12);
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-mutual-row:hover:not(:disabled) {
+    background: rgba(17, 24, 39, 0.09);
+    color: #111827;
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-footer {
+    background: rgba(255, 255, 255, 0.46);
+    border-top-color: rgba(17, 24, 39, 0.12);
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-full-btn {
+    background: rgba(17, 24, 39, 0.07);
+    border-color: rgba(17, 24, 39, 0.16);
+    color: #111827;
+  }
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-full-btn:hover:not(:disabled) {
+    background: rgba(17, 24, 39, 0.14);
+    color: #111827;
   }
 </style>

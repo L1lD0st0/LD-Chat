@@ -72,6 +72,11 @@
       else if (data.type === 'seek') player.seekTo(Number(data.time) || 0, true);
       else if (data.type === 'rate') player.setPlaybackRate(Number(data.rate) || 1);
       else if (data.type === 'volume') player.setVolume(Math.round((Number(data.volume) || 0) * 100));
+      else if (data.type === 'quality') {
+        var q = typeof data.quality === 'string' ? data.quality : 'default';
+        if (typeof player.setPlaybackQualityRange === 'function') player.setPlaybackQualityRange(q, q);
+        if (typeof player.setPlaybackQuality === 'function') player.setPlaybackQuality(q);
+      }
     } catch (_) {}
   });
 

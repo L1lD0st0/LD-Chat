@@ -7,6 +7,7 @@
   import { messageStore } from '$lib/stores/messages';
   import { friendsStore } from '$lib/stores/friends';
   import { mlsApi } from '$lib/api/tauri';
+  import { permissionsStore } from '$lib/stores/permissions';
   import { handleDeepLink } from '$lib/utils/deeplink';
   import { streamerMode } from '$lib/stores/streamerMode';
   import Sidebar from './Sidebar.svelte';
@@ -27,6 +28,7 @@
   import RoleEditor from '../spaces/RoleEditor.svelte';
   import UserProfile from '../social/UserProfile.svelte';
   import VideoCall from '../media/VideoCall.svelte';
+  import FloatingVideoPiP from '../media/FloatingVideoPiP.svelte';
   import BottomUserBar from './BottomUserBar.svelte';
   import Modal from '../ui/Modal.svelte';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
@@ -54,11 +56,103 @@
 
   const activeDmChannel = $derived(spaces.dmChannels.find(d => d.id === ui.activeDmId) ?? null);
   const isGroupDm = $derived(activeDmChannel?.channelType === 'group_dm');
-  // MemberList yalnızca Sunucularda veya Grup DM'lerde açılır; 1:1 DM'de ise DmProfileSidebar gösterilir.
+  const activeSpaceChannel = $derived(
+    ui.activeSpaceId && ui.activeChannelId
+      ? (spaces.channelsBySpace[ui.activeSpaceId] ?? []).find(c => c.id === ui.activeChannelId) ?? null
+      : null
+  );
+  const isVoiceChannel = $derived(activeSpaceChannel?.channelType === 'voice');
+  // MemberList yalnızca Sunucularda (metin ve ses kanalları dahil) veya Grup DM'lerde açılır.
   const canShowMembers = $derived(Boolean(ui.activeChannelId) || (Boolean(ui.activeDmId) && isGroupDm));
-  const shouldRenderMembers = $derived(ui.showMemberList && canShowMembers);
+  const shouldRenderMembers = $derived(canShowMembers && (isVoiceChannel ? ui.showVoiceMemberList : ui.showMemberList));
   const isOneToOneDm = $derived(Boolean(ui.activeDmId) && !ui.activeChannelId && !isGroupDm && Boolean(activeDmChannel));
   const shouldRenderDmProfile = $derived(isOneToOneDm && ui.showDmProfile);
+
+  const DEFAULT_SIDEBAR_W = 250;
+  const CHANNEL_MIN_W = 232;
+  const CHANNEL_MAX_W = 360;
+  const MEMBER_MIN_W = 210;
+  const MEMBER_MAX_W = 360;
+  const CHANNEL_W_KEY = 'veil_channel_sidebar_w';
+  const MEMBER_W_KEY = 'veil_member_sidebar_w';
+
+  function saveSidebarWidth(key: string, val: number) {
+    try {
+      localStorage.setItem(key, String(val));
+    } catch { /* quota */ }
+  }
+
+  function readSidebarWidth(key: string, min: number, max: number): number {
+    if (typeof window === 'undefined') return DEFAULT_SIDEBAR_W;
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return DEFAULT_SIDEBAR_W;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return DEFAULT_SIDEBAR_W;
+      const clamped = Math.min(max, Math.max(min, Math.round(n)));
+      if (clamped !== Math.round(n)) {
+        saveSidebarWidth(key, clamped);
+      }
+      return clamped;
+    } catch {
+      return DEFAULT_SIDEBAR_W;
+    }
+  }
+
+  let channelSidebarWidth = $state(readSidebarWidth(CHANNEL_W_KEY, CHANNEL_MIN_W, CHANNEL_MAX_W));
+  let memberSidebarWidth = $state(readSidebarWidth(MEMBER_W_KEY, MEMBER_MIN_W, MEMBER_MAX_W));
+  let activeDrag = $state<{ side: 'channel' | 'member'; startX: number; startW: number; pointerId: number } | null>(null);
+  const resizingSide = $derived(activeDrag?.side ?? null);
+
+  function onResizePointerDown(side: 'channel' | 'member', e: PointerEvent) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch { /* fallback if unsupported */ }
+    activeDrag = {
+      side,
+      startX: e.clientX,
+      startW: side === 'channel' ? channelSidebarWidth : memberSidebarWidth,
+      pointerId: e.pointerId,
+    };
+  }
+
+  function onResizePointerMove(e: PointerEvent) {
+    if (!activeDrag || e.pointerId !== activeDrag.pointerId) return;
+    const dx = e.clientX - activeDrag.startX;
+    if (activeDrag.side === 'channel') {
+      channelSidebarWidth = Math.min(CHANNEL_MAX_W, Math.max(CHANNEL_MIN_W, Math.round(activeDrag.startW + dx)));
+    } else {
+      memberSidebarWidth = Math.min(MEMBER_MAX_W, Math.max(MEMBER_MIN_W, Math.round(activeDrag.startW - dx)));
+    }
+  }
+
+  function onResizePointerEnd(e: PointerEvent) {
+    if (!activeDrag || e.pointerId !== activeDrag.pointerId) return;
+    const side = activeDrag.side;
+    activeDrag = null;
+    const el = e.currentTarget as HTMLElement;
+    try {
+      if (el.hasPointerCapture(e.pointerId)) {
+        el.releasePointerCapture(e.pointerId);
+      }
+    } catch { /* ignore */ }
+    if (side === 'channel') saveSidebarWidth(CHANNEL_W_KEY, channelSidebarWidth);
+    else saveSidebarWidth(MEMBER_W_KEY, memberSidebarWidth);
+  }
+
+  function resetSidebarWidth(side: 'channel' | 'member') {
+    activeDrag = null;
+    if (side === 'channel') {
+      channelSidebarWidth = DEFAULT_SIDEBAR_W;
+      saveSidebarWidth(CHANNEL_W_KEY, DEFAULT_SIDEBAR_W);
+    } else {
+      memberSidebarWidth = DEFAULT_SIDEBAR_W;
+      saveSidebarWidth(MEMBER_W_KEY, DEFAULT_SIDEBAR_W);
+    }
+  }
 
   const modalData = $derived(ui.modalData as { userId?: string; displayName?: string; username?: string; spaceId?: string; channelId?: string } | null);
   const profileTitle = $derived(modalData?.displayName ?? modalData?.username ?? 'Profil');
@@ -99,20 +193,6 @@
       userExplicitlyDisabled = false;
       wasAutoEnabled = false;
     }
-  });
-
-  // Timed playlist playback: interval advances the active playlist; skipped while hidden.
-  $effect(() => {
-    const mode = ui.playbackMode;
-    const intervalSec = ui.playbackIntervalSec;
-    const itemCount = ui.playlists.find(p => p.id === ui.activePlaylistId)?.items.length ?? 0;
-    if (mode !== 'timed' || itemCount < 2) return;
-
-    const timer = setInterval(() => {
-      if (!document.hidden) uiStore.advancePlayback();
-    }, Math.max(1, intervalSec) * 1000);
-
-    return () => clearInterval(timer);
   });
 
   function toggleStreamerManual() {
@@ -192,6 +272,11 @@
     const sid = $uiStore.activeSpaceId;
     if (sid) return spaceStore.loadChannels(sid);
   }, 180);
+  const permissionsReloader = createCoalescedReloader(() => {
+    const sid = $uiStore.activeSpaceId;
+    const cid = $uiStore.activeChannelId;
+    if (sid) return permissionsStore.refresh(sid, cid ?? undefined);
+  }, 180);
   const selfProfileReloader = createCoalescedReloader(() => authStore.refreshRemoteProfile(), 200);
   const mlsAllSyncer = createCoalescedReloader(async () => {
     await mlsApi.publishKeyPackages().catch(() => {});
@@ -211,6 +296,7 @@
     avatar_hash?: string | null;
     banner_hash?: string | null;
     custom_status?: string | null;
+    profile_gradient?: string | null;
   };
 
   /**
@@ -227,7 +313,8 @@
       p.display_name !== undefined ||
       p.avatar_hash !== undefined ||
       p.banner_hash !== undefined ||
-      p.custom_status !== undefined;
+      p.custom_status !== undefined ||
+      p.profile_gradient !== undefined;
     if (!hasFields) return null;
     return JSON.stringify([
       p.username ?? null,
@@ -235,6 +322,7 @@
       p.avatar_hash ?? null,
       p.banner_hash ?? null,
       p.custom_status ?? null,
+      p.profile_gradient ?? null,
     ]);
   }
 
@@ -296,6 +384,7 @@
     addRealtimeListener<{ id?: string; channel_id?: string }>('channels:changed', (e) => {
       if ($uiStore.activeSpaceId) {
         channelsReloader.schedule();
+        permissionsReloader.schedule();
       }
       dmsReloader.schedule();
       const cid = e.payload?.id ?? e.payload?.channel_id;
@@ -340,12 +429,14 @@
     addRealtimeListener('roles:changed', () => {
       if ($uiStore.activeSpaceId) {
         channelsReloader.schedule();
+        permissionsReloader.schedule();
       }
     });
 
     addRealtimeListener('members:changed', () => {
       if ($uiStore.activeSpaceId) {
         channelsReloader.schedule();
+        permissionsReloader.schedule();
       }
       dmsReloader.schedule();
       // When a new member joins a space, online MLS members automatically welcome them.
@@ -406,6 +497,7 @@
     spacesReloader.cancel();
     dmsReloader.cancel();
     channelsReloader.cancel();
+    permissionsReloader.cancel();
     selfProfileReloader.cancel();
     mlsAllSyncer.cancel();
     for (const u of unlistens) {
@@ -454,8 +546,10 @@
   class="veil-app"
   class:with-members={shouldRenderMembers}
   class:with-dm-profile={shouldRenderDmProfile}
+  class:is-resizing={resizingSide !== null}
   class:veil-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
   data-has-custom-bg={!!(ui.customBgVideo || ui.customBgImage)}
+  style="--channel-sidebar-width: {channelSidebarWidth}px; --member-sidebar-width: {memberSidebarWidth}px; --channel-list-width: {channelSidebarWidth}px; --member-list-width: {memberSidebarWidth}px;"
 >
   <!-- Space sidebar -->
   <Sidebar />
@@ -465,6 +559,21 @@
 
   <!-- Bottom-left Unified User Bar (anchored to extreme bottom-left corner) -->
   <BottomUserBar />
+
+  <div
+    class="veil-resize-handle veil-resize-channel"
+    class:active={resizingSide === 'channel'}
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Kanal listesi genişliğini ayarla"
+    title="Sürükleyerek genişliği ayarla (sıfırlamak için çift tıkla)"
+    onpointerdown={(e) => onResizePointerDown('channel', e)}
+    onpointermove={onResizePointerMove}
+    onpointerup={onResizePointerEnd}
+    onpointercancel={onResizePointerEnd}
+    onlostpointercapture={onResizePointerEnd}
+    ondblclick={() => resetSidebarWidth('channel')}
+  ></div>
 
   <!-- Main content area -->
   <main class="veil-main">
@@ -502,11 +611,27 @@
 
   <!-- Member list (rendered for spaces and group DMs) or DM profile panel (1:1 DMs) -->
   {#if shouldRenderMembers}
+    <div
+      class="veil-resize-handle veil-resize-members"
+      class:active={resizingSide === 'member'}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Üye listesi genişliğini ayarla"
+      title="Sürükleyerek genişliği ayarla (sıfırlamak için çift tıkla)"
+      onpointerdown={(e) => onResizePointerDown('member', e)}
+      onpointermove={onResizePointerMove}
+      onpointerup={onResizePointerEnd}
+      onpointercancel={onResizePointerEnd}
+      onlostpointercapture={onResizePointerEnd}
+      ondblclick={() => resetSidebarWidth('member')}
+    ></div>
     <MemberList />
   {:else if shouldRenderDmProfile && activeDmChannel}
     <DmProfileSidebar dmChannel={activeDmChannel} />
   {/if}
 </div>
+
+<FloatingVideoPiP />
 
 <!-- Modals -->
 {#if ui.openModal === 'settings'}
@@ -563,6 +688,42 @@
 
 <style>
   .veil-main { position: relative; }
+  .veil-resize-handle {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 8px;
+    cursor: col-resize;
+    z-index: 30;
+    background: transparent;
+    touch-action: none;
+  }
+  .veil-resize-handle::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 3px;
+    width: 2px;
+    background: transparent;
+    transition: background-color 120ms ease;
+    pointer-events: none;
+  }
+  .veil-resize-handle:hover::after,
+  .veil-resize-handle.active::after {
+    background: rgba(16, 185, 129, 0.7);
+  }
+  .veil-resize-channel {
+    left: calc(var(--sidebar-width) + var(--channel-sidebar-width) - 4px);
+  }
+  .veil-resize-members {
+    right: calc(var(--member-sidebar-width) - 4px);
+  }
+  @media (max-width: 768px) {
+    .veil-resize-handle {
+      display: none;
+    }
+  }
   .veil-mls-pending-banner {
     display: flex;
     align-items: center;

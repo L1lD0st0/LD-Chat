@@ -955,7 +955,7 @@
 {:else if !canSend}
   <div class="veil-message-box veil-message-box-locked" role="alert">
     <Icon name="lock" size={18} />
-    <span class="locked-text">Bu kanala mesaj gönderme yetkiniz bulunmuyor.</span>
+    <span class="locked-text">Bu kanala mesaj gönderme iznin yok</span>
   </div>
 {:else}
 <div class="veil-composer-root">
@@ -1188,11 +1188,10 @@
     {#if showCharCounter}
       <div
         class="veil-char-counter {counterLevel}"
-        class:near-limit={charCount >= 3400}
         role="status"
         aria-label="Karakter sayısı: {charCount} / {MAX_CHAR_LIMIT}"
       >
-        <svg class="veil-char-ring" width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+        <svg class="veil-char-ring" width="19" height="19" viewBox="0 0 20 20" aria-hidden="true">
           <circle
             cx="10"
             cy="10"
@@ -1207,12 +1206,6 @@
             style="stroke-dasharray: {ringCircumference}; stroke-dashoffset: {strokeDashoffset};"
           />
         </svg>
-
-        {#if charCount >= 3400}
-          <span class="veil-char-remaining">{charCount}/{MAX_CHAR_LIMIT}</span>
-        {:else}
-          <span class="veil-char-badge">{charCount}/{MAX_CHAR_LIMIT}</span>
-        {/if}
 
         <div class="veil-char-tooltip" role="tooltip" aria-hidden="true">
           <div class="veil-char-tooltip-header">
@@ -1360,8 +1353,8 @@
     max-height: 320px;
     overflow-y: auto;
     padding: 6px;
-    background: #14181F;
-    border: 1px solid #252B36;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
     border-radius: 12px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
     z-index: var(--z-popover);
@@ -1372,7 +1365,7 @@
     gap: 8px;
     padding: 10px 12px;
     font-size: 12px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
   }
   .veil-slash-item {
     display: flex;
@@ -1388,7 +1381,7 @@
     cursor: pointer;
   }
   .veil-slash-item.active,
-  .veil-slash-item:hover { background: #1C212B; }
+  .veil-slash-item:hover { background: var(--veil-bg-overlay); }
   .veil-slash-row {
     display: flex;
     align-items: center;
@@ -1398,21 +1391,21 @@
   .veil-slash-name {
     font-size: 13px;
     font-weight: 600;
-    color: #E5E7EB;
+    color: var(--veil-text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-slash-options {
     font-size: 11px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-slash-desc {
     font-size: 12px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
     line-height: 1.35;
     white-space: nowrap;
     overflow: hidden;
@@ -1423,7 +1416,7 @@
     align-items: center;
     gap: 6px;
     font-size: 11px;
-    color: #9CA3AF;
+    color: var(--veil-text-secondary);
   }
   .veil-bot-badge {
     background: rgba(16, 185, 129, 0.15);
@@ -1473,8 +1466,8 @@
     height: 26px;
     border-radius: 999px;
     border: none;
-    background: #1f2530;
-    color: #9ca3af;
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-secondary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -1482,8 +1475,8 @@
     transition: background var(--t-fast), color var(--t-fast);
   }
   .veil-attach-circle-btn:hover:not(:disabled) {
-    background: #2b3342;
-    color: #ffffff;
+    background: var(--veil-bg-raised);
+    color: var(--veil-text-primary);
   }
   .veil-attach-circle-btn:disabled {
     opacity: 0.45;
@@ -1574,23 +1567,21 @@
     font-weight: 500;
   }
 
-  /* ── Rich Character Counter ────────────────────────────────── */
+  /* ── Compact Character Counter Ring ────────────────────────── */
   .veil-char-counter {
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 7px 2px 5px;
-    border-radius: var(--radius-full);
-    background: color-mix(in srgb, var(--veil-bg-overlay) 60%, transparent);
-    border: 1px solid var(--veil-border-subtle);
-    font-size: 11px;
-    font-weight: 600;
-    font-family: var(--font-mono);
-    color: var(--veil-text-muted);
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 50%;
+    background: transparent;
+    border: none;
     user-select: none;
     cursor: default;
-    transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+    transition: transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
     animation: char-pop-in 0.2s cubic-bezier(0.16, 1, 0.3, 1);
     margin-right: 2px;
   }
@@ -1707,52 +1698,20 @@
     stroke: var(--veil-brand);
   }
 
-  .veil-char-badge {
-    font-size: 10.5px;
-    font-weight: 600;
-    color: var(--veil-text-muted);
-    letter-spacing: -0.02em;
-  }
-
-  .veil-char-remaining {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-
   /* Counter stages */
   .veil-char-counter.normal .veil-ring-progress {
     stroke: var(--veil-brand);
   }
-  .veil-char-counter.normal:hover {
-    border-color: var(--veil-border);
-    color: var(--veil-text-primary);
-  }
 
-  .veil-char-counter.notice {
-    background: color-mix(in srgb, var(--veil-brand) 12%, transparent);
-    border-color: color-mix(in srgb, var(--veil-brand) 30%, transparent);
-    color: var(--veil-brand);
-  }
   .veil-char-counter.notice .veil-ring-progress {
     stroke: hsl(200 90% 55%);
   }
 
-  .veil-char-counter.warning {
-    background: color-mix(in srgb, hsl(45 95% 55%) 14%, transparent);
-    border-color: color-mix(in srgb, hsl(45 95% 55%) 40%, transparent);
-    color: hsl(45 95% 55%);
-    box-shadow: 0 0 10px hsl(45 95% 55% / 0.2);
-  }
   .veil-char-counter.warning .veil-ring-progress {
     stroke: hsl(45 95% 55%);
   }
 
   .veil-char-counter.critical {
-    background: color-mix(in srgb, hsl(0 84% 60%) 18%, transparent);
-    border-color: color-mix(in srgb, hsl(0 84% 60%) 50%, transparent);
-    color: hsl(0 84% 60%);
-    box-shadow: 0 0 12px hsl(0 84% 60% / 0.35);
     animation: char-pop-in 0.2s cubic-bezier(0.16, 1, 0.3, 1), char-pulse 1.2s infinite ease-in-out;
   }
   .veil-char-counter.critical .veil-ring-progress {
@@ -1760,8 +1719,8 @@
   }
 
   @keyframes char-pulse {
-    0%, 100% { transform: scale(1); box-shadow: 0 0 10px hsl(0 84% 60% / 0.3); }
-    50% { transform: scale(1.05); box-shadow: 0 0 16px hsl(0 84% 60% / 0.6); }
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.08); }
   }
 
   .veil-voice-recording-bar {

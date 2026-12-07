@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
   import {
     acquireMediaDevices,
@@ -39,8 +39,25 @@
     return release;
   });
 
+  let popEl = $state<HTMLDivElement | null>(null);
+  let popStyle = $state('');
+
+  function placePopover() {
+    const anchor = popEl?.parentElement;
+    if (!anchor) return;
+    const r = anchor.getBoundingClientRect();
+    const w = popEl?.offsetWidth || 260;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+    const bottom = Math.max(8, window.innerHeight - r.top + 8);
+    popStyle = `left:${Math.round(left)}px; bottom:${Math.round(bottom)}px;`;
+  }
+
   $effect(() => {
-    if (open) void refreshMediaDevices();
+    if (!open) return;
+    void refreshMediaDevices();
+    void tick().then(placePopover);
+    window.addEventListener('resize', placePopover);
+    return () => window.removeEventListener('resize', placePopover);
   });
 
   function select(device: MediaDeviceInfo) {
@@ -50,7 +67,16 @@
 </script>
 
 {#if open}
-  <div class="device-pop" role="dialog" aria-label={title} tabindex="-1" data-popover-root onmousedown={(e) => e.stopPropagation()}>
+  <div
+    bind:this={popEl}
+    class="device-pop"
+    style={popStyle}
+    role="dialog"
+    aria-label={title}
+    tabindex="-1"
+    data-popover-root
+    onmousedown={(e) => e.stopPropagation()}
+  >
     <div class="device-pop-title">{title}</div>
     {#if list.length === 0}
       <div class="device-pop-empty">{devices.loaded ? emptyText : 'Cihazlar aranıyor…'}</div>
@@ -78,9 +104,7 @@
 
 <style>
   .device-pop {
-    position: absolute;
-    left: 0;
-    bottom: calc(100% + 8px);
+    position: fixed;
     width: 260px;
     padding: 6px;
     background: #14181f;

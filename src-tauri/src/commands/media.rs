@@ -133,6 +133,39 @@ async fn fetch_livekit_token_from_edge(
     Ok(edge_resp)
 }
 
+async fn ensure_voice_channel_access(
+    state: &State<'_, AppState>,
+    channel_id: &str,
+    user_id: &Uuid,
+) -> VeilResult<()> {
+    let channel_uuid = validate_channel_id(channel_id)?;
+    let db_key = state.get_db_key().await;
+    let db = state.db.read().await;
+    let Some(channel) = db.get_channel(&channel_uuid, db_key.as_ref())? else {
+        return Ok(());
+    };
+    let Some(space_id) = channel.space_id else {
+        return Ok(());
+    };
+    // Yerel rol/üye önbelleği henüz doldurulmadıysa sunucu Edge Function kontrolüne bırak.
+    let roles = db.list_roles(&space_id)?;
+    let members = db.list_space_members(&space_id)?;
+    if roles.is_empty() || !members.iter().any(|m| m.user_id == *user_id) {
+        return Ok(());
+    }
+    let perms = super::spaces::effective_channel_permissions(
+        &db,
+        &space_id,
+        Some(&channel_uuid),
+        user_id,
+        db_key.as_ref(),
+    )?;
+    if !perms.has("view_channel") || !perms.has("connect_voice") {
+        return Err(VeilError::PermissionDenied);
+    }
+    Ok(())
+}
+
 /// Join a voice channel — token minted server-side via the `livekit-token` Edge Function.
 /// E2EE kanallarında oda anahtarı MLS export secret'inden türetilir ve yalnızca
 /// IPC üzerinden istemciye verilir (sunucu anahtarı asla görmez).
@@ -145,6 +178,8 @@ pub async fn join_voice_channel(
         tracing::error!("join_voice_channel: user not authenticated");
         VeilError::Unauthenticated
     })?;
+
+    ensure_voice_channel_access(&state, &input.channel_id, &identity.id).await?;
 
     info!("Joining voice channel '{}' for user: {} ({})", input.channel_id, identity.username, identity.id);
 
@@ -221,6 +256,8 @@ pub async fn get_livekit_token(
 ) -> Result<LiveKitTokenResponse, VeilError> {
     let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
 
+    ensure_voice_channel_access(&state, &input.channel_id, &identity.id).await?;
+
     let accent_color = state.settings.read().await.accent_color.clone();
     let edge = fetch_livekit_token_from_edge(&state, &input.channel_id, accent_color).await?;
 
@@ -264,21 +301,6 @@ pub async fn get_livekit_token(
     })
 }
 
-/// Start screen sharing — requires explicit OS permission grant
-#[tauri::command]
-pub async fn start_screen_share(_state: State<'_, AppState>) -> Result<(), VeilError> {
-    info!("Screen share requested — awaiting OS permission");
-    // The JS LiveKit client handles the actual screen capture API
-    Ok(())
-}
-
-/// Stop screen sharing
-#[tauri::command]
-pub async fn stop_screen_share(_state: State<'_, AppState>) -> Result<(), VeilError> {
-    info!("Screen share stopped");
-    Ok(())
-}
-
 /// Set audio input/output device
 #[tauri::command]
 pub async fn set_audio_device(
@@ -309,22 +331,6 @@ pub async fn set_video_device(
     let mut settings = state.settings.write().await;
     settings.video_device_id = input.device_id;
     settings.save(&data_dir)?;
-    Ok(())
-}
-
-/// Toggle microphone mute
-#[tauri::command]
-#[allow(unused_variables)]
-pub async fn toggle_mute(state: State<'_, AppState>) -> Result<(), VeilError> {
-    // Mute state managed by JS LiveKit client; this is for persistence
-    Ok(())
-}
-
-/// Toggle camera
-#[tauri::command]
-#[allow(unused_variables)]
-pub async fn toggle_camera(state: State<'_, AppState>) -> Result<(), VeilError> {
-    // Camera state managed by JS LiveKit client
     Ok(())
 }
 
@@ -417,6 +423,151 @@ pub async fn read_image_as_base64(path: String) -> Result<String, VeilError> {
     };
     let bytes = std::fs::read(&path).map_err(VeilError::FileError)?;
     Ok(format!("data:image/{mime};base64,{}", B64.encode(&bytes)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveVoiceMemberInput {
+    pub space_id: String,
+    pub target_user_id: String,
+    pub from_channel_id: String,
+    pub target_channel_id: String,
+    pub target_channel_name: Option<String>,
+}
+
+/// Bir yönetici veya yetkili üye başka bir kullanıcıyı bir ses kanalından
+/// diğerine sürükle-bırak ile taşıdığında hedef istemciye realtime sinyali yayınlar.
+#[tauri::command]
+pub async fn move_voice_member(
+    input: MoveVoiceMemberInput,
+    state: State<'_, AppState>,
+) -> Result<(), VeilError> {
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .ok_or(VeilError::Unauthenticated)?;
+
+    let space_uuid = Uuid::parse_str(&input.space_id)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz sunucu kimliği.".into()))?;
+    let target_user_uuid = Uuid::parse_str(&input.target_user_id)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz kullanıcı kimliği.".into()))?;
+    let from_channel_uuid = Uuid::parse_str(&input.from_channel_id)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz kaynak kanal kimliği.".into()))?;
+    let target_channel_uuid = Uuid::parse_str(&input.target_channel_id)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz hedef kanal kimliği.".into()))?;
+
+    if from_channel_uuid == target_channel_uuid {
+        return Err(VeilError::InvalidInput("Üye zaten bu ses kanalında.".into()));
+    }
+
+    let target_name = {
+        let db = state.db.read().await;
+        let can_move = if target_user_uuid == identity.id {
+            super::spaces::can_moderate(&db, &space_uuid, &identity.id, "move_members")?
+                || super::spaces::can_moderate(&db, &space_uuid, &identity.id, "manage_channels")?
+        } else {
+            super::spaces::can_moderate_target(&db, &space_uuid, &identity.id, &target_user_uuid, "move_members")?
+                || super::spaces::can_moderate_target(&db, &space_uuid, &identity.id, &target_user_uuid, "manage_channels")?
+        };
+        if !can_move {
+            return Err(VeilError::PermissionDenied);
+        }
+
+        let db_key = state.get_db_key().await;
+        let target_ch = db
+            .get_channel(&target_channel_uuid, db_key.as_ref())?
+            .ok_or_else(|| VeilError::InvalidInput("Hedef ses kanalı bulunamadı.".into()))?;
+        if target_ch.space_id != Some(space_uuid)
+            || !matches!(target_ch.channel_type, crate::models::channel::ChannelType::Voice)
+        {
+            return Err(VeilError::InvalidInput("Hedef kanal geçerli bir ses kanalı değil.".into()));
+        }
+        input
+            .target_channel_name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(target_ch.name)
+    };
+
+    let mover_name = if identity.display_name.trim().is_empty() {
+        identity.username.clone()
+    } else {
+        identity.display_name.clone()
+    };
+
+    let realtime = state.network.read().await.realtime.clone();
+    realtime.broadcast(serde_json::json!({
+        "type": "voice:move_member",
+        "spaceId": space_uuid.to_string(),
+        "targetUserId": target_user_uuid.to_string(),
+        "fromChannelId": from_channel_uuid.to_string(),
+        "targetChannelId": target_channel_uuid.to_string(),
+        "targetChannelName": target_name,
+        "movedById": identity.id.to_string(),
+        "movedByName": mover_name,
+        "sentAt": chrono::Utc::now().timestamp_millis(),
+    }));
+
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModerateVoiceMemberInput {
+    pub space_id: String,
+    pub target_user_id: String,
+    pub action: String,
+}
+
+/// Ses kanalındaki hedef üyeye yetki ve rol hiyerarşisine uygun şekilde
+/// sunucu susturma (`server_mute`/`server_unmute`), sağırlaştırma (`server_deafen`/`server_undeafen`)
+/// veya bağlantıyı kesme (`disconnect`) uygular.
+#[tauri::command]
+pub async fn moderate_voice_member(
+    input: ModerateVoiceMemberInput,
+    state: State<'_, AppState>,
+) -> Result<(), VeilError> {
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .ok_or(VeilError::Unauthenticated)?;
+
+    let space_uuid = Uuid::parse_str(&input.space_id)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz sunucu kimliği.".into()))?;
+    let target_user_uuid = Uuid::parse_str(&input.target_user_id)
+        .map_err(|_| VeilError::InvalidInput("Geçersiz kullanıcı kimliği.".into()))?;
+
+    let req_perm = match input.action.as_str() {
+        "server_mute" | "server_unmute" => "mute_members",
+        "server_deafen" | "server_undeafen" => "deafen_members",
+        "disconnect" => "move_members",
+        _ => return Err(VeilError::InvalidInput("Geçersiz ses moderasyon eylemi.".into())),
+    };
+
+    {
+        let db = state.db.read().await;
+        if !super::spaces::can_moderate_target(&db, &space_uuid, &identity.id, &target_user_uuid, req_perm)? {
+            return Err(VeilError::PermissionDenied);
+        }
+    }
+
+    let actor_name = if identity.display_name.trim().is_empty() {
+        identity.username.clone()
+    } else {
+        identity.display_name.clone()
+    };
+
+    let realtime = state.network.read().await.realtime.clone();
+    realtime.broadcast(serde_json::json!({
+        "type": "voice:moderate_member",
+        "spaceId": space_uuid.to_string(),
+        "targetUserId": target_user_uuid.to_string(),
+        "action": input.action,
+        "actorId": identity.id.to_string(),
+        "actorName": actor_name,
+        "sentAt": chrono::Utc::now().timestamp_millis(),
+    }));
+
+    Ok(())
 }
 
 

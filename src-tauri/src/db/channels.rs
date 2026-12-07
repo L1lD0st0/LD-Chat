@@ -13,7 +13,7 @@ type ProfileRow = (Uuid, String, String, Option<String>);
 
 /// Column list shared by every `ChannelRow` query (order matters: `row_to_channel_row`).
 const CHANNEL_ROW_COLS: &str =
-    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id, c.topic_ciphertext, c.slow_mode_seconds";
+    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id, c.topic_ciphertext, c.slow_mode_seconds, c.permission_overrides";
 
 /// A locally stored 1:1 DM: outside any space, strictly `dm` (never `group_dm`).
 const DM_CHANNEL_FILTER: &str = "c.space_id IS NULL AND c.channel_type IN ('dm', 'direct_message')";
@@ -55,6 +55,7 @@ pub struct ChannelRow {
     pub last_message_id: Option<Uuid>,
     pub topic_ciphertext: Option<String>,
     pub slow_mode_seconds: u32,
+    pub permission_overrides: Vec<crate::models::channel::PermissionOverride>,
 }
 
 pub struct RoleRow {
@@ -84,6 +85,7 @@ pub struct MemberRow {
     pub username: String,
     pub display_name: String,
     pub avatar_hash: Option<String>,
+    pub profile_gradient: Option<String>,
     pub role_ids: Vec<Uuid>,
     pub online_status: String,
     /// Bot platform account (`users.is_bot`): the member list renders a BOT
@@ -106,6 +108,7 @@ pub struct FriendRow {
     pub username: String,
     pub display_name: String,
     pub avatar_hash: Option<String>,
+    pub profile_gradient: Option<String>,
     pub status: String,
     pub online_status: String,
 }
@@ -486,7 +489,7 @@ impl Database {
     pub fn get_channels_for_space(&self, space_id: &Uuid) -> VeilResult<Vec<ChannelRow>> {
         self.query_map(
             r#"SELECT id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
-                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds
+                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds, permission_overrides
                FROM channels WHERE space_id = ?1 ORDER BY position ASC"#,
             params![space_id.to_string()],
             row_to_channel_row,
@@ -496,7 +499,7 @@ impl Database {
     pub fn list_dm_channels(&self) -> VeilResult<Vec<ChannelRow>> {
         self.query_map(
             r#"SELECT id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
-                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds
+                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds, permission_overrides
                FROM channels WHERE space_id IS NULL ORDER BY position ASC"#,
             [],
             row_to_channel_row,
@@ -906,7 +909,8 @@ impl Database {
                       CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 'online'
                            ELSE COALESCE(p.online_status, 'offline') END AS online_status,
                       COALESCE(p.is_bot, 0) AS is_bot,
-                      m.timeout_until
+                      m.timeout_until,
+                      COALESCE(p.profile_gradient, i.profile_gradient) AS profile_gradient
                FROM space_members m
                LEFT JOIN user_profiles p ON p.id = m.user_id
                LEFT JOIN local_identity i ON i.id = m.user_id
@@ -926,7 +930,8 @@ impl Database {
                           m.role_ids,
                           COALESCE(p.online_status, 'offline') AS online_status,
                           0 AS is_bot,
-                          m.timeout_until
+                          m.timeout_until,
+                          COALESCE(p.profile_gradient, i.profile_gradient) AS profile_gradient
                    FROM space_members m
                    LEFT JOIN user_profiles p ON p.id = m.user_id
                    LEFT JOIN local_identity i ON i.id = m.user_id
@@ -1425,7 +1430,7 @@ impl Database {
 
     pub fn list_friends(&self, user_id: &Uuid) -> VeilResult<Vec<FriendRow>> {
         self.query_map(
-            r#"SELECT f.friend_id, COALESCE(p.username, 'kullanici'), COALESCE(p.display_name, 'Kullanıcı'), p.avatar_hash, f.status, COALESCE(p.online_status, 'offline')
+            r#"SELECT f.friend_id, COALESCE(p.username, 'kullanici'), COALESCE(p.display_name, 'Kullanıcı'), p.avatar_hash, f.status, COALESCE(p.online_status, 'offline'), p.profile_gradient
                FROM friends f
                LEFT JOIN user_profiles p ON p.id = f.friend_id
                WHERE f.user_id = ?1 ORDER BY p.display_name ASC"#,
@@ -1609,6 +1614,7 @@ impl Database {
                 last_message_id: None,
                 topic_ciphertext: None,
                 slow_mode_seconds: 0,
+                permission_overrides: Vec::new(),
             })
         })
     }
@@ -1637,6 +1643,7 @@ impl Database {
             last_message_id: None,
             topic_ciphertext: None,
             slow_mode_seconds: 0,
+            permission_overrides: Vec::new(),
         };
         self.transaction(|tx| {
             tx.execute(
@@ -1775,6 +1782,14 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_user_profile_gradient(&self, user_id: &Uuid, profile_gradient: Option<&str>) -> VeilResult<()> {
+        self.execute(
+            "UPDATE user_profiles SET profile_gradient = ?1, updated_at = unixepoch() WHERE id = ?2",
+            params![profile_gradient, user_id.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn update_presence(&self, user_id: &Uuid, status: &str) -> VeilResult<()> {
         self.execute(
             "UPDATE user_profiles SET online_status = ?1, updated_at = unixepoch() WHERE id = ?2",
@@ -1834,13 +1849,13 @@ impl Database {
         Ok(())
     }
 
-    /// Tam profil satırı: banner_hash ve custom_status dahil.
+    /// Tam profil satırı: banner_hash, custom_status ve profile_gradient dahil.
     pub fn get_profile_full_by_id(
         &self,
         user_id: &Uuid,
-    ) -> VeilResult<Option<(String, String, Option<String>, Option<String>, Option<String>, String, Option<String>)>> {
+    ) -> VeilResult<Option<(String, String, Option<String>, Option<String>, Option<String>, String, Option<String>, Option<String>)>> {
         let rows = self.query_map(
-            "SELECT p.username, p.display_name, p.avatar_hash, COALESCE(p.banner_hash, i.banner_hash) AS banner_hash, COALESCE(p.bio_ciphertext, i.bio) AS bio, p.online_status, COALESCE(p.custom_status, i.custom_status) AS custom_status
+            "SELECT p.username, p.display_name, p.avatar_hash, COALESCE(p.banner_hash, i.banner_hash) AS banner_hash, COALESCE(p.bio_ciphertext, i.bio) AS bio, p.online_status, COALESCE(p.custom_status, i.custom_status) AS custom_status, COALESCE(p.profile_gradient, i.profile_gradient) AS profile_gradient
              FROM user_profiles p
              LEFT JOIN local_identity i ON i.id = p.id
              WHERE p.id = ?1",
@@ -1854,6 +1869,7 @@ impl Database {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7).ok().flatten(),
                 ))
             },
         )?;
@@ -1932,6 +1948,12 @@ fn row_to_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRow> {
             .and_then(|s| Uuid::parse_str(s).ok()),
         topic_ciphertext: row.get::<_, Option<String>>(10).ok().flatten(),
         slow_mode_seconds: row.get::<_, Option<i64>>(11).ok().flatten().unwrap_or(0).max(0) as u32,
+        permission_overrides: row
+            .get::<_, Option<String>>(12)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -1998,12 +2020,14 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
     let online_status: Option<String> = row.get(5)?;
     let is_bot = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
     let timeout_until: Option<i64> = row.get::<_, Option<i64>>(7).ok().flatten();
+    let profile_gradient: Option<String> = row.get::<_, Option<String>>(8).ok().flatten();
 
     Ok(MemberRow {
         user_id: Uuid::parse_str(&user_id_str).unwrap_or_else(|_| Uuid::nil()),
         username: username.unwrap_or_else(|| "Kullanıcı".to_string()),
         display_name: display_name.unwrap_or_else(|| "Kullanıcı".to_string()),
         avatar_hash,
+        profile_gradient,
         role_ids: parse_uuids(&role_ids_str),
         online_status: online_status.unwrap_or_else(|| "offline".to_string()),
         is_bot,
@@ -2017,6 +2041,7 @@ fn row_to_friend_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FriendRow> {
         username: row.get(1)?,
         display_name: row.get(2)?,
         avatar_hash: row.get(3)?,
+        profile_gradient: row.get::<_, Option<String>>(6).ok().flatten(),
         status: row.get(4)?,
         online_status: row.get(5)?,
     })

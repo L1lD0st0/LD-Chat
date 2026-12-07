@@ -19,6 +19,8 @@
   import { startActivityWatcher, stopActivityWatcher } from '$lib/stores/activity';
   import { callStore } from '$lib/stores/call';
   import IncomingCall from '$lib/components/media/IncomingCall.svelte';
+  import { applyAppTheme } from '$lib/constants/appThemes';
+  import { settingsPrefs } from '$lib/stores/settingsPrefs';
 
   let { children } = $props();
   let mounted = $state(false);
@@ -65,6 +67,13 @@
   $effect(() => {
     if (typeof document === 'undefined') return;
     syncHtmlAttr('data-has-custom-bg', hasCustomBg ? 'true' : null);
+  });
+
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    void $uiStore.theme;
+    void $uiStore.presetThemeId;
+    applyAppTheme($settingsPrefs.appThemeId);
   });
 
   // Cached Push-to-Talk config — updated on startup and whenever the Settings modal closes
@@ -339,6 +348,67 @@
         uiStore.openModal('settings', { tab });
       }));
 
+      let lastMoveEventKey = '';
+      let lastModerateEventKey = '';
+      trackUnlisten(listen<Record<string, unknown>>('veilanon:broadcast', async (e) => {
+        const p = e.payload;
+        if (!p) return;
+        const myId = $authStore.identity?.id;
+        if (!myId) return;
+
+        if (p.type === 'voice:moderate_member') {
+          const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
+          const action = typeof p.action === 'string' ? p.action : '';
+          if (targetUserId !== myId || !action) return;
+          const modKey = `${action}:${String(p.sentAt ?? '')}`;
+          if (modKey === lastModerateEventKey) return;
+          lastModerateEventKey = modKey;
+          const actorName = typeof p.actorName === 'string' && p.actorName.trim()
+            ? p.actorName.trim()
+            : 'Bir yönetici';
+          try {
+            const ms = await getMediaStore();
+            await ms.applyServerVoiceModeration(
+              action as 'server_mute' | 'server_unmute' | 'server_deafen' | 'server_undeafen' | 'disconnect',
+              actorName,
+            );
+          } catch { /* ignored */ }
+          return;
+        }
+
+        if (p.type !== 'voice:move_member') return;
+        const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
+        const targetChannelId = typeof p.targetChannelId === 'string' ? p.targetChannelId : '';
+        if (targetUserId !== myId || !targetChannelId) return;
+
+        const dedupeKey = `${targetChannelId}:${String(p.sentAt ?? '')}`;
+        if (dedupeKey === lastMoveEventKey) return;
+        lastMoveEventKey = dedupeKey;
+
+        try {
+          const ms = await getMediaStore();
+          let snap: { isInCall?: boolean; channelId?: string | null; isCameraOn?: boolean } = {};
+          ms.subscribe((v) => { snap = v; })();
+          if (!snap.isInCall || snap.channelId === targetChannelId) return;
+
+          const moverName = typeof p.movedByName === 'string' && p.movedByName.trim()
+            ? p.movedByName.trim()
+            : 'Bir yönetici';
+          const targetName = typeof p.targetChannelName === 'string' && p.targetChannelName.trim()
+            ? p.targetChannelName.trim()
+            : 'Ses Kanalı';
+
+          const spaceId = typeof p.spaceId === 'string' && p.spaceId.trim()
+            ? p.spaceId
+            : $uiStore.activeSpaceId;
+
+          void import('$lib/utils/soundEngine').then(({ playSound }) => playSound('userMoved')).catch(() => {});
+          toastStore.info(`${moverName} seni ${targetName} kanalına taşıdı`);
+          uiStore.navigate(spaceId, targetChannelId);
+          await ms.switchVoiceChannel(targetChannelId, !!snap.isCameraOn);
+        } catch { /* ignored */ }
+      }));
+
       cleanupWebviewGuard = installWebviewGuard();
     }
 
@@ -444,6 +514,7 @@
     // Silent background OTA update check (reuses cached startup settings).
     // The store decides whether to show the banner (skipped/snoozed versions stay quiet).
     if ('__TAURI_INTERNALS__' in window) {
+      void import('$lib/stores/keybinds').then(({ keybindsStore }) => keybindsStore.init()).catch(() => {});
       void updaterStore.initVersion();
       updaterTimer = setTimeout(async () => {
         let shouldCheck = cachedAutoUpdateCheck;
@@ -492,6 +563,7 @@
     cleanupWebviewGuard?.();
     cleanupPtt?.();
     cleanupNetwork?.();
+    void import('$lib/stores/keybinds').then(({ keybindsStore }) => keybindsStore.destroy()).catch(() => {});
     callStore.dispose();
     for (const u of unlistenHandles) {
       try { u(); } catch { /* ignore */ }

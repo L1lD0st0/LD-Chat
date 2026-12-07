@@ -14,6 +14,7 @@ import { draftStore } from './drafts';
 import { privacySettingsStore } from './privacySettings';
 import { clearAvatarCache } from '$lib/components/ui/Avatar.svelte';
 import { clearBannerCache } from '$lib/components/ui/BannerImage.svelte';
+import { clearAllRecentMedia } from '$lib/utils/recentMedia';
 
 export type { IdentityInfo };
 
@@ -43,6 +44,7 @@ function resetAllStores() {
   privacySettingsStore.reset();
   clearAvatarCache();
   clearBannerCache();
+  clearAllRecentMedia();
   if (typeof localStorage !== 'undefined') {
     try {
       const toRemove: string[] = [];
@@ -136,6 +138,7 @@ function createAuthStore() {
           if (p.username) next.username = p.username;
           if (p.avatarHash) next.avatarHash = p.avatarHash;
           if (p.bannerHash) next.bannerHash = p.bannerHash;
+          if (p.profileGradient !== undefined) next.profileGradient = p.profileGradient ?? null;
           return { ...s, identity: next };
         });
       } catch { /* best-effort: yerel durum korunur */ }
@@ -273,6 +276,10 @@ function createAuthStore() {
               ...partial,
               bannerHash: partial.bannerHash !== undefined ? partial.bannerHash : s.identity.bannerHash,
               avatarHash: partial.avatarHash !== undefined ? partial.avatarHash : s.identity.avatarHash,
+              profileGradient:
+                partial.profileGradient !== undefined
+                  ? partial.profileGradient
+                  : s.identity.profileGradient,
             }
           : s.identity;
         const hint = s.identityHint

@@ -7,7 +7,15 @@
   import { spaceStore } from '$lib/stores/spaces';
   import { mediaStore } from '$lib/stores/media';
   import { toastStore } from '$lib/stores/notifications';
-  import { localActivity, peerActivity, initPeerActivityListener, type LocalActivity } from '$lib/stores/activity';
+  import { humanizeError } from '$lib/utils/humanizeError';
+  import {
+    localActivity,
+    peerActivity,
+    initPeerActivityListener,
+    formatActivityElapsedLong,
+    fetchActivityArtwork,
+    type LocalActivity,
+  } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
   import { socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
@@ -22,6 +30,7 @@
   import BannerCropModal from '../ui/BannerCropModal.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { isDevMode } from '$lib/utils/devMode';
+  import { getProfileGradient } from '$lib/constants/profileGradients';
 
   const ui = $derived($uiStore);
 
@@ -30,6 +39,7 @@
     username: string;
     displayName?: string;
     avatarHash?: string | null;
+    profileGradient?: string | null;
     onlineStatus?: string;
     /** Optional initial tab when opened from a specific summary row. */
     initialTab?: ProfileTab;
@@ -90,6 +100,13 @@
 
   const status = $derived(full?.friendStatus ?? 'none');
   const isSelf = $derived(!!profile && profile.userId === $authStore.identity?.id);
+  const activeProfileGradient = $derived(
+    getProfileGradient(
+      isSelf
+        ? ($authStore.identity?.profileGradient ?? full?.profileGradient ?? null)
+        : (full?.profileGradient ?? profile?.profileGradient ?? null)
+    )
+  );
   const onlineStatus = $derived(
     (isBot
       ? 'online'
@@ -188,7 +205,7 @@
       serverRoles = member ? roles.filter(r => member.roleIds.includes(r.id)) : [];
       toastStore.success('Roller güncellendi.');
     } catch (err) {
-      toastStore.error(`Rol güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Rol güncellenemedi.'));
     }
   }
 
@@ -248,21 +265,37 @@
   const description = $derived(isBot ? (bio ?? profile?.botDescription ?? null) : bio);
 
   /** "Şu An Dinliyor / Oynuyor" — kendi aktivitem ya da eşin yayınladığı aktivite. */
+  const isSelfOrMyId = $derived(isSelf || (profile?.userId !== undefined && profile.userId === $authStore.identity?.id));
   const activity = $derived<LocalActivity | null>(
-    isSelf ? $localActivity : ($peerActivity.get(profile?.userId ?? '') ?? null)
+    isSelfOrMyId
+      ? ($localActivity ?? $peerActivity.get(profile?.userId ?? '') ?? null)
+      : ($peerActivity.get(profile?.userId ?? '') ?? null)
   );
 
-  /** mm:ss (1 saatten az) / hh:mm. */
-  function formatElapsed(startedAt: number, now: number): string {
-    const total = Math.max(0, Math.floor(now - startedAt));
-    const minutes = Math.floor(total / 60);
-    if (minutes < 60) return `${minutes}:${String(total % 60).padStart(2, '0')}`;
-    return `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`;
-  }
+  let resolvedActivityArt = $state<string | null>(null);
+  let activityArtFailed = $state(false);
+  const activityArtSrc = $derived(activityArtFailed ? null : (activity?.imageUrl || resolvedActivityArt));
 
-  function activityDetail(a: LocalActivity): string {
-    return a.detail ?? (a.kind === 'listening' ? 'Dinliyor' : 'Oynuyor');
-  }
+  $effect(() => {
+    const act = activity;
+    activityArtFailed = false;
+    if (!act) {
+      resolvedActivityArt = null;
+      return;
+    }
+    if (act.imageUrl) {
+      resolvedActivityArt = act.imageUrl;
+      return;
+    }
+    let cancelled = false;
+    resolvedActivityArt = null;
+    void fetchActivityArtwork(act).then((url) => {
+      if (!cancelled) resolvedActivityArt = url;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   async function addFriend() {
     if (!profile || isSelf || profile.userId === $authStore.identity?.id) return;
@@ -300,7 +333,7 @@
       toastStore.success('Arkadaş listenden çıkarıldı.');
       uiStore.closeModal();
     } catch (err) {
-      toastStore.error(`Çıkarılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Üye topluluktan çıkarılamadı.'));
     }
   }
 
@@ -361,8 +394,7 @@
       uiStore.closeModal();
       uiStore.navigateDm(channel.id);
     } catch (err) {
-      const msg = String(err).replace(/^Error:\s*/, '');
-      toastStore.error(msg || 'Özel sohbet açılamadı.');
+      toastStore.error(humanizeError(err, 'Özel sohbet açılamadı.'));
     }
   }
 
@@ -385,9 +417,9 @@
         await mediaStore.joinVoice(channel.id, withCamera);
       }
     } catch (err) {
-      const msg = String(err).replace(/^Error:\s*/, '');
+      const msg = String(err);
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
-        toastStore.error(msg || 'Arama başlatılamadı.');
+        toastStore.error(humanizeError(err, 'Arama başlatılamadı.'));
       }
     }
   }
@@ -496,7 +528,14 @@
 </script>
 
 {#if profile}
-  <div class="ldp" role="dialog" aria-label="Kullanıcı profili">
+  <div
+    class="ldp"
+    class:has-gradient={!!activeProfileGradient}
+    class:tone-light={activeProfileGradient?.tone === 'light'}
+    style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
+    role="dialog"
+    aria-label="Kullanıcı profili"
+  >
     <div
       class="ldp-banner"
       style={bannerHash ? '' : `background:linear-gradient(135deg, hsl(${(profile.userId.charCodeAt(0) * 7) % 360} 35% 18%), hsl(${(profile.userId.charCodeAt(1) * 11) % 360} 40% 10%));`}
@@ -630,12 +669,41 @@
           </div>
         {/if}
 
+        {#if activity}
+          <div class="ldp-activity-card" class:listening={activity.kind === 'listening'}>
+            <div class="ldp-act-art">
+              {#if activityArtSrc}
+                <img
+                  src={activityArtSrc}
+                  alt={activity.name}
+                  onerror={() => { activityArtFailed = true; }}
+                />
+              {:else}
+                <div class="ldp-act-fallback">
+                  <Icon name={activity.kind === 'listening' ? 'music' : 'sparkles'} size={22} />
+                </div>
+              {/if}
+            </div>
+            <div class="ldp-act-body">
+              <div class="ldp-act-kicker">
+                <span class="ldp-act-pulse"></span>
+                {activity.kind === 'listening' ? 'ŞU AN DİNLİYOR' : 'OYNUYOR'}
+              </div>
+              <div class="ldp-act-name">{activity.name}</div>
+              {#if activity.detail}
+                <div class="ldp-act-detail">{activity.detail}</div>
+              {/if}
+              <div class="ldp-act-elapsed">
+                <Icon name="clock" size={11} />
+                <span>{formatActivityElapsedLong(activity.startedAt, activity.kind, $clockSeconds)}</span>
+              </div>
+            </div>
+          </div>
+        {/if}
+
         <div class="ldp-divider"></div>
         <div class="ldp-meta">
           <div class="ldp-meta-row"><span>LD Chat'e Katılım</span><b>{full?.createdAt ? formatJoinDate(full.createdAt) : 'Bilinmiyor'}</b></div>
-          {#if activity}
-            <div class="ldp-meta-row"><span>{activity.kind === 'listening' ? 'Dinliyor' : 'Oynuyor'}</span><b>{activityDetail(activity)}</b></div>
-          {/if}
         </div>
       {:else if activeTab === 'mutual_friends'}
         <div class="ldp-list">
@@ -711,9 +779,11 @@
     height: 176px;
     background: linear-gradient(135deg, #1b2430, #0f1419);
   }
-  .ldp-banner :global(img) { width: 100%; height: 100%; object-fit: cover; display: block; position: relative; z-index: var(--z-base); }
+  .ldp-banner :global(.ldp-banner-img) { width: 100%; height: 100%; }
+  .ldp-banner :global(img) { width: 100%; height: 100%; object-fit: cover; display: block; }
   .ldp-banner-fade {
     position: absolute; inset: 0;
+    pointer-events: none;
     background: linear-gradient(180deg, rgba(17,19,23,0) 40%, rgba(17,19,23,.85) 100%);
   }
   .ldp-banner-actions {
@@ -819,6 +889,186 @@
   .ldp-space-icon { width: 24px; height: 24px; border-radius: 7px; background: #1f2937; color: #9ca3af; display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; }
   .ldp-empty { padding: 18px 0; text-align: center; }
 
+  .ldp-activity-card {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+    border: 1px solid rgba(16, 185, 129, 0.24);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .ldp-activity-card.listening {
+    background: linear-gradient(135deg, rgba(56, 189, 248, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);
+    border-color: rgba(56, 189, 248, 0.24);
+  }
+  .ldp-act-art {
+    width: 64px;
+    height: 64px;
+    border-radius: 10px;
+    overflow: hidden;
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ldp-act-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .ldp-act-fallback {
+    color: #34d399;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ldp-activity-card.listening .ldp-act-fallback {
+    color: #38bdf8;
+  }
+  .ldp-act-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .ldp-act-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.07em;
+    color: #34d399;
+  }
+  .ldp-activity-card.listening .ldp-act-kicker {
+    color: #38bdf8;
+  }
+  .ldp-act-pulse {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: currentColor;
+  }
+  .ldp-act-name {
+    font-size: 14px;
+    font-weight: 700;
+    color: #f4f4f5;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ldp-act-detail {
+    font-size: 11.5px;
+    color: #a1a1aa;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ldp-act-elapsed {
+    margin-top: 2px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    color: #cbd5e1;
+  }
 
+  .ldp.has-gradient .ldp-banner-fade {
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0) 45%, rgba(0, 0, 0, 0.35) 100%);
+  }
+  .ldp.has-gradient .ldp-avatar {
+    box-shadow: 0 0 0 5px rgba(15, 23, 42, 0.55);
+    background: rgba(15, 23, 42, 0.55);
+  }
+  .ldp.has-gradient .ldp-tabs,
+  .ldp.has-gradient .ldp-divider {
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .ldp.tone-light {
+    color: #111827;
+    border-color: rgba(17, 24, 39, 0.14);
+  }
+  .ldp.tone-light .ldp-banner-fade {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0) 45%, rgba(255, 255, 255, 0.45) 100%);
+  }
+  .ldp.tone-light .ldp-avatar {
+    box-shadow: 0 0 0 5px rgba(255, 255, 255, 0.78);
+    background: rgba(255, 255, 255, 0.78);
+  }
+  .ldp.tone-light .ldp-avatar-edit {
+    border-color: rgba(255, 255, 255, 0.85);
+    background: #1f2937;
+    color: #f9fafb;
+  }
+  .ldp.tone-light .ldp-name,
+  .ldp.tone-light .ldp-meta-row b,
+  .ldp.tone-light .ldp-tab.active,
+  .ldp.tone-light .ldp-list-row,
+  .ldp.tone-light .ldp-act-name {
+    color: #111827;
+  }
+  .ldp.tone-light .ldp-username,
+  .ldp.tone-light .ldp-bio,
+  .ldp.tone-light .ldp-muted,
+  .ldp.tone-light .ldp-meta-row,
+  .ldp.tone-light .ldp-section-head,
+  .ldp.tone-light .ldp-tab,
+  .ldp.tone-light .ldp-tab em,
+  .ldp.tone-light .ldp-e2ee,
+  .ldp.tone-light .ldp-act-detail,
+  .ldp.tone-light .ldp-act-elapsed {
+    color: #374151;
+  }
+  .ldp.tone-light .ldp-tabs {
+    border-bottom-color: rgba(17, 24, 39, 0.14);
+  }
+  .ldp.tone-light .ldp-divider {
+    background: rgba(17, 24, 39, 0.12);
+  }
+  .ldp.tone-light .ldp-presence {
+    background: rgba(17, 24, 39, 0.08);
+    border-color: rgba(17, 24, 39, 0.14);
+    color: #374151;
+  }
+  .ldp.tone-light .ldp-presence.on {
+    color: #047857;
+    border-color: rgba(4, 120, 87, 0.32);
+    background: rgba(16, 185, 129, 0.14);
+  }
+  .ldp.tone-light .ldp-bot {
+    color: #047857;
+    background: rgba(16, 185, 129, 0.18);
+  }
+  .ldp.tone-light .ldp-role,
+  .ldp.tone-light .ldp-picker-item,
+  .ldp.tone-light .ldp-add-role,
+  .ldp.tone-light .ldp-btn:not(.primary) {
+    background: rgba(17, 24, 39, 0.07);
+    border-color: rgba(17, 24, 39, 0.16);
+    color: #111827;
+  }
+  .ldp.tone-light .ldp-list-row:hover,
+  .ldp.tone-light .ldp-btn:not(.primary):hover {
+    background: rgba(17, 24, 39, 0.12);
+  }
+  .ldp.tone-light .ldp-activity-card {
+    background: rgba(255, 255, 255, 0.58);
+    border-color: rgba(17, 24, 39, 0.14);
+  }
+  .ldp.tone-light .ldp-act-kicker {
+    color: #047857;
+  }
+  .ldp.tone-light .ldp-activity-card.listening .ldp-act-kicker {
+    color: #0369a1;
+  }
 </style>
 

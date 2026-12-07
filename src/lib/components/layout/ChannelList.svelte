@@ -8,9 +8,12 @@
   import { mediaStore } from '$lib/stores/media';
   import { friendsStore } from '$lib/stores/friends';
   import { toastStore, mutedChannelsStore, toggleChannelMute } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { channelNameFor } from '$lib/utils/channel';
-  import { channelApi, spaceApi, memberApi } from '$lib/api/tauri';
-  import { permissionsStore } from '$lib/stores/permissions';
+  import { channelApi, spaceApi, memberApi, voiceApi } from '$lib/api/tauri';
+  import { permissionsStore, resolveChannelPermissionsFromState } from '$lib/stores/permissions';
+  import { isChannelPrivate, type EffectivePermissions } from '$lib/utils/permissions';
+  import { playSound } from '$lib/utils/soundEngine';
   import { streamerMode, maskDmText } from '$lib/stores/streamerMode';
   import Avatar from '../ui/Avatar.svelte';
   import BannerImage from '../ui/BannerImage.svelte';
@@ -24,6 +27,7 @@
 
   const ui = $derived($uiStore);
   const spaces = $derived($spaceStore);
+  const permCache = permissionsStore.cache;
   let memberAvatars = $state<Record<string, string | null>>({});
   let memberAvatarsByName = $state<Record<string, string | null>>({});
   const auth = $derived($authStore);
@@ -80,6 +84,88 @@
       ? (spaces.channelsBySpace[ui.activeSpaceId] ?? [])
       : []
   );
+
+  const channelPermsMap = $derived.by(() => {
+    const map = new Map<string, EffectivePermissions>();
+    const myId = auth.identity?.id;
+    for (const c of channels) {
+      map.set(
+        c.id,
+        resolveChannelPermissionsFromState(
+          $permCache,
+          spaces.spaces,
+          spaces.channelsBySpace,
+          myId,
+          c.spaceId ?? ui.activeSpaceId,
+          c,
+        ),
+      );
+    }
+    return map;
+  });
+
+  function channelPerms(ch: Channel): EffectivePermissions {
+    return (
+      channelPermsMap.get(ch.id) ??
+      resolveChannelPermissionsFromState(
+        $permCache,
+        spaces.spaces,
+        spaces.channelsBySpace,
+        auth.identity?.id,
+        ch.spaceId ?? ui.activeSpaceId,
+        ch,
+      )
+    );
+  }
+
+  const visibleTextChannels = $derived(
+    channels.filter(
+      (c) =>
+        (c.channelType === 'text' || c.channelType === 'announcement' || c.channelType === 'forum') &&
+        channelPerms(c).has('view_channel'),
+    )
+  );
+  const visibleVoiceChannels = $derived(
+    channels.filter((c) => c.channelType === 'voice' && channelPerms(c).has('view_channel'))
+  );
+
+  // Rol veya kanal izni canlı olarak kaldırılırsa aktif kanalı / ses bağlantısını güvenli şekilde güncelle
+  $effect(() => {
+    const sid = ui.activeSpaceId;
+    if (!sid || $permCache.loading || $permCache.spaceId !== sid) return;
+    if (channels.length === 0) return;
+
+    if (ui.activeChannelId) {
+      const activeCh = channels.find((c) => c.id === ui.activeChannelId);
+      if (activeCh && !channelPerms(activeCh).has('view_channel')) {
+        const fallback = visibleTextChannels[0] ?? visibleVoiceChannels[0] ?? null;
+        uiStore.navigate(sid, fallback?.id ?? null);
+      }
+    }
+
+    if (media.isInCall && media.channelId) {
+      const isDmCall = spaces.dmChannels.some((d) => d.id === media.channelId);
+      if (isDmCall) {
+        void mediaStore.setSpeakAllowed(true);
+      } else {
+        const allSpaceChannels = Object.values(spaces.channelsBySpace).flat();
+        const voiceCh = allSpaceChannels.find((c) => c.id === media.channelId);
+        // Only evaluate & enforce channel permissions when the active voice channel
+        // belongs to the currently loaded permission cache space; switching to
+        // another space/DM must never silently clear a speak restriction.
+        if (voiceCh && voiceCh.spaceId === $permCache.spaceId) {
+          const p = channelPerms(voiceCh);
+          void mediaStore.setSpeakAllowed(p.has('speak'));
+          if (!p.has('view_channel') || !p.has('connect_voice')) {
+            void mediaStore.leaveVoice();
+            toastStore.warning('Bu ses kanalına erişim iznin kaldırıldı.');
+          }
+        }
+      }
+    } else {
+      void mediaStore.setSpeakAllowed(true);
+    }
+  });
 
   const pendingIncomingCount = $derived(
     friends.friends.filter(f => f.status === 'pending_incoming').length
@@ -153,7 +239,7 @@
       // join broadcast happens before the LiveKit connect); clear the ghost.
       void invoke('leave_voice_channel').catch(() => {});
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
-        toastStore.error(`Arama başlatılamadı: ${msg.replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Arama başlatılamadı.'));
       }
     }
   }
@@ -177,6 +263,25 @@
   );
 
   let joiningChannelId = $state<string | null>(null);
+  let joiningSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearJoiningSpinner() {
+    joiningChannelId = null;
+    if (joiningSafetyTimer) {
+      clearTimeout(joiningSafetyTimer);
+      joiningSafetyTimer = null;
+    }
+  }
+
+  $effect(() => {
+    if (!joiningChannelId) return;
+    if (
+      (media.channelId === joiningChannelId && media.connectionState === 'connected') ||
+      (media.channelId !== null && media.channelId !== joiningChannelId)
+    ) {
+      clearJoiningSpinner();
+    }
+  });
   interface VoiceUserEntry {
     id: string;
     name: string;
@@ -242,7 +347,9 @@
   }
 
   onMount(() => {
+    let destroyed = false;
     const unlisten = listen('veilanon:broadcast', (e: any) => {
+      if (destroyed) return;
       const p = e.payload;
 
       if (isVoicePresenceRequest(p)) {
@@ -293,6 +400,7 @@
             next[cid] = [...list, entry];
           }
           remoteVoiceUsers = next;
+          mediaStore.setRemoteDeafened(uid, Boolean(p.is_deafened));
         } else if (p.action === 'leave') {
           const updated: Record<string, VoiceUserEntry[]> = {};
           for (const c in remoteVoiceUsers) {
@@ -300,21 +408,29 @@
             if (remaining.length > 0) updated[c] = remaining;
           }
           remoteVoiceUsers = updated;
+          mediaStore.setRemoteDeafened(uid, false);
         }
       }
     });
 
-    presencePruneTimer = setInterval(pruneStaleVoiceUsers, VOICE_PRESENCE_HEARTBEAT_MS);
+    presencePruneTimer = setInterval(() => {
+      if (!destroyed) pruneStaleVoiceUsers();
+    }, VOICE_PRESENCE_HEARTBEAT_MS);
     presenceHeartbeatTimer = setInterval(() => {
+      if (destroyed) return;
       // Keep our own entry fresh for peers while we are connected.
       if (media.isInCall && media.channelId) broadcastVoiceState(media.channelId);
     }, VOICE_PRESENCE_HEARTBEAT_MS);
 
     return () => {
+      destroyed = true;
       if (presencePruneTimer) clearInterval(presencePruneTimer);
       if (presenceHeartbeatTimer) clearInterval(presenceHeartbeatTimer);
       presencePruneTimer = null;
       presenceHeartbeatTimer = null;
+      clearJoiningSpinner();
+      cleanupPointer();
+      cleanupMemberDragListeners();
       unlisten.then((fn) => fn()).catch(() => {});
     };
   });
@@ -351,27 +467,51 @@
   });
 
   // Broadcast local voice state to space members when active in a channel
+  // (exclude `media.isSpeaking` so VAD ticks do not flood Realtime broadcasts).
   $effect(() => {
-    if (media.isInCall && media.channelId) {
+    const inCall = media.isInCall;
+    const cid = media.channelId;
+    const isMuted = media.isMuted;
+    const isDeafened = media.isDeafened;
+    const isCameraOn = media.isCameraOn;
+    const isScreenSharing = media.isScreenSharing;
+    if (inCall && cid) {
       void invoke('broadcast_voice_state', {
         input: {
-          channel_id: media.channelId,
-          is_muted: media.isMuted,
-          is_deafened: media.isDeafened,
-          is_camera_on: media.isCameraOn,
-          is_screen_sharing: media.isScreenSharing,
-          is_speaking: media.isSpeaking,
+          channel_id: cid,
+          is_muted: isMuted,
+          is_deafened: isDeafened,
+          is_camera_on: isCameraOn,
+          is_screen_sharing: isScreenSharing,
+          is_speaking: false,
         },
       }).catch(() => {});
     }
   });
 
-  async function handleVoiceClick(ch: { id: string; name: string; channelType: string }) {
+  async function handleVoiceClick(ch: Channel | { id: string; name: string; channelType: string }) {
+    const fullCh = channels.find((c) => c.id === ch.id);
+    if (fullCh) {
+      const p = channelPerms(fullCh);
+      if (!p.has('view_channel')) {
+        toastStore.warning('Bu kanalı görüntüleme iznin yok.');
+        return;
+      }
+      if (!p.has('connect_voice')) {
+        toastStore.warning('Bu ses kanalına bağlanma iznin yok');
+        return;
+      }
+    }
     uiStore.navigate(ui.activeSpaceId, ch.id);
     if (media.isInCall && media.channelId === ch.id) {
       return;
     }
     joiningChannelId = ch.id;
+    if (joiningSafetyTimer) clearTimeout(joiningSafetyTimer);
+    joiningSafetyTimer = setTimeout(() => {
+      joiningSafetyTimer = null;
+      joiningChannelId = null;
+    }, 15_000);
     try {
       if (media.isInCall) {
         await mediaStore.switchVoiceChannel(ch.id);
@@ -379,10 +519,13 @@
         await mediaStore.joinVoice(ch.id);
       }
     } catch {
-      // The join announced presence before connecting; make sure no ghost stays.
-      void invoke('leave_voice_channel').catch(() => {});
+      // The join announced presence before connecting; only clear if no newer
+      // room session has already replaced this attempt.
+      if (!mediaStore.getRoom() || (media.channelId === ch.id && media.connectionState !== 'connected')) {
+        void invoke('leave_voice_channel').catch(() => {});
+      }
     } finally {
-      joiningChannelId = null;
+      clearJoiningSpinner();
     }
   }
 
@@ -404,7 +547,7 @@
       }
       toastStore.success('Kanal silindi.');
     } catch (err) {
-      toastStore.error(`Kanal silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Kanal silinemedi.'));
     }
   }
 
@@ -628,6 +771,7 @@
   function openVoiceProfile(p: { id: string; userId?: string; name: string; avatarHash?: string | null; isBot?: boolean }, event?: MouseEvent): void {
     event?.preventDefault();
     event?.stopPropagation();
+    if (memberDragJustEnded) return;
     const userId = p.userId ?? voiceRowId(p.id);
     if (!userId || userId.length < 8) return;
     const avatar = p.avatarHash
@@ -645,13 +789,20 @@
     });
   }
 
-  function openVoiceParticipantMenu(e: MouseEvent, p: { id: string; userId?: string; name: string; avatarHash?: string | null; isBot?: boolean }) {
+  function openVoiceParticipantMenu(
+    e: MouseEvent,
+    p: { id: string; userId?: string; name: string; avatarHash?: string | null; isMuted?: boolean; isDeafened?: boolean; isBot?: boolean },
+    channelIdCtx?: string,
+  ) {
     e.preventDefault();
     e.stopPropagation();
     const uid = p.userId ?? voiceRowId(p.id);
     const volKey = uid;
+    const isSelf = auth.identity?.id === uid;
+    const pIsBot = !!p.isBot || p.id.startsWith('bot-');
+    const targetIsOwner = currentSpace?.ownerId === uid;
     let currentVol = Math.round(mediaStore.getParticipantVolume(volKey) * 100);
-    menuItems = [
+    const items: ContextMenuItem[] = [
       {
         label: 'Kullanıcı Sesi',
         icon: 'volume',
@@ -683,7 +834,7 @@
             username: p.name,
             displayName: p.name,
             avatarHash: p.avatarHash,
-            isBot: !!p.isBot || p.id.startsWith('bot-'),
+            isBot: pIsBot,
           });
         },
       },
@@ -696,6 +847,84 @@
         },
       },
     ];
+
+    if (currentSpace && !isSelf && !pIsBot && uid.length >= 8) {
+      const canMuteTarget = permissionsStore.canManageTarget(uid, targetIsOwner, 'mute_members');
+      const canDeafenTarget = permissionsStore.canManageTarget(uid, targetIsOwner, 'deafen_members');
+      const canMoveTarget = permissionsStore.canManageTarget(uid, targetIsOwner, 'move_members');
+      const otherVoiceChannels = visibleVoiceChannels.filter((vc) => vc.id !== channelIdCtx);
+
+      if (canMuteTarget || canDeafenTarget || canMoveTarget) {
+        items.push({ label: '', separator: true });
+      }
+      if (canMuteTarget) {
+        items.push({
+          label: p.isMuted ? 'Sunucu Susturmasını Kaldır' : 'Sunucuda Sustur',
+          icon: p.isMuted ? 'mic' : 'mic-off',
+          onClick: async () => {
+            try {
+              await voiceApi.moderateMember({
+                spaceId: currentSpace.id,
+                targetUserId: uid,
+                action: p.isMuted ? 'server_unmute' : 'server_mute',
+              });
+              toastStore.success(p.isMuted ? `${p.name} sunucu susturması kaldırıldı.` : `${p.name} sunucuda susturuldu.`);
+            } catch (err) {
+              toastStore.error(humanizeError(err, 'Susturma işlemi başarısız oldu.'));
+            }
+          },
+        });
+      }
+      if (canDeafenTarget) {
+        items.push({
+          label: p.isDeafened ? 'Sunucu Sağırlaştırmasını Kaldır' : 'Sunucuda Sağırlaştır',
+          icon: p.isDeafened ? 'volume' : 'volume-x',
+          onClick: async () => {
+            try {
+              await voiceApi.moderateMember({
+                spaceId: currentSpace.id,
+                targetUserId: uid,
+                action: p.isDeafened ? 'server_undeafen' : 'server_deafen',
+              });
+              toastStore.success(p.isDeafened ? `${p.name} sağırlaştırması kaldırıldı.` : `${p.name} sunucuda sağırlaştırıldı.`);
+            } catch (err) {
+              toastStore.error(humanizeError(err, 'Sağırlaştırma işlemi başarısız oldu.'));
+            }
+          },
+        });
+      }
+      if (canMoveTarget && channelIdCtx) {
+        for (const vc of otherVoiceChannels) {
+          items.push({
+            label: `Taşı: ${vc.name}`,
+            icon: 'arrow-right',
+            onClick: () =>
+              void executeVoiceMove({ userId: uid, userName: p.name, fromChannelId: channelIdCtx }, vc),
+          });
+        }
+      }
+      if (canMoveTarget) {
+        items.push({
+          label: 'Bağlantıyı Kes',
+          icon: 'phone-off',
+          danger: true,
+          onClick: async () => {
+            try {
+              await voiceApi.moderateMember({
+                spaceId: currentSpace.id,
+                targetUserId: uid,
+                action: 'disconnect',
+              });
+              toastStore.success(`${p.name} ses kanalından çıkarıldı.`);
+            } catch (err) {
+              toastStore.error(humanizeError(err, 'Bağlantı kesilemedi.'));
+            }
+          },
+        });
+      }
+    }
+
+    menuItems = items;
     menuX = e.clientX;
     menuY = e.clientY;
     menuOpen = true;
@@ -811,7 +1040,7 @@
     const dx = Math.abs(event.clientX - pointerStart.x);
     const dy = Math.abs(event.clientY - pointerStart.y);
     if (!dragActive) {
-      if (dx < 5 && dy < 5) return; // a plain click, let it through
+      if (dx < 10 && dy < 10) return; // a plain click, let it through
       dragActive = true;
       console.debug('[channel-reorder] drag start', { channel: dragChannelId });
       if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
@@ -863,11 +1092,146 @@
   }
 
   function handleChannelClick(ch: Channel) {
-    if (suppressNextClick) return;
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
+    if (!channelPerms(ch).has('view_channel')) {
+      toastStore.warning('Bu kanalı görüntüleme iznin yok.');
+      return;
+    }
     if (ch.channelType === 'voice') {
-      handleVoiceClick(ch);
+      void handleVoiceClick(ch);
     } else {
       uiStore.navigate(ui.activeSpaceId, ch.id);
+    }
+  }
+
+  // ── Ses Kanalı Üye Taşıma (Yöneticiler için Sürükle-Bırak / Pointer Events) ─
+  const canMoveVoiceMembers = $derived(
+    $permissionsStore.isOwner ||
+    $permissionsStore.isAdmin ||
+    $permissionsStore.has('move_members') ||
+    $permissionsStore.has('manage_channels') ||
+    activeSpaceForPerms?.isOwner === true
+  );
+
+  interface MemberDragState {
+    userId: string;
+    userName: string;
+    fromChannelId: string;
+  }
+
+  let memberDrag = $state<MemberDragState | null>(null);
+  let memberDragActive = $state(false);
+  let memberDropChannelId = $state<string | null>(null);
+  let memberDragPos = $state({ x: 0, y: 0 });
+  let memberDragStart: { x: number; y: number } | null = null;
+  let memberDragCleanup: (() => void) | null = null;
+  let memberDragJustEnded = false;
+
+  function resetMemberDrag() {
+    memberDrag = null;
+    memberDragActive = false;
+    memberDropChannelId = null;
+    memberDragStart = null;
+  }
+
+  function cleanupMemberDragListeners() {
+    memberDragCleanup?.();
+    memberDragCleanup = null;
+    if (typeof document !== 'undefined') document.body.style.userSelect = '';
+  }
+
+  function onVoiceMemberPointerDown(
+    event: PointerEvent,
+    userId: string,
+    userName: string,
+    fromChannelId: string,
+    isBot = false,
+  ) {
+    if (!canMoveVoiceMembers || isBot || event.button !== 0 || !userId || userId.length < 8) return;
+    if (
+      auth.identity?.id !== userId &&
+      !permissionsStore.canManageTarget(userId, currentSpace?.ownerId === userId, 'move_members') &&
+      !permissionsStore.canManageTarget(userId, currentSpace?.ownerId === userId, 'manage_channels')
+    ) {
+      return;
+    }
+    event.stopPropagation();
+    cleanupMemberDragListeners();
+    resetMemberDrag();
+    memberDrag = { userId, userName, fromChannelId };
+    memberDragStart = { x: event.clientX, y: event.clientY };
+    memberDragPos = { x: event.clientX, y: event.clientY };
+
+    const onMove = (e: PointerEvent) => {
+      if (!memberDragStart || !memberDrag) return;
+      const dx = Math.abs(e.clientX - memberDragStart.x);
+      const dy = Math.abs(e.clientY - memberDragStart.y);
+      if (!memberDragActive) {
+        if (dx < 10 && dy < 10) return;
+        memberDragActive = true;
+        if (typeof document !== 'undefined') document.body.style.userSelect = 'none';
+      }
+      memberDragPos = { x: e.clientX, y: e.clientY };
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const dropEl = el?.closest<HTMLElement>('[data-voice-drop-channel]');
+      const targetId = dropEl?.dataset.voiceDropChannel ?? null;
+      memberDropChannelId = targetId && targetId !== memberDrag.fromChannelId ? targetId : null;
+    };
+
+    const onUp = () => {
+      const wasActive = memberDragActive;
+      const dragged = memberDrag;
+      const targetChannelId = memberDropChannelId;
+      cleanupMemberDragListeners();
+      resetMemberDrag();
+
+      if (!wasActive || !dragged) return;
+      memberDragJustEnded = true;
+      window.setTimeout(() => { memberDragJustEnded = false; }, 250);
+
+      if (!targetChannelId || targetChannelId === dragged.fromChannelId) return;
+      const targetCh = channels.find((c) => c.id === targetChannelId && c.channelType === 'voice');
+      if (!targetCh || !currentSpace) return;
+
+      void executeVoiceMove(dragged, targetCh);
+    };
+
+    memberDragCleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp, { once: true });
+    window.addEventListener('pointercancel', onUp, { once: true });
+    window.addEventListener('blur', onUp, { once: true });
+  }
+
+  async function executeVoiceMove(dragged: MemberDragState, targetCh: Channel) {
+    if (!currentSpace) return;
+    if (auth.identity?.id === dragged.userId) {
+      playSound('userMoved');
+      toastStore.info(`${targetCh.name} kanalına taşındın.`);
+      await mediaStore.joinVoice(targetCh.id, media.isCameraOn);
+      return;
+    }
+
+    try {
+      await voiceApi.moveMember({
+        spaceId: currentSpace.id,
+        targetUserId: dragged.userId,
+        fromChannelId: dragged.fromChannelId,
+        targetChannelId: targetCh.id,
+        targetChannelName: targetCh.name,
+      });
+      playSound('userMoved');
+      toastStore.success(`${dragged.userName}, ${targetCh.name} kanalına taşındı.`);
+    } catch (err) {
+      toastStore.error(humanizeError(err, 'Üye ses kanalına taşınamadı.'));
     }
   }
 
@@ -906,7 +1270,7 @@
     } catch (err) {
       spaceStore.setChannels(spaceId, previous);
       console.error('[channel-reorder] failed', err);
-      toastStore.error(`Kanal sırası kaydedilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Kanal sırası kaydedilemedi.'));
     } finally {
       reorderBusy = false;
     }
@@ -1029,10 +1393,11 @@
       </div>
 
       {#if !collapsedCategories['text']}
-        {#each channels.filter(c => c.channelType === 'text' || c.channelType === 'announcement' || c.channelType === 'forum') as ch (ch.id)}
+        {#each visibleTextChannels as ch (ch.id)}
           {@const chMuted = $mutedChannelsStore.has(ch.id)}
           {@const isActiveCh = ui.activeChannelId === ch.id}
           {@const canEditCh = $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
+          {@const chPrivate = isChannelPrivate(ch, $permCache.roles)}
           <div
             class="veil-channel-row-wrap"
             class:active={isActiveCh}
@@ -1061,7 +1426,21 @@
               {#if canReorderChannels}
                 <span class="veil-drag-handle" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span>
               {/if}
-              <span class="veil-channel-icon" aria-hidden="true"><Icon name={channelIcon(ch.channelType)} size={17} /></span>
+              <span
+                class="veil-channel-icon"
+                class:is-private={chPrivate}
+                title={chPrivate ? 'Özel kanal (@everyone için gizli)' : undefined}
+                aria-hidden="true"
+              >
+                <Icon name={channelIcon(ch.channelType)} size={17} />
+                {#if chPrivate}
+                  <span class="veil-channel-lock-badge" aria-label="Özel kanal">
+                    <svg width="9" height="9" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                      <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2h1a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 13.5v-5A1.5 1.5 0 0 1 4.5 7h1Zm1.5 0h2V5a1 1 0 1 0-2 0v2Z" />
+                    </svg>
+                  </span>
+                {/if}
+              </span>
               <span class="veil-channel-name">{ch.name}</span>
               <span class="veil-channel-badges">
                 {#if chMuted}
@@ -1110,7 +1489,7 @@
       {/if}
 
       <!-- Voice channels -->
-      {#if channels.filter(c => c.channelType === 'voice').length > 0}
+      {#if visibleVoiceChannels.length > 0}
         <div
           class="veil-category"
           role="button"
@@ -1141,16 +1520,24 @@
         </div>
 
         {#if !collapsedCategories['voice']}
-          {#each channels.filter(c => c.channelType === 'voice') as ch (ch.id)}
+          {#each visibleVoiceChannels as ch (ch.id)}
             {@const isActiveCh = ui.activeChannelId === ch.id}
             {@const canEditCh = $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
-            <div class="veil-voice-channel">
+            {@const chPrivate = isChannelPrivate(ch, $permCache.roles)}
+            {@const canConnect = channelPerms(ch).has('connect_voice')}
+            {@const isChJoining = (joiningChannelId === ch.id || (media.channelId === ch.id && media.connectionState === 'connecting')) && !(media.channelId === ch.id && media.connectionState === 'connected')}
+            <div
+              class="veil-voice-channel"
+              class:voice-drop-target={memberDragActive && memberDropChannelId === ch.id}
+              data-voice-drop-channel={ch.id}
+            >
               <div class="veil-channel-row-wrap" class:active={isActiveCh}>
                 <button
                   class="veil-channel-item veil-voice-item"
                   class:active={isActiveCh}
-                  class:connected={media.isInCall && media.channelId === ch.id}
-                  class:joining={joiningChannelId === ch.id}
+                  class:locked={!canConnect}
+                  class:connected={media.isInCall && media.channelId === ch.id && media.connectionState === 'connected'}
+                  class:joining={isChJoining}
                   class:dragging={dragChannelId === ch.id && dragActive}
                   class:drag-before={dragOverId === ch.id && !dragOverAfter}
                   class:drag-after={dragOverId === ch.id && dragOverAfter}
@@ -1159,16 +1546,28 @@
                   data-channel-row={ch.id}
                   data-channel-group="voice"
                   aria-pressed={media.isInCall && media.channelId === ch.id}
-                  title={canReorderChannels ? 'Sürükleyerek sırala' : undefined}
+                  title={!canConnect ? 'Bu ses kanalına bağlanma iznin yok' : canReorderChannels ? 'Sürükleyerek sırala' : undefined}
                   onpointerdown={(e) => onChannelPointerDown(e, ch)}
                   onclick={() => handleChannelClick(ch)}
                   oncontextmenu={(e) => openChannelMenu(e, ch)}
                 >
-                  <span class="veil-channel-icon" aria-hidden="true">
-                    {#if joiningChannelId === ch.id}
+                  <span
+                    class="veil-channel-icon"
+                    class:is-private={chPrivate || !canConnect}
+                    title={!canConnect ? 'Bağlanma izni kapalı' : chPrivate ? 'Özel kanal (@everyone için gizli)' : undefined}
+                    aria-hidden="true"
+                  >
+                    {#if isChJoining}
                       <div class="veil-spinner veil-spinner-sm"></div>
                     {:else}
                       <Icon name="volume" size={17} />
+                    {/if}
+                    {#if chPrivate || !canConnect}
+                      <span class="veil-channel-lock-badge" aria-label={!canConnect ? 'Kilitli ses kanalı' : 'Özel kanal'}>
+                        <svg width="9" height="9" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                          <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2h1a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 13.5v-5A1.5 1.5 0 0 1 4.5 7h1Zm1.5 0h2V5a1 1 0 1 0-2 0v2Z" />
+                        </svg>
+                      </span>
                     {/if}
                   </span>
                   <span class="veil-channel-name">{ch.name}</span>
@@ -1208,14 +1607,19 @@
               {#if media.isInCall && media.channelId === ch.id}
                 <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each media.participants as p (p.id)}
+                    {@const pUserId = p.userId ?? voiceRowId(p.id)}
+                    {@const pIsBot = !!p.isBot || p.id.startsWith('bot-')}
                     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <div
                       class="veil-voice-member"
+                      class:movable={canMoveVoiceMembers && !pIsBot}
+                      class:is-dragging={memberDragActive && memberDrag?.userId === pUserId}
                       role="button"
                       tabindex="0"
                       onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-                      title={p.name}
-                      oncontextmenu={(e) => openVoiceParticipantMenu(e, p)}
+                      title={canMoveVoiceMembers && !pIsBot ? `${p.name} (Başka ses kanalına sürükle)` : p.name}
+                      onpointerdown={(e) => onVoiceMemberPointerDown(e, pUserId, p.name, ch.id, pIsBot)}
+                      oncontextmenu={(e) => openVoiceParticipantMenu(e, p, ch.id)}
                       onclick={(e) => openVoiceProfile(p, e)}
                     >
                       <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? memberAvatars[p.id.replace(/^bot-/, '')] ?? memberAvatarsByName[p.name?.toLowerCase()] ?? null} size="sm" speaking={p.isSpeaking} />
@@ -1242,11 +1646,18 @@
                   <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <div
                     class="veil-voice-member"
+                    class:movable={canMoveVoiceMembers}
+                    class:is-dragging={memberDragActive && memberDrag?.userId === auth.identity?.id}
                     role="button"
                     tabindex="0"
                     onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
+                    onpointerdown={(e) => {
+                      const selfId = auth.identity?.id;
+                      const selfName = auth.identity?.displayName || auth.identity?.username || 'Sen';
+                      if (selfId) onVoiceMemberPointerDown(e, selfId, selfName, ch.id, false);
+                    }}
                     oncontextmenu={openVoiceSelfMenu}
-                    onclick={(e) => { e.stopPropagation(); const id = auth.identity?.id; if (id) uiStore.openModal('user-profile', { userId: id, username: auth.identity?.username, displayName: auth.identity?.displayName, avatarHash: auth.identity?.avatarHash, onlineStatus: 'online' }); }}
+                    onclick={(e) => { e.stopPropagation(); if (memberDragJustEnded) return; const id = auth.identity?.id; if (id) uiStore.openModal('user-profile', { userId: id, username: auth.identity?.username, displayName: auth.identity?.displayName, avatarHash: auth.identity?.avatarHash, onlineStatus: 'online' }); }}
                   >
                     <Avatar
                       name={auth.identity?.displayName || auth.identity?.username || 'Sen'}
@@ -1276,14 +1687,18 @@
               {:else if (remoteVoiceUsers[ch.id]?.length ?? 0) > 0}
                 <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each remoteVoiceUsers[ch.id] as user (user.id)}
+                    {@const rUserId = voiceRowId(user.id)}
                     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <div
                       class="veil-voice-member"
+                      class:movable={canMoveVoiceMembers && !user.isBot}
+                      class:is-dragging={memberDragActive && memberDrag?.userId === rUserId}
                       role="button"
                       tabindex="0"
                       onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-                      title={user.name}
-                      oncontextmenu={(e) => openVoiceParticipantMenu(e, user)}
+                      title={canMoveVoiceMembers && !user.isBot ? `${user.name} (Başka ses kanalına sürükle)` : user.name}
+                      onpointerdown={(e) => onVoiceMemberPointerDown(e, rUserId, user.name, ch.id, !!user.isBot)}
+                      oncontextmenu={(e) => openVoiceParticipantMenu(e, user, ch.id)}
                       onclick={(e) => openVoiceProfile(user, e)}
                     >
                       <Avatar name={user.name} hash={user.avatarHash ?? memberAvatars[user.id] ?? memberAvatars[user.id.replace(/^bot-/, '')] ?? memberAvatarsByName[user.name?.toLowerCase()] ?? null} size="sm" speaking={user.isSpeaking} />
@@ -1439,58 +1854,133 @@
       {/if}
     {/if}
   </div>
+  {#if memberDragActive && memberDrag}
+    <div
+      class="veil-member-drag-ghost"
+      style="left:{memberDragPos.x + 12}px; top:{memberDragPos.y + 10}px;"
+      aria-hidden="true"
+    >
+      <Icon name="volume" size={13} />
+      <span>{memberDrag.userName}</span>
+    </div>
+  {/if}
 </aside>
 
 <style>
-  .veil-voice-channel { position: relative; }
+  .veil-voice-channel {
+    position: relative;
+    border-radius: 6px;
+    transition: background-color 0.12s ease, box-shadow 0.12s ease;
+  }
+  .veil-voice-channel.voice-drop-target {
+    background: color-mix(in srgb, var(--veil-brand, #10b981) 14%, transparent);
+    box-shadow: inset 0 0 0 1.5px var(--veil-brand, #10b981);
+  }
+  .veil-channel-icon {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .veil-channel-lock-badge {
+    z-index: 2;
+    overflow: visible;
+    line-height: 0;
+    position: absolute;
+    top: -3px;
+    right: -4px;
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    background: var(--veil-lock-cutout, var(--veil-channel-bg));
+    box-shadow: 0 0 0 1.5px var(--veil-lock-cutout, var(--veil-channel-bg));
+    color: currentColor;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
   .veil-space-hero-wrap {
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
     position: relative;
+    padding: 0;
+    margin: 0;
     background: var(--veil-bg-elevated);
     border-bottom: 1px solid var(--veil-border-subtle);
     overflow: hidden;
   }
   .veil-space-hero-wrap.has-banner {
+    position: relative;
+    display: block;
+    width: 100%;
     height: 135px;
+    min-height: 135px;
+    max-height: 135px;
+    overflow: hidden;
+    padding: 0;
+    margin: 0;
     border-bottom: none;
-    transition: height 180ms ease;
+    transition: height 180ms ease, min-height 180ms ease, max-height 180ms ease;
   }
   .veil-space-hero-wrap.has-banner.collapsed {
     height: 48px;
+    min-height: 48px;
+    max-height: 48px;
     border-bottom: 1px solid var(--veil-border-subtle);
   }
   .veil-channel-banner-container {
-    width: 100%;
-    height: 100%;
-    position: relative;
-    overflow: hidden;
-    background: var(--veil-bg-surface);
-  }
-  .veil-channel-banner-container::after {
-    content: '';
     position: absolute;
     inset: 0;
-    background: linear-gradient(180deg, rgba(0, 0, 0, 0.65) 0%, rgba(0, 0, 0, 0) 60%);
-    pointer-events: none;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    max-height: none;
+    aspect-ratio: auto;
+    overflow: hidden;
+    padding: 0;
+    margin: 0;
+    background: var(--veil-bg-surface);
     transition: opacity 180ms ease;
   }
   .veil-space-hero-wrap.has-banner.collapsed .veil-channel-banner-container {
     opacity: 0;
   }
-  :global(.veil-channel-banner) {
+  .veil-space-hero-wrap.has-banner :global(.veil-banner-wrapper.veil-channel-banner) {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
+    min-height: 0;
+    max-height: none;
+    aspect-ratio: auto;
     display: block;
     overflow: hidden;
+    padding: 0;
+    margin: 0;
   }
-  :global(.veil-channel-banner img) {
+  .veil-space-hero-wrap.has-banner :global(.veil-banner-wrapper.veil-channel-banner img),
+  .veil-space-hero-wrap.has-banner :global(.veil-banner-wrapper.veil-channel-banner video) {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
+    min-width: 100%;
+    min-height: 100%;
+    max-width: none;
+    max-height: none;
+    aspect-ratio: auto;
     object-fit: cover;
-    object-position: center;
+    object-position: center center;
     display: block;
+    margin: 0;
+    padding: 0;
+    transform: none;
+  }
+  .veil-space-hero-wrap.has-banner :global(.veil-banner-wrapper.veil-channel-banner .veil-banner-gradient) {
+    display: none;
   }
   .veil-channels {
     width: 100%;
@@ -1523,10 +2013,12 @@
     top: 0;
     left: 0;
     right: 0;
+    height: 48px;
+    padding: 0 12px;
     z-index: 2;
   }
   .veil-channel-header.overlay {
-    background: transparent;
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0) 100%);
   }
   .veil-space-header-btn {
     display: inline-flex;
@@ -1599,16 +2091,22 @@
   }
   .veil-channel-item {
     position: relative;
-    height: 32px;
-    min-height: 32px;
+    height: 36px;
+    min-height: 36px;
     padding: 0 8px;
     margin: 0;
     width: 100%;
     border-radius: 5px;
     gap: 7px;
     color: #9ca3af;
-    font-size: 14px;
+    font-size: 15.5px;
     font-weight: 500;
+    line-height: 1.3;
+  }
+  .veil-channel-item:not(.veil-dm-item-btn) .veil-channel-name {
+    font-size: 15.5px;
+    font-weight: 500;
+    line-height: 1.3;
   }
   .veil-channel-item:hover,
   .veil-channel-row-wrap:hover .veil-channel-item {
@@ -1703,7 +2201,11 @@
   .veil-channel-item.drag-after::after {
     bottom: -1px;
   }
+  .veil-channel-item:hover {
+    --veil-lock-cutout: var(--veil-channel-hover);
+  }
   .veil-channel-item.active {
+    --veil-lock-cutout: var(--veil-channel-active);
     background: rgba(255, 255, 255, 0.08);
     color: #ffffff;
     font-weight: 600;
@@ -1731,6 +2233,7 @@
   }
   .veil-voice-item.connected { color: var(--veil-success); }
   .veil-voice-item.connected .veil-channel-icon { color: var(--veil-success); }
+  .veil-voice-item.locked { opacity: 0.62; }
   .veil-voice-item.joining { opacity: 0.7; }
   .veil-live-badge {
     display: inline-flex;
@@ -1771,6 +2274,24 @@
     flex-shrink: 0;
   }
   .veil-voice-member:hover { background: var(--veil-channel-hover); }
+  .veil-voice-member.movable { cursor: grab; touch-action: none; }
+  .veil-voice-member.is-dragging { opacity: 0.45; }
+  .veil-member-drag-ghost {
+    position: fixed;
+    z-index: var(--z-tooltip, 300);
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-brand);
+    color: var(--veil-text-primary);
+    font-size: 12.5px;
+    font-weight: 600;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  }
   .veil-voice-member-name {
     flex: 1;
     min-width: 0;
@@ -1838,8 +2359,8 @@
     transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
   }
   .veil-dm-quick-btn:hover {
-    background: #14181f;
-    border-color: #262c38;
+    background: var(--veil-bg-surface);
+    border-color: var(--veil-border);
     color: var(--veil-text-secondary);
   }
 
@@ -1858,18 +2379,18 @@
     padding: 0 10px;
     border-radius: 6px;
     background: transparent;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
     font-size: var(--text-base);
     font-weight: 500;
     transition: background var(--t-fast), color var(--t-fast);
   }
   .veil-home-nav-btn:hover {
-    background: #14181f;
-    color: #e5e7eb;
+    background: var(--veil-channel-hover);
+    color: var(--veil-text-primary);
   }
   .veil-home-nav-btn.active {
-    background: #1a1f28;
-    color: #ffffff;
+    background: var(--veil-channel-active);
+    color: var(--veil-text-primary);
     font-weight: 600;
   }
   .veil-home-nav-icon {
@@ -1878,7 +2399,7 @@
     justify-content: center;
     width: 22px;
     flex-shrink: 0;
-    color: #9ca3af;
+    color: var(--veil-text-secondary);
   }
   .veil-home-nav-btn:hover .veil-home-nav-icon {
     color: #e5e7eb;
@@ -1948,8 +2469,8 @@
   .veil-dm-item-btn {
     flex: 1;
     min-width: 0;
-    height: 42px;
-    min-height: 42px;
+    height: 44px;
+    min-height: 44px;
     padding: 4px 28px 4px 8px !important;
     border-radius: 6px;
     gap: 10px;
@@ -1959,7 +2480,7 @@
     display: none;
   }
   .veil-dm-item-btn .veil-channel-name {
-    font-size: 14.5px;
+    font-size: 15px;
     font-weight: 500;
   }
   .veil-dm-avatar-wrap {

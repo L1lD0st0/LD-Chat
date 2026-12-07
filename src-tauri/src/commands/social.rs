@@ -1,4 +1,4 @@
-﻿//! Friends, DM and presence IPC commands
+//! Friends, DM and presence IPC commands
 //! 
 //! Local-first: friend graph is persisted locally; Supabase sync is
 //! best-effort and never fails a command. Typing/presence are ephemeral.
@@ -25,6 +25,7 @@ pub struct FriendInfo {
     pub username: String,
     pub display_name: String,
     pub avatar_hash: Option<String>,
+    pub profile_gradient: Option<String>,
     pub status: String,
     pub online_status: String,
 }
@@ -63,6 +64,7 @@ fn to_friend_info(row: &FriendRow) -> FriendInfo {
         username: row.username.clone(),
         display_name: row.display_name.clone(),
         avatar_hash: row.avatar_hash.clone(),
+        profile_gradient: row.profile_gradient.clone(),
         status: mapped_status.to_string(),
         online_status: row.online_status.clone(),
     }
@@ -82,7 +84,7 @@ fn dm_channel_type_string(stored: &str) -> String {
 
 fn sanitize_username_input(input: &str) -> String {
     let mut s = input.trim();
-    // `to_ascii_lowercase` preserves exact UTF-8 byte lengths & offsets even with multi-byte chars (e.g. Turkish 'Ä°').
+    // `to_ascii_lowercase` preserves exact UTF-8 byte lengths & offsets even with multi-byte chars (e.g. Turkish 'İ').
     let lower = s.to_ascii_lowercase();
     for marker in ["/u/", "/user/", "/profile/", "/friend-request/", "/add-friend/", "/friend/"] {
         if let Some(pos) = lower.find(marker) {
@@ -130,9 +132,9 @@ fn escape_ilike_literal(input: &str) -> String {
 }
 
 /// Distinct user-facing messages so friend-request toasts never show
-/// "KullanÄ±cÄ± bulunamadÄ±" for transport or auth faults.
-const PROFILE_UNREACHABLE_MSG: &str = "Profil servisine ulaÅŸÄ±lamadÄ±. BaÄŸlantÄ±nÄ±zÄ± kontrol edin.";
-const PROFILE_AUTH_MSG: &str = "Profil servisi eriÅŸiminizi reddetti. LÃ¼tfen tekrar oturum aÃ§Ä±n.";
+/// "Kullanıcı bulunamadı" for transport or auth faults.
+const PROFILE_UNREACHABLE_MSG: &str = "Profil servisine ulaşılamadı. Bağlantınızı kontrol edin.";
+const PROFILE_AUTH_MSG: &str = "Profil servisi erişiminizi reddetti. Lütfen tekrar oturum açın.";
 
 fn map_fetch_error(err: String) -> VeilError {
     let lower = err.to_lowercase();
@@ -170,11 +172,11 @@ async fn select_with_auth_retry<T: for<'de> Deserialize<'de>>(
 /// Authoritative remote profile lookup against Supabase `public.users`.
 /// Returns `Ok(None)` ONLY when Supabase is unconfigured or every lookup strategy
 /// succeeded with zero matching rows; auth/transport/RLS errors ALWAYS propagate
-/// so they are never misreported as "KullanÄ±cÄ± bulunamadÄ±".
+/// so they are never misreported as "Kullanıcı bulunamadı".
 async fn fetch_profile_remotely(
     state: &AppState,
     username_or_id: &str,
-) -> Result<Option<(Uuid, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>, VeilError> {
+) -> Result<Option<(Uuid, String, String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>)>, VeilError> {
     if !config::configured("VEILANON_SUPABASE_URL") {
         return Ok(None);
     }
@@ -204,7 +206,7 @@ async fn fetch_profile_remotely(
     let clean_enc = url_encode_component(&clean);
     let ilike_enc = url_encode_component(&escape_ilike_literal(&clean));
 
-    // 2. Exact username match (`users.username` is `citext` â€” case-insensitive & index-backed)
+    // 2. Exact username match (`users.username` is `citext` — case-insensitive & index-backed)
     if found_item.is_none() {
         match select_with_auth_retry::<serde_json::Value>(state, "users", &format!("username=eq.{}", clean_enc), None, Some(1)).await {
             Ok(rows) => {
@@ -286,6 +288,12 @@ async fn fetch_profile_remotely(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let profile_gradient = item.get("profile_gradient")
+        .or_else(|| item.get("profileGradient"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && *s != "none")
+        .map(str::to_string);
+
     let bio = item.get("bio")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -304,7 +312,7 @@ async fn fetch_profile_remotely(
         }
     }
 
-    Ok(Some((uid, uname, display, avatar, dh, signing, banner, bio)))
+    Ok(Some((uid, uname, display, avatar, dh, signing, banner, bio, profile_gradient)))
 }
 
 /// Upserts our own side of a `friendships` row (`user_id = identity.id`) with
@@ -433,17 +441,17 @@ pub async fn friends_add(
     let clean_username = sanitize_username_input(&input.username);
 
     if clean_username.is_empty() || clean_username.len() > 64 {
-        return Err(VeilError::InvalidInput("GeÃ§erli bir kullanÄ±cÄ± adÄ± girin".into()));
+        return Err(VeilError::InvalidInput("Geçerli bir kullanıcı adı girin".into()));
     }
     if clean_username.eq_ignore_ascii_case(&identity.username) || clean_username == identity.id.to_string() {
-        return Err(VeilError::InvalidInput("Kendine arkadaÅŸlÄ±k isteÄŸi gÃ¶nderemezsin".into()));
+        return Err(VeilError::InvalidInput("Kendine arkadaşlık isteği gönderemezsin".into()));
     }
 
     // Remote-first lookup when Supabase is configured so stale local UUIDs
     // never cause silent FK failures on the server. Never hold `state.db` across `.await`.
     let profile = if config::configured("VEILANON_SUPABASE_URL") {
         match fetch_profile_remotely(&state, &clean_username).await {
-            Ok(Some((id, uname, display, avatar, dh, signing, banner, bio))) => {
+            Ok(Some((id, uname, display, avatar, dh, signing, banner, bio, grad))) => {
                 let db = state.db.read().await;
                 let _ = db.upsert_profile(
                     &id,
@@ -456,9 +464,10 @@ pub async fn friends_add(
                     bio.as_deref(),
                     None,
                 );
+                let _ = db.set_user_profile_gradient(&id, grad.as_deref());
                 Some((id, uname, display, avatar))
             }
-            // Every strategy completed cleanly with 0 rows â€” genuinely not found
+            // Every strategy completed cleanly with 0 rows — genuinely not found
             Ok(None) => None,
             // Transport/auth failure must surface distinctly, never as "not found"
             Err(e) => return Err(e),
@@ -469,10 +478,10 @@ pub async fn friends_add(
     };
 
     let (friend_id, friend_uname, _friend_disp, _) = profile.ok_or_else(|| {
-        VeilError::InvalidInput("KullanÄ±cÄ± bulunamadÄ±. LÃ¼tfen kullanÄ±cÄ± adÄ±nÄ± kontrol edin.".into())
+        VeilError::InvalidInput("Kullanıcı bulunamadı. Lütfen kullanıcı adını kontrol edin.".into())
     })?;
     if friend_id == identity.id {
-        return Err(VeilError::InvalidInput("Kendine arkadaÅŸlÄ±k isteÄŸi gÃ¶nderemezsin".into()));
+        return Err(VeilError::InvalidInput("Kendine arkadaşlık isteği gönderemezsin".into()));
     }
 
     // Check existing relationship state (both remote & local) before mutating
@@ -524,7 +533,7 @@ pub async fn friends_add(
 
     if blocked_by_me {
         return Err(VeilError::InvalidInput(
-            "Bu kullanÄ±cÄ±yÄ± engellediniz. Ä°stek gÃ¶ndermek iÃ§in Ã¶nce engeli kaldÄ±rÄ±n.".into(),
+            "Bu kullanıcıyı engellediniz. İstek göndermek için önce engeli kaldırın.".into(),
         ));
     }
 
@@ -535,7 +544,7 @@ pub async fn friends_add(
             let _ = db.upsert_friend(&friend_id, &identity.id, "friends");
         }
         let _ = state.app.emit("friends:changed", serde_json::json!({ "userId": friend_id.to_string() }));
-        return Err(VeilError::InvalidInput(format!("@{} ile zaten arkadaÅŸsÄ±nÄ±z.", friend_uname)));
+        return Err(VeilError::InvalidInput(format!("@{} ile zaten arkadaşsınız.", friend_uname)));
     }
 
     // Mutual simultaneous request: the peer already sent us a pending request â†’ auto-accept!
@@ -588,12 +597,12 @@ pub async fn friends_add(
         }
         let _ = state.app.emit("friends:changed", serde_json::json!({ "userId": friend_id.to_string() }));
         return Err(VeilError::InvalidInput(format!(
-            "@{} kullanÄ±cÄ±sÄ±na zaten bekleyen bir arkadaÅŸlÄ±k isteÄŸiniz var.",
+            "@{} kullanıcısına zaten bekleyen bir arkadaşlık isteğiniz var.",
             friend_uname
         )));
     }
 
-    // Register outgoing request on Supabase `friendships` FIRST â€” surface any error
+    // Register outgoing request on Supabase `friendships` FIRST — surface any error
     // instead of writing a phantom local row that never reaches the recipient.
     if config::configured("VEILANON_SUPABASE_URL") {
         upsert_own_friendship_remote(&state, &identity, &friend_id, "pending")
@@ -927,7 +936,7 @@ pub async fn friends_list(state: State<'_, AppState>) -> Result<Vec<FriendInfo>,
                 if !peer_ids.is_empty() {
                     // Sync peer profiles (fallback to core columns if extended profile columns aren't migrated yet)
                     let users_filter_full = format!(
-                        "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,custom_status",
+                        "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,custom_status,profile_gradient",
                         peer_ids.join(",")
                     );
                     let users_res = match select_with_auth_retry::<serde_json::Value>(&state, "users", &users_filter_full, None, Some(200)).await {
@@ -957,6 +966,13 @@ pub async fn friends_list(state: State<'_, AppState>) -> Result<Vec<FriendInfo>,
                                     let ban = u.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                                     let cs = u.get("custom_status").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                                     let _ = db.upsert_profile(&uid, uname, disp, av, None, None, ban, None, cs);
+                                    if u.get("profile_gradient").is_some() {
+                                        let grad = u
+                                            .get("profile_gradient")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty() && *s != "none");
+                                        let _ = db.set_user_profile_gradient(&uid, grad);
+                                    }
                                 }
                             }
                         }
@@ -979,7 +995,7 @@ pub async fn friends_list(state: State<'_, AppState>) -> Result<Vec<FriendInfo>,
                         }
                     }
 
-                    // Sync peer presence (90s heartbeat TTL so "Ã‡evrimiÃ§i" tab stays accurate live)
+                    // Sync peer presence (90s heartbeat TTL so "Çevrimiçi" tab stays accurate live)
                     let presence_filter = format!("user_id=in.({})&select=user_id,status,heartbeat_at,last_seen", peer_ids.join(","));
                     if let Ok(presences) = select_with_auth_retry::<serde_json::Value>(&state, "presence", &presence_filter, None, Some(200)).await {
                         let db = state.db.read().await;
@@ -1205,7 +1221,7 @@ async fn dm_open_inner(
             settings.dm_privacy.clone()
         };
         if my_dm_privacy == "nobody" {
-            return Err(VeilError::InvalidInput("Direkt mesaj gÃ¶nderiminiz gizlilik ayarlarÄ±nÄ±zda kapalÄ±dÄ±r. Ayarlar > Gizlilik bÃ¶lÃ¼mÃ¼nden deÄŸiÅŸtirebilirsiniz.".into()));
+            return Err(VeilError::InvalidInput("Direkt mesaj gönderiminiz gizlilik ayarlarınızda kapalıdır. Ayarlar > Gizlilik bölümünden değiştirebilirsiniz.".into()));
         }
 
         let mut target_dm_privacy = "everyone".to_string();
@@ -1223,10 +1239,10 @@ async fn dm_open_inner(
         }
 
         if target_dm_privacy == "nobody" {
-            return Err(VeilError::InvalidInput("Bu kullanÄ±cÄ± direkt mesaj alÄ±mÄ±nÄ± kapatmÄ±ÅŸtÄ±r.".into()));
+            return Err(VeilError::InvalidInput("Bu kullanıcı direkt mesaj alımını kapatmıştır.".into()));
         }
         if target_dm_privacy == "friends" {
-            return Err(VeilError::InvalidInput("Bu kullanÄ±cÄ± yalnÄ±zca arkadaÅŸlarÄ±ndan direkt mesaj kabul etmektedir.".into()));
+            return Err(VeilError::InvalidInput("Bu kullanıcı yalnızca arkadaşlarından direkt mesaj kabul etmektedir.".into()));
         }
         if target_dm_privacy == "same_server" {
             let db = state.db.read().await;
@@ -1237,7 +1253,7 @@ async fn dm_open_inner(
             ).unwrap_or(false);
             drop(db);
             if !same_server {
-                return Err(VeilError::InvalidInput("Bu kullanÄ±cÄ± yalnÄ±zca ortak sunucudaki kiÅŸilerden direkt mesaj kabul etmektedir.".into()));
+                return Err(VeilError::InvalidInput("Bu kullanıcı yalnızca ortak sunucudaki kişilerden direkt mesaj kabul etmektedir.".into()));
             }
         }
     }
@@ -1247,14 +1263,23 @@ async fn dm_open_inner(
     // "Direkt Mesaj" because dm_open never fetched the remote users row.
     if config::configured("VEILANON_SUPABASE_URL") {
         super::auth::ensure_supabase_session(state).await;
-        let filter = format!(
-            "id=eq.{}&select=username,display_name,avatar_hash,banner_hash,bio,custom_status",
+        let filter_full = format!(
+            "id=eq.{}&select=username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient",
             peer_id
         );
         let row = {
             let network = state.network.read().await;
-            network.api.select::<serde_json::Value>("users", &filter, None, Some(1)).await.ok()
-                .and_then(|rows| rows.into_iter().next())
+            match network.api.select::<serde_json::Value>("users", &filter_full, None, Some(1)).await {
+                Ok(rows) => rows.into_iter().next(),
+                Err(_) => {
+                    let filter_fallback = format!(
+                        "id=eq.{}&select=username,display_name,avatar_hash,banner_hash,bio,custom_status",
+                        peer_id
+                    );
+                    network.api.select::<serde_json::Value>("users", &filter_fallback, None, Some(1)).await.ok()
+                        .and_then(|rows| rows.into_iter().next())
+                }
+            }
         };
         if let Some(row) = row {
             let username = row.get("username").and_then(|v| v.as_str()).unwrap_or("");
@@ -1265,6 +1290,13 @@ async fn dm_open_inner(
             let custom = row.get("custom_status").and_then(|v| v.as_str());
             let db = state.db.read().await;
             let _ = db.upsert_profile(&peer_id, username, display, avatar, None, None, banner, bio, custom);
+            if row.get("profile_gradient").is_some() {
+                let grad = row
+                    .get("profile_gradient")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != "none");
+                let _ = db.set_user_profile_gradient(&peer_id, grad);
+            }
         }
     }
 
@@ -1336,7 +1368,7 @@ async fn dm_open_inner(
 
         if let Some(matched_cid) = matched_remote_cid {
             let db = state.db.read().await;
-            // Mirror the REAL remote channel id locally and bind the pair key â€”
+            // Mirror the REAL remote channel id locally and bind the pair key —
             // never a fresh UUID, so both clients converge on one channel.
             let row = db.adopt_remote_direct_dm(&matched_cid, &identity.id, &peer_id, &peer_name)?;
             let profile = db.get_profile_by_id(&peer_id).ok().flatten();
@@ -1361,6 +1393,7 @@ async fn dm_open_inner(
                 avatar_hash,
                 peer_id: Some(peer_id.to_string()),
                 online_status,
+                permission_overrides: Vec::new(),
             });
         }
     }
@@ -1453,6 +1486,7 @@ async fn dm_open_inner(
         avatar_hash,
         peer_id: Some(peer_id.to_string()),
         online_status,
+        permission_overrides: Vec::new(),
     })
 }
 
@@ -1491,7 +1525,7 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                 }
             }
 
-            // Ã‡ift yÃ¶nlÃ¼ mutabakat: Sunucudan silinen DM sohbetlerini yerel SQLite'tan da sil
+            // Çift yönlü mutabakat: Sunucudan silinen DM sohbetlerini yerel SQLite'tan da sil
             if !remote_cids.is_empty() {
                 remote_cids.sort();
                 remote_cids.dedup();
@@ -1603,15 +1637,30 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
         missing_peers.sort();
         missing_peers.dedup();
         let p_ids: Vec<String> = missing_peers.iter().map(|u| u.to_string()).collect();
-        let u_filter = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash", p_ids.join(","));
-        if let Ok(u_rows) = select_with_auth_retry::<serde_json::Value>(
+        let u_filter_full = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,profile_gradient", p_ids.join(","));
+        let u_rows_res = match select_with_auth_retry::<serde_json::Value>(
             &state,
             "users",
-            &u_filter,
+            &u_filter_full,
             None,
             Some(100),
         )
         .await
+        {
+            Ok(rows) => Ok(rows),
+            Err(_) => {
+                let u_filter_fallback = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash", p_ids.join(","));
+                select_with_auth_retry::<serde_json::Value>(
+                    &state,
+                    "users",
+                    &u_filter_fallback,
+                    None,
+                    Some(100),
+                )
+                .await
+            }
+        };
+        if let Ok(u_rows) = u_rows_res
         {
             let db = state.db.read().await;
             for u in u_rows {
@@ -1620,6 +1669,13 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                         let disp = u.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
                         let av = u.get("avatar_hash").and_then(|v| v.as_str());
                         let _ = db.upsert_profile(&uid, uname, disp, av, None, None, None, None, None);
+                        if u.get("profile_gradient").is_some() {
+                            let grad = u
+                                .get("profile_gradient")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty() && *s != "none");
+                            let _ = db.set_user_profile_gradient(&uid, grad);
+                        }
                     }
                 }
             }
@@ -1724,7 +1780,7 @@ pub async fn group_dm_create(
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?.clone();
 
     if input.member_ids.is_empty() {
-        return Err(VeilError::InvalidInput("Grup sohbeti iÃ§in en az bir kiÅŸi seÃ§melisin.".into()));
+        return Err(VeilError::InvalidInput("Grup sohbeti için en az bir kişi seçmelisin.".into()));
     }
 
     let mut unique_peers: Vec<Uuid> = Vec::new();
@@ -1735,7 +1791,7 @@ pub async fn group_dm_create(
         }
     }
     if unique_peers.is_empty() {
-        return Err(VeilError::InvalidInput("Grup sohbeti iÃ§in en az bir arkadaÅŸ seÃ§melisin.".into()));
+        return Err(VeilError::InvalidInput("Grup sohbeti için en az bir arkadaş seçmelisin.".into()));
     }
 
     // Discord-style UX: if only 1 friend was picked without a custom group name,
@@ -1850,6 +1906,7 @@ pub async fn group_dm_create(
         avatar_hash: None,
         peer_id: None,
         online_status: None,
+        permission_overrides: Vec::new(),
     })
 }
 
@@ -1937,7 +1994,7 @@ pub async fn typing_set(input: TypingSetInput, state: State<'_, AppState>) -> Re
         return Ok(());
     }
 
-    // Ephemeral signal over the realtime broadcast channel â€” never persisted.
+    // Ephemeral signal over the realtime broadcast channel — never persisted.
     let realtime = state.network.read().await.realtime.clone();
     realtime.broadcast(serde_json::json!({
         "type": "typing",
@@ -1958,17 +2015,18 @@ pub struct UserProfileResponse {
     pub display_name: String,
     pub avatar_hash: Option<String>,
     pub banner_hash: Option<String>,
+    pub profile_gradient: Option<String>,
     pub bio: Option<String>,
     pub custom_status: Option<String>,
     pub online_status: String,
     pub friend_status: String,
-    /// KayÄ±t/hesap aÃ§ma tarihi (unix saniye). `showJoinDate` kapalÄ±yken
-    /// yalnÄ±zca kullanÄ±cÄ±nÄ±n kendi profili iÃ§in doldurulur.
+    /// Kayıt/hesap açma tarihi (unix saniye). `showJoinDate` kapalıyken
+    /// yalnızca kullanıcının kendi profili için doldurulur.
     pub created_at: Option<i64>,
 }
 
-/// KapsamlÄ± profil gÃ¶rÃ¼nÃ¼mÃ¼: yerel Ã¶nbellekten okur, bio'yu DB anahtarÄ±yla
-/// Ã§Ã¶zer, arkadaÅŸlÄ±k durumunu ekler. Uzak kullanÄ±cÄ± iÃ§in de Ã§alÄ±ÅŸÄ±r.
+/// Kapsamlı profil görünümü: yerel önbellekten okur, bio'yu DB anahtarıyla
+/// çözer, arkadaşlık durumunu ekler. Uzak kullanıcı için de çalışır.
 /// Query the Supabase `presence` table for a user's real online status,
 /// applying the 90-second heartbeat TTL. Falls back to the locally cached
 /// value when Supabase is unreachable or the row doesn't exist.
@@ -2016,8 +2074,15 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
     // Remote sync for profile if needed
     if !is_self && config::configured("VEILANON_SUPABASE_URL") {
         let network = state.network.read().await;
-        let u_filter = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status", target);
-        if let Ok(u_rows) = network.api.select::<serde_json::Value>("users", &u_filter, None, Some(1)).await {
+        let u_filter_full = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient", target);
+        let u_rows_res = match network.api.select::<serde_json::Value>("users", &u_filter_full, None, Some(1)).await {
+            Ok(rows) => Ok(rows),
+            Err(_) => {
+                let u_filter_fallback = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status", target);
+                network.api.select::<serde_json::Value>("users", &u_filter_fallback, None, Some(1)).await
+            }
+        };
+        if let Ok(u_rows) = u_rows_res {
             if let Some(u) = u_rows.first() {
                 let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
                 let disp = u.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -2032,6 +2097,13 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
                 if let Some(c) = cs {
                     let _ = db.update_custom_status(&target, Some(c));
                 }
+                if u.get("profile_gradient").is_some() {
+                    let grad = u
+                        .get("profile_gradient")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && *s != "none");
+                    let _ = db.set_user_profile_gradient(&target, grad);
+                }
             }
         }
     }
@@ -2039,8 +2111,8 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
     let db_key = state.get_db_key().await;
     let db = state.db.read().await;
     let profile = db.get_profile_full_by_id(&target)?;
-    let Some((username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status)) = profile else {
-        // Kendi profili henÃ¼z Ã¶nbelleÄŸe yazÄ±lmadÄ±ysa (ilk aÃ§Ä±lÄ±ÅŸ) satÄ±rÄ± oluÅŸtur.
+    let Some((username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status, profile_gradient)) = profile else {
+        // Kendi profili henüz önbelleğe yazılmadıysa (ilk açılış) satırı oluştur.
         if is_self {
             let _ = db.upsert_profile(
                 &identity.id,
@@ -2056,6 +2128,9 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
             if let Some(ref b) = identity.banner_hash {
                 let _ = db.set_user_profile_banner(&identity.id, Some(b));
             }
+            if let Some(ref g) = identity.profile_gradient {
+                let _ = db.set_user_profile_gradient(&identity.id, Some(g));
+            }
             let real_status = fetch_real_presence(&state, &identity.id, "online").await;
             return Ok(UserProfileResponse {
                 user_id: identity.id.to_string(),
@@ -2063,6 +2138,7 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
                 display_name: identity.display_name.clone(),
                 avatar_hash: identity.avatar_hash.clone(),
                 banner_hash: identity.banner_hash.clone(),
+                profile_gradient: identity.profile_gradient.clone(),
                 bio: None,
                 custom_status: None,
                 online_status: real_status,
@@ -2121,6 +2197,7 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
         display_name,
         avatar_hash,
         banner_hash,
+        profile_gradient,
         bio,
         custom_status,
         online_status: real_online_status,
@@ -2141,13 +2218,14 @@ fn profile_revision(
     avatar_hash: Option<&str>,
     banner_hash: Option<&str>,
     custom_status: Option<&str>,
+    profile_gradient: Option<&str>,
 ) -> String {
-    serde_json::json!([username, display_name, avatar_hash, banner_hash, custom_status]).to_string()
+    serde_json::json!([username, display_name, avatar_hash, banner_hash, custom_status, profile_gradient]).to_string()
 }
 
-/// Kendi profilini Supabase'ten yetkili olarak yeniden Ã§eker ve yerel durumu
-/// (local_identity + user_profiles + bellek iÃ§i identity) gÃ¼nceller; aÃ§Ä±lÄ±ÅŸta
-/// ve realtime `user:updated`'da Ã§aÄŸrÄ±lÄ±r â€” banner/avatar her zaman DB ile senkron kalÄ±r.
+/// Kendi profilini Supabase'ten yetkili olarak yeniden çeker ve yerel durumu
+/// (local_identity + user_profiles + bellek içi identity) günceller; açılışta
+/// ve realtime `user:updated`'da çağrılır — banner/avatar/gradyan her zaman DB ile senkron kalır.
 #[tauri::command]
 pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileResponse, VeilError> {
     let identity = state.get_or_restore_identity().await;
@@ -2163,22 +2241,30 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
     };
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let filter = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status", identity.id);
-        let rows = state
-            .network
-            .read()
-            .await
-            .api
-            .select::<serde_json::Value>("users", &filter, None, Some(1))
-            .await
-            .unwrap_or_default();
+        let filter_full = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient", identity.id);
+        let rows = {
+            let network = state.network.read().await;
+            match network.api.select::<serde_json::Value>("users", &filter_full, None, Some(1)).await {
+                Ok(rows) => rows,
+                Err(_) => {
+                    let filter_fallback = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status", identity.id);
+                    network.api.select::<serde_json::Value>("users", &filter_fallback, None, Some(1)).await.unwrap_or_default()
+                }
+            }
+        };
         if let Some(u) = rows.first() {
             let ru = u.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
             let rd = u.get("display_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
             let ra = u.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
             let rb = u.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
             let rc = u.get("custom_status").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-            if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() || rc.is_some() {
+            let has_rg = u.get("profile_gradient").is_some();
+            let rg = u
+                .get("profile_gradient")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && *s != "none")
+                .map(str::to_string);
+            if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() || rc.is_some() || has_rg {
                 // Only take the remote banner when this device can actually
                 // render it; a dangling remote hash would blank a working banner.
                 let rb = super::auth::adopt_remote_banner(&state, identity.banner_hash.clone(), rb).await;
@@ -2199,6 +2285,10 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
                         None,
                         rc.as_deref(),
                     );
+                    if has_rg {
+                        let _ = db.set_local_identity_gradient(&identity.id, rg.as_deref());
+                        let _ = db.set_user_profile_gradient(&identity.id, rg.as_deref());
+                    }
                 }
                 let mut guard = state.identity.write().await;
                 if let Some(id) = guard.as_mut() {
@@ -2206,13 +2296,14 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
                     if let Some(n) = rd { id.display_name = n; }
                     if let Some(n) = ra { id.avatar_hash = Some(n); }
                     if let Some(n) = rb { id.banner_hash = Some(n); }
+                    if has_rg { id.profile_gradient = rg.clone(); }
                 }
             }
         }
     }
 
     let db_key = state.get_db_key().await;
-    let (username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status) = {
+    let (username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status, profile_gradient) = {
         let db = state.db.read().await;
         let profile = db.get_profile_full_by_id(&identity.id)?;
         drop(db);
@@ -2224,6 +2315,7 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
             None,
             "online".to_string(),
             None,
+            identity.profile_gradient.clone(),
         ))
     };
 
@@ -2240,6 +2332,7 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
                 || previous.2 != avatar_hash
                 || previous.3 != banner_hash
                 || previous.6 != custom_status
+                || previous.7 != profile_gradient
         }
     };
 
@@ -2250,6 +2343,7 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
             avatar_hash.as_deref(),
             banner_hash.as_deref(),
             custom_status.as_deref(),
+            profile_gradient.as_deref(),
         );
         let _ = state.app.emit(
             "user:updated",
@@ -2261,6 +2355,7 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
                 "avatar_hash": &avatar_hash,
                 "banner_hash": &banner_hash,
                 "custom_status": &custom_status,
+                "profile_gradient": &profile_gradient,
             }),
         );
         debug!(revision = %revision, "refresh_profile: emitted user:updated");
@@ -2298,6 +2393,7 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
         display_name,
         avatar_hash,
         banner_hash,
+        profile_gradient,
         bio,
         custom_status,
         online_status: real_online_status,
@@ -2306,8 +2402,8 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
     })
 }
 
-/// KullanÄ±cÄ± adÄ±ndan profil Ã§Ã¶zÃ¼mleme â€” `veilanon://u/<username>` derin
-/// baÄŸlantÄ±larÄ± ve https://veilanon.com/u/<username> paylaÅŸÄ±m linkleri iÃ§in.
+/// Kullanıcı adından profil çözümleme — `veilanon://u/<username>` derin
+/// bağlantıları ve https://veilanon.com/u/<username> paylaşım linkleri için.
 #[tauri::command]
 pub async fn resolve_username(username: String, state: State<'_, AppState>) -> Result<UserProfileResponse, VeilError> {
     let identity = {
@@ -2332,6 +2428,7 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
             display_name: identity.display_name.clone(),
             avatar_hash: identity.avatar_hash.clone(),
             banner_hash: identity.banner_hash.clone(),
+            profile_gradient: identity.profile_gradient.clone().or_else(|| full_self.as_ref().and_then(|p| p.7.clone())),
             bio: full_self.as_ref().and_then(|p| p.4.clone()),
             custom_status: full_self.as_ref().and_then(|p| p.6.clone()),
             online_status: real_status,
@@ -2343,7 +2440,7 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
     // Remote-first lookup when Supabase is configured (never holds `state.db` across `.await`)
     let profile = if config::configured("VEILANON_SUPABASE_URL") {
         match fetch_profile_remotely(&state, &clean_username).await {
-            Ok(Some((id, uname, display, avatar, dh, signing, banner, bio))) => {
+            Ok(Some((id, uname, display, avatar, dh, signing, banner, bio, grad))) => {
                 let db = state.db.read().await;
                 let _ = db.upsert_profile(
                     &id,
@@ -2356,6 +2453,7 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
                     bio.as_deref(),
                     None,
                 );
+                let _ = db.set_user_profile_gradient(&id, grad.as_deref());
                 Some((id, uname, display, avatar))
             }
             Ok(None) => None,
@@ -2373,7 +2471,7 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
         db.get_profile_by_username(&clean_username)?
     };
     let Some((target, target_username, display_name, avatar_hash)) = profile else {
-        return Err(VeilError::InvalidInput("KullanÄ±cÄ± bulunamadÄ±. LÃ¼tfen kullanÄ±cÄ± adÄ±nÄ± kontrol edin.".into()));
+        return Err(VeilError::InvalidInput("Kullanıcı bulunamadı. Lütfen kullanıcı adını kontrol edin.".into()));
     };
 
     let db = state.db.read().await;
@@ -2391,6 +2489,7 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
     let full_target = db.get_profile_full_by_id(&target).ok().flatten();
     let banner_hash = full_target.as_ref().and_then(|p| p.3.clone());
     let custom_status = full_target.as_ref().and_then(|p| p.6.clone());
+    let profile_gradient = full_target.as_ref().and_then(|p| p.7.clone());
     let bio = full_target.as_ref().and_then(|p| p.4.clone());
     let local_status = full_target.as_ref().map(|p| p.5.as_str()).unwrap_or("offline");
     drop(db);
@@ -2403,6 +2502,7 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
         display_name,
         avatar_hash,
         banner_hash,
+        profile_gradient,
         bio,
         custom_status,
         online_status: real_online_status,
@@ -2574,18 +2674,36 @@ pub async fn channel_members_list(
 
     if !missing_profiles.is_empty() && config::configured("VEILANON_SUPABASE_URL") {
         let id_csv: Vec<String> = missing_profiles.iter().map(|u| u.to_string()).collect();
-        let u_filter = format!(
-            "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,online_status",
+        let u_filter_full = format!(
+            "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,online_status,profile_gradient",
             id_csv.join(",")
         );
-        if let Ok(u_rows) = select_with_auth_retry::<serde_json::Value>(
+        let u_rows_res = match select_with_auth_retry::<serde_json::Value>(
             &state,
             "users",
-            &u_filter,
+            &u_filter_full,
             None,
             Some(100),
         )
         .await
+        {
+            Ok(rows) => Ok(rows),
+            Err(_) => {
+                let u_filter_fallback = format!(
+                    "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,online_status",
+                    id_csv.join(",")
+                );
+                select_with_auth_retry::<serde_json::Value>(
+                    &state,
+                    "users",
+                    &u_filter_fallback,
+                    None,
+                    Some(100),
+                )
+                .await
+            }
+        };
+        if let Ok(u_rows) = u_rows_res
         {
             let db = state.db.read().await;
             for u in u_rows {
@@ -2599,6 +2717,13 @@ pub async fn channel_members_list(
                         let banner = u.get("banner_hash").and_then(|v| v.as_str());
                         let status = u.get("online_status").and_then(|v| v.as_str());
                         let _ = db.upsert_profile(&uid, uname, disp, av, banner, None, None, status, None);
+                        if u.get("profile_gradient").is_some() {
+                            let grad = u
+                                .get("profile_gradient")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty() && *s != "none");
+                            let _ = db.set_user_profile_gradient(&uid, grad);
+                        }
                     }
                 }
             }
@@ -2668,11 +2793,14 @@ pub async fn channel_members_list(
         } else {
             uname
         };
+        let full_opt = db.get_profile_full_by_id(&uid).ok().flatten();
+        let profile_gradient = full_opt.and_then(|p| p.7);
         members.push(super::spaces::MemberInfo {
             user_id: uid.to_string(),
             username,
             display_name,
             avatar_hash: av,
+            profile_gradient,
             role_ids: vec![],
             online_status,
             is_bot: false,

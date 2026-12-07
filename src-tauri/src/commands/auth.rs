@@ -47,6 +47,8 @@ pub struct UpdateProfileInput {
     pub bio: Option<String>,
     pub banner_hash: Option<String>,
     pub clear_banner: Option<bool>,
+    pub profile_gradient: Option<String>,
+    pub clear_profile_gradient: Option<bool>,
     pub custom_status: Option<String>,
 }
 
@@ -58,6 +60,7 @@ pub struct IdentityResponse {
     pub display_name: String,
     pub avatar_hash: Option<String>,
     pub banner_hash: Option<String>,
+    pub profile_gradient: Option<String>,
     pub device_id: String,
     pub public_key: DevicePublicIdentity,
     pub recovery_code: Option<String>,
@@ -316,6 +319,7 @@ pub async fn create_identity(
         display_name: display_name.clone(),
         avatar_hash: None,
         banner_hash: None,
+        profile_gradient: None,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -407,6 +411,7 @@ pub async fn create_identity(
         display_name: identity.display_name,
         avatar_hash: None,
         banner_hash: None,
+        profile_gradient: None,
         device_id: identity.device_id.to_string(),
         public_key: public,
         recovery_code: Some(recovery_code),
@@ -470,7 +475,7 @@ pub async fn login_with_credentials(
     // 2. Authenticate to Supabase GoTrue with deterministic credentials
     let auth_email = auth_email_for(&clean_username);
     let mut auth_user_id: Option<Uuid> = None;
-    let mut remote_profile: Option<(String, String, Option<String>, Option<String>)> = None;
+    let mut remote_profile: Option<(String, String, Option<String>, Option<String>, Option<String>)> = None;
 
     if config::configured("VEILANON_SUPABASE_URL") {
         // Authenticate with GoTrue password
@@ -544,7 +549,12 @@ pub async fn login_with_credentials(
                 let disp = row.get("display_name").and_then(|v| v.as_str()).unwrap_or(&clean_username).to_string();
                 let av = row.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
                 let ban = row.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-                remote_profile = Some((un, disp, av, ban));
+                let grad = row
+                    .get("profile_gradient")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && *s != "none")
+                    .map(str::to_string);
+                remote_profile = Some((un, disp, av, ban, grad));
             } else {
                 // Ensure the public.users row exists immediately so other users can find this account
                 let network = state.network.read().await;
@@ -674,7 +684,7 @@ pub async fn login_with_credentials(
     state.set_db_key(db_key).await;
     *state.device_identity.write().await = Some(device_identity.clone());
 
-    let (final_username, final_display, avatar_hash, banner_hash) = if let Some((u, d, a, b)) = remote_profile {
+    let (final_username, final_display, avatar_hash, banner_hash, profile_gradient) = if let Some((u, d, a, b, g)) = remote_profile {
         // The remote row can lack the banner (older schema, cleared elsewhere).
         // Never let that drop a banner whose bytes already exist on this device:
         // local wins unless the remote hash is actually renderable here.
@@ -687,26 +697,27 @@ pub async fn login_with_credentials(
             ).unwrap_or((None, None))
         };
         let banner = adopt_remote_banner(&state, local_banner, b).await;
-        (u, d, a, banner)
+        (u, d, a, banner, g)
     } else {
         // Remote profil alınamadıysa yerel DB'de kayıtlı profil korunur;
         // aksi halde avatar/banner yanlışlıkla temizlenir (sync bozulması).
         let local = {
             let db = state.db.read().await;
             db.query_row(
-                "SELECT username, display_name, avatar_hash, banner_hash FROM local_identity LIMIT 1",
+                "SELECT username, display_name, avatar_hash, banner_hash, profile_gradient FROM local_identity LIMIT 1",
                 [],
                 |r| Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 )),
             ).ok()
         };
         match local {
-            Some((lu, ld, la, lb)) if !lu.trim().is_empty() => (lu, ld, la, lb),
-            _ => (clean_username.clone(), clean_username.clone(), None, None),
+            Some((lu, ld, la, lb, lg)) if !lu.trim().is_empty() => (lu, ld, la, lb, lg),
+            _ => (clean_username.clone(), clean_username.clone(), None, None, None),
         }
     };
 
@@ -719,6 +730,7 @@ pub async fn login_with_credentials(
         display_name: final_display.clone(),
         avatar_hash: avatar_hash.clone(),
         banner_hash: banner_hash.clone(),
+        profile_gradient: profile_gradient.clone(),
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -730,13 +742,14 @@ pub async fn login_with_credentials(
         let db = state.db.read().await;
         let _ = db.execute(
             r#"INSERT INTO local_identity
-               (id, username, display_name, dh_public_key, signing_public_key, device_id, avatar_hash, banner_hash)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+               (id, username, display_name, dh_public_key, signing_public_key, device_id, avatar_hash, banner_hash, profile_gradient)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                ON CONFLICT(id) DO UPDATE SET
                  username = excluded.username,
                  display_name = excluded.display_name,
                  avatar_hash = excluded.avatar_hash,
-                 banner_hash = excluded.banner_hash"#,
+                 banner_hash = excluded.banner_hash,
+                 profile_gradient = excluded.profile_gradient"#,
             rusqlite::params![
                 identity.id.to_string(),
                 identity.username,
@@ -746,16 +759,18 @@ pub async fn login_with_credentials(
                 identity.device_id.to_string(),
                 identity.avatar_hash,
                 identity.banner_hash,
+                identity.profile_gradient,
             ],
         );
         let _ = db.execute(
-            r#"INSERT INTO user_profiles (id, username, display_name, avatar_hash, banner_hash, dh_public_key, signing_public_key, updated_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, unixepoch())
+            r#"INSERT INTO user_profiles (id, username, display_name, avatar_hash, banner_hash, profile_gradient, dh_public_key, signing_public_key, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch())
                ON CONFLICT(id) DO UPDATE SET
                  username = excluded.username,
                  display_name = excluded.display_name,
                  avatar_hash = excluded.avatar_hash,
                  banner_hash = excluded.banner_hash,
+                 profile_gradient = excluded.profile_gradient,
                  updated_at = unixepoch()"#,
             rusqlite::params![
                 identity.id.to_string(),
@@ -763,6 +778,7 @@ pub async fn login_with_credentials(
                 identity.display_name,
                 identity.avatar_hash,
                 identity.banner_hash,
+                identity.profile_gradient,
                 identity.identity_key_public,
                 identity.signing_key_public,
             ],
@@ -801,6 +817,7 @@ pub async fn login_with_credentials(
         display_name: identity.display_name,
         avatar_hash,
         banner_hash,
+        profile_gradient,
         device_id: identity.device_id.to_string(),
         public_key: public,
         recovery_code: None,
@@ -839,29 +856,37 @@ pub async fn update_profile(
             return Err(VeilError::InvalidInput("Bio must be 1-200 characters".into()));
         }
     }
+    if let Some(grad) = &input.profile_gradient {
+        let g = grad.trim();
+        if g.len() > 64 || (!g.is_empty() && !g.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+            return Err(VeilError::InvalidInput("Geçersiz profil gradyanı".into()));
+        }
+    }
 
-    let (identity_id, old_username, mut old_avatar, mut old_banner) = {
+    let (identity_id, old_username, mut old_avatar, mut old_banner, mut old_gradient) = {
         let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
         (
             identity.id,
             identity.username.clone(),
             identity.avatar_hash.clone(),
             identity.banner_hash.clone(),
+            identity.profile_gradient.clone(),
         )
     };
 
     // This command writes avatar/banner unconditionally, so a stale in-memory
     // identity (or a login that raced a profile edit) must not turn a missing
     // field into a deletion. Fall back to the durable row first.
-    if old_avatar.is_none() || old_banner.is_none() {
+    if old_avatar.is_none() || old_banner.is_none() || old_gradient.is_none() {
         let db = state.db.read().await;
-        if let Ok((db_avatar, db_banner)) = db.query_row(
-            "SELECT avatar_hash, banner_hash FROM local_identity WHERE id = ?1",
+        if let Ok((db_avatar, db_banner, db_gradient)) = db.query_row(
+            "SELECT avatar_hash, banner_hash, profile_gradient FROM local_identity WHERE id = ?1",
             rusqlite::params![identity_id.to_string()],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)),
         ) {
             old_avatar = old_avatar.or(db_avatar);
             old_banner = old_banner.or(db_banner);
+            old_gradient = old_gradient.or(db_gradient);
         }
     }
 
@@ -879,6 +904,20 @@ pub async fn update_profile(
         input.banner_hash.clone()
     } else {
         old_banner
+    };
+
+    let explicit_gradient_change = input.clear_profile_gradient.unwrap_or(false) || input.profile_gradient.is_some();
+    let target_profile_gradient = if input.clear_profile_gradient.unwrap_or(false) {
+        None
+    } else if let Some(grad) = &input.profile_gradient {
+        let g = grad.trim();
+        if g.is_empty() || g == "none" {
+            None
+        } else {
+            Some(g.to_string())
+        }
+    } else {
+        old_gradient
     };
 
     let target_username = if let Some(un) = &input.username {
@@ -966,6 +1005,8 @@ pub async fn update_profile(
             db.set_local_identity_username(&identity_id, &target_username)?;
         }
         db.set_local_identity_banner(&identity_id, target_banner.as_deref())?;
+        db.set_local_identity_gradient(&identity_id, target_profile_gradient.as_deref())?;
+        let _ = db.set_user_profile_gradient(&identity_id, target_profile_gradient.as_deref());
         if let Some(cs) = &input.custom_status {
             let clean_cs = cs.trim();
             let cs_opt = if clean_cs.is_empty() { None } else { Some(clean_cs) };
@@ -1000,6 +1041,7 @@ pub async fn update_profile(
             identity.username = target_username.clone();
             identity.avatar_hash = target_avatar.clone();
             identity.banner_hash = target_banner.clone();
+            identity.profile_gradient = target_profile_gradient.clone();
         }
     }
 
@@ -1013,6 +1055,7 @@ pub async fn update_profile(
             "display_name": display_name,
             "avatar_hash": target_avatar.as_deref(),
             "banner_hash": target_banner.as_deref(),
+            "profile_gradient": target_profile_gradient.as_deref(),
         });
         if let Some(ref cs) = input.custom_status {
             let clean_cs = cs.trim();
@@ -1026,8 +1069,20 @@ pub async fn update_profile(
             payload["bio"] = serde_json::json!(b.trim());
         }
         if let Err(err) = network.api.upsert("users", &payload, "id").await {
-            tracing::warn!("profile remote upsert failed: {err}");
-            return Err(err);
+            if !explicit_gradient_change {
+                // Pre-migration Supabase deployments without `profile_gradient` must still allow
+                // avatar, banner, bio, and display-name edits.
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("profile_gradient");
+                }
+                if let Err(retry_err) = network.api.upsert("users", &payload, "id").await {
+                    tracing::warn!("profile remote upsert failed: {retry_err}");
+                    return Err(retry_err);
+                }
+            } else {
+                tracing::warn!("profile remote upsert failed: {err}");
+                return Err(err);
+            }
         }
 
         if let Some(ref cs) = input.custom_status {
@@ -1047,7 +1102,13 @@ pub async fn update_profile(
         }
     }
 
-    let _ = state.app.emit("user:updated", serde_json::json!({ "userId": identity_id.to_string() }));
+    let _ = state.app.emit(
+        "user:updated",
+        serde_json::json!({
+            "userId": identity_id.to_string(),
+            "profile_gradient": target_profile_gradient.as_deref(),
+        }),
+    );
     let _ = state.app.emit("presence:changed", serde_json::json!({ "userId": identity_id.to_string() }));
     info!("Profile updated");
     Ok(())
@@ -1330,7 +1391,7 @@ pub async fn load_identity(
     debug!("load_identity: reading identity row");
     // Load identity record from DB (rebuilds a stable row if it went missing).
     let db = state.db.read().await;
-    let (id, mut username, mut display_name, mut avatar_hash, mut banner_hash, device_id) =
+    let (id, mut username, mut display_name, mut avatar_hash, mut banner_hash, mut profile_gradient, device_id) =
         load_or_rebuild_identity_row(&db, &public, &device_id)?;
     drop(db);
 
@@ -1405,23 +1466,34 @@ pub async fn load_identity(
                     let rd = row.get("display_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
                     let ra = row.get("avatar_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
                     let rb = row.get("banner_hash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-                    if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() {
+                    let has_grad = row.get("profile_gradient").is_some();
+                    let rg = row
+                        .get("profile_gradient")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && *s != "none")
+                        .map(str::to_string);
+                    if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() || has_grad {
                         let ru = ru.unwrap_or_else(|| username.clone());
                         let rd = rd.unwrap_or_else(|| display_name.clone());
                         let ra = ra.or_else(|| avatar_hash.clone());
                         // A remote banner this device cannot render (bytes missing
                         // locally and in storage) must not replace a working one.
                         let rb = adopt_remote_banner(&state, banner_hash.clone(), rb.clone()).await;
+                        let next_grad = if has_grad { rg } else { profile_gradient.clone() };
                         username = ru;
                         display_name = rd;
                         avatar_hash = ra;
                         banner_hash = rb;
+                        profile_gradient = next_grad;
                         let db = state.db.read().await;
                         let _ = db.execute(
-                            "UPDATE local_identity SET username=?1, display_name=?2, avatar_hash=?3, banner_hash=?4 WHERE id=?5",
-                            rusqlite::params![username, display_name, avatar_hash, banner_hash, id.to_string()],
+                            "UPDATE local_identity SET username=?1, display_name=?2, avatar_hash=?3, banner_hash=?4, profile_gradient=?5 WHERE id=?6",
+                            rusqlite::params![username, display_name, avatar_hash, banner_hash, profile_gradient, id.to_string()],
                         );
                         let _ = db.upsert_profile(&id, &username, &display_name, avatar_hash.as_deref(), None, None, banner_hash.as_deref(), None, None);
+                        if has_grad {
+                            let _ = db.set_user_profile_gradient(&id, profile_gradient.as_deref());
+                        }
                     }
                 } else {
                     // public.users satırı eksikse hemen oluştur (arkadaş aramalarında bulunabilsin)
@@ -1482,6 +1554,7 @@ pub async fn load_identity(
         display_name: display_name.clone(),
         avatar_hash: avatar_hash.clone(),
         banner_hash: banner_hash.clone(),
+        profile_gradient: profile_gradient.clone(),
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -1516,6 +1589,7 @@ pub async fn load_identity(
         display_name,
         avatar_hash,
         banner_hash,
+        profile_gradient,
         device_id: device_id.to_string(),
         public_key: public,
         recovery_code: None,
@@ -1693,7 +1767,7 @@ pub async fn recover_identity(
 
     // Load identity record from DB (rebuilds a stable row if it went missing).
     let db = state.db.read().await;
-    let (mut id, un, display_name, avatar_hash, banner_hash, device_id) =
+    let (mut id, un, display_name, avatar_hash, banner_hash, profile_gradient, device_id) =
         load_or_rebuild_identity_row(&db, &public, &device_id)?;
     // Cross-device recovery used to mint `stable_identity_id(dh_public)` here,
     // which never equals `auth.uid()` — every RLS-protected read/write then
@@ -1745,6 +1819,7 @@ pub async fn recover_identity(
         display_name: display_name.clone(),
         avatar_hash: avatar_hash.clone(),
         banner_hash: banner_hash.clone(),
+        profile_gradient: profile_gradient.clone(),
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -1769,6 +1844,7 @@ pub async fn recover_identity(
         display_name,
         avatar_hash,
         banner_hash,
+        profile_gradient,
         device_id: device_id.to_string(),
         public_key: public,
         recovery_code: new_recovery_code,
@@ -2372,10 +2448,10 @@ fn load_or_rebuild_identity_row(
     db: &crate::db::Database,
     public: &DevicePublicIdentity,
     device_id: &Uuid,
-) -> VeilResult<(Uuid, String, String, Option<String>, Option<String>, Uuid)> {
+) -> VeilResult<(Uuid, String, String, Option<String>, Option<String>, Option<String>, Uuid)> {
     let row = db
         .query_row(
-            "SELECT id, username, display_name, avatar_hash, banner_hash, device_id FROM local_identity LIMIT 1",
+            "SELECT id, username, display_name, avatar_hash, banner_hash, profile_gradient, device_id FROM local_identity LIMIT 1",
             [],
             |row| {
                 Ok((
@@ -2384,22 +2460,24 @@ fn load_or_rebuild_identity_row(
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             },
         )
         .ok();
 
-    if let Some((id, username, display_name, avatar_hash, banner_hash, stored_device)) = row {
+    if let Some((id, username, display_name, avatar_hash, banner_hash, profile_gradient, stored_device)) = row {
         let parsed_id = Uuid::parse_str(&id).unwrap_or_else(|_| stable_identity_id(&public.dh_public_key));
         let _ = db.execute(
-            r#"INSERT INTO user_profiles (id, username, display_name, avatar_hash, banner_hash, dh_public_key, signing_public_key, updated_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, unixepoch())
+            r#"INSERT INTO user_profiles (id, username, display_name, avatar_hash, banner_hash, profile_gradient, dh_public_key, signing_public_key, updated_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch())
                ON CONFLICT(id) DO UPDATE SET
                  username = excluded.username,
                  display_name = excluded.display_name,
                  avatar_hash = COALESCE(excluded.avatar_hash, user_profiles.avatar_hash),
                  banner_hash = COALESCE(excluded.banner_hash, user_profiles.banner_hash),
+                 profile_gradient = COALESCE(excluded.profile_gradient, user_profiles.profile_gradient),
                  updated_at = unixepoch()"#,
             rusqlite::params![
                 parsed_id.to_string(),
@@ -2407,6 +2485,7 @@ fn load_or_rebuild_identity_row(
                 display_name,
                 avatar_hash,
                 banner_hash,
+                profile_gradient,
                 public.dh_public_key,
                 public.signing_public_key,
             ],
@@ -2429,6 +2508,7 @@ fn load_or_rebuild_identity_row(
             display_name,
             avatar_hash,
             banner_hash,
+            profile_gradient,
             Uuid::parse_str(&stored_device).unwrap_or(*device_id),
         ));
     }
@@ -2436,7 +2516,7 @@ fn load_or_rebuild_identity_row(
     // Check user_profiles in local DB
     let prof_row = db
         .query_row(
-            "SELECT id, username, display_name, avatar_hash, banner_hash FROM user_profiles WHERE dh_public_key = ?1 LIMIT 1",
+            "SELECT id, username, display_name, avatar_hash, banner_hash, profile_gradient FROM user_profiles WHERE dh_public_key = ?1 LIMIT 1",
             rusqlite::params![public.dh_public_key],
             |row| {
                 Ok((
@@ -2445,17 +2525,18 @@ fn load_or_rebuild_identity_row(
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .ok();
 
-    if let Some((id, username, display_name, avatar_hash, banner_hash)) = prof_row {
+    if let Some((id, username, display_name, avatar_hash, banner_hash, profile_gradient)) = prof_row {
         let parsed_id = Uuid::parse_str(&id).unwrap_or_else(|_| stable_identity_id(&public.dh_public_key));
         let _ = db.execute(
             r#"INSERT INTO local_identity
-               (id, username, display_name, dh_public_key, signing_public_key, device_id, avatar_hash, banner_hash)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
+               (id, username, display_name, dh_public_key, signing_public_key, device_id, avatar_hash, banner_hash, profile_gradient)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
             rusqlite::params![
                 parsed_id.to_string(),
                 username,
@@ -2465,9 +2546,10 @@ fn load_or_rebuild_identity_row(
                 device_id.to_string(),
                 avatar_hash,
                 banner_hash,
+                profile_gradient,
             ],
         );
-        return Ok((parsed_id, username, display_name, avatar_hash, banner_hash, *device_id));
+        return Ok((parsed_id, username, display_name, avatar_hash, banner_hash, profile_gradient, *device_id));
     }
 
     let id = stable_identity_id(&public.dh_public_key);
@@ -2488,8 +2570,8 @@ fn load_or_rebuild_identity_row(
         ],
     )?;
     let _ = db.execute(
-        r#"INSERT INTO user_profiles (id, username, display_name, avatar_hash, banner_hash, dh_public_key, signing_public_key, updated_at)
-           VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, unixepoch())
+        r#"INSERT INTO user_profiles (id, username, display_name, avatar_hash, banner_hash, profile_gradient, dh_public_key, signing_public_key, updated_at)
+           VALUES (?1, ?2, ?3, NULL, NULL, NULL, ?4, ?5, unixepoch())
            ON CONFLICT(id) DO UPDATE SET
              username = excluded.username,
              display_name = excluded.display_name,
@@ -2503,7 +2585,7 @@ fn load_or_rebuild_identity_row(
         ],
     );
     info!("Local identity row rebuilt from keychain");
-    Ok((id, fallback_name.clone(), fallback_name, None, None, *device_id))
+    Ok((id, fallback_name.clone(), fallback_name, None, None, None, *device_id))
 }
 
 /// Move every locally stored reference from `old_id` to `new_id` (the Supabase
@@ -2620,30 +2702,6 @@ pub async fn get_recovery_code(
     };
     let _ = state.keystore.save_keys(&passphrase, &bundle);
     Ok(format_recovery_code(&rec_entropy))
-}
-
-/// Verify a recovery code (constant-time comparison against stored entropy
-/// when authenticated; pure format validation otherwise — recover_identity is
-/// the authoritative check on the unauthenticated path).
-#[tauri::command]
-pub async fn verify_recovery_code(
-    code: String,
-    state: State<'_, AppState>,
-) -> Result<bool, VeilError> {
-    let supplied = parse_recovery_code(&code)?;
-
-    if let Some(expected) = state.keystore.recovery_entropy() {
-        // Task-mandated ring constant-time comparison (API deprecated upstream;
-        // length is fixed at 24 bytes so timing variance is negligible anyway).
-        #[allow(deprecated)]
-        {
-            return Ok(ring::constant_time::verify_slices_are_equal(&expected, &supplied).is_ok());
-        }
-    }
-
-    // Not authenticated: cannot verify entropy — only recover_identity can
-    // authoritatively check via cryptographic key derivation.
-    Ok(false)
 }
 
 /// Get current device information

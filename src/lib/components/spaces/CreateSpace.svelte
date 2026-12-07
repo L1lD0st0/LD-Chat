@@ -4,6 +4,7 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Icon from '../ui/Icon.svelte';
 
   type ModalMode = 'create' | 'join';
@@ -22,20 +23,11 @@
   let searching = $state(false);
 
   function formatError(err: unknown): string {
-    const msg = String(err).replace(/^Error:\s*/, '');
-    if (msg.includes('not authenticated') || msg.includes('Unauthenticated')) {
-      return 'Oturum bilgisi doğrulanamadı. Lütfen uygulamayı yeniden başlatın veya kimliğinizi açın.';
-    }
-    if (msg.includes('Space name must be')) {
+    const raw = String(err ?? '');
+    if (raw.includes('Space name must be')) {
       return 'Topluluk adı 1-64 karakter arasında olmalıdır.';
     }
-    if (msg.includes('PermissionDenied') || msg.includes('permission denied')) {
-      return 'Bu işlem için yetkiniz yok veya topluluktan yasaklandınız.';
-    }
-    if (msg.includes('Topluluk bulunamadı') || msg.includes('bağlantı geçersiz')) {
-      return 'Topluluk bulunamadı veya davet bağlantısı geçersiz.';
-    }
-    return msg;
+    return humanizeError(err, 'İşlem tamamlanamadı, lütfen tekrar dene.');
   }
 
   async function create() {

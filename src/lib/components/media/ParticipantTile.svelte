@@ -1,16 +1,24 @@
-﻿<script lang="ts">
+<script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
-  import type { Participant, Room, Track as TrackType, TrackPublication } from 'livekit-client';
+  import { listen } from '@tauri-apps/api/event';
+  import { ParticipantEvent, RoomEvent, Track, VideoQuality } from 'livekit-client';
+  import type {
+    Participant,
+    RemoteTrackPublication,
+    Room,
+    Track as TrackType,
+    TrackPublication,
+  } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
-  import { settingsApi, memberApi } from '$lib/api/tauri';
+  import { settingsApi, memberApi, socialApi } from '$lib/api/tauri';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
+  import { getProfileGradient } from '$lib/constants/profileGradients';
 
   let {
     participant,
@@ -40,6 +48,9 @@
   let menuItems = $state<ContextMenuItem[]>([]);
   let memberAvatars = $state<Record<string, string | null>>({});
   let memberAvatarsByName = $state<Record<string, string | null>>({});
+  let memberGradients = $state<Record<string, string | null>>({});
+  let memberGradientsByName = $state<Record<string, string | null>>({});
+  let remoteProfileGradient = $state<string | null>(null);
   let volumePopOpen = $state(false);
   let userVolume = $state(100);
   let isMirrored = $state(true);
@@ -63,7 +74,6 @@
     }
   }
 
-  // Click / double-click disambiguation timer (only needed when both onSelect and onDoubleClick are supplied)
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearClickTimer() {
@@ -120,21 +130,82 @@
   $effect(() => {
     if (isLocal) return;
     const spaceId = $uiStore.activeSpaceId;
-    if (!spaceId) return;
+    if (!spaceId) {
+      memberAvatars = {};
+      memberAvatarsByName = {};
+      memberGradients = {};
+      memberGradientsByName = {};
+      return;
+    }
     let cancelled = false;
     void memberApi.list(spaceId).then((rows) => {
       if (cancelled) return;
       const map: Record<string, string | null> = {};
       const byName: Record<string, string | null> = {};
+      const gradMap: Record<string, string | null> = {};
+      const gradByName: Record<string, string | null> = {};
       for (const m of rows) {
         map[m.userId] = m.avatarHash ?? null;
-        if (m.username) byName[m.username.toLowerCase()] = m.avatarHash ?? null;
-        if (m.displayName) byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
+        gradMap[m.userId] = m.profileGradient ?? null;
+        if (m.username) {
+          const k = m.username.toLowerCase();
+          byName[k] = m.avatarHash ?? null;
+          gradByName[k] = m.profileGradient ?? null;
+        }
+        if (m.displayName) {
+          const k = m.displayName.toLowerCase();
+          byName[k] = m.avatarHash ?? null;
+          gradByName[k] = m.profileGradient ?? null;
+        }
       }
       memberAvatars = map;
       memberAvatarsByName = byName;
+      memberGradients = gradMap;
+      memberGradientsByName = gradByName;
     }).catch(() => {});
     return () => { cancelled = true; };
+  });
+
+  $effect(() => {
+    if (isLocal) {
+      remoteProfileGradient = null;
+      return;
+    }
+    const uid = (participant?.identity ?? '').replace(/^bot-/, '');
+    if (!uid) {
+      remoteProfileGradient = null;
+      return;
+    }
+    let cancelled = false;
+    remoteProfileGradient = null;
+    void socialApi.getUserProfile(uid).then((prof) => {
+      if (!cancelled && prof) {
+        remoteProfileGradient = prof.profileGradient ?? null;
+      }
+    }).catch(() => {});
+
+    let unlistenUser: (() => void) | null = null;
+    void listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>('user:updated', (e) => {
+      const evId = e.payload?.id ?? e.payload?.userId ?? e.payload?.user_id;
+      if (cancelled || evId !== uid) return;
+      if (e.payload?.profile_gradient !== undefined) {
+        remoteProfileGradient = e.payload.profile_gradient ?? null;
+      } else {
+        void socialApi.getUserProfile(uid).then((prof) => {
+          if (!cancelled && prof) {
+            remoteProfileGradient = prof.profileGradient ?? null;
+          }
+        }).catch(() => {});
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenUser = fn;
+    }).catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenUser?.();
+    };
   });
 
   const avatarHash = $derived.by(() => {
@@ -152,6 +223,32 @@
   });
 
   const avatarSize = $derived(compact ? 'md' : '2xl');
+
+  const tileProfileGradient = $derived.by(() => {
+    if (isLocal) {
+      return getProfileGradient(auth.identity?.profileGradient ?? null);
+    }
+    let gradId: string | null | undefined =
+      remoteProfileGradient
+      ?? memberGradients[participant.identity]
+      ?? memberGradients[participant.identity.replace(/^bot-/, '')]
+      ?? memberGradientsByName[(participant.name ?? '').toLowerCase()]
+      ?? null;
+    if (!gradId && participant?.metadata) {
+      try {
+        const meta = JSON.parse(participant.metadata) as Record<string, unknown>;
+        const raw = meta.profileGradient ?? meta.profile_gradient ?? meta.profileGradientId ?? meta.gradientId;
+        if (typeof raw === 'string') gradId = raw;
+      } catch { /* ignored */ }
+    }
+    return getProfileGradient(gradId);
+  });
+
+  const tileBackgroundStyle = $derived.by(() => {
+    if (isVideoOn) return undefined;
+    if (tileProfileGradient) return `background: ${tileProfileGradient.gradient};`;
+    return 'background: #131720;';
+  });
 
   function cameraPublication(p: Participant, currentRoom: Room | null): TrackPublication | undefined {
     const target = (isLocal ? (currentRoom?.localParticipant ?? p) : p) as
@@ -185,29 +282,39 @@
     const pub = cameraPublication(p, currentRoom);
     if (!pub) {
       remoteVideoActive = false;
+      subscribeRequestedSid = null;
+      clearSubscribeRetry();
       if (attachedTrack) detachCurrent(node);
       return;
     }
 
+    ensureHighQualityIfFocused(pub);
+
     // A tile mounted before the publisher's camera appeared never gets a
     // TrackSubscribed event for it: request the subscription ourselves, once per
-    // SID, and retry once in case the publication was mid-negotiation.
+    // SID, and retry with bounded backoff in case E2EE / ICE negotiation is still running.
     if (!isLocal && !pub.isSubscribed && !pub.isMuted && pub.trackSid !== subscribeRequestedSid) {
       subscribeRequestedSid = pub.trackSid;
       (pub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
       console.debug('[camera] remote publication', pub.trackSid, p.identity, 'subscription requested');
       clearSubscribeRetry();
       const retryPub = pub;
-      subscribeRetry = {
-        sid: pub.trackSid,
-        timer: setTimeout(() => {
-          subscribeRetry = null;
-          if (!retryPub.isSubscribed && !retryPub.isMuted) {
-            (retryPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
-            console.debug('[camera] remote publication', retryPub.trackSid, 'subscription retried');
-          }
-        }, 1500),
+      const retryDelays = [1500, 3000, 5000];
+      const scheduleRetry = (attempt: number) => {
+        if (attempt >= retryDelays.length) return;
+        subscribeRetry = {
+          sid: retryPub.trackSid,
+          timer: setTimeout(() => {
+            subscribeRetry = null;
+            if (!retryPub.isSubscribed && !retryPub.isMuted) {
+              (retryPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+              console.debug('[camera] remote publication', retryPub.trackSid, `subscription retry #${attempt + 1}`);
+              scheduleRetry(attempt + 1);
+            }
+          }, retryDelays[attempt]),
+        };
       };
+      scheduleRetry(0);
     }
 
     const track = (pub.track ?? (pub as unknown as { videoTrack?: TrackType })?.videoTrack) as
@@ -231,6 +338,10 @@
     remoteVideoActive = !pub.isMuted;
 
     if (!track || track.kind !== Track.Kind.Video || pub.isMuted) {
+      if (pub.isMuted) {
+        subscribeRequestedSid = null;
+        clearSubscribeRetry();
+      }
       if (attachedTrack) detachCurrent(node);
       return;
     }
@@ -256,7 +367,7 @@
     }
 
     // Only the local preview is muted (feedback). A remote camera carries no
-    // audio â€” remote audio plays through the store's own <audio> elements â€” and
+    // audio — remote audio plays through the store's own <audio> elements — and
     // muting the remote <video> is what can keep frames from being rendered.
     node.muted = isLocal;
     node.autoplay = true;
@@ -271,7 +382,23 @@
     }
   }
 
-  // Event-driven reactive sync â€” zero setInterval polling!
+  function ensureHighQualityIfFocused(pub: TrackPublication | undefined) {
+    if (!pub || isLocal || !focused) return;
+    const remotePub = pub as RemoteTrackPublication;
+    if (typeof remotePub.setVideoQuality === 'function') {
+      try {
+        remotePub.setVideoQuality(VideoQuality.HIGH);
+      } catch { /* best effort */ }
+    }
+  }
+
+  $effect(() => {
+    void remoteVideoActive;
+    if (!focused || isLocal) return;
+    ensureHighQualityIfFocused(cameraPublication(participant, room));
+  });
+
+  // Event-driven reactive sync — zero setInterval polling!
   $effect(() => {
     const node = videoEl;
     const currentRoom = room;
@@ -494,11 +621,11 @@
           },
         },
         {
-          label: 'KullanÄ±cÄ± ID\'sini Kopyala',
+          label: 'Kullanıcı ID\'sini Kopyala',
           icon: 'copy',
           onClick: async () => {
             await copyText(participant.identity);
-            toastStore.success('KullanÄ±cÄ± ID\'si kopyalandÄ±.');
+            toastStore.success('Kullanıcı ID\'si kopyalandı.');
           },
         },
       ];
@@ -516,7 +643,9 @@
   class:video-on={isVideoOn}
   class:compact
   class:focused
+  class:light-bg={!isVideoOn && tileProfileGradient?.tone === 'light'}
   class:clickable={!!onSelect}
+  style={tileBackgroundStyle}
   onclick={handleTileClick}
   ondblclick={handleTileDblClick}
   onkeydown={handleTileKeydown}
@@ -548,22 +677,20 @@
     </div>
   </div>
 
-  {#if onSelect && !focused && !compact}
-    <div class="veil-tile-focus-hint" aria-hidden="true">
-      <Icon name="maximize-2" size={12} />
-      <span>Odakla</span>
-    </div>
-  {/if}
-
   <div class="veil-tile-meta">
     <span class="veil-tile-name">
       {#if isSpeaking}
         <span class="veil-tile-speaking-dot" title="Konuşuyor" aria-label="Konuşuyor"></span>
       {/if}
-      <span class="veil-tile-label" role="button" tabindex="0" onclick={openParticipantProfile} onkeydown={(e) => { if (e.key === 'Enter') openParticipantProfile(e as any); }}>{isLocal ? 'Sen' : participantName}</span>
+      <span class="veil-tile-label" role="button" tabindex="0" onclick={openParticipantProfile} onkeydown={(e) => { if (e.key === 'Enter') openParticipantProfile(e as any); }}>{participantName}</span>
       {#if !isMicOn}
         <span class="veil-tile-muted" title="Sesi kapalı" aria-label="Sesi kapalı">
           <Icon name="mic-off" size={12} />
+        </span>
+      {/if}
+      {#if isLocal && media.isDeafened}
+        <span class="veil-tile-muted" title="Kulaklık kapalı" aria-label="Kulaklık kapalı">
+          <Icon name="volume-x" size={12} />
         </span>
       {/if}
       {#if !isLocal && userVolume !== 100}
@@ -571,6 +698,23 @@
       {/if}
     </span>
   </div>
+
+  <button
+    type="button"
+    class="veil-tile-more-btn"
+    title="Katılımcı seçenekleri"
+    aria-label="{participantName} seçenekleri"
+    onclick={(e) => {
+      e.stopPropagation();
+      openContextMenu(e);
+    }}
+  >
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <circle cx="5" cy="12" r="2" />
+      <circle cx="12" cy="12" r="2" />
+      <circle cx="19" cy="12" r="2" />
+    </svg>
+  </button>
 
   {#if volumePopOpen}
     <div class="veil-vol-pop-backdrop" onclick={() => (volumePopOpen = false)} aria-hidden="true"></div>
@@ -598,9 +742,9 @@
   .veil-participant-tile {
     position: relative;
     border-radius: 12px;
-    background: #13171e;
+    background: #131720;
     overflow: hidden;
-    border: 1px solid #222834;
+    border: 1px solid rgba(255, 255, 255, 0.08);
     transition: border-color 0.15s ease;
     width: 100%;
     height: 100%;
@@ -614,6 +758,10 @@
     box-shadow: none;
     box-sizing: border-box;
     user-select: none;
+  }
+
+  .veil-participant-tile.light-bg {
+    border-color: rgba(15, 23, 42, 0.16);
   }
 
   .veil-participant-tile.clickable {
@@ -631,11 +779,11 @@
 
   .veil-participant-tile.speaking {
     border: 2px solid #10b981;
-    box-shadow: none;
+    box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.45);
   }
 
-  .veil-participant-tile.focused {
-    background: #0b0d11;
+  .veil-participant-tile.video-on {
+    background: #000000;
   }
 
   .veil-tile-video {
@@ -665,7 +813,7 @@
     justify-content: center;
     width: 100%;
     height: 100%;
-    background: #13171e;
+    background: transparent;
   }
 
   .veil-tile-avatar-wrap {
@@ -674,11 +822,12 @@
     justify-content: center;
     border-radius: 50%;
     border: 2px solid transparent;
-    transition: border-color 0.15s ease;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
 
   .veil-tile-avatar-wrap.speaking {
     border-color: #10b981;
+    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.35);
   }
 
   .veil-tile-avatar-wrap.focused-avatar {
@@ -692,44 +841,51 @@
     font-weight: 600;
   }
 
-  .veil-tile-focus-hint {
-    position: absolute;
-    top: 10px;
-    right: 10px;
-    z-index: var(--z-base);
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 4px 8px;
-    border-radius: 6px;
-    background: rgba(11, 13, 17, 0.84);
-    border: 1px solid #252b36;
-    color: #e5e7eb;
-    font-size: 11px;
-    font-weight: 500;
-    opacity: 0;
-    transition: opacity 0.15s ease;
-    pointer-events: none;
-  }
-
-  .veil-participant-tile.clickable:hover .veil-tile-focus-hint {
-    opacity: 1;
-  }
-
   .veil-tile-meta {
     position: absolute;
     bottom: 10px;
     left: 10px;
     right: auto;
-    max-width: calc(100% - 20px);
-    padding: 4px 10px;
-    background: rgba(11, 13, 17, 0.84);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    max-width: calc(100% - 56px);
+    padding: 3px 9px;
+    background: rgba(9, 11, 14, 0.78);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 6px;
     font-size: 12px;
-    color: #f3f4f6;
+    color: #f8fafc;
     z-index: var(--z-sidebar);
     pointer-events: none;
+  }
+
+  .veil-tile-more-btn {
+    position: absolute;
+    bottom: 10px;
+    right: 10px;
+    width: 28px;
+    height: 28px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+    background: rgba(9, 11, 14, 0.72);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: #e5e7eb;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    z-index: var(--z-sidebar);
+    transition: opacity 0.14s ease, background-color 0.14s ease;
+  }
+  .veil-participant-tile:hover .veil-tile-more-btn,
+  .veil-participant-tile:focus-within .veil-tile-more-btn {
+    opacity: 1;
+  }
+  .veil-tile-more-btn:hover {
+    background: rgba(0, 0, 0, 0.8);
+    color: #ffffff;
   }
 
   .veil-tile-avatar-hit {

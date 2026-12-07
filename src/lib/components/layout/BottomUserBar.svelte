@@ -31,15 +31,22 @@
 
   const noiseOn = $derived(media.activeNoiseSuppression !== 'off');
 
-  const channelName = $derived(
-    (function() {
-      if (!media.channelId) return 'Ses Kanalı';
-      const ch = Object.values(spaces.channelsBySpace).flat().find(c => c.id === media.channelId)
-        ?? spaces.dmChannels.find(c => c.id === media.channelId);
-      if (ch?.name && ch.name.length === 36 && ch.name.includes('-')) return 'Ses Kanalı';
-      return ch?.name ?? 'Ses Kanalı';
-    })()
-  );
+  const callSubtitle = $derived.by(() => {
+    if (!media.channelId) return 'Ses Kanalı';
+    const dm = spaces.dmChannels.find(d => d.id === media.channelId);
+    if (dm) {
+      return dm.name && !(dm.name.length === 36 && dm.name.includes('-')) ? dm.name : 'Direkt Arama';
+    }
+    for (const [spaceId, channels] of Object.entries(spaces.channelsBySpace)) {
+      const ch = channels.find(c => c.id === media.channelId);
+      if (ch) {
+        const chName = ch.name && !(ch.name.length === 36 && ch.name.includes('-')) ? ch.name : 'Ses Kanalı';
+        const sp = spaces.spaces.find(s => s.id === spaceId);
+        return sp?.name ? `${chName} / ${sp.name}` : chName;
+      }
+    }
+    return 'Ses Kanalı';
+  });
 
   const pingLabel = $derived(
     media.connectionState === 'reconnecting'
@@ -47,6 +54,14 @@
       : media.connectionState === 'connecting'
         ? 'bağlanıyor…'
         : `${media.latencyMs ?? 20} ms`
+  );
+
+  const signalColor = $derived(
+    media.connectionState !== 'connected' || (media.latencyMs ?? 20) >= 250
+      ? '#f23f42'
+      : (media.latencyMs ?? 20) >= 100
+        ? '#eab308'
+        : '#23a55a'
   );
 
   onMount(() => {
@@ -58,7 +73,6 @@
       if (!openMenu) return;
       const target = e.target as Element | null;
       if (!target) return;
-      // Clicks inside a popover or on its split-button must never be swallowed.
       if (target.closest('[data-popover-root]')) return;
       if (target.closest('.split-anchor') || target.closest('.sound-anchor')) return;
       openMenu = null;
@@ -116,13 +130,13 @@
     const dm = spaces.dmChannels.find(d => d.id === media.channelId);
     if (dm) {
       uiStore.navigateDm(dm.id);
-    } else {
-      for (const spaceId in spaces.channelsBySpace) {
-        const ch = spaces.channelsBySpace[spaceId].find(c => c.id === media.channelId);
-        if (ch) {
-          uiStore.navigate(spaceId, ch.id);
-          return;
-        }
+      return;
+    }
+    for (const spaceId in spaces.channelsBySpace) {
+      const ch = spaces.channelsBySpace[spaceId].find(c => c.id === media.channelId);
+      if (ch) {
+        uiStore.navigate(spaceId, ch.id);
+        return;
       }
     }
   }
@@ -138,78 +152,93 @@
       else await mediaStore.startScreenShare();
     } catch { /* media store already surfaces the failure */ }
   }
+
+  function disconnectCall() {
+    if (mediaStore.getCallPeerId()) void callStore.end();
+    else void mediaStore.leaveVoice();
+  }
 </script>
 
-
 <div class="veil-bottom-bar" role="region" aria-label="Kullanıcı ve ses paneli">
-  <div class="veil-dock-card">
+  <div class="veil-dock-unified">
     {#if media.isInCall && media.channelId}
-      <!-- 1. Bağlantı durumu -->
-      <div class="veil-dock-top">
-        <button
-          type="button"
-          class="veil-dock-conn"
-          onclick={navigateToCallChannel}
-          title="Görüşme odasına git"
-        >
-          <span class="veil-dock-conn-icon" aria-hidden="true">
-            <Icon name="activity" size={18} />
-          </span>
-          <span class="veil-dock-conn-text">
-            <span class="veil-dock-conn-title">Ses Bağlantısı Kuruldu</span>
-            <span class="veil-dock-conn-sub">{channelName} • {pingLabel}</span>
-          </span>
-        </button>
+      <div class="veil-dock-voice">
+        <div class="veil-dock-top">
+          <button
+            type="button"
+            class="veil-dock-conn"
+            onclick={navigateToCallChannel}
+            title="{pingLabel} • {media.isE2ee ? 'E2EE Aktif' : 'E2EE Kapalı'}"
+          >
+            <span class="veil-dock-signal-badge" style="color: {signalColor};" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <line x1="6" y1="18" x2="6" y2="14" />
+                <line x1="12" y1="18" x2="12" y2="9" />
+                <line x1="18" y1="18" x2="18" y2="5" />
+              </svg>
+            </span>
+            <span class="veil-dock-conn-text">
+              <span class="veil-dock-conn-title">
+                {media.connectionState === 'connecting'
+                  ? 'Bağlanıyor…'
+                  : media.connectionState === 'reconnecting'
+                    ? 'Yeniden Bağlanıyor…'
+                    : 'Ses Bağlantısı Kuruldu'}
+              </span>
+              <span class="veil-dock-conn-sub">{callSubtitle}</span>
+            </span>
+          </button>
 
-        <div class="veil-dock-top-actions">
-          <button
-            type="button"
-            class="veil-dock-icon-btn"
-            title="Ses ve gürültü engelleme ayarları"
-            aria-label="Ses ayarları"
-            onclick={() => uiStore.openModal('settings', { tab: 'audio-video' })}
-          >
-            <Icon name="sliders" size={18} />
-          </button>
-          <button
-            type="button"
-            class="veil-dock-icon-btn danger"
-            title="Bağlantıyı Kes"
-            aria-label="Ses kanalından ayrıl"
-            onclick={() => {
-              if (mediaStore.getCallPeerId()) void callStore.end();
-              else void mediaStore.leaveVoice();
-            }}
-          >
-            <Icon name="phone-off" size={18} />
-          </button>
-        </div>
-      </div>
+          <div class="veil-dock-top-actions">
+            <div class="split-anchor">
+              <button
+                type="button"
+                class="veil-dock-top-btn"
+                class:active-soft={noiseOn}
+                title={noiseOn ? 'Gürültü Azaltma: Açık' : 'Gürültü Azaltma: Kapalı'}
+                aria-label={noiseOn ? 'Gürültü Azaltma: Açık' : 'Gürültü Azaltma: Kapalı'}
+                aria-expanded={openMenu === 'noise'}
+                onclick={() => toggleMenu('noise')}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <line x1="4" y1="10" x2="4" y2="14" />
+                  <line x1="8" y1="6" x2="8" y2="18" />
+                  <line x1="12" y1="4" x2="12" y2="20" />
+                  <line x1="16" y1="7" x2="16" y2="17" />
+                  <line x1="20" y1="10" x2="20" y2="14" />
+                  {#if !noiseOn}
+                    <line x1="3" y1="21" x2="21" y2="3" stroke="#f23f42" stroke-width="2.2" />
+                  {/if}
+                </svg>
+              </button>
+              <AudioProcessingControls open={openMenu === 'noise'} />
+            </div>
 
-      <!-- 2. Hızlı aksiyonlar -->
-      <div class="veil-dock-actions">
-        <div class="split-capsule">
-          <button
-            type="button"
-            class="veil-dock-action"
-            class:on={media.isCameraOn}
-            title={media.isCameraOn ? 'Kamerayı kapat' : 'Kamerayı aç'}
-            aria-pressed={media.isCameraOn}
-            onclick={() => mediaStore.toggleCamera()}
-          >
-            <Icon name={media.isCameraOn ? 'video-off' : 'video'} size={19} />
-            <span>Kamera</span>
-          </button>
-          <div class="split-anchor split-anchor-end">
             <button
               type="button"
-              class="split-arrow"
-              class:active={openMenu === 'camera'}
-              title="Kamera cihazı seç"
-              aria-label="Kamera cihazı seç"
-              onclick={() => toggleMenu('camera')}
+              class="veil-dock-top-btn danger"
+              title="Bağlantıyı Kes"
+              aria-label="Ses kanalından ayrıl"
+              onclick={disconnectCall}
             >
-              <Icon name={openMenu === 'camera' ? 'chevron-down' : 'chevron-up'} size={14} />
+              <Icon name="phone-off" size={16} />
+            </button>
+          </div>
+        </div>
+
+        <div class="veil-dock-actions">
+          <div class="split-anchor">
+            <button
+              type="button"
+              class="veil-dock-action"
+              class:on={media.isCameraOn}
+              title={media.isCameraOn ? 'Kamerayı kapat (cihaz için sağ tık)' : 'Kamerayı aç (cihaz için sağ tık)'}
+              aria-label="Kamera"
+              aria-pressed={media.isCameraOn}
+              onclick={() => mediaStore.toggleCamera()}
+              oncontextmenu={(e) => { e.preventDefault(); toggleMenu('camera'); }}
+            >
+              <Icon name={media.isCameraOn ? 'video' : 'video-off'} size={16} />
             </button>
             <DevicePopover
               open={openMenu === 'camera'}
@@ -219,30 +248,19 @@
               onclose={() => (openMenu = null)}
             />
           </div>
-        </div>
 
-        <div class="split-capsule">
-          <button
-            type="button"
-            class="veil-dock-action"
-            class:on={media.isScreenSharing}
-            title={media.isScreenSharing ? 'Yayını durdur' : 'Ekran paylaş'}
-            aria-pressed={media.isScreenSharing}
-            onclick={toggleScreenShare}
-          >
-            <Icon name="monitor" size={19} />
-            <span>Ekran</span>
-          </button>
-          <div class="split-anchor split-anchor-end">
+          <div class="split-anchor">
             <button
               type="button"
-              class="split-arrow"
-              class:active={openMenu === 'screen'}
-              title="Yayın kalitesi"
-              aria-label="Yayın kalitesi seçenekleri"
-              onclick={() => toggleMenu('screen')}
+              class="veil-dock-action"
+              class:on={media.isScreenSharing}
+              title={media.isScreenSharing ? 'Yayını durdur (kalite için sağ tık)' : 'Ekran paylaş (kalite için sağ tık)'}
+              aria-label="Ekran paylaşımı"
+              aria-pressed={media.isScreenSharing}
+              onclick={toggleScreenShare}
+              oncontextmenu={(e) => { e.preventDefault(); toggleMenu('screen'); }}
             >
-              <Icon name={openMenu === 'screen' ? 'chevron-down' : 'chevron-up'} size={14} />
+              <Icon name="monitor" size={16} />
             </button>
             <ScreenShareQualityPopover
               open={openMenu === 'screen'}
@@ -250,46 +268,57 @@
               onchange={(q) => void updateScreenQuality(q)}
             />
           </div>
-        </div>
 
-        <div class="split-anchor sound-anchor">
           <button
             type="button"
             class="veil-dock-action"
-            class:on={noiseOn}
-            title="Gürültü engelleme ve ses işleme"
-            onclick={() => toggleMenu('noise')}
+            class:on={ui.watchTogetherOpen}
+            title="Birlikte İzle"
+            aria-label="Birlikte İzle"
+            aria-pressed={ui.watchTogetherOpen}
+            onclick={() => {
+              if (ui.activeChannelId !== media.channelId && ui.activeDmId !== media.channelId) {
+                navigateToCallChannel();
+              }
+              uiStore.toggleWatchTogether();
+            }}
           >
-            <Icon name="mic" size={19} />
-            <span>Gürültü</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z" />
+              <path d="m6.2 5.3 3.1 3.9" />
+              <path d="m12.4 3.4 3.1 4" />
+              <path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+            </svg>
           </button>
-          <AudioProcessingControls open={openMenu === 'noise'} />
-        </div>
 
-        <div class="split-anchor sound-anchor">
-          <button
-            type="button"
-            class="veil-dock-action"
-            data-soundboard-trigger
-            class:on={openMenu === 'soundboard'}
-            disabled={!media.isInCall}
-            title={media.isInCall ? 'Ses tahtası' : 'Ses tahtası için aramaya katıl'}
-            aria-expanded={openMenu === 'soundboard'}
-            onclick={() => toggleMenu('soundboard')}
-          >
-            <Icon name="music" size={19} />
-            <span>Ses</span>
-          </button>
-          <SoundboardPopover
-            open={openMenu === 'soundboard'}
-            align="end"
-            onclose={() => (openMenu = null)}
-          />
+          <div class="split-anchor sound-anchor">
+            <button
+              type="button"
+              class="veil-dock-action"
+              data-soundboard-trigger
+              class:on={openMenu === 'soundboard'}
+              title="Ses tahtası"
+              aria-label="Ses tahtası"
+              aria-expanded={openMenu === 'soundboard'}
+              onclick={() => toggleMenu('soundboard')}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 18V5l12-2v13" />
+                <circle cx="6" cy="18" r="3" />
+                <circle cx="18" cy="16" r="3" />
+              </svg>
+            </button>
+            <SoundboardPopover
+              open={openMenu === 'soundboard'}
+              align="start"
+              onclose={() => (openMenu = null)}
+            />
+          </div>
         </div>
       </div>
+      <div class="veil-dock-line" aria-hidden="true"></div>
     {/if}
 
-    <!-- 3. Kullanıcı ve ses kontrolleri -->
     <div class="veil-dock-user">
       <UserStatusMenu
         class="veil-dock-profile"
@@ -298,6 +327,7 @@
         avatarHash={auth.identity?.avatarHash ?? null}
         presence={ui.presence}
         statusText={media.isInCall ? 'Sesli aramada' : undefined}
+        inVoice={media.isInCall}
         placement="up"
         showLabel
         actions={[
@@ -335,40 +365,40 @@
       />
 
       <div class="veil-dock-controls">
-        <div class="split-capsule compact">
+        <div class="split-anchor dock-btn-group">
           <button
+            type="button"
             class="veil-dock-icon-btn"
             class:muted={media.isMuted}
-            title={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
-            aria-label={media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            title={!media.canSpeak ? 'Bu kanalda konuşma iznin yok' : media.isServerMuted ? 'Sunucu yöneticisi tarafından susturuldun' : media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            aria-label={!media.canSpeak ? 'Konuşma izni kapalı' : media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
             aria-pressed={!media.isMuted}
             onclick={() => mediaStore.toggleMute()}
           >
-            <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={19} />
+            <Icon name={media.isMuted ? 'mic-off' : 'mic'} size={17} />
           </button>
-          <div class="split-anchor">
-            <button
-              type="button"
-              class="split-arrow compact"
-              class:active={openMenu === 'mic'}
-              title="Mikrofon cihazı seç"
-              aria-label="Mikrofon cihazı seç"
-              onclick={() => toggleMenu('mic')}
-            >
-              <Icon name={openMenu === 'mic' ? 'chevron-down' : 'chevron-up'} size={12} />
-            </button>
-            <DevicePopover
-              open={openMenu === 'mic'}
-              kind="audioinput"
-              currentDeviceId={deviceIds.input}
-              onselect={(id) => void pickDevice('audioinput', id)}
-              onclose={() => (openMenu = null)}
-            />
-          </div>
+          <button
+            type="button"
+            class="veil-dock-chevron-btn"
+            class:active={openMenu === 'mic'}
+            title="Mikrofon cihazı seç"
+            aria-label="Mikrofon cihazı seç"
+            onclick={() => toggleMenu('mic')}
+          >
+            <Icon name={openMenu === 'mic' ? 'chevron-down' : 'chevron-up'} size={11} />
+          </button>
+          <DevicePopover
+            open={openMenu === 'mic'}
+            kind="audioinput"
+            currentDeviceId={deviceIds.input}
+            onselect={(id) => void pickDevice('audioinput', id)}
+            onclose={() => (openMenu = null)}
+          />
         </div>
 
-        <div class="split-capsule compact">
+        <div class="split-anchor dock-btn-group">
           <button
+            type="button"
             class="veil-dock-icon-btn"
             class:muted={media.isDeafened}
             title={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
@@ -376,37 +406,41 @@
             aria-pressed={!media.isDeafened}
             onclick={() => mediaStore.toggleDeafen()}
           >
-            <Icon name={media.isDeafened ? 'volume-x' : 'volume'} size={19} />
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+              <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+              {#if media.isDeafened}
+                <line x1="2" y1="22" x2="22" y2="2" stroke="currentColor" stroke-width="2.3" />
+              {/if}
+            </svg>
           </button>
-          <div class="split-anchor">
-            <button
-              type="button"
-              class="split-arrow compact"
-              class:active={openMenu === 'output'}
-              title="Çıkış cihazı seç"
-              aria-label="Çıkış cihazı seç"
-              onclick={() => toggleMenu('output')}
-            >
-              <Icon name={openMenu === 'output' ? 'chevron-down' : 'chevron-up'} size={12} />
-            </button>
-            <DevicePopover
-              open={openMenu === 'output'}
-              kind="audiooutput"
-              currentDeviceId={deviceIds.output}
-              onselect={(id) => void pickDevice('audiooutput', id)}
-              onclose={() => (openMenu = null)}
-            />
-          </div>
+          <button
+            type="button"
+            class="veil-dock-chevron-btn"
+            class:active={openMenu === 'output'}
+            title="Çıkış cihazı seç"
+            aria-label="Çıkış cihazı seç"
+            onclick={() => toggleMenu('output')}
+          >
+            <Icon name={openMenu === 'output' ? 'chevron-down' : 'chevron-up'} size={11} />
+          </button>
+          <DevicePopover
+            open={openMenu === 'output'}
+            kind="audiooutput"
+            currentDeviceId={deviceIds.output}
+            onselect={(id) => void pickDevice('audiooutput', id)}
+            onclose={() => (openMenu = null)}
+          />
         </div>
 
-        <span class="veil-dock-divider" aria-hidden="true"></span>
         <button
+          type="button"
           class="veil-dock-icon-btn"
-          title="Ayarlar"
+          title="Kullanıcı Ayarları"
           aria-label="Ayarlar"
           onclick={() => uiStore.openModal('settings')}
         >
-          <Icon name="settings" size={19} />
+          <Icon name="settings" size={17} />
         </button>
       </div>
     </div>
@@ -414,287 +448,242 @@
 </div>
 
 <style>
-
   .veil-bottom-bar {
     grid-area: bottom-user;
+    position: relative;
+    z-index: var(--z-dock);
     display: flex;
     flex-direction: column;
-    background: var(--veil-bg-void, #090b0e);
-    border-top: 1px solid #1b1f27;
-    border-right: 1px solid #1b1f27;
+    background: var(--veil-sidebar-bg);
     width: 100%;
+    min-width: 0;
     box-sizing: border-box;
-    padding: 8px;
+    padding: 6px 8px 8px;
   }
 
-  .veil-dock-card {
+  .veil-dock-unified {
     width: 100%;
     max-width: 100%;
     box-sizing: border-box;
-    background: #12161e;
-    border: 1px solid #222834;
-    border-radius: 12px;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border-subtle);
+    border-radius: 10px;
     overflow: visible;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
   }
 
-  /* ── 1. Bağlantı durumu ─────────────────────────────────────── */
+  .veil-dock-voice {
+    display: flex;
+    flex-direction: column;
+  }
+
   .veil-dock-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 12px 12px 8px;
+    gap: 4px;
+    padding: 8px 8px 6px;
   }
+
   .veil-dock-conn {
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
-    gap: 10px;
-    min-width: 0;
-    flex: 1;
+    gap: 8px;
+    padding: 2px 4px;
+    border: none;
+    border-radius: 6px;
     background: transparent;
-    border: 0;
-    padding: 0;
+    color: inherit;
     text-align: left;
     cursor: pointer;
+    transition: background 120ms ease;
   }
-  .veil-dock-conn-icon {
+  .veil-dock-conn:hover {
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .veil-dock-signal-badge {
     width: 32px;
     height: 32px;
     border-radius: 8px;
-    background: rgba(16, 185, 129, 0.12);
-    color: #10b981;
+    background: rgba(35, 165, 90, 0.14);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
   }
+
   .veil-dock-conn-text {
     display: flex;
     flex-direction: column;
     min-width: 0;
-    gap: 2px;
   }
+
   .veil-dock-conn-title {
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 600;
-    line-height: 1.15;
-    color: #10b981;
+    line-height: 1.2;
+    color: #23a55a;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
   .veil-dock-conn-sub {
-    font-size: 12px;
-    color: #9ca3af;
+    font-size: 11.5px;
+    line-height: 1.25;
+    color: var(--veil-text-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
+
   .veil-dock-top-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 2px;
     flex-shrink: 0;
   }
 
-  /* ── 2. Hızlı aksiyonlar ────────────────────────────────────── */
-  .veil-dock-actions {
-    display: grid;
-    /* 2x2 grid: at 240-280px sidebar width each split capsule keeps a full
-       label plus a reserved 24px arrow slot, so nothing can overlap. */
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    padding: 0 12px 12px;
-  }
-  .veil-dock-action {
-    height: 34px;
-    min-width: 0;
+  .veil-dock-top-btn {
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #b5bac1;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
-    padding: 0 6px;
-    border: 1px solid transparent;
-    border-radius: 8px;
-    background: #1c212b;
-    color: #d1d5db;
-    font-size: 11.5px;
-    font-weight: 600;
-    line-height: 1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    transition: background 120ms ease, color 120ms ease;
   }
-  .veil-dock-action > :global(svg) {
-    flex-shrink: 0;
+  .veil-dock-top-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f2f3f5;
   }
-  .veil-dock-action > span {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .veil-dock-top-btn.active-soft {
+    color: #f2f3f5;
+  }
+  .veil-dock-top-btn.danger:hover {
+    background: rgba(242, 63, 66, 0.15);
+    color: #f23f42;
+  }
+
+  .veil-dock-actions {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    padding: 0 8px 8px;
+  }
+
+  .veil-dock-action {
+    width: 100%;
+    height: 32px;
+    border: none;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.07);
+    color: #dbdee1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
   }
   .veil-dock-action:hover {
-    background: #252b38;
+    background: rgba(255, 255, 255, 0.13);
     color: #ffffff;
   }
   .veil-dock-action.on {
-    background: rgba(16, 185, 129, 0.16);
-    border-color: rgba(16, 185, 129, 0.55);
-    color: #10b981;
-  }
-  .veil-dock-action:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
+    background: rgba(35, 165, 90, 0.2);
+    color: #23a55a;
   }
 
-  /* ── Split button ───────────────────────────────────────────── */
-  .split-capsule {
-    display: flex;
-    align-items: stretch;
-    background: #1c212b;
-    border-radius: 8px;
-    overflow: visible;
-    min-width: 0;
-  }
-  .split-capsule > .veil-dock-action {
-    flex: 1 1 auto;
-    min-width: 0;
-    border-radius: 0;
-    background: transparent;
-    padding-right: 4px;
-  }
-  .split-capsule > .veil-dock-action:hover {
-    background: #252b38;
-  }
-  .split-capsule.compact {
-    width: auto;
-  }
-  .split-anchor {
-    position: relative;
-    display: flex;
-    align-items: center;
-    flex: 0 0 auto;
-  }
-  .split-anchor-end {
-    border-left: 1px solid #2a3040;
-  }
-  .split-capsule.compact .split-anchor {
-    border-left: 1px solid #2a3040;
-  }
-  .split-arrow {
-    flex: 0 0 24px;
-    width: 24px;
-    min-width: 24px;
-    height: 100%;
-    min-height: 32px;
-    padding: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border: 0;
-    background: transparent;
-    color: #9ca3af;
-    cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
-  }
-  .split-arrow:hover,
-  .split-arrow.active {
-    background: #252b38;
-    color: #10b981;
-  }
-  .split-arrow.compact {
-    width: 18px;
-    min-width: 18px;
-    flex: 0 0 18px;
-  }
-  .sound-anchor {
-    display: flex;
-    align-items: stretch;
-    position: relative;
-  }
-  .sound-anchor > .veil-dock-action {
-    flex: 1 1 auto;
-    min-width: 0;
+  .veil-dock-line {
+    height: 1px;
+    background: var(--veil-border-subtle);
   }
 
-  /* ── 3. Kullanıcı & ses kontrolleri ─────────────────────────── */
   .veil-dock-user {
+    height: 52px;
+    padding: 0 6px 0 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 10px 12px;
-    background: #0e1117;
-    border-top: 1px solid #1e232d;
-    border-radius: 0 0 12px 12px;
+    gap: 4px;
+    box-sizing: border-box;
   }
+
+  :global(.veil-dock-profile) {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
   .veil-dock-controls {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 1px;
     flex-shrink: 0;
   }
-  .veil-dock-divider {
-    width: 1px;
-    height: 18px;
-    margin: 0 2px;
-    background: #232934;
+
+  .split-anchor {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .dock-btn-group {
+    border-radius: 6px;
+  }
+  .dock-btn-group:hover {
+    background: rgba(255, 255, 255, 0.06);
   }
 
   .veil-dock-icon-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
+    width: 28px;
+    height: 30px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #b5bac1;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: transparent;
-    border: 0;
-    color: #d1d5db;
     cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background 120ms ease, color 120ms ease;
   }
   .veil-dock-icon-btn:hover {
-    background: #1e2430;
-    color: #ffffff;
-  }
-
-  .veil-dock-icon-btn.danger:hover {
-    background: rgba(220, 38, 38, 0.18);
-    color: #fca5a5;
+    background: rgba(255, 255, 255, 0.08);
+    color: #f2f3f5;
   }
   .veil-dock-icon-btn.muted {
-    background: #2a1619;
-    color: #f87171;
+    background: rgba(242, 63, 66, 0.14);
+    color: #f23f42;
   }
   .veil-dock-icon-btn.muted:hover {
-    background: #351b1f;
-    color: #fca5a5;
+    background: rgba(242, 63, 66, 0.22);
+    color: #ff6b6e;
   }
 
-  /* UserStatusMenu tetikleyicisi dock içinde */
-  .veil-dock-user :global(.veil-status-trigger) {
+  .veil-dock-chevron-btn {
+    width: 14px;
+    height: 30px;
+    border: none;
+    border-radius: 0 6px 6px 0;
+    background: transparent;
+    color: #80848e;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 0;
-    gap: 9px;
-    min-width: 0;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
   }
-  .veil-dock-user :global(.veil-status-trigger .veil-avatar-md) {
-    width: 36px;
-    height: 36px;
-    flex-shrink: 0;
-  }
-  .veil-dock-user :global(.veil-status-trigger-label .veil-user-name) {
-    font-size: 14.5px;
-    font-weight: 600;
-    line-height: 1.2;
-    color: #ffffff;
-  }
-  .veil-dock-user :global(.veil-status-trigger-sub) {
-    font-size: 12px;
-    line-height: 1.25;
-    color: #9ca3af;
+  .veil-dock-chevron-btn:hover,
+  .veil-dock-chevron-btn.active {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f2f3f5;
   }
 </style>

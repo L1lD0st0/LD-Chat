@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
   import {
     type ScreenShareQuality,
@@ -21,6 +22,26 @@
   ];
   const FPS: ScreenShareFps[] = [30, 60];
 
+  let popEl = $state<HTMLDivElement | null>(null);
+  let popStyle = $state('');
+
+  function placePopover() {
+    const anchor = popEl?.parentElement;
+    if (!anchor) return;
+    const r = anchor.getBoundingClientRect();
+    const w = popEl?.offsetWidth || 260;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+    const bottom = Math.max(8, window.innerHeight - r.top + 8);
+    popStyle = `left:${Math.round(left)}px; bottom:${Math.round(bottom)}px;`;
+  }
+
+  $effect(() => {
+    if (!open) return;
+    void tick().then(placePopover);
+    window.addEventListener('resize', placePopover);
+    return () => window.removeEventListener('resize', placePopover);
+  });
+
   function patch(partial: Partial<ScreenShareQuality>) {
     onchange({ ...quality, ...partial });
   }
@@ -28,7 +49,9 @@
 
 {#if open}
   <div
+    bind:this={popEl}
     class="ssq-pop"
+    style={popStyle}
     role="dialog"
     aria-label="Yayın Kalitesi"
     tabindex="-1"
@@ -88,9 +111,7 @@
 
 <style>
   .ssq-pop {
-    position: absolute;
-    left: 0;
-    bottom: calc(100% + 8px);
+    position: fixed;
     width: 260px;
     padding: 14px;
     background: #14181f;

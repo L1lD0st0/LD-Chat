@@ -143,8 +143,8 @@
     align-items: center;
     justify-content: space-between;
     padding-left: 14px;
-    background: #090b0e;
-    border-bottom: 1px solid #181c23;
+    background: var(--veil-bg-void);
+    border-bottom: 1px solid var(--veil-border-subtle);
     user-select: none;
     -webkit-user-select: none;
     position: relative;
@@ -179,7 +179,7 @@
   }
 
   .ld-titlebar-brand-main {
-    color: #f3f4f6;
+    color: var(--veil-text-primary);
   }
 
   .ld-titlebar-brand-accent {

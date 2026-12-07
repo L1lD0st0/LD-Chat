@@ -167,7 +167,6 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
-  import { clockSeconds } from '$lib/stores/clock';
   import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi } from '$lib/api/tauri';
   import { fetchMediaCard, translateText } from '$lib/api/cards';
   import { permissionsStore } from '$lib/stores/permissions';
@@ -748,57 +747,6 @@
     translated = translationCache.get(message.id) ?? null;
   });
 
-  // ── Kaybolan Mesaj Geri Sayım Sayacı (paylaşımlı tek saat deposu) ──────
-  let countdown = $state<number | null>(null);
-
-  $effect(() => {
-    const target = message.disappearsAt;
-    if (!target) {
-      countdown = null;
-      return;
-    }
-
-    const initial = Math.max(0, target - Math.floor(Date.now() / 1000));
-    countdown = initial;
-    if (initial <= 0) return;
-
-    let active = true;
-    let unsub: (() => void) | null = null;
-    unsub = clockSeconds.subscribe((nowSec) => {
-      if (!active) return;
-      const remaining = target - nowSec;
-      if (remaining <= 0) {
-        countdown = 0;
-        active = false;
-        unsub?.();
-        unsub = null;
-      } else {
-        countdown = remaining;
-      }
-    });
-
-    return () => {
-      active = false;
-      unsub?.();
-      unsub = null;
-    };
-  });
-
-  function formatCountdown(secs: number): string {
-    if (secs <= 0) return '0s';
-    if (secs < 60) return `${secs}s`;
-    if (secs < 3600) return `${Math.floor(secs / 60)}d ${secs % 60}s`;
-    if (secs < 86400) return `${Math.floor(secs / 3600)}sa`;
-    return `${Math.floor(secs / 86400)}g`;
-  }
-
-  function getCountdownColor(secs: number): string {
-    if (secs <= 5) return 'var(--veil-danger)';
-    if (secs <= 30) return 'var(--veil-warning)';
-    if (secs <= 300) return 'hsl(36 100% 55%)';
-    return 'var(--veil-text-muted)';
-  }
-
   // ── Link Önizleme ────────────────────────────────────────────────────────
   const detectedUrls = $derived.by<string[]>(() => {
     if (!message.content) return [];
@@ -829,7 +777,7 @@
   let mediaCard = $state<MediaCard | null>(null);
 
   const mediaCardUrl = $derived.by<string | null>(() => {
-    if (isDeleted || message.disappearsAt || gifMessage || botEmbed || isBotAuthor) return null;
+    if (isDeleted || gifMessage || botEmbed || isBotAuthor) return null;
     const url = detectedUrls[0];
     return url && isMediaCardUrl(url) ? url : null;
   });
@@ -868,7 +816,7 @@
     const url: string | undefined = gifMessage || mediaCardUrl || !allowPreviews ? undefined : detectedUrls[0];
     linkPreview = null;
     linkPreviewError = false;
-    if (!url || message.disappearsAt) {
+    if (!url) {
       linkPreviewLoading = false;
       return;
     }
@@ -953,16 +901,6 @@
         {/if}
         {#if message.pinned}
           <span class="veil-message-pinned" title="Sabitlenmiş mesaj"><Icon name="pin" size={11} /></span>
-        {/if}
-        {#if countdown !== null && message.disappearsAt}
-          <span
-            class="veil-disappear-countdown"
-            title="Bu mesaj kaybolacak"
-            style="color:{getCountdownColor(countdown)};"
-          >
-            <Icon name="clock" size={10} />
-            <span>{formatCountdown(countdown)}</span>
-          </span>
         {/if}
         {#if isOwn}
           <span class="veil-message-status" aria-label="Status: {message.status}">
@@ -1261,7 +1199,7 @@
     {/if}
 
     <!-- Link Preview Card -->
-    {#if detectedUrls.length > 0 && !isDeleted && !message.disappearsAt && !gifMessage && !mediaCardUrl}
+    {#if detectedUrls.length > 0 && !isDeleted && !gifMessage && !mediaCardUrl}
       {#if linkPreviewLoading}
         <div class="veil-link-preview-loading">
           <div class="veil-link-preview-skeleton"></div>
@@ -1533,9 +1471,9 @@
     margin-top: 6px;
     max-width: 520px;
     padding: 8px 12px;
-    background: #14181F;
-    border: 1px solid #252B36;
-    border-left: 4px solid #10B981;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
+    border-left: 4px solid var(--veil-brand);
     border-radius: 6px;
   }
   .veil-embed-body {
@@ -1559,7 +1497,7 @@
     flex-shrink: 0;
   }
   .veil-embed-author-name {
-    color: #E5E7EB;
+    color: var(--veil-text-secondary);
     font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.04em;
@@ -1572,13 +1510,13 @@
   .veil-embed-title {
     font-size: 15px;
     font-weight: 700;
-    color: #FFFFFF;
+    color: var(--veil-text-primary);
     line-height: 1.35;
     letter-spacing: 0.01em;
   }
   .veil-embed-desc {
     font-size: 13px;
-    color: #D1D5DB;
+    color: var(--veil-text-secondary);
     line-height: 1.5;
     overflow-wrap: anywhere;
   }
@@ -1588,7 +1526,7 @@
   }
   .veil-embed-desc :global(strong),
   .veil-embed-field-value :global(strong) {
-    color: #F9FAFB;
+    color: var(--veil-text-primary);
     font-weight: 700;
   }
   .veil-embed-desc :global(code),
@@ -1668,9 +1606,9 @@
     cursor: pointer;
     transition: filter var(--t-fast), opacity var(--t-fast);
   }
-  .veil-component-btn.primary { background: #10B981; color: #050807; }
-  .veil-component-btn.secondary { background: #1C212B; color: #E5E7EB; }
-  .veil-component-btn.danger { background: #DC2626; color: #FFFFFF; }
+  .veil-component-btn.primary { background: var(--veil-brand); color: var(--veil-brand-foreground); }
+  .veil-component-btn.secondary { background: var(--veil-bg-overlay); color: var(--veil-text-primary); }
+  .veil-component-btn.danger { background: var(--veil-danger); color: #FFFFFF; }
   .veil-component-btn:hover:not(:disabled) { filter: brightness(1.08); }
   .veil-component-btn:disabled { opacity: 0.6; cursor: default; }
 
@@ -1758,23 +1696,6 @@
     align-items: center;
     justify-content: center;
     color: var(--veil-text-muted);
-  }
-
-  /* ── Disappearing Message Countdown ─────────────────────────── */
-  .veil-disappear-countdown {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    font-family: var(--font-mono);
-    margin-left: var(--space-2);
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: color-mix(in srgb, currentColor 10%, transparent);
-    border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-    transition: color var(--t-fast);
-    flex-shrink: 0;
   }
 
   /* ── Link Preview Card ───────────────────────────────────────── */
@@ -1965,8 +1886,8 @@
     flex-direction: column;
     margin-top: var(--space-2);
     max-width: 420px;
-    background: #14181F;
-    border: 1px solid #252B36;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
     border-radius: 12px;
     overflow: hidden;
     cursor: pointer;
@@ -1974,14 +1895,14 @@
     animation: veil-pop-in 0.18s ease-out;
   }
   .veil-media-card:hover,
-  .veil-media-card:focus-visible { border-color: #10B981; }
+  .veil-media-card:focus-visible { border-color: var(--veil-brand); }
   .veil-media-card.anilist { flex-direction: row; }
   .veil-media-cover {
     display: block;
     width: 100%;
     aspect-ratio: 16 / 9;
     object-fit: cover;
-    background: #0E1116;
+    background: var(--veil-bg-elevated);
   }
   .veil-media-card.anilist .veil-media-cover {
     width: 80px;
@@ -2001,7 +1922,7 @@
     margin: 0;
     font-size: 14px;
     font-weight: 600;
-    color: #FFFFFF;
+    color: var(--veil-text-primary);
     line-height: 1.35;
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -2017,8 +1938,8 @@
   .veil-media-chip {
     font-size: 11px;
     font-weight: 600;
-    color: #10B981;
-    background: rgba(16, 185, 129, 0.12);
+    color: var(--veil-brand);
+    background: var(--veil-brand-subtle);
     border-radius: 6px;
     padding: 2px 8px;
   }
@@ -2029,9 +1950,9 @@
   }
   .veil-media-genre {
     font-size: 10px;
-    color: #94A3B8;
-    background: #1C212B;
-    border: 1px solid #252B36;
+    color: var(--veil-text-secondary);
+    background: var(--veil-bg-overlay);
+    border: 1px solid var(--veil-border);
     border-radius: 6px;
     padding: 1px 6px;
   }

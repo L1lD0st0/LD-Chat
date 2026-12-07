@@ -4,6 +4,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import Avatar from '$lib/components/ui/Avatar.svelte';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { recoveryAcknowledged } from './Welcome.svelte';
 
   let {
@@ -141,7 +142,7 @@
     } else if (msg.includes('identity not found') || msg.includes('kayıtlı bir kimlik bulunamadı')) {
       error = 'Kayıtlı bir kimlik bulunamadı. Kullanıcı adı ve parolanızla giriş yapabilir veya yeni bir kimlik oluşturabilirsiniz.';
     } else {
-      error = raw || 'Giriş işlemi tamamlanamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.';
+      error = humanizeError(err, 'Giriş işlemi tamamlanamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.');
     }
   }
 

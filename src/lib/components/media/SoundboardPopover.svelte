@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import Icon from '../ui/Icon.svelte';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { mediaStore } from '$lib/stores/media';
   import {
     addCustomSound,
@@ -73,11 +74,11 @@
   async function loadTab(next: Tab) {
     if (next === 'top' && best.length === 0) {
       loading = true;
-      try { best = await fetchBest(); } catch (e) { error = String(e); } finally { loading = false; }
+      try { best = await fetchBest(); } catch (e) { error = humanizeError(e, 'Sesler yüklenemedi.'); } finally { loading = false; }
     }
     if (next === 'trending' && trending.length === 0) {
       loading = true;
-      try { trending = await fetchTrending(); } catch (e) { error = String(e); } finally { loading = false; }
+      try { trending = await fetchTrending(); } catch (e) { error = humanizeError(e, 'Sesler yüklenemedi.'); } finally { loading = false; }
     }
   }
 
@@ -102,7 +103,7 @@
     if (!value.trim()) { results = []; searching = false; return; }
     searching = true;
     searchTimer = setTimeout(async () => {
-      try { results = await searchSounds(value.trim()); error = null; } catch (e) { error = String(e); } finally { searching = false; }
+      try { results = await searchSounds(value.trim()); error = null; } catch (e) { error = humanizeError(e, 'Arama yapılamadı.'); } finally { searching = false; }
     }, 300);
   }
 
@@ -152,10 +153,20 @@
             ? favorites
             : []
   );
+  function portalToBody(node: HTMLElement) {
+    if (typeof document === 'undefined') return {};
+    document.body.appendChild(node);
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
 </script>
 
 {#if open}
   <div
+    use:portalToBody
     class="sb"
     style={popStyle}
     class:center={align === 'center'}
@@ -247,7 +258,7 @@
 <style>
   .sb {
     position: fixed;
-    z-index: var(--z-popover);
+    z-index: var(--z-dropdown);
     width: min(490px, calc(100vw - 24px));
     max-height: min(560px, calc(100vh - 100px));
     display: flex;

@@ -44,10 +44,10 @@
   let isSharingActive = $state(false);
   let hasScreenAudio = $state(false);
   let streamVolume = $state(100);
-  let lastNonZeroVolume = $state(100);
   let localNativeFullscreen = $state(false);
   let localCssFullscreen = $state(false);
   let objectFit = $state<'contain' | 'cover'>('contain');
+  let ctxMenu = $state<{ x: number; y: number } | null>(null);
 
   const isFullscreenActive = $derived(
     onToggleFullscreen ? isStageFullscreen : (localNativeFullscreen || localCssFullscreen)
@@ -69,6 +69,13 @@
     }
   }
 
+  // Keep optional stage props accepted for caller compatibility when stage-level strip controls handle visibility.
+  $effect(() => {
+    void hideOthers;
+    void otherCount;
+    void onToggleHideOthers;
+  });
+
   onDestroy(() => {
     clearClickTimer();
   });
@@ -76,27 +83,70 @@
   $effect(() => {
     if (!isLocal && participant?.sid) {
       const saved = Math.round(mediaStore.getScreenShareVolume(participant.sid) * 100);
-      streamVolume = saved;
-      if (saved > 0) lastNonZeroVolume = saved;
+      streamVolume = Math.min(200, Math.max(0, saved));
     }
   });
 
   function onStreamVolumeChange(val: number) {
-    streamVolume = val;
-    if (val > 0) lastNonZeroVolume = val;
+    const clamped = Math.min(200, Math.max(0, Math.round(val)));
+    streamVolume = clamped;
     if (!isLocal && participant?.sid) {
-      mediaStore.setScreenShareVolume(participant.sid, val / 100);
+      mediaStore.setScreenShareVolume(participant.sid, clamped / 100);
     }
   }
 
   function toggleStreamAudioMute() {
-    if (streamVolume > 0) {
-      lastNonZeroVolume = streamVolume;
-      onStreamVolumeChange(0);
-    } else {
-      onStreamVolumeChange(lastNonZeroVolume || 100);
+    if (!isLocal && participant?.sid) {
+      mediaStore.toggleScreenShareMute(participant.sid);
+      streamVolume = Math.min(200, Math.max(0, Math.round(mediaStore.getScreenShareVolume(participant.sid) * 100)));
+      return;
     }
+    streamVolume = streamVolume > 0 ? 0 : 100;
   }
+
+  function handleContextMenu(e: MouseEvent) {
+    if (!isSharingActive) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!isLocal && participant?.sid) {
+      streamVolume = Math.min(200, Math.max(0, Math.round(mediaStore.getScreenShareVolume(participant.sid) * 100)));
+    }
+    const menuW = 228;
+    const menuH = !isLocal ? 200 : 104;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+    const x = Math.max(8, Math.min(e.clientX, vw - menuW - 8));
+    const y = Math.max(8, Math.min(e.clientY, vh - menuH - 8));
+    ctxMenu = { x, y };
+  }
+
+  $effect(() => {
+    if (!ctxMenu) return;
+    const closeMenu = () => {
+      ctxMenu = null;
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.veil-screen-ctx-menu')) return;
+      ctxMenu = null;
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        ctxMenu = null;
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', closeMenu);
+    window.addEventListener('resize', closeMenu);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', closeMenu);
+      window.removeEventListener('resize', closeMenu);
+    };
+  });
 
   $effect(() => {
     const el = videoEl;
@@ -247,7 +297,7 @@
   function isInteractiveTarget(target: EventTarget | null): boolean {
     const el = target as HTMLElement | null;
     if (!el) return false;
-    return !!el.closest('button, input, a, .veil-screen-actions');
+    return !!el.closest('button, input, a, .veil-screen-actions, .veil-screen-ctx-menu, .veil-screen-audio-badge');
   }
 
   function handleSurfaceClick(e: MouseEvent) {
@@ -298,6 +348,7 @@
   bind:this={containerEl}
   onclick={handleSurfaceClick}
   ondblclick={handleSurfaceDblClick}
+  oncontextmenu={handleContextMenu}
   onkeydown={handleSurfaceKeydown}
   role={(focused ? onExitFocus : onSelect) ? 'button' : 'region'}
   tabindex={(focused ? onExitFocus : onSelect) ? 0 : undefined}
@@ -339,7 +390,7 @@
               <input
                 type="range"
                 min="0"
-                max="100"
+                max="200"
                 value={streamVolume}
                 onclick={(e) => e.stopPropagation()}
                 oninput={(e) => onStreamVolumeChange(Number((e.target as HTMLInputElement).value))}
@@ -349,21 +400,6 @@
             </div>
           {/if}
 
-
-          {#if onToggleHideOthers && otherCount > 0}
-            <button
-              type="button"
-              class="veil-screen-pill-btn"
-              class:active={hideOthers}
-              onclick={(e) => { e.stopPropagation(); onToggleHideOthers(); }}
-              title={hideOthers ? 'Diğer Katılımcıları Göster' : 'Diğer Katılımcıları Gizle'}
-              aria-label={hideOthers ? 'Diğer katılımcıları göster' : 'Diğer katılımcıları gizle'}
-              aria-pressed={hideOthers}
-            >
-              <Icon name={hideOthers ? 'eye' : 'eye-off'} size={13} />
-              <span>{hideOthers ? `Katılımcıları Göster (${otherCount})` : 'Diğerlerini Gizle'}</span>
-            </button>
-          {/if}
 
           {#if onExitFocus}
             <button
@@ -409,6 +445,26 @@
         </span>
       </div>
     {/if}
+
+    {#if !isLocal && (streamVolume === 0 || streamVolume !== 100)}
+      <button
+        type="button"
+        class="veil-screen-audio-badge"
+        class:muted={streamVolume === 0}
+        class:compact
+        onclick={(e) => { e.stopPropagation(); toggleStreamAudioMute(); }}
+        ondblclick={(e) => e.stopPropagation()}
+        title={streamVolume === 0 ? 'Yayın sesi kapalı (açmak için tıkla)' : `Yayın sesi: %${streamVolume}`}
+        aria-label={streamVolume === 0 ? 'Yayın sesini aç' : `Yayın sesi %${streamVolume}`}
+      >
+        <Icon name={streamVolume === 0 ? 'volume-x' : 'volume'} size={12} />
+        {#if !compact}
+          <span>{streamVolume === 0 ? 'Sessiz' : `%${streamVolume}`}</span>
+        {:else if streamVolume !== 0}
+          <span>%{streamVolume}</span>
+        {/if}
+      </button>
+    {/if}
   {:else}
     <div class="veil-screen-empty">
       <div class="veil-screen-empty-icon" aria-hidden="true">
@@ -417,6 +473,85 @@
       {#if !compact}
         <p>Ekran paylaşımı başlatılıyor…</p>
       {/if}
+    </div>
+  {/if}
+
+  {#if ctxMenu}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="veil-screen-ctx-menu"
+      style="left: {ctxMenu.x}px; top: {ctxMenu.y}px;"
+      role="menu"
+      tabindex="-1"
+      aria-label="Ekran paylaşımı menüsü"
+      onclick={(e) => e.stopPropagation()}
+      onmousedown={(e) => e.stopPropagation()}
+      ondblclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); ctxMenu = null; } }}
+    >
+      {#if !isLocal}
+        <div class="veil-ctx-vol-block">
+          <div class="veil-ctx-vol-header">
+            <span class="veil-ctx-vol-label">Yayın Sesi</span>
+            <span class="veil-ctx-vol-val">%{streamVolume}</span>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="200"
+            step="1"
+            value={streamVolume}
+            oninput={(e) => onStreamVolumeChange(Number((e.target as HTMLInputElement).value))}
+            class="veil-ctx-vol-slider"
+            aria-label="Yayın ses düzeyi"
+          />
+        </div>
+
+        <button
+          type="button"
+          class="veil-ctx-item"
+          class:danger={streamVolume > 0}
+          role="menuitem"
+          onclick={() => { toggleStreamAudioMute(); ctxMenu = null; }}
+        >
+          <Icon name={streamVolume === 0 ? 'volume' : 'volume-x'} size={14} />
+          <span>{streamVolume === 0 ? 'Yayın Sesini Aç' : 'Yayın Sesini Sustur'}</span>
+        </button>
+
+        <div class="veil-ctx-sep" role="separator"></div>
+      {/if}
+
+      {#if focused && onExitFocus}
+        <button
+          type="button"
+          class="veil-ctx-item"
+          role="menuitem"
+          onclick={() => { ctxMenu = null; onExitFocus(); }}
+        >
+          <Icon name="grid" size={14} />
+          <span>Odaktan Çık</span>
+        </button>
+      {:else if !focused && onSelect}
+        <button
+          type="button"
+          class="veil-ctx-item"
+          role="menuitem"
+          onclick={() => { ctxMenu = null; onSelect(); }}
+        >
+          <Icon name="maximize-2" size={14} />
+          <span>Odakla</span>
+        </button>
+      {/if}
+
+      <button
+        type="button"
+        class="veil-ctx-item"
+        role="menuitem"
+        onclick={() => { ctxMenu = null; void handleToggleFullscreen(); }}
+      >
+        <Icon name={isFullscreenActive ? 'minimize-2' : 'maximize-2'} size={14} />
+        <span>{isFullscreenActive ? 'Tam Ekrandan Çık' : 'Tam Ekran'}</span>
+      </button>
     </div>
   {/if}
 </div>
@@ -619,12 +754,6 @@
     border-color: rgba(255, 255, 255, 0.28);
   }
 
-  .veil-screen-pill-btn.active {
-    background: var(--veil-brand, #7c3aed);
-    border-color: var(--veil-brand, #7c3aed);
-    color: #fff;
-  }
-
   .veil-screen-grid-top {
     position: absolute;
     top: 8px;
@@ -726,5 +855,128 @@
     align-items: center;
     justify-content: center;
     color: var(--veil-brand, #7c3aed);
+  }
+
+  .veil-screen-audio-badge {
+    position: absolute;
+    bottom: 8px;
+    right: 8px;
+    z-index: calc(var(--z-base) + 2);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 9999px;
+    background: rgba(11, 13, 18, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #e2e8f0;
+    font-size: 10.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .veil-screen-audio-badge:hover {
+    background: rgba(24, 28, 38, 0.96);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+
+  .veil-screen-audio-badge.muted {
+    background: rgba(242, 63, 66, 0.22);
+    border-color: rgba(242, 63, 66, 0.45);
+    color: #fca5a5;
+  }
+
+  .veil-screen-audio-badge.compact {
+    bottom: 5px;
+    right: 5px;
+    height: 20px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+
+  .veil-screen-ctx-menu {
+    position: fixed;
+    width: 228px;
+    padding: 8px;
+    border-radius: 10px;
+    background: #111318;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+    z-index: var(--z-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    box-sizing: border-box;
+    cursor: default;
+  }
+
+  .veil-ctx-vol-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .veil-ctx-vol-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: #e2e8f0;
+  }
+
+  .veil-ctx-vol-val {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: #a5b4fc;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .veil-ctx-vol-slider {
+    width: 100%;
+    height: 4px;
+    accent-color: var(--veil-brand, #7c3aed);
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .veil-ctx-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 9px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: #dbdee1;
+    font-size: 12.5px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .veil-ctx-item:hover {
+    background: rgba(124, 58, 237, 0.24);
+    color: #ffffff;
+  }
+
+  .veil-ctx-item.danger:hover {
+    background: rgba(242, 63, 66, 0.2);
+    color: #fca5a5;
+  }
+
+  .veil-ctx-sep {
+    height: 1px;
+    margin: 2px 4px;
+    background: rgba(255, 255, 255, 0.08);
   }
 </style>

@@ -51,12 +51,6 @@ pub struct DownloadFileInput {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DeleteFileInput {
-    pub file_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct UploadBytesInput {
     pub bytes: Vec<u8>,
     pub channel_id: String,
@@ -333,68 +327,6 @@ pub async fn download_file(
     Ok(dest.to_string_lossy().to_string())
 }
 
-/// Delete a file — removes the blob from storage and tombstones metadata.
-#[tauri::command]
-pub async fn delete_file(
-    input: DeleteFileInput,
-    state: State<'_, AppState>,
-) -> Result<(), VeilError> {
-    let storage_path: Option<String> = {
-        let db = state.db.read().await;
-        db.query_row(
-            "SELECT storage_path FROM file_metadata WHERE id = ?1",
-            rusqlite::params![input.file_id],
-            |row| row.get(0),
-        )
-        .ok()
-    };
-
-    if let Some(path) = &storage_path {
-        let network = state.network.read().await;
-        let _ = network.api.delete_blob(path).await;
-    }
-
-    {
-        let db = state.db.read().await;
-        db.execute(
-            "UPDATE file_metadata SET deleted_at = ?1 WHERE id = ?2",
-            rusqlite::params![chrono::Utc::now().timestamp(), input.file_id],
-        )?;
-    }
-
-    info!("File deleted (id={})", input.file_id);
-    Ok(())
-}
-
-/// Get file metadata without downloading content.
-#[tauri::command]
-pub async fn get_file_info(
-    file_id: String,
-    state: State<'_, AppState>,
-) -> Result<FileInfo, VeilError> {
-    let (id, size_bytes, is_encrypted, storage_path): (String, i64, i64, String) = {
-        let db = state.db.read().await;
-        db.query_row(
-            r#"SELECT id, size_bytes,
-                      CASE WHEN content_key_cipher <> '' THEN 1 ELSE 0 END,
-                      storage_path
-               FROM file_metadata WHERE id = ?1 AND deleted_at IS NULL"#,
-            rusqlite::params![file_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .map_err(|_| VeilError::InvalidInput("file not found".into()))?
-    };
-
-    Ok(FileInfo {
-        file_id: id,
-        size_bytes: size_bytes as u64,
-        upload_url: None,
-        is_encrypted: is_encrypted != 0,
-        r2_key: Some(storage_path),
-        content_key_ciphertext: None,
-    })
-}
-
 /// Fetch decrypted file content as a data URL for inline chat preview (images, videos, audio).
 #[tauri::command]
 pub async fn get_file_data_url(
@@ -469,65 +401,4 @@ pub async fn get_file_data_url(
     };
 
     Ok(format!("data:{mime};base64,{}", B64.encode(&plaintext)))
-}
-
-/// Write UTF-8 text contents to a user-chosen path (.json exports only).
-#[tauri::command]
-pub async fn write_text_file_user(path: String, contents: String) -> Result<(), VeilError> {
-    let ext = std::path::Path::new(&path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase());
-    if ext.as_deref() != Some("json") {
-        return Err(VeilError::InvalidInput("Yalnızca .json dosyaları kaydedilebilir.".into()));
-    }
-
-    let dest = std::path::PathBuf::from(&path);
-    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(&dest, contents.as_bytes()).await?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_files_dir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("veil-files-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("temp dir must be creatable");
-        dir
-    }
-
-    #[tokio::test]
-    async fn write_text_file_user_writes_json_contents() {
-        let dir = temp_files_dir();
-        let path = dir.join("nested").join("export.json");
-        let contents = r#"{"hello":"dünya"}"#.to_string();
-
-        write_text_file_user(path.to_string_lossy().to_string(), contents.clone())
-            .await
-            .expect("json export must succeed");
-
-        let written = std::fs::read_to_string(&path).expect("file must exist after write");
-        assert_eq!(written, contents);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn write_text_file_user_rejects_non_json_extension() {
-        let dir = temp_files_dir();
-        let path = dir.join("export.txt");
-
-        let err =
-            write_text_file_user(path.to_string_lossy().to_string(), "{}".to_string())
-                .await
-                .unwrap_err();
-        assert!(matches!(err, VeilError::InvalidInput(_)));
-        assert!(!path.exists(), "rejected path must not be written");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

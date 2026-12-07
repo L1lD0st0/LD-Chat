@@ -4,20 +4,23 @@
   import { cryptoApi, identityApi } from '$lib/api/tauri';
   import { formatFingerprint } from '$lib/crypto/verify';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import { uiStore } from '$lib/stores/ui';
   import { open } from '@tauri-apps/plugin-dialog';
   import Avatar, { cacheAvatar } from '$lib/components/ui/Avatar.svelte';
   import BannerImage, { cacheBanner, removeBannerCache } from '$lib/components/ui/BannerImage.svelte';
   import BannerCropModal from '$lib/components/ui/BannerCropModal.svelte';
   import ImageCropModal from '$lib/components/ui/ImageCropModal.svelte';
+  import MediaPickerModal from '$lib/components/ui/MediaPickerModal.svelte';
   import GifPicker from '$lib/components/chat/GifPicker.svelte';
   import type { GiphyGif } from '$lib/utils/giphy';
-  import Toggle from '$lib/components/ui/Toggle.svelte';
+  import { addRecentMedia } from '$lib/utils/recentMedia';
   import Icon from '$lib/components/ui/Icon.svelte';
   import { readLocalImageAsDataUrl } from '$lib/utils/image-loader';
   import { streamerMode, maskUserId, maskText } from '$lib/stores/streamerMode';
   import { privacyShield, isShieldActive, isScreenShareActive, revealedSecretsStore } from '$lib/stores/privacyShield';
   import { copyText as copyToClipboard } from '$lib/utils/clipboard';
+  import { PROFILE_GRADIENTS, getProfileGradient } from '$lib/constants/profileGradients';
 
   let cropSrc = $state<string | null>(null);
   let avatarCropSrc = $state<string | null>(null);
@@ -27,8 +30,6 @@
   let fingerprint = $state('');
   let fingerprintError = $state<string | null>(null);
   let signingOut = $state(false);
-  let autoUnlock = $state(false);
-  let autoUnlockBusy = $state(false);
 
   let nameDraft = $state('');
   let committedName = $state('');
@@ -44,10 +45,36 @@
   let committedBio = $state('');
   let savingBio = $state(false);
   let avatarBusy = $state(false);
+  let mediaPickerMode = $state<'avatar' | 'banner' | null>(null);
   let gifPickerOpen = $state<'avatar' | 'banner' | null>(null);
+  let savingGradient = $state(false);
 
   const auth = $derived($authStore);
   const identity = $derived(auth.identity);
+  const selectedGradientId = $derived(identity?.profileGradient || 'none');
+  const activeProfileGradient = $derived(getProfileGradient(selectedGradientId));
+
+  async function handleSelectGradient(nextId: string | null, label: string) {
+    if (!identity || savingGradient) return;
+    const currentId = identity.profileGradient || null;
+    if (currentId === nextId) return;
+    const prev = identity.profileGradient ?? null;
+    savingGradient = true;
+    authStore.updateIdentity({ profileGradient: nextId });
+    try {
+      await identityApi.updateProfile({
+        displayName: identity.displayName,
+        profileGradient: nextId,
+        clearProfileGradient: nextId === null,
+      });
+      toastStore.success(nextId ? `Profil arka planı: ${label}` : 'Profil arka planı varsayılana sıfırlandı.');
+    } catch (err) {
+      authStore.updateIdentity({ profileGradient: prev });
+      toastStore.error(humanizeError(err, 'Profil arka planı kaydedilemedi.'));
+    } finally {
+      savingGradient = false;
+    }
+  }
   const trimmedName = $derived(nameDraft.trim());
   const nameUnchanged = $derived(trimmedName === committedName);
   const trimmedUsername = $derived(usernameDraft.trim().toLowerCase());
@@ -80,46 +107,7 @@
     } catch {
       fingerprintError = 'Parmak izi alınamadı.';
     }
-    try {
-      autoUnlock = await identityApi.hasAutoUnlock();
-    } catch { /* ignored */ }
   });
-
-  async function toggleAutoUnlock(enabled: boolean) {
-    if (autoUnlockBusy) return;
-    autoUnlockBusy = true;
-    if (enabled) {
-      const pass = await uiStore.promptInput('Açılışta oturumu hatırlamak için parolanı doğrula:', {
-        title: 'Beni Hatırla',
-        secret: true,
-        confirmLabel: 'Kaydet',
-      });
-      if (!pass) {
-        autoUnlockBusy = false;
-        return;
-      }
-      try {
-        await identityApi.setAutoUnlock(true, pass);
-        autoUnlock = true;
-        toastStore.success('Açılışta otomatik kilit açma etkinleştirildi.');
-      } catch {
-        autoUnlock = false;
-        toastStore.error('Parola doğrulanamadı.');
-      } finally {
-        autoUnlockBusy = false;
-      }
-    } else {
-      try {
-        await identityApi.setAutoUnlock(false);
-        autoUnlock = false;
-        toastStore.success('Açılışta otomatik kilit açma kapatıldı.');
-      } catch {
-        toastStore.error('İşlem başarısız.');
-      } finally {
-        autoUnlockBusy = false;
-      }
-    }
-  }
 
   $effect(() => {
     const display = identity?.displayName ?? '';
@@ -157,7 +145,7 @@
       nameDraft = trimmedName;
       toastStore.success('Görünen ad güncellendi.');
     } catch (err) {
-      nameError = `Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`;
+      nameError = humanizeError(err, 'Görünen ad güncellenemedi.');
     } finally {
       savingName = false;
     }
@@ -220,7 +208,7 @@
       usernameAvailable = null;
       toastStore.success('Kullanıcı adı güncellendi.');
     } catch (err) {
-      usernameError = `Güncellenemedi: ${String(err).replace(/^Error:\s*/, '')}`;
+      usernameError = humanizeError(err, 'Kullanıcı adı güncellenemedi.');
     } finally {
       savingUsername = false;
     }
@@ -259,6 +247,7 @@
     try {
       const hash = await identityApi.setAvatar(croppedDataUrl);
       cacheAvatar(hash, croppedDataUrl);
+      if (identity?.id) addRecentMedia(identity.id, 'avatar', hash);
       authStore.updateIdentity({ avatarHash: hash });
       toastStore.success('Profil fotoğrafı güncellendi.');
     } catch {
@@ -285,8 +274,28 @@
     }
   }
 
-  function toggleGifPicker(target: 'avatar' | 'banner') {
-    gifPickerOpen = gifPickerOpen === target ? null : target;
+  async function applyRecentMedia(target: 'avatar' | 'banner', hash: string) {
+    if (!identity || avatarBusy) return;
+    avatarBusy = true;
+    try {
+      if (target === 'avatar') {
+        await identityApi.updateProfile({ displayName: identity.displayName, avatarHash: hash });
+        addRecentMedia(identity.id, 'avatar', hash);
+        authStore.updateIdentity({ avatarHash: hash });
+        toastStore.success('Profil fotoğrafı güncellendi.');
+      } else {
+        await identityApi.updateProfile({ displayName: identity.displayName, bannerHash: hash });
+        addRecentMedia(identity.id, 'banner', hash);
+        authStore.updateIdentity({ bannerHash: hash });
+        toastStore.success('Profil bannerı güncellendi.');
+      }
+    } catch {
+      toastStore.error(
+        target === 'avatar' ? 'Profil fotoğrafı güncellenemedi.' : 'Banner güncellenemedi.'
+      );
+    } finally {
+      avatarBusy = false;
+    }
   }
 
   async function handleGifSelect(gif: GiphyGif) {
@@ -300,6 +309,7 @@
           displayName: identity.displayName,
           avatarHash: gif.fullUrl,
         });
+        addRecentMedia(identity.id, 'avatar', gif.fullUrl);
         authStore.updateIdentity({ avatarHash: gif.fullUrl });
         toastStore.success('Profil fotoğrafı güncellendi.');
       } else {
@@ -307,6 +317,7 @@
           displayName: identity.displayName,
           bannerHash: gif.fullUrl,
         });
+        addRecentMedia(identity.id, 'banner', gif.fullUrl);
         authStore.updateIdentity({ bannerHash: gif.fullUrl });
         toastStore.success('Profil bannerı güncellendi.');
       }
@@ -336,6 +347,7 @@
     try {
       const hash = await identityApi.setBanner(croppedDataUrl);
       cacheBanner(hash, croppedDataUrl);
+      if (identity?.id) addRecentMedia(identity.id, 'banner', hash);
       authStore.updateIdentity({ bannerHash: hash });
       toastStore.success('Profil bannerı güncellendi.');
     } catch {
@@ -398,24 +410,33 @@
 <section aria-labelledby="hesap-title">
   <h2 class="veil-settings-title" id="hesap-title">Hesap</h2>
 
-  <div class="veil-profile-hero">
+  <div
+    class="veil-profile-hero"
+    class:has-gradient={!!activeProfileGradient}
+    class:tone-light={activeProfileGradient?.tone === 'light'}
+    style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
+  >
     <div class="veil-profile-hero-banner">
-      <BannerImage hash={identity?.bannerHash} alt="" class="veil-profile-hero-banner-img" />
+      <BannerImage hash={identity?.bannerHash} alt="" class="veil-profile-hero-banner-img" animate={true} />
+      <button
+        type="button"
+        class="veil-banner-hit"
+        aria-label="Bannerı değiştir"
+        disabled={avatarBusy}
+        onclick={() => { if (!avatarBusy) mediaPickerMode = 'banner'; }}
+      ></button>
+      <div class="veil-banner-hover-overlay" aria-hidden="true">
+        <span class="veil-banner-hover-icon"><Icon name="edit" size={16} /></span>
+      </div>
       <div class="veil-banner-actions-overlay">
-        <button class="btn btn-secondary btn-sm veil-banner-action-btn" type="button" onclick={changeBanner} disabled={avatarBusy}>
-          <Icon name="image" size={13} />
-          <span>{identity?.bannerHash ? 'Bannerı Değiştir' : 'Banner Ekle'}</span>
-        </button>
         <button
           class="btn btn-secondary btn-sm veil-banner-action-btn"
           type="button"
-          data-gif-toggle
-          onclick={() => toggleGifPicker('banner')}
+          onclick={() => (mediaPickerMode = 'banner')}
           disabled={avatarBusy}
-          aria-expanded={gifPickerOpen === 'banner'}
         >
-          <Icon name="image" size={13} />
-          <span>GIF Seç</span>
+          <Icon name="edit" size={13} />
+          <span>Değiştir</span>
         </button>
         {#if identity?.bannerHash}
           <button class="btn btn-ghost btn-sm veil-banner-action-btn" type="button" onclick={removeBanner} disabled={avatarBusy}>
@@ -428,37 +449,26 @@
     <div class="veil-profile-hero-body">
       <div class="veil-profile-hero-top">
         <div class="veil-avatar-edit" title="Profil fotoğrafını değiştir">
-          <Avatar name={identity?.displayName ?? '…'} size="xl" hash={identity?.avatarHash} />
+          <Avatar name={identity?.displayName ?? '…'} size="xl" hash={identity?.avatarHash} animate={true} />
           <button
             class="veil-avatar-edit-btn"
             type="button"
             aria-label="Profil fotoğrafını değiştir"
-            onclick={changeAvatar}
+            onclick={() => (mediaPickerMode = 'avatar')}
             disabled={avatarBusy}
           >
             {#if avatarBusy}
               <div class="veil-spinner veil-spinner-sm"></div>
             {:else}
-              <Icon name="user" size={16} />
+              <Icon name="camera" size={16} />
             {/if}
           </button>
         </div>
 
         <div class="veil-avatar-actions">
-          <button class="btn btn-secondary btn-sm" type="button" onclick={changeAvatar} disabled={avatarBusy}>
-            <Icon name="user" size={13} />
-            Fotoğraf Değiştir
-          </button>
-          <button
-            class="btn btn-secondary btn-sm"
-            type="button"
-            data-gif-toggle
-            onclick={() => toggleGifPicker('avatar')}
-            disabled={avatarBusy}
-            aria-expanded={gifPickerOpen === 'avatar'}
-          >
-            <Icon name="image" size={13} />
-            GIF Seç
+          <button class="btn btn-secondary btn-sm" type="button" onclick={() => (mediaPickerMode = 'avatar')} disabled={avatarBusy}>
+            <Icon name="camera" size={13} />
+            Değiştir
           </button>
           {#if identity?.avatarHash}
             <button class="btn btn-ghost btn-sm" type="button" onclick={removeAvatar} disabled={avatarBusy}>
@@ -475,8 +485,54 @@
     </div>
   </div>
 
-  <div class="veil-settings-group">
+  <div class="veil-settings-group" id="account-info">
     <div class="veil-settings-group-label">Profil</div>
+    <div class="veil-settings-row veil-settings-row-stack">
+      <div class="veil-gradient-head">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Profil Arka Planı (Gradyan)</div>
+          <p class="veil-settings-row-desc">Profil kartın için 27 hazır açık veya koyu gradyan temadan birini seç.</p>
+        </div>
+        <span class="veil-gradient-active-name">
+          {activeProfileGradient?.name ?? 'Varsayılan (Standart Koyu)'}
+        </span>
+      </div>
+      <div class="veil-gradient-grid" role="radiogroup" aria-label="Profil arka plan gradyanı">
+        <button
+          type="button"
+          class="veil-gradient-swatch is-default"
+          class:selected={selectedGradientId === 'none'}
+          disabled={!identity || savingGradient}
+          title="Varsayılan (Standart Koyu)"
+          aria-label="Varsayılan (Standart Koyu)"
+          aria-pressed={selectedGradientId === 'none'}
+          onclick={() => void handleSelectGradient(null, 'Varsayılan')}
+        >
+          {#if selectedGradientId === 'none'}
+            <Icon name="check" size={14} />
+          {/if}
+        </button>
+        {#each PROFILE_GRADIENTS as preset (preset.id)}
+          {@const isSelected = selectedGradientId === preset.id}
+          <button
+            type="button"
+            class="veil-gradient-swatch"
+            class:selected={isSelected}
+            class:tone-light={preset.tone === 'light'}
+            disabled={!identity || savingGradient}
+            style="background: {preset.gradient};"
+            title={preset.name}
+            aria-label={preset.name}
+            aria-pressed={isSelected}
+            onclick={() => void handleSelectGradient(preset.id, preset.name)}
+          >
+            {#if isSelected}
+              <Icon name="check" size={14} />
+            {/if}
+          </button>
+        {/each}
+      </div>
+    </div>
     <div class="veil-settings-row veil-settings-row-stack">
       <div class="veil-settings-row-info">
         <label class="veil-settings-row-label" for="display-name-input">Görünen Ad</label>
@@ -586,116 +642,102 @@
     </div>
   </div>
 
-  <div class="veil-settings-group">
-    <div class="veil-settings-group-label">Cihaz</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Cihaz adı</div>
-        <div class="veil-settings-row-desc veil-mono">{deviceName}</div>
-      </div>
-    </div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Platform</div>
-        <div class="veil-settings-row-desc veil-mono">{deviceOs || '—'}</div>
-      </div>
-    </div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Cihaz Kimliği</div>
-        <div
-          class="veil-settings-row-desc veil-mono"
-          data-streamer-mask="id"
-          data-auto-protect="secret"
-          data-revealed={devIdRevealed}
-        >
-          {devIdDisplay}
+  <details class="veil-accordion" id="account-device" style="margin-bottom: var(--space-5);">
+    <summary class="veil-accordion-summary">
+      <span>Cihaz &amp; Kimlik Bilgileri</span>
+      <span class="veil-accordion-chevron" aria-hidden="true">
+        <Icon name="chevron-down" size={16} />
+      </span>
+    </summary>
+    <div class="veil-accordion-body">
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Cihaz adı</div>
+          <div class="veil-settings-row-desc veil-mono">{deviceName}</div>
         </div>
       </div>
-      {#if identity?.deviceId}
-        <div style="display:flex;gap:4px;">
-          <button
-            class="btn-icon"
-            type="button"
-            title={devIdRevealed ? 'Gizle' : '5 saniyeliğine göster'}
-            onclick={() => privacyShield.toggleSecret('device-id', 5)}
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Platform</div>
+          <div class="veil-settings-row-desc veil-mono">{deviceOs || '—'}</div>
+        </div>
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Cihaz Kimliği</div>
+          <div
+            class="veil-settings-row-desc veil-mono"
+            data-streamer-mask="id"
+            data-auto-protect="secret"
+            data-revealed={devIdRevealed}
           >
-            <Icon name={devIdRevealed ? 'eye-off' : 'eye'} size={14} />
-          </button>
-          <button
-            class="btn-icon"
-            type="button"
-            title="Cihaz kimliğini kopyala"
-            aria-label="Cihaz kimliğini kopyala"
-            onclick={() => copyText(identity.deviceId, 'Cihaz kimliği')}
-          >
-            <Icon name="copy" size={14} />
-          </button>
+            {devIdDisplay}
+          </div>
         </div>
-      {/if}
-    </div>
-  </div>
+        {#if identity?.deviceId}
+          <div style="display:flex;gap:4px;">
+            <button
+              class="btn-icon"
+              type="button"
+              title={devIdRevealed ? 'Gizle' : '5 saniyeliğine göster'}
+              onclick={() => privacyShield.toggleSecret('device-id', 5)}
+            >
+              <Icon name={devIdRevealed ? 'eye-off' : 'eye'} size={14} />
+            </button>
+            <button
+              class="btn-icon"
+              type="button"
+              title="Cihaz kimliğini kopyala"
+              aria-label="Cihaz kimliğini kopyala"
+              onclick={() => copyText(identity.deviceId, 'Cihaz kimliği')}
+            >
+              <Icon name="copy" size={14} />
+            </button>
+          </div>
+        {/if}
+      </div>
 
-  <div class="veil-settings-group">
-    <div class="veil-settings-group-label">Parmak İzi</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <div class="veil-settings-row-label">Kimlik parmak izi</div>
-        <div class="veil-settings-row-desc">
-          Karşı tarafın parmak iziyle eşleştiğinden emin olarak kimliğini doğrula.
+      <div class="veil-settings-row" style="flex-direction:column;align-items:stretch;">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kimlik parmak izi</div>
+          <div class="veil-settings-row-desc">
+            Görüşmelerde kimliğini karşı tarafla eşleştirmek için kullanabilirsin.
+          </div>
         </div>
+        {#if fingerprint}
+          <pre
+            class="veil-fingerprint"
+            aria-label="Kimlik parmak izi"
+            data-streamer-mask="id"
+            data-auto-protect="secret"
+            data-revealed={fpRevealed}
+          >{fpRevealed ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? '•••• •••• •••• •••• •••• •••• •••• ••••' : formatFingerprint(fingerprint))}</pre>
+          <div style="display:flex;gap:8px;margin-top:4px;">
+            <button
+              class="btn btn-secondary btn-sm"
+              type="button"
+              onclick={() => privacyShield.toggleSecret('fingerprint', 5)}
+            >
+              <Icon name={fpRevealed ? 'eye-off' : 'eye'} size={14} />
+              {fpRevealed ? 'Gizle' : '5 sn Göster'}
+            </button>
+            <button
+              class="btn btn-secondary btn-sm"
+              type="button"
+              onclick={() => copyText(fingerprint, 'Parmak izi')}
+            >
+              <Icon name="copy" size={14} />
+              Kopyala
+            </button>
+          </div>
+        {:else if fingerprintError}
+          <p class="veil-form-error">{fingerprintError}</p>
+        {/if}
       </div>
     </div>
-    {#if fingerprint}
-      <pre
-        class="veil-fingerprint"
-        aria-label="Kimlik parmak izi"
-        data-streamer-mask="id"
-        data-auto-protect="secret"
-        data-revealed={fpRevealed}
-      >{fpRevealed ? formatFingerprint(fingerprint) : ($streamerMode.enabled || $isShieldActive ? '•••• •••• •••• •••• •••• •••• •••• ••••' : formatFingerprint(fingerprint))}</pre>
-      <div style="display:flex;gap:8px;margin-top:4px;">
-        <button
-          class="btn btn-secondary btn-sm"
-          type="button"
-          onclick={() => privacyShield.toggleSecret('fingerprint', 5)}
-        >
-          <Icon name={fpRevealed ? 'eye-off' : 'eye'} size={14} />
-          {fpRevealed ? 'Gizle' : '5 sn Göster'}
-        </button>
-        <button
-          class="btn btn-secondary btn-sm"
-          type="button"
-          onclick={() => copyText(fingerprint, 'Parmak izi')}
-        >
-          <Icon name="copy" size={14} />
-          Kopyala
-        </button>
-      </div>
-    {:else if fingerprintError}
-      <p class="veil-form-error">{fingerprintError}</p>
-    {/if}
-  </div>
+  </details>
 
-  <div class="veil-settings-group">
-    <div class="veil-settings-group-label">Güvenlik & Giriş</div>
-    <div class="veil-settings-row">
-      <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="auto-unlock-toggle">Bu Cihazda Beni Hatırla</label>
-        <p class="veil-settings-row-desc">
-          Uygulama açılışında her seferinde parola sormadan cihazındaki şifreli anahtarlarının kilidini otomatik olarak açar.
-        </p>
-      </div>
-      <Toggle
-        id="auto-unlock-toggle"
-        checked={autoUnlock}
-        disabled={autoUnlockBusy}
-        onChange={toggleAutoUnlock}
-      />
-    </div>
-  </div>
-
-  <div class="veil-settings-group">
+  <div class="veil-settings-group" id="account-status">
     <div class="veil-settings-group-label">Oturum</div>
     <button
       class="btn btn-danger"
@@ -706,9 +748,28 @@
       {#if !signingOut}<Icon name="logout" size={16} />{/if}
     </button>
     <p class="veil-settings-row-desc veil-settings-footnote">
-      Oturum kapatmak kimliğini silmez — veriler cihazında şifreli olarak kalır.
+      Oturum kapatmak hesabını silmez; verilerin cihazında güvende kalır.
     </p>
   </div>
+
+  <MediaPickerModal
+    open={mediaPickerMode !== null}
+    mode={mediaPickerMode ?? 'avatar'}
+    userId={identity?.id ?? ''}
+    displayName={identity?.displayName ?? identity?.username ?? ''}
+    currentHash={mediaPickerMode === 'banner' ? (identity?.bannerHash ?? null) : (identity?.avatarHash ?? null)}
+    onUpload={(target) => {
+      if (target === 'banner') void changeBanner();
+      else void changeAvatar();
+    }}
+    onPickGif={(target) => {
+      gifPickerOpen = target;
+    }}
+    onSelectRecent={(target, hash) => {
+      void applyRecentMedia(target, hash);
+    }}
+    onClose={() => (mediaPickerMode = null)}
+  />
 
   {#if gifPickerOpen}
     <div class="veil-gif-picker-anchor">
@@ -783,6 +844,44 @@
       linear-gradient(160deg, var(--veil-bg-surface), var(--veil-bg-void));
     overflow: hidden;
     display: block;
+    cursor: pointer;
+  }
+  .veil-banner-hit {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border: none;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+    z-index: var(--z-base);
+  }
+  .veil-banner-hover-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(9, 11, 14, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-base);
+    z-index: var(--z-base);
+  }
+  .veil-profile-hero-banner:hover .veil-banner-hover-overlay {
+    opacity: 1;
+  }
+  .veil-banner-hover-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: rgba(17, 20, 26, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
   :global(.veil-profile-hero-banner-img) {
     width: 100%;
@@ -806,7 +905,7 @@
     right: var(--space-3);
     display: flex;
     gap: var(--space-2);
-    z-index: var(--z-base);
+    z-index: calc(var(--z-base) + 2);
   }
   .veil-banner-action-btn {
     background: rgba(15, 17, 23, 0.88);
@@ -918,4 +1017,81 @@
   }
   .veil-bio-count { font-size: var(--text-xs); color: var(--veil-text-muted); font-variant-numeric: tabular-nums; }
   .veil-bio-count.over { color: var(--veil-danger); }
+
+  .veil-profile-hero.has-gradient:not(.tone-light) .veil-profile-hero-top :global(.veil-avatar) {
+    border-color: rgba(15, 23, 42, 0.72);
+  }
+  .veil-profile-hero.tone-light {
+    border-color: rgba(17, 24, 39, 0.14);
+  }
+  .veil-profile-hero.tone-light .veil-profile-hero-top :global(.veil-avatar) {
+    border-color: rgba(255, 255, 255, 0.85);
+  }
+  .veil-profile-hero.tone-light .veil-profile-name {
+    color: #111827;
+  }
+  .veil-profile-hero.tone-light .veil-profile-username {
+    color: #374151;
+  }
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-secondary),
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-ghost) {
+    background: rgba(17, 24, 39, 0.08);
+    border-color: rgba(17, 24, 39, 0.16);
+    color: #111827;
+  }
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-secondary:hover),
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-ghost:hover) {
+    background: rgba(17, 24, 39, 0.15);
+  }
+
+  .veil-gradient-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .veil-gradient-active-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--veil-text-secondary);
+    padding: 4px 10px;
+    border-radius: var(--radius-full);
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border-subtle);
+  }
+  .veil-gradient-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(38px, 1fr));
+    gap: 8px;
+  }
+  .veil-gradient-swatch {
+    width: 100%;
+    height: 36px;
+    border-radius: var(--radius-lg);
+    border: 2px solid rgba(255, 255, 255, 0.14);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    transition: transform var(--t-fast), border-color var(--t-fast), box-shadow var(--t-fast);
+    padding: 0;
+  }
+  .veil-gradient-swatch.is-default {
+    background: linear-gradient(160deg, #1e2028, #111317);
+  }
+  .veil-gradient-swatch.tone-light {
+    color: #111827;
+    border-color: rgba(17, 24, 39, 0.18);
+  }
+  .veil-gradient-swatch:hover {
+    transform: translateY(-1px);
+    border-color: var(--veil-border-focus);
+  }
+  .veil-gradient-swatch.selected {
+    border-color: var(--veil-brand);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--veil-brand) 45%, transparent);
+    transform: scale(1.03);
+  }
 </style>

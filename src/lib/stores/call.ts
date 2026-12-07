@@ -22,8 +22,9 @@ import { mediaStore } from './media';
 import { authStore } from './auth';
 import { uiStore } from './ui';
 import { toastStore } from './notifications';
+import { humanizeError } from '$lib/utils/humanizeError';
 import { settingsApi } from '$lib/api/tauri';
-import { playSound, stopSound } from '$lib/utils/soundEngine';
+import { startRing, stopRing } from '$lib/utils/soundEngine';
 
 export interface IncomingCall {
   channelId: string;
@@ -66,9 +67,9 @@ function clearRingTimer() {
 
 function closeBanner() {
   clearRingTimer();
-  // Answer / decline / timeout / remote end all land here: the looping ring
-  // must stop immediately and rewind for the next call.
-  stopSound('call_ring');
+  // Answer / decline / timeout / remote end / reject all stop any active ring
+  // immediately (both incoming and outgoing).
+  stopRing();
   incomingCall.set(null);
 }
 
@@ -225,7 +226,7 @@ function handleBroadcast(p: Record<string, unknown> | null | undefined) {
       if (!(await ringtoneEnabled())) return;
       const current = get(incomingCall);
       if (!current || current.fromUserId !== fromUserId) return;
-      playSound('call_ring');
+      startRing('incoming');
     })();
 
     clearRingTimer();
@@ -324,7 +325,7 @@ export const callStore = {
       sendSignal('call_decline', call.channelId, call.fromUserId, call.video);
       // The join may have announced presence before failing.
       void invoke('leave_voice_channel').catch(() => {});
-      toastStore.error(`Aramaya katılınamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Aramaya katılınamadı.'));
     }
   },
 

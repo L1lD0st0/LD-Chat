@@ -6,6 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { get } from 'svelte/store';
 import { toastStore } from './notifications';
+import { humanizeError } from '$lib/utils/humanizeError';
 import { spaceStore } from './spaces';
 import { uiStore } from './ui';
 import { authStore } from './auth';
@@ -317,11 +318,9 @@ async function dispatchSlashCommand(channelId: string, content: string): Promise
     const detail =
       err instanceof BotApiError
         ? botErrorMessage(err)
-        : err instanceof Error
-          ? err.message
-          : String(err);
-    toastStore.error(`Komut iletilemedi: ${detail}`);
-    notice(`Komut iletilemedi: ${detail}`, 10_000);
+        : humanizeError(err, 'Komut iletilemedi.');
+    toastStore.error(detail);
+    notice(detail, 10_000);
     console.warn('[messages] bot komutu gönderilemedi:', err);
   }
   return true;
@@ -1434,8 +1433,7 @@ function createMessageStore() {
         );
         if (count > 0) void this.syncChannel(channelId);
       } catch (err) {
-        const msg = String(err).replace(/^Error:\s*/, '');
-        toastStore.error(`Kanal temizlenemedi: ${msg}`);
+        toastStore.error(humanizeError(err, 'Kanal temizlenemedi.'));
       }
     },
 

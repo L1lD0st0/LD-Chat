@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { settingsApi, type AppSettings, type NoiseSuppressionMode } from '$lib/api/tauri';
   import { mediaStore } from '$lib/stores/media';
   import { toastStore } from '$lib/stores/notifications';
@@ -13,6 +14,8 @@
 
   let settings = $state<AppSettings | null>(null);
   let busy = $state(false);
+  let popEl = $state<HTMLDivElement | null>(null);
+  let popStyle = $state('');
 
   const MODE_OPTIONS: Array<{ value: NoiseSuppressionMode; label: string; hint: string }> = [
     { value: 'rnnoise', label: 'RNNoise AI', hint: 'Dengeli · düşük CPU' },
@@ -23,9 +26,25 @@
 
   const mode = $derived<NoiseSuppressionMode>(settings?.noiseSuppressionMode ?? 'rnnoise');
 
+  function placePopover() {
+    if (inline) return;
+    const anchor = popEl?.parentElement;
+    if (!anchor) return;
+    const r = anchor.getBoundingClientRect();
+    const w = popEl?.offsetWidth || 270;
+    const left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+    const bottom = Math.max(8, window.innerHeight - r.top + 8);
+    popStyle = `left:${Math.round(left)}px; bottom:${Math.round(bottom)}px;`;
+  }
+
   $effect(() => {
     if (!open) return;
     void load();
+    if (!inline) {
+      void tick().then(placePopover);
+      window.addEventListener('resize', placePopover);
+      return () => window.removeEventListener('resize', placePopover);
+    }
   });
 
   async function load() {
@@ -61,7 +80,15 @@
 </script>
 
 {#if open}
-  <div class="proc-pop" class:inline role="dialog" aria-label="Ses işleme" data-popover-root>
+  <div
+    bind:this={popEl}
+    class="proc-pop"
+    class:inline
+    style={inline ? undefined : popStyle}
+    role="dialog"
+    aria-label="Ses işleme"
+    data-popover-root
+  >
     <div class="proc-title">SES İŞLEME</div>
 
     <div class="proc-section-label">Gürültü bastırma</div>
@@ -125,9 +152,7 @@
 
 <style>
   .proc-pop {
-    position: absolute;
-    left: 0;
-    bottom: calc(100% + 8px);
+    position: fixed;
     width: 270px;
     padding: 10px;
     background: #14181f;

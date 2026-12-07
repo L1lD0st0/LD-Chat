@@ -2,6 +2,7 @@ import { writable, get } from 'svelte/store';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { friendApi, type FriendInfo, type FriendStatus } from '$lib/api/tauri';
 import { toastStore } from './notifications';
+import { humanizeError } from '$lib/utils/humanizeError';
 
 interface FriendsState {
   friends: FriendInfo[];
@@ -75,7 +76,8 @@ function createFriendsStore() {
         x.onlineStatus !== y.onlineStatus ||
         x.username !== y.username ||
         x.displayName !== y.displayName ||
-        (x.avatarHash ?? null) !== (y.avatarHash ?? null)
+        (x.avatarHash ?? null) !== (y.avatarHash ?? null) ||
+        (x.profileGradient ?? null) !== (y.profileGradient ?? null)
       ) {
         return false;
       }
@@ -143,7 +145,7 @@ function createFriendsStore() {
         return friends;
       } catch (err) {
         // Keep the list we already have; only surface the error, never blank the UI.
-        update(s => ({ ...s, loading: false, error: String(err) }));
+        update(s => ({ ...s, loading: false, error: humanizeError(err, 'Arkadaş listesi yüklenemedi.') }));
         return get({ subscribe }).friends;
       } finally {
         inFlightLoad = null;

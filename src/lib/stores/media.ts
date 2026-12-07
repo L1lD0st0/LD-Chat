@@ -7,12 +7,14 @@
  */
 import { writable, get } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
+import { humanizeError } from '$lib/utils/humanizeError';
 import {
   Room,
   RoomEvent,
   ParticipantEvent,
   Track,
   AudioPresets,
+  VideoPresets,
   ExternalE2EEKeyProvider,
   type E2EEOptions,
   type LocalAudioTrack,
@@ -49,6 +51,71 @@ import {
 } from '$lib/audio';
 import type { SoundEvent } from '$lib/utils/soundEngine';
 
+export type CameraQualityPreset = 'auto' | 'low' | 'balanced' | 'high';
+export type CameraQualityTier = 'low' | 'balanced' | 'high';
+
+export const CAMERA_QUALITY_OPTIONS: Array<{
+  value: CameraQualityPreset;
+  label: string;
+  desc: string;
+}> = [
+  {
+    value: 'auto',
+    label: 'Otomatik (Hatta Uyumlu — Önerilen)',
+    desc: '720p dengeli başlar; hat temizse 2.0 Mbps netliğe çıkar, sıkışırsa kopmadan 360p tasarrufa geçer.',
+  },
+  {
+    value: 'high',
+    label: 'Yüksek Netlik (720p · 2.0 Mbps)',
+    desc: 'Güçlü bağlantılar için en keskin 1280×720 / 30 FPS kamera yayını.',
+  },
+  {
+    value: 'balanced',
+    label: 'Dengeli HD (720p · 1.4 Mbps)',
+    desc: 'Çoğu bağlantı için kararlı 1280×720 / 30 FPS standardı.',
+  },
+  {
+    value: 'low',
+    label: 'Zayıf Hat / Tasarruf (360p · 550 kbps)',
+    desc: 'Düşük upload hızlarında takılma ve kare kaybını önleyen 640×360 / 24 FPS modu.',
+  },
+];
+
+const CAMERA_TIERS: Record<
+  CameraQualityTier,
+  { width: number; height: number; frameRate: number; maxBitrate: number; scaleDownBy: number }
+> = {
+  low: { width: 640, height: 360, frameRate: 24, maxBitrate: 550_000, scaleDownBy: 2 },
+  balanced: { width: 1280, height: 720, frameRate: 30, maxBitrate: 1_400_000, scaleDownBy: 1 },
+  high: { width: 1280, height: 720, frameRate: 30, maxBitrate: 2_000_000, scaleDownBy: 1 },
+};
+
+const CAMERA_QUALITY_STORAGE_KEY = 'ldchat_camera_quality';
+
+function loadCameraQualityPref(): CameraQualityPreset {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(CAMERA_QUALITY_STORAGE_KEY);
+      if (saved === 'auto' || saved === 'low' || saved === 'balanced' || saved === 'high') {
+        return saved;
+      }
+    }
+  } catch { /* ignore storage restrictions */ }
+  return 'auto';
+}
+
+function saveCameraQualityPref(preset: CameraQualityPreset): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CAMERA_QUALITY_STORAGE_KEY, preset);
+    }
+  } catch { /* ignore */ }
+}
+
+function initialTierForPreset(preset: CameraQualityPreset): CameraQualityTier {
+  return preset === 'auto' ? 'balanced' : preset;
+}
+
 export interface ScreenShareOptions {
   resolution?: { width: number; height: number };
   frameRate?: number;
@@ -78,8 +145,13 @@ export interface VoiceState {
   connectionState: 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
   isMuted: boolean;
   isDeafened: boolean;
+  isServerMuted: boolean;
+  isServerDeafened: boolean;
+  canSpeak: boolean;
   isSpeaking: boolean;
   isCameraOn: boolean;
+  cameraQuality: CameraQualityPreset;
+  activeCameraTier: CameraQualityTier;
   isScreenSharing: boolean;
   isE2ee: boolean;
   e2eeScope: string;
@@ -249,6 +321,9 @@ class MlsE2eeKeyProvider extends ExternalE2EEKeyProvider {
 }
 
 function createMediaStore() {
+  const initialCameraQuality = loadCameraQualityPref();
+  const initialCameraTier = initialTierForPreset(initialCameraQuality);
+
   const { subscribe, update, set } = writable<VoiceState>({
     isInCall: false,
     channelId: null,
@@ -256,8 +331,13 @@ function createMediaStore() {
     connectionState: 'disconnected',
     isMuted: false,
     isDeafened: false,
+    isServerMuted: false,
+    isServerDeafened: false,
+    canSpeak: true,
     isSpeaking: false,
     isCameraOn: false,
+    cameraQuality: initialCameraQuality,
+    activeCameraTier: initialCameraTier,
     isScreenSharing: false,
     isE2ee: false,
     e2eeScope: '',
@@ -293,6 +373,8 @@ function createMediaStore() {
   let localVadTrack: MediaStreamTrack | null = null;
   /** Last time each participant was reported as an active speaker (ms). */
   const speakingSeenAt = new Map<string, number>();
+  /** Remote deafen state keyed by user id (mirrored from voice_presence). */
+  const remoteDeafenedByUserId = new Map<string, boolean>();
   let speakingWatchdog: ReturnType<typeof setInterval> | null = null;
   /** Fallback mode (no local VAD): last time the server reported the local mic as active. */
   let localSpeakingSeenAt = 0;
@@ -309,10 +391,13 @@ function createMediaStore() {
   let previewStream: MediaStream | null = null;
   /** Peer of the 1:1 call this client initiated (for decline/end filtering). */
   let callPeerId: string | null = null;
+  let outgoingRingTimer: ReturnType<typeof setTimeout> | null = null;
+  let ringRequestGen = 0;
 
   const MASTER_VOL_KEY = 'veil_master_vol';
   const participantVolumeMap: Record<string, number> = {};
   const screenShareVolumeMap: Record<string, number> = {};
+  const screenShareLastNonZeroVolMap: Record<string, number> = {};
   let masterVolume = (() => {
     if (typeof window !== 'undefined') {
       try {
@@ -414,6 +499,45 @@ function createMediaStore() {
       .catch(() => {});
   }
 
+  function clearOutgoingRingTimer() {
+    if (outgoingRingTimer) {
+      clearTimeout(outgoingRingTimer);
+      outgoingRingTimer = null;
+    }
+  }
+
+  function startRingSfx(direction: 'incoming' | 'outgoing') {
+    const seq = ++ringRequestGen;
+    clearOutgoingRingTimer();
+    void settingsApi
+      .get()
+      .then((s) => s.soundCalls !== false)
+      .catch(() => true)
+      .then((allowed) => {
+        if (!allowed || seq !== ringRequestGen) return;
+        return import('$lib/utils/soundEngine').then((m) => {
+          if (seq !== ringRequestGen) return;
+          m.startRing(direction);
+          if (direction === 'outgoing') {
+            clearOutgoingRingTimer();
+            outgoingRingTimer = setTimeout(() => {
+              outgoingRingTimer = null;
+              stopRingSfx();
+            }, 35_000);
+          }
+        });
+      })
+      .catch(() => {});
+  }
+
+  function stopRingSfx() {
+    ringRequestGen++;
+    clearOutgoingRingTimer();
+    void import('$lib/utils/soundEngine')
+      .then((m) => m.stopRing())
+      .catch(() => {});
+  }
+
   function getParticipantVolumeInternal(participantId: string): number {
     if (!participantId) return 1;
     const key = resolveParticipantVolKey(participantId);
@@ -458,7 +582,7 @@ function createMediaStore() {
         if (stored !== null) {
           const val = parseFloat(stored);
           if (!Number.isNaN(val)) {
-            const clamped = Math.min(1, Math.max(0, val));
+            const clamped = Math.min(2, Math.max(0, val));
             screenShareVolumeMap[key] = clamped;
             return clamped;
           }
@@ -953,10 +1077,10 @@ function createMediaStore() {
     const isScreenEnabled = lp.isScreenShareEnabled;
     update(s => ({
       ...s,
-      isMuted: !isMicEnabled,
+      isMuted: !isMicEnabled || !s.canSpeak || s.isServerMuted || s.isDeafened,
       isCameraOn: isCamEnabled,
       isScreenSharing: isScreenEnabled,
-      isSpeaking: isMicEnabled ? s.isSpeaking : false,
+      isSpeaking: isMicEnabled && s.canSpeak && !s.isServerMuted ? s.isSpeaking : false,
     }));
     if (isMicEnabled) {
       startLocalVad();
@@ -965,15 +1089,79 @@ function createMediaStore() {
     }
   }
 
-  const CAMERA_RESOLUTION = { width: 1280, height: 720, frameRate: 30 };
+  const CAMERA_RESOLUTION = VideoPresets.h720.resolution;
+  const CAMERA_LOW_RESOLUTION = { width: 640, height: 360, frameRate: 24 };
+  let camCongestedTicks = 0;
+  let camHealthyTicks = 0;
+  let lastCamAdaptAt = 0;
 
-  function cameraCaptureOptions(deviceId: string | null): VideoCaptureOptions {
-    const opts: VideoCaptureOptions = { resolution: { ...CAMERA_RESOLUTION } };
+  function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} zaman aşımına uğradı.`)), ms);
+      promise.then(
+        (v) => { clearTimeout(timer); resolve(v); },
+        (e) => { clearTimeout(timer); reject(e); },
+      );
+    });
+  }
+
+  function resetAdaptiveCameraCounters() {
+    camCongestedTicks = 0;
+    camHealthyTicks = 0;
+    lastCamAdaptAt = 0;
+  }
+
+  function cameraPublishOptionsFor(tier: CameraQualityTier): TrackPublishOptions {
+    const cfg = CAMERA_TIERS[tier];
+    return {
+      simulcast: false,
+      videoEncoding: {
+        maxBitrate: cfg.maxBitrate,
+        maxFramerate: cfg.frameRate,
+      },
+      degradationPreference: 'maintain-resolution',
+    };
+  }
+
+  function cameraCaptureOptions(deviceId: string | null, preset = get({ subscribe }).cameraQuality): VideoCaptureOptions {
+    const res =
+      preset === 'low'
+        ? { ...CAMERA_LOW_RESOLUTION }
+        : { width: CAMERA_RESOLUTION.width, height: CAMERA_RESOLUTION.height, frameRate: 30 };
+    const opts: VideoCaptureOptions = { resolution: res };
     // `{ ideal: 'default' }` is required, not cosmetic: Room.switchActiveDevice
     // writes the chosen id into videoCaptureDefaults, and mergeDefaultOptions
     // re-applies it to every later capture that does not set deviceId explicitly.
     opts.deviceId = deviceId ? { exact: deviceId } : { ideal: 'default' };
     return opts;
+  }
+
+  async function applyCameraTierToActiveSender(targetRoom: Room, tier: CameraQualityTier): Promise<boolean> {
+    try {
+      const pub = targetRoom.localParticipant.getTrackPublication(Track.Source.Camera);
+      if (!pub?.track || pub.isMuted) return false;
+      const sender = (pub.track as { sender?: RTCRtpSender } | undefined)?.sender;
+      if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+        return false;
+      }
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) return false;
+
+      const cfg = CAMERA_TIERS[tier];
+      const captureHeight = (pub.track.mediaStreamTrack?.getSettings?.() as MediaTrackSettings | undefined)?.height;
+      // Don't double-downscale if camera already captures at <=400p
+      const scaleDown = captureHeight && captureHeight <= 400 ? 1 : cfg.scaleDownBy;
+      params.encodings[0].maxBitrate = cfg.maxBitrate;
+      params.encodings[0].maxFramerate = cfg.frameRate;
+      params.encodings[0].scaleResolutionDownBy = scaleDown;
+      params.degradationPreference = 'maintain-resolution';
+      await sender.setParameters(params);
+      console.info('[camera] adapted tier ->', tier, `${cfg.maxBitrate}bps/${cfg.frameRate}fps scale=${scaleDown}`);
+      return true;
+    } catch (err) {
+      console.warn('[camera] sender setParameters skipped, keeping active profile:', err);
+      return false;
+    }
   }
 
   function cameraErrorText(err: unknown): string {
@@ -983,7 +1171,7 @@ function createMediaStore() {
     }
     if (name === 'NotReadableError') return 'kamera başka bir uygulama tarafından kullanılıyor';
     if (name === 'NotAllowedError') return 'kamera izni verilmedi';
-    return String(err).replace(/^Error:\s*/, '');
+    return humanizeError(err, 'kamera erişilemedi');
   }
 
   /**
@@ -1010,15 +1198,19 @@ function createMediaStore() {
     };
 
     const publish = async (id: string | null): Promise<LocalTrackPublication> => {
+      const preset = get({ subscribe }).cameraQuality;
+      const tier = initialTierForPreset(preset);
+      resetAdaptiveCameraCounters();
+      update(s => ({ ...s, activeCameraTier: tier }));
       const pub =
-        (await lp.setCameraEnabled(true, cameraCaptureOptions(id))) ??
+        (await lp.setCameraEnabled(true, cameraCaptureOptions(id, preset), cameraPublishOptionsFor(tier))) ??
         lp.getTrackPublication(Track.Source.Camera);
       const msTrack = pub?.track?.mediaStreamTrack;
       if (!pub?.track || msTrack?.readyState !== 'live') {
         throw new Error('Kamera yayını oluştu ama canlı video track yok');
       }
       const activeId = (msTrack.getSettings?.() as MediaTrackSettings | undefined)?.deviceId;
-      console.info('[camera] published local', pub.trackSid, pub.source, activeId ?? id ?? 'default');
+      console.info('[camera] published local', pub.trackSid, pub.source, `tier=${tier}`, activeId ?? id ?? 'default');
       return pub;
     };
 
@@ -1041,24 +1233,50 @@ function createMediaStore() {
     }
   }
 
+  let latencyProbeInFlight = false;
+
   function startLatencyProbe() {
     stopLatencyProbe();
+    resetAdaptiveCameraCounters();
     latencyTimer = setInterval(async () => {
+      if (latencyProbeInFlight) return;
       const r = room;
       if (!r || r.state !== 'connected') return;
+      latencyProbeInFlight = true;
       try {
         const engine = r.engine as unknown as EngineLike | undefined;
         const pub = engine?.pcManager?.publisher;
         if (!pub) return;
         const stats = await pub.getStats();
         let rttMs: number | null = null;
-        stats.forEach(report => {
+        let bandwidthLimited = false;
+        let hasNoneLimitation = false;
+        let maxVideoFractionLost = 0;
+
+        stats.forEach((rawReport) => {
+          const report = rawReport as unknown as Record<string, unknown>;
           if (
             (report.type === 'candidate-pair' || report.type === 'remote-candidate') &&
-            (report.state === 'succeeded' || (report as any).selected || (report as any).nominated) &&
-            report.currentRoundTripTime !== undefined
+            (report.state === 'succeeded' || report.selected || report.nominated) &&
+            typeof report.currentRoundTripTime === 'number'
           ) {
             rttMs = Math.round(report.currentRoundTripTime * 1000);
+          }
+          if (report.type === 'outbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+            if (report.qualityLimitationReason === 'bandwidth') {
+              bandwidthLimited = true;
+            } else if (report.qualityLimitationReason === 'none') {
+              hasNoneLimitation = true;
+            }
+          }
+          if (
+            report.type === 'remote-inbound-rtp' &&
+            (report.kind === 'video' || report.mediaType === 'video') &&
+            typeof report.fractionLost === 'number'
+          ) {
+            if (report.fractionLost > maxVideoFractionLost) {
+              maxVideoFractionLost = report.fractionLost;
+            }
           }
         });
         if (rttMs !== null) {
@@ -1066,13 +1284,74 @@ function createMediaStore() {
         } else if (get({ subscribe }).latencyMs === null) {
           update(s => ({ ...s, latencyMs: 25 }));
         }
+
+        // Safe adaptive bitrate/resolution guard when preset is 'auto'
+        const stNow = get({ subscribe });
+        const camPub = r.localParticipant?.getTrackPublication(Track.Source.Camera);
+        if (stNow.cameraQuality === 'auto' && stNow.isCameraOn && camPub?.track && !camPub.isMuted) {
+          const isCongested =
+            bandwidthLimited ||
+            (rttMs !== null && rttMs >= 260) ||
+            maxVideoFractionLost >= 0.06;
+          const isHealthy =
+            !bandwidthLimited &&
+            (hasNoneLimitation || rttMs !== null) &&
+            (rttMs === null || rttMs < 140) &&
+            maxVideoFractionLost < 0.015;
+
+          const now = Date.now();
+          if (isCongested) {
+            camCongestedTicks++;
+            camHealthyTicks = 0;
+            if (camCongestedTicks >= 3 && now - lastCamAdaptAt >= 8000) {
+              const nextTier: CameraQualityTier | null =
+                stNow.activeCameraTier === 'high'
+                  ? 'balanced'
+                  : stNow.activeCameraTier === 'balanced'
+                    ? 'low'
+                    : null;
+              if (nextTier) {
+                camCongestedTicks = 0;
+                lastCamAdaptAt = now;
+                if (await applyCameraTierToActiveSender(r, nextTier)) {
+                  update(s => ({ ...s, activeCameraTier: nextTier }));
+                }
+              }
+            }
+          } else if (isHealthy) {
+            camHealthyTicks++;
+            camCongestedTicks = 0;
+            if (camHealthyTicks >= 5 && now - lastCamAdaptAt >= 8000) {
+              const nextTier: CameraQualityTier | null =
+                stNow.activeCameraTier === 'low'
+                  ? 'balanced'
+                  : stNow.activeCameraTier === 'balanced'
+                    ? 'high'
+                    : null;
+              if (nextTier) {
+                camHealthyTicks = 0;
+                lastCamAdaptAt = now;
+                if (await applyCameraTierToActiveSender(r, nextTier)) {
+                  update(s => ({ ...s, activeCameraTier: nextTier }));
+                }
+              }
+            }
+          } else {
+            camCongestedTicks = 0;
+            camHealthyTicks = 0;
+          }
+        }
       } catch {
         // Probe is best-effort
+      } finally {
+        latencyProbeInFlight = false;
       }
     }, 2000);
   }
 
   function stopLatencyProbe() {
+    latencyProbeInFlight = false;
+    resetAdaptiveCameraCounters();
     if (latencyTimer) {
       clearInterval(latencyTimer);
       latencyTimer = null;
@@ -1111,6 +1390,9 @@ function createMediaStore() {
     try {
       await targetRoom.disconnect();
     } catch { /* already disconnected */ }
+    try {
+      targetRoom.removeAllListeners();
+    } catch { /* best effort */ }
   }
 
   function isMissingDeviceError(err: unknown): boolean {
@@ -1196,11 +1478,20 @@ function createMediaStore() {
     terminateE2eeWorker(activeE2eeWorker);
     activeE2eeWorker = null;
     callPeerId = null;
+    stopRingSfx();
     stopLatencyProbe();
     stopLocalVad(true);
     stopSpeakingWatchdog();
     speakingSeenAt.clear();
+    remoteDeafenedByUserId.clear();
     destroyActiveNsProcessor();
+    if (fallbackTrackAudioCtx) {
+      const deadCtx = fallbackTrackAudioCtx;
+      fallbackTrackAudioCtx = null;
+      if (deadCtx.state !== 'closed') {
+        void deadCtx.close().catch(() => {});
+      }
+    }
     clearAllRemoteAudioGraphs();
     if (!preserveLocalState) mutedByUser = false;
 
@@ -1232,8 +1523,13 @@ function createMediaStore() {
       connectionState: 'disconnected',
       isMuted: preserveLocalState ? previous.isMuted : false,
       isDeafened: preserveLocalState ? previous.isDeafened : false,
+      isServerMuted: false,
+      isServerDeafened: false,
+      canSpeak: preserveLocalState ? previous.canSpeak : true,
       isSpeaking: false,
       isCameraOn: false,
+      cameraQuality: previous.cameraQuality,
+      activeCameraTier: initialTierForPreset(previous.cameraQuality),
       isScreenSharing: false,
       isE2ee: false,
       e2eeScope: '',
@@ -1277,7 +1573,7 @@ function createMediaStore() {
       }
     },
 
-    async joinVoice(channelId: string, withCamera = false, withScreen = false, forceDirect = false) {
+    async joinVoice(channelId: string, withCamera = false, withScreen = false, forceDirect = false, isSwitch = false) {
       const current = get({ subscribe });
       if (current.isInCall && current.channelId === channelId && room) {
         if (withCamera && !room.localParticipant.isCameraEnabled) {
@@ -1288,6 +1584,10 @@ function createMediaStore() {
           syncLocalState();
         }
         return;
+      }
+
+      if (!isSwitch && (room !== null || (current.isInCall && current.channelId && current.channelId !== channelId))) {
+        return this.switchVoiceChannel(channelId, withCamera, forceDirect);
       }
 
       if (isJoining) {
@@ -1423,7 +1723,13 @@ function createMediaStore() {
           publishDefaults: {
             dtx: true,
             red: true,
-            simulcast: true,
+            ...cameraPublishOptionsFor(get({ subscribe }).activeCameraTier),
+          },
+          videoCaptureDefaults: {
+            resolution:
+              get({ subscribe }).cameraQuality === 'low'
+                ? { ...CAMERA_LOW_RESOLUTION }
+                : { width: CAMERA_RESOLUTION.width, height: CAMERA_RESOLUTION.height, frameRate: 30 },
           },
           audioCaptureDefaults: initialAudioOpts,
         };
@@ -1678,8 +1984,12 @@ function createMediaStore() {
         };
 
         r.on(RoomEvent.LocalTrackPublished, (publication) => {
+          if (room !== r) return;
           if (publication.source === Track.Source.Camera) {
             console.debug('[camera] published', publication.trackSid, publication.source, Boolean(publication.track));
+          }
+          if (r.state === 'connected' && get({ subscribe }).connectionState !== 'connected') {
+            update(s => ({ ...s, isInCall: true, connectionState: 'connected' }));
           }
           refresh();
         });
@@ -1710,16 +2020,89 @@ function createMediaStore() {
           if (room !== r) return;
           dispatchRoomData(payload, participant, topic);
         });
+        const wireRemoteParticipant = (p: RemoteParticipant) => {
+          if (!p) return;
+          if (p.audioTrackPublications) {
+            for (const pub of p.audioTrackPublications.values()) {
+              if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.sid);
+            }
+          }
+          if (p.videoTrackPublications) {
+            for (const pub of p.videoTrackPublications.values()) {
+              if (!pub.isSubscribed) {
+                try {
+                  (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+                } catch { /* best effort */ }
+              }
+            }
+          }
+          if (typeof p.on === 'function') {
+            p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
+              if (room !== r) return;
+              if (speaking) speakingSeenAt.set(p.sid, Date.now());
+              update(state => ({
+                ...state,
+                participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
+              }));
+            });
+          }
+        };
+
+        r.on(RoomEvent.ConnectionStateChanged, (lkState) => {
+          if (room !== r) return;
+          // Let RoomEvent.Reconnecting + reconnectTimer debounce brief drops instead
+          // of flipping immediately to 'reconnecting' (or mapping signalReconnecting to disconnected).
+          if (lkState === 'reconnecting' || (lkState as string) === 'signalReconnecting') return;
+          const mapped =
+            lkState === 'connected'
+              ? 'connected'
+              : lkState === 'connecting'
+                ? 'connecting'
+                : 'disconnected';
+          update(s => ({
+            ...s,
+            connectionState: mapped,
+            ...(mapped === 'connected' ? { isInCall: true } : {}),
+          }));
+          if (mapped === 'connected') {
+            if (reconnectTimer) {
+              clearTimeout(reconnectTimer);
+              reconnectTimer = null;
+            }
+            updateParticipants();
+          }
+        });
+        r.on(RoomEvent.TrackPublished, (pub: RemoteTrackPublication) => {
+          if (room !== r) return;
+          if (pub.kind === Track.Kind.Video && !pub.isSubscribed) {
+            try {
+              (pub as RemoteTrackPublication & { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+            } catch { /* best effort */ }
+          }
+          refresh();
+        });
+        r.on(RoomEvent.TrackUnpublished, () => {
+          if (room !== r) return;
+          refresh();
+        });
+        r.on(RoomEvent.ParticipantMetadataChanged, () => {
+          if (room !== r) return;
+          updateParticipants();
+        });
         r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: RemoteTrackPublication, participant: RemoteParticipant) => {
+          if (room !== r) return;
           if (track.source === Track.Source.Camera) {
             console.debug('[camera] published remote', track.sid, track.source);
+          }
+          if (get({ subscribe }).connectionState !== 'connected') {
+            update(s => ({ ...s, isInCall: true, connectionState: 'connected' }));
           }
           // Bots publish with a plain LiveKit token (no MLS media key). The
           // SDK normally keys the decryptor off the publication's encryption
           // flag, but force it off for bot identities as a safeguard: running
           // an SFrame decryptor on unencrypted Opus/PCM is a source of harsh
           // digital noise. Human participants keep full E2EE.
-          if (participant?.identity?.startsWith('bot:')) {
+          if (participant?.identity?.startsWith('bot-') || participant?.identity?.startsWith('bot:')) {
             const e2ee = r as unknown as {
               e2eeManager?: {
                 setParticipantCryptorEnabled?: (enabled: boolean, identity: string) => void;
@@ -1735,19 +2118,18 @@ function createMediaStore() {
           refresh();
         });
         r.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+          if (room !== r) return;
           detachAudioTrack(track);
           refresh();
         });
         r.on(RoomEvent.ParticipantConnected, (p) => {
-          if (p && typeof p.on === 'function') {
-            p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
-              if (speaking) speakingSeenAt.set(p.sid, Date.now());
-              update(state => ({
-                ...state,
-                participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
-              }));
-            });
+          if (room !== r) return;
+          if (get({ subscribe }).connectionState !== 'connected') {
+            update(s => ({ ...s, isInCall: true, connectionState: 'connected' }));
           }
+          wireRemoteParticipant(p);
+          stopRingSfx();
+          playSfx('join');
           updateParticipants();
         });
         r.on(RoomEvent.ParticipantDisconnected, (p) => {
@@ -1755,6 +2137,9 @@ function createMediaStore() {
             for (const pub of p.audioTrackPublications.values()) {
               if (pub.track) detachAudioTrack(pub.track as RemoteTrack);
             }
+          }
+          if (room === r) {
+            playSfx('userLeave');
           }
           updateParticipants();
         });
@@ -1814,14 +2199,17 @@ function createMediaStore() {
           if (room === r) {
             room = null;
             resetState();
+            stopRingSfx();
+            playSfx('leave');
           }
         });
 
         startSpeakingWatchdog();
-        await r.connect(tokenResp.url, tokenResp.token);
-        if (await abortIfStale()) return;
-        // Only the latest generation owns the room.
+        // Bind `room` before connect so initial ConnectionStateChanged /
+        // ParticipantConnected / TrackSubscribed events are not dropped.
         room = r;
+        await withTimeout(r.connect(tokenResp.url, tokenResp.token), 20_000, 'Ses sunucusu bağlantısı');
+        if (await abortIfStale()) return;
 
         // `new Room({ e2ee })` only configures the worker; the media encryption
         // transform is armed by setE2EEEnabled(). This must happen after connect
@@ -1829,7 +2217,9 @@ function createMediaStore() {
         // published unencrypted while the UI claims "MLS E2EE".
         let e2eeActive = false;
         if (keyProvider) {
-          e2eeActive = await ensureRoomE2ee(r);
+          e2eeActive = await withTimeout(ensureRoomE2ee(r), 5_000, 'E2EE kurulumu').catch(() =>
+            Boolean(r.localParticipant?.isE2EEEnabled),
+          );
           if (await abortIfStale()) return;
         }
         if (!keyProvider || !e2eeActive) {
@@ -1847,15 +2237,31 @@ function createMediaStore() {
 
         update(s => ({
           ...s,
+          isInCall: true,
+          channelId,
+          roomName: tokenResp.roomName,
           connectionState: 'connected',
+          isE2ee: e2eeActive,
+          e2eeScope: e2eeActive
+            ? effectiveE2eeScope
+            : keyProvider || e2eeSetupFailed
+              ? 'MLS E2EE etkinleştirilemedi — medya şifrelemesi kapalı'
+              : tokenResp.e2eeScope,
           latencyMs: s.latencyMs ?? 20,
         }));
 
-        // Unlock browser autoplay audio policy
-        await r.startAudio().catch((err) => {
+        if (r.remoteParticipants) {
+          for (const p of r.remoteParticipants.values()) {
+            wireRemoteParticipant(p);
+          }
+        }
+        updateParticipants();
+        startLatencyProbe();
+
+        // Unlock browser autoplay audio policy without blocking post-connect UI or releasing isJoining
+        void r.startAudio().catch((err) => {
           console.warn('LiveKit startAudio autoplay info:', err);
         });
-        if (await abortIfStale()) return;
 
         const s = await settingsApi.get().catch(() => currentMicSettings);
         if (await abortIfStale()) return;
@@ -1867,35 +2273,26 @@ function createMediaStore() {
         const pttActive = !!(s as { pushToTalk?: boolean }).pushToTalk;
         // Preserve mute/deafen: only open the mic when the user was neither
         // muted nor deafened; PTT keeps ownership of the mic in PTT mode.
-        const shouldEnableMic = !pttActive && !previousMuted && !previousDeafened;
+        const stNow = get({ subscribe });
+        const shouldEnableMic =
+          !pttActive &&
+          !previousMuted &&
+          !previousDeafened &&
+          stNow.canSpeak &&
+          !stNow.isServerMuted &&
+          !stNow.isServerDeafened;
         if (shouldEnableMic && r.localParticipant) {
-          const micEnabled = await enableMicrophoneWithFallback(r, audioOpts);
+          const micEnabled = await withTimeout(
+            enableMicrophoneWithFallback(r, audioOpts),
+            8_000,
+            'Mikrofon başlatma',
+          ).catch(() => false);
           if (await abortIfStale()) return;
           if (micEnabled) {
-            await syncMicrophoneNoiseProcessor(r, s);
-            if (await abortIfStale()) return;
+            void syncMicrophoneNoiseProcessor(r, s).catch(() => {});
           }
         } else {
           update((st) => ({ ...st, activeNoiseSuppression: resolveNoiseSuppressionMode(s) }));
-        }
-
-        if (r.remoteParticipants) {
-          for (const p of r.remoteParticipants.values()) {
-            if (p && p.audioTrackPublications) {
-              for (const pub of p.audioTrackPublications.values()) {
-                if (pub.track) attachAudioTrack(pub.track as RemoteTrack, p.sid);
-              }
-            }
-            if (p && typeof p.on === 'function') {
-              p.on(ParticipantEvent.IsSpeakingChanged, (speaking) => {
-                if (speaking) speakingSeenAt.set(p.sid, Date.now());
-                update(state => ({
-                  ...state,
-                  participants: state.participants.map(part => part.id === p.sid ? { ...part, isSpeaking: speaking } : part),
-                }));
-              });
-            }
-          }
         }
 
         if (withCamera && r.localParticipant) {
@@ -1937,7 +2334,7 @@ function createMediaStore() {
         syncLocalState();
         updateParticipants();
         startLatencyProbe();
-        playSfx('join');
+        playSfx(isSwitch ? 'userMoved' : 'join');
       } catch (err) {
         if (seq !== joinSeq) {
           // A newer join/switch/leave superseded this attempt: dispose our own
@@ -1983,15 +2380,19 @@ function createMediaStore() {
         }
       } catch (err) {
         if (callPeerId === peerId) callPeerId = null;
+        stopRingSfx();
         throw err;
       }
       try {
         await invoke('broadcast_call_signal', {
           input: { kind: 'call_invite', channelId, peerId, video },
         });
+        if (room && room.remoteParticipants.size === 0 && callPeerId === peerId) {
+          startRingSfx('outgoing');
+        }
       } catch (err) {
         toastStore.warning(
-          `Aramaya katıldın ama davet gönderilemedi: ${String(err).replace(/^Error:\s*/, '')}`,
+          humanizeError(err, 'Aramaya katıldın ama çağrı daveti gönderilemedi.'),
         );
       }
     },
@@ -2012,6 +2413,7 @@ function createMediaStore() {
       activeE2eeWorker = null;
       activeKeyProvider = null;
       resetState();
+      stopRingSfx();
       playSfx('leave');
       await disposeRoomSession(r, worker);
       try {
@@ -2024,6 +2426,7 @@ function createMediaStore() {
       // the user's mute/deafen state into the new channel.
       const seq = ++joinSeq;
       isJoining = false;
+      stopRingSfx();
       const oldRoom = room;
       const oldWorker = activeE2eeWorker;
       room = null;
@@ -2045,13 +2448,24 @@ function createMediaStore() {
         await invoke('leave_voice_channel');
       } catch { /* idempotent */ }
       if (seq !== joinSeq) return;
-      await this.joinVoice(channelId, withCamera, false, forceDirect);
+      await this.joinVoice(channelId, withCamera, false, forceDirect, true);
     },
 
     async toggleMute() {
-      // Mute toggles the user's *intent*; while deafened or in PTT mode the mic
-      // hardware is owned by that mode, so only the intent/state changes here.
+      const current = get({ subscribe });
       const nextMuted = !mutedByUser;
+
+      if (!nextMuted && !current.canSpeak) {
+        mutedByUser = true;
+        toastStore.warning('Bu kanalda konuşma iznin yok');
+        return;
+      }
+      if (!nextMuted && current.isServerMuted) {
+        mutedByUser = true;
+        toastStore.warning('Sunucu yöneticisi tarafından susturuldun.');
+        return;
+      }
+
       mutedByUser = nextMuted;
 
       const roomRef = room;
@@ -2093,7 +2507,7 @@ function createMediaStore() {
         }
         playSfx(nextMuted ? 'mute' : 'unmute');
       } catch (err) {
-        toastStore.error(`Mikrofon değiştirilemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Mikrofon durumu değiştirilemedi.'));
       } finally {
         syncLocalState();
       }
@@ -2102,7 +2516,7 @@ function createMediaStore() {
     /** Bas-konuş: tuşa basıldı — mikrofon açılır. */
     async pttPress() {
       const current = get({ subscribe });
-      if (!room || current.isDeafened) return;
+      if (!room || current.isDeafened || !current.canSpeak || current.isServerMuted || current.isServerDeafened) return;
       const roomRef = room;
       await enableMicrophoneWithFallback(roomRef, audioOpts);
       if (room !== roomRef) return;
@@ -2121,6 +2535,10 @@ function createMediaStore() {
     /** Kulaklık (deafen): kendi mikrofonunu kapatır ve tüm uzak sesleri susturur. */
     async toggleDeafen() {
       const current = get({ subscribe });
+      if (current.isServerDeafened) {
+        toastStore.warning('Sunucu yöneticisi tarafından sağırlaştırıldın.');
+        return;
+      }
       const newDeafened = !current.isDeafened;
       // Deafen implies mic-off in the UI, but must not destroy the user's mute
       // intent: undeafen restores the mic unless the user muted themselves.
@@ -2152,6 +2570,111 @@ function createMediaStore() {
         applyAudioVolumesForRoom(roomRef);
       }
       syncLocalState();
+    },
+
+    async setSpeakAllowed(allowed: boolean) {
+      const current = get({ subscribe });
+      if (current.canSpeak === allowed) return;
+      update((s) => ({
+        ...s,
+        canSpeak: allowed,
+        isMuted: !allowed ? true : s.isMuted,
+        isSpeaking: !allowed ? false : s.isSpeaking,
+      }));
+      const roomRef = room;
+      if (!roomRef) return;
+      if (!allowed) {
+        await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+        syncLocalState();
+      } else if (!mutedByUser && !current.isDeafened && !current.isServerMuted && !current.isServerDeafened) {
+        let pttActive = false;
+        try {
+          pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+        } catch { /* defaults */ }
+        if (room !== roomRef || pttActive) return;
+        audioOpts = await loadAudioOpts();
+        if (room !== roomRef) return;
+        if (await enableMicrophoneWithFallback(roomRef, audioOpts)) {
+          await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+        }
+        syncLocalState();
+      }
+    },
+
+    async applyServerVoiceModeration(
+      action: 'server_mute' | 'server_unmute' | 'server_deafen' | 'server_undeafen' | 'disconnect',
+      actorName = 'Bir yönetici',
+    ) {
+      const current = get({ subscribe });
+      if (!current.isInCall) return;
+      const roomRef = room;
+
+      if (action === 'disconnect') {
+        toastStore.warning(`${actorName} ses bağlantını kesti.`);
+        await this.leaveVoice();
+        return;
+      }
+
+      if (action === 'server_mute') {
+        update((s) => ({ ...s, isServerMuted: true, isMuted: true, isSpeaking: false }));
+        if (roomRef) {
+          await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+          syncLocalState();
+        }
+        toastStore.warning(`${actorName} seni sunucuda susturdu.`);
+        return;
+      }
+
+      if (action === 'server_unmute') {
+        update((s) => ({ ...s, isServerMuted: false }));
+        toastStore.info(`${actorName} sunucu susturmanı kaldırdı.`);
+        const latest = get({ subscribe });
+        if (roomRef && latest.canSpeak && !mutedByUser && !latest.isDeafened && !latest.isServerDeafened) {
+          let pttActive = false;
+          try {
+            pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+          } catch { /* defaults */ }
+          if (room === roomRef && !pttActive) {
+            audioOpts = await loadAudioOpts();
+            if (room === roomRef && (await enableMicrophoneWithFallback(roomRef, audioOpts))) {
+              await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+            }
+          }
+        }
+        if (roomRef) syncLocalState();
+        return;
+      }
+
+      if (action === 'server_deafen') {
+        update((s) => ({ ...s, isServerDeafened: true, isDeafened: true, isMuted: true, isSpeaking: false }));
+        if (roomRef) {
+          await roomRef.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+          applyAudioVolumesForRoom(roomRef);
+          syncLocalState();
+        }
+        toastStore.warning(`${actorName} seni sunucuda sağırlaştırdı.`);
+        return;
+      }
+
+      if (action === 'server_undeafen') {
+        update((s) => ({ ...s, isServerDeafened: false, isDeafened: false }));
+        if (roomRef) applyAudioVolumesForRoom(roomRef);
+        toastStore.info(`${actorName} sunucu sağırlaştırmanı kaldırdı.`);
+        const latest = get({ subscribe });
+        if (roomRef && latest.canSpeak && !mutedByUser && !latest.isServerMuted) {
+          let pttActive = false;
+          try {
+            pttActive = !!((await settingsApi.get()) as { pushToTalk?: boolean }).pushToTalk;
+          } catch { /* defaults */ }
+          if (room === roomRef && !pttActive) {
+            audioOpts = await loadAudioOpts();
+            if (room === roomRef && (await enableMicrophoneWithFallback(roomRef, audioOpts))) {
+              await syncMicrophoneNoiseProcessor(roomRef, currentMicSettings).catch(() => {});
+            }
+          }
+        }
+        if (roomRef) syncLocalState();
+      }
     },
 
     /**
@@ -2213,13 +2736,16 @@ function createMediaStore() {
     },
 
     /**
-     * Tek bir kullanıcının paylaşılan ekran ses seviyesi (0..1).
+     * Tek bir kullanıcının paylaşılan ekran ses seviyesi (0..2).
      */
     setScreenShareVolume(participantSid: string, volume: number) {
-      const clamped = Math.min(1, Math.max(0, volume));
+      const clamped = Math.min(2, Math.max(0, volume));
       const volKey = resolveParticipantVolKey(participantSid);
       screenShareVolumeMap[volKey] = clamped;
       if (volKey !== participantSid) screenShareVolumeMap[participantSid] = clamped;
+      if (clamped > 0) {
+        screenShareLastNonZeroVolMap[volKey] = clamped;
+      }
       if (typeof window !== 'undefined') {
         try {
           localStorage.setItem(`veil_screen_vol_${volKey}`, String(clamped));
@@ -2269,9 +2795,26 @@ function createMediaStore() {
       }
     },
 
-    /** Bir katılımcının paylaşılan ekran ses seviyesi (0..1; bilinmiyorsa 1). */
+    /** Bir katılımcının paylaşılan ekran ses seviyesi (0..2; bilinmiyorsa 1). */
     getScreenShareVolume(participantSid: string): number {
       return getScreenShareVolumeInternal(participantSid);
+    },
+
+    /**
+     * Yalnızca katılımcının paylaşılan ekran sesini (Track.Source.ScreenShareAudio) sustur/aç.
+     * Mikrofon ses düzeyine (Track.Source.Microphone) dokunmaz. Dönen değer: true -> susturuldu.
+     */
+    toggleScreenShareMute(participantSid: string): boolean {
+      const volKey = resolveParticipantVolKey(participantSid);
+      const current = getScreenShareVolumeInternal(volKey);
+      if (current > 0) {
+        screenShareLastNonZeroVolMap[volKey] = current;
+        this.setScreenShareVolume(participantSid, 0);
+        return true;
+      }
+      const restored = screenShareLastNonZeroVolMap[volKey] || 1;
+      this.setScreenShareVolume(participantSid, restored);
+      return false;
     },
 
     /** Tüm katılımcıların genel ses seviyesini ayarla (0..1) — hem mikrofon hem ekran paylaşımı sesi. */
@@ -2294,6 +2837,33 @@ function createMediaStore() {
     /** Bir katılımcının mevcut ses seviyesi (0..2; bilinmiyorsa 1). */
     getParticipantVolume(participantSid: string): number {
       return getParticipantVolumeInternal(participantSid);
+    },
+
+    async setCameraQuality(preset: CameraQualityPreset) {
+      const prev = get({ subscribe });
+      const nextTier = initialTierForPreset(preset);
+      saveCameraQualityPref(preset);
+      resetAdaptiveCameraCounters();
+      update(s => ({ ...s, cameraQuality: preset, activeCameraTier: nextTier }));
+
+      const r = room;
+      if (!r || !r.localParticipant?.isCameraEnabled) return;
+
+      const pub = r.localParticipant.getTrackPublication(Track.Source.Camera);
+      const capHeight = (pub?.track?.mediaStreamTrack?.getSettings?.() as MediaTrackSettings | undefined)?.height;
+      // Upgrading out of manual 360p capture requires restarting the capture track at 720p
+      if (prev.cameraQuality === 'low' && preset !== 'low' && capHeight && capHeight <= 400) {
+        if (pub?.track) {
+          await r.localParticipant.unpublishTrack(pub.track).catch(() => {});
+        }
+        await enableCamera().catch((err) => {
+          toastStore.error(`Kamera kalitesi güncellenemedi: ${cameraErrorText(err)}`);
+        });
+        syncLocalState();
+        return;
+      }
+
+      await applyCameraTierToActiveSender(r, nextTier);
     },
 
     async toggleCamera() {
@@ -2481,7 +3051,7 @@ function createMediaStore() {
         for (const tr of createdTracks) {
           try { tr.stop(); } catch { /* best effort */ }
         }
-        toastStore.error(`Ekran paylaşımı başlatılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Ekran paylaşımı başlatılamadı.'));
         syncLocalState();
       }
     },
@@ -2537,7 +3107,7 @@ function createMediaStore() {
         syncLocalState();
         playSfx('streamStop');
       } catch (err) {
-        toastStore.error(`Ekran paylaşımı durdurulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Ekran paylaşımı durdurulamadı.'));
         syncLocalState();
       }
     },
@@ -2699,6 +3269,19 @@ function createMediaStore() {
       if (active) await active.disconnect().catch(() => {});
       resetState();
     },
+
+    setRemoteDeafened(userId: string, deafened: boolean) {
+      if (!userId) return;
+      const prev = remoteDeafenedByUserId.get(userId) ?? false;
+      if (deafened) {
+        remoteDeafenedByUserId.set(userId, true);
+      } else {
+        remoteDeafenedByUserId.delete(userId);
+      }
+      if (room && prev !== deafened) {
+        updateParticipants();
+      }
+    },
   };
 
   function updateParticipants() {
@@ -2706,19 +3289,23 @@ function createMediaStore() {
     const parts: ParticipantInfo[] = Array.from(room.remoteParticipants.values()).map(p => {
       let avatarHash: string | null = null;
       let isBot = p.identity?.startsWith('bot-') ?? false;
+      let metaDeafened = false;
       try {
         if (p.metadata) {
           const meta = JSON.parse(p.metadata);
           avatarHash = meta.avatarHash || meta.avatar_hash || null;
           if (meta.isBot === true || meta.is_bot === true) isBot = true;
+          if (meta.isDeafened === true || meta.is_deafened === true) metaDeafened = true;
         }
       } catch { /* ignore */ }
+      const userId = p.identity ? p.identity.replace(/^bot-/, '') : p.sid;
       return {
         id: p.sid,
-        userId: p.identity ? p.identity.replace(/^bot-/, '') : p.sid,
+        userId,
         name: p.name ?? p.identity,
         avatarHash,
         isMuted: !p.isMicrophoneEnabled,
+        isDeafened: remoteDeafenedByUserId.get(userId) ?? metaDeafened,
         isSpeaking: p.isSpeaking,
         isVideoOn: p.isCameraEnabled,
         isScreenSharing: p.isScreenShareEnabled,

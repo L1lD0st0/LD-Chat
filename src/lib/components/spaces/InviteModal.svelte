@@ -6,6 +6,7 @@
   import { authStore } from '$lib/stores/auth';
   import { permissionsStore } from '$lib/stores/permissions';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Icon from '../ui/Icon.svelte';
   import VeilSelect from '../ui/VeilSelect.svelte';
   import { copyText } from '$lib/utils/clipboard';
@@ -187,7 +188,7 @@
       selectedCode = created.code;
       toastStore.success('Yeni davet bağlantısı oluşturuldu.');
     } catch (err) {
-      toastStore.error(`Davet oluşturulamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Davet bağlantısı oluşturulamadı.'));
     } finally {
       creating = false;
     }
@@ -216,7 +217,7 @@
       }
       toastStore.success('Davet bağlantısı silindi.');
     } catch (err) {
-      toastStore.error(`Davet silinemedi: ${String(err).replace(/^Error:\s*/, '')}`);
+      toastStore.error(humanizeError(err, 'Davet bağlantısı silinemedi.'));
     } finally {
       revokingCode = null;
     }

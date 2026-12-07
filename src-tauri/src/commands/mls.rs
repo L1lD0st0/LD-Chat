@@ -2868,9 +2868,8 @@ async fn derive_dm_call_key(state: &AppState, channel_id: &Uuid, self_id: &Uuid)
 
 // ── Tauri IPC Commands ──────────────────────────────────────────────────────
 
-/// Kanal sahibi/oluşturan tarafından çağrılır: grup oturumunu başlatır.
-#[tauri::command]
-pub async fn mls_init_channel(channel_id: String, state: State<'_, AppState>) -> Result<(), VeilError> {
+/// Kanal sahibi/oluşturan tarafından çağrılır (iç Rust çağrısı): grup oturumunu başlatır.
+pub(crate) async fn mls_init_channel(channel_id: String, state: State<'_, AppState>) -> Result<(), VeilError> {
     let identity = state
         .get_or_restore_identity()
         .await

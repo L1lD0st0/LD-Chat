@@ -28,21 +28,44 @@ pub struct LocalActivity {
     pub started_at: Option<i64>,
 }
 
-/// Executable → display name. First match wins, so the order is the priority.
+/// Executable → (display name, optional Steam AppID). First match wins, so order is priority.
 #[cfg(target_os = "windows")]
-const GAMES: &[(&str, &str)] = &[
-    ("valorant-win64-shipping.exe", "Valorant"),
-    ("league of legends.exe", "League of Legends"),
-    ("cs2.exe", "Counter-Strike 2"),
-    ("cyberpunk2077.exe", "Cyberpunk 2077"),
-    ("gta5.exe", "GTA V"),
-    ("gtaiv.exe", "GTA IV"),
-    ("stardew valley.exe", "Stardew Valley"),
-    ("phasmophobia.exe", "Phasmophobia"),
-    ("fc26.exe", "EA SPORTS FC 26"),
-    ("rocketleague.exe", "Rocket League"),
-    ("minecraft.windows.exe", "Minecraft"),
+const GAMES: &[(&str, &str, Option<u32>)] = &[
+    ("valorant-win64-shipping.exe", "Valorant", None),
+    ("league of legends.exe", "League of Legends", None),
+    ("cs2.exe", "Counter-Strike 2", Some(730)),
+    ("cyberpunk2077.exe", "Cyberpunk 2077", Some(1091500)),
+    ("gta5.exe", "GTA V", Some(271590)),
+    ("gtaiv.exe", "GTA IV", Some(12210)),
+    ("stardew valley.exe", "Stardew Valley", Some(413150)),
+    ("stardewmoddingapi.exe", "Stardew Valley", Some(413150)),
+    ("phasmophobia.exe", "Phasmophobia", Some(739630)),
+    ("fc26.exe", "EA SPORTS FC 26", Some(3405690)),
+    ("rocketleague.exe", "Rocket League", Some(252950)),
+    ("minecraft.windows.exe", "Minecraft", None),
+    ("eldenring.exe", "Elden Ring", Some(1245620)),
+    ("bg3.exe", "Baldur's Gate 3", Some(1086940)),
+    ("bg3_dx11.exe", "Baldur's Gate 3", Some(1086940)),
+    ("terraria.exe", "Terraria", Some(105600)),
+    ("rustclient.exe", "Rust", Some(252490)),
+    ("r5apex.exe", "Apex Legends", Some(1172470)),
+    ("dota2.exe", "Dota 2", Some(570)),
+    ("lethal company.exe", "Lethal Company", Some(1966720)),
+    ("hades.exe", "Hades", Some(1145360)),
+    ("hollow_knight.exe", "Hollow Knight", Some(367520)),
 ];
+
+fn steam_header_url(app_id: u32) -> String {
+    format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg")
+}
+
+#[cfg(target_os = "windows")]
+fn known_steam_app_id_by_name(name: &str) -> Option<u32> {
+    let lower = name.trim().to_lowercase();
+    GAMES
+        .iter()
+        .find_map(|(_, game_name, app_id)| (game_name.to_lowercase() == lower).then_some(*app_id).flatten())
+}
 
 #[cfg(target_os = "windows")]
 fn now_unix() -> i64 {
@@ -166,18 +189,68 @@ mod windows_sources {
         let mut first_seen = FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
         first_seen.retain(|exe, _| running.contains(exe));
 
-        let (exe, name) = GAMES
+        let (exe, name, app_id) = GAMES
             .iter()
-            .find(|(exe, _)| running.contains(*exe))?;
+            .find(|(exe, _, _)| running.contains(*exe))?;
         let started_at = *first_seen.entry((*exe).to_string()).or_insert(now);
 
         Some(LocalActivity {
             kind: "playing".to_string(),
             name: (*name).to_string(),
             detail: None,
-            image_url: None,
+            image_url: app_id.map(super::steam_header_url),
             started_at: Some(started_at),
         })
+    }
+
+    /// Steam Store public search / known AppID cover art. Cached for 10 minutes; any failure is None.
+    pub async fn game_art(name: &str, steam_app_id: Option<u32>) -> Option<String> {
+        if let Some(id) = steam_app_id.or_else(|| super::known_steam_app_id_by_name(name)) {
+            return Some(super::steam_header_url(id));
+        }
+        let term = name.trim();
+        if term.is_empty() {
+            return None;
+        }
+        let key = format!("game|{}", term.to_lowercase());
+        if let Some((cached, at)) = ART_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            if at.elapsed() < Duration::from_secs(600) {
+                return cached;
+            }
+        }
+
+        let mut found: Option<String> = None;
+        if let Some(client) = HTTP.as_ref() {
+            let response = client
+                .get("https://store.steampowered.com/api/storesearch/")
+                .query(&[("term", term), ("l", "english"), ("cc", "US")])
+                .send()
+                .await;
+            if let Ok(response) = response {
+                if let Ok(body) = response.json::<serde_json::Value>().await {
+                    found = body
+                        .pointer("/items/0/id")
+                        .and_then(|v| v.as_u64())
+                        .map(|id| super::steam_header_url(id as u32))
+                        .or_else(|| {
+                            body.pointer("/items/0/tiny_image")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        });
+                }
+            }
+        }
+
+        ART_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (found.clone(), Instant::now()));
+        found
     }
 
     /// iTunes Search API cover art, 300x300. Cached for 10 minutes; any failure is None.
@@ -229,24 +302,54 @@ mod windows_sources {
 pub async fn get_local_activity() -> Option<LocalActivity> {
     #[cfg(target_os = "windows")]
     {
+        // Oyun etkinliği her zaman arka plan tarayıcı/müzik oturumundan önceliklidir.
+        let game = tauri::async_runtime::spawn_blocking(windows_sources::detect_game)
+            .await
+            .ok()
+            .flatten();
+        if let Some(mut activity) = game {
+            if activity.image_url.is_none() {
+                activity.image_url = windows_sources::game_art(&activity.name, None).await;
+            }
+            return Some(activity);
+        }
+
         let music = tauri::async_runtime::spawn_blocking(windows_sources::detect_music)
             .await
             .ok()
             .flatten();
         if let Some(mut activity) = music {
-            // Music wins over a running game.
             if let Some(detail) = activity.detail.clone() {
                 activity.image_url = windows_sources::album_art(&detail, &activity.name).await;
             }
             return Some(activity);
         }
-        return tauri::async_runtime::spawn_blocking(windows_sources::detect_game)
-            .await
-            .ok()
-            .flatten();
+        None
     }
     #[cfg(not(target_os = "windows"))]
     {
+        None
+    }
+}
+
+/// Tıklanan kullanıcı/aktivite kartı için oyun kapağı veya albüm görseli çözer.
+#[tauri::command]
+pub async fn get_activity_artwork(
+    kind: String,
+    name: String,
+    detail: Option<String>,
+) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if kind == "listening" {
+            let artist = detail.unwrap_or_default();
+            return windows_sources::album_art(&artist, &name).await;
+        }
+        return windows_sources::game_art(&name, None).await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (kind, name, detail);
         None
     }
 }
@@ -304,5 +407,13 @@ mod tests {
         assert_eq!(json["detail"], "Sanatçı");
         assert!(json["imageUrl"].is_null());
         assert_eq!(json["startedAt"], 1);
+    }
+
+    #[test]
+    fn steam_header_url_formats_known_appid() {
+        assert_eq!(
+            steam_header_url(413150),
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/413150/header.jpg"
+        );
     }
 }

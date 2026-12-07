@@ -15,6 +15,7 @@ pub struct Identity {
     pub display_name: String,
     pub avatar_hash: Option<String>,
     pub banner_hash: Option<String>,
+    pub profile_gradient: Option<String>,
     /// X25519 public key (hex-encoded) - safe for IPC
     pub identity_key_public: String,
     /// Ed25519 signing public key (hex-encoded) — safe for IPC

@@ -8,6 +8,7 @@
   import { mediaStore } from '$lib/stores/media';
   import { dmApi } from '$lib/api/tauri';
   import { toastStore, mutedChannelsStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
 
   let {
     open = false,
@@ -241,7 +242,7 @@
     if (entry.kind === 'voice' && entry.spaceId && entry.channel) {
       uiStore.navigate(entry.spaceId, null);
       await mediaStore.joinVoice(entry.channel.id).catch((err) => {
-        toastStore.error(`Ses kanalına katılınamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Ses kanalına katılınamadı.'));
       });
       return;
     }
@@ -255,7 +256,7 @@
         await spaceStore.loadDms();
         uiStore.navigateDm(dm.id);
       } catch (err) {
-        toastStore.error(`Sohbet açılamadı: ${String(err).replace(/^Error:\s*/, '')}`);
+        toastStore.error(humanizeError(err, 'Sohbet açılamadı.'));
       }
     }
   }

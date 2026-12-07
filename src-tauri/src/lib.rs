@@ -1,6 +1,6 @@
-﻿//! veilanon Ã¢â‚¬â€ Privacy-first, open-source desktop communication platform
-//! Copyright Ã‚Â© 2026 aegisSoft Ã¢â‚¬â€ https://www.aegissoft.com.tr/
-//! AGPL-3.0 License Ã¢â‚¬â€ https://github.com/MrSpy00/veilanon
+//! veilanon — Privacy-first, open-source desktop communication platform
+//! Copyright © 2026 aegisSoft — https://www.aegissoft.com.tr/
+//! AGPL-3.0 License — https://github.com/MrSpy00/veilanon
 //!
 //! Security boundary: ALL cryptographic operations, key management,
 //! local encrypted storage, and sensitive network logic MUST remain
@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, auth, bots, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, media_scrape, messages, mls, privacy_tools, settings, social, spaces, translate, updater};
+use commands::{activity, auth, bots, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -38,23 +38,20 @@ pub fn run() {
     init_logging();
 
     tauri::Builder::default()
-        // Ã¢â€â‚¬Ã¢â€â‚¬ Plugins Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+        // â”€â”€ Plugins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![]),
         ))
         .plugin(tauri_plugin_deep_link::init())
-        // Tek ÃƒÂ¶rnek: ikinci bir baÃ…Å¸latmada (ÃƒÂ¶rn. `ldchat://` deep link) yeni
-        // pencere aÃƒÂ§Ã„Â±lmaz; pencere ÃƒÂ¶ne getirilir ve URL mevcut ÃƒÂ¶rneÃ„Å¸e iletilir.
+        // Tek örnek: ikinci bir başlatmada (örn. `ldchat://` deep link) yeni
+        // pencere açılmaz; pencere öne getirilir ve URL mevcut örneğe iletilir.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -69,13 +66,13 @@ pub fn run() {
                 }
             }
         }))
-        // Ã¢â€â‚¬Ã¢â€â‚¬ Application State Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+        // â”€â”€ Application State â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .setup(|app| {
             let app_state = AppState::new(app.handle().clone())?;
             app.manage(app_state);
             info!("LD Chat setup complete");
 
-            // `register_all` Windows registry + Linux xdg-mime ÃƒÂ¼zerinde
+            // `register_all` Windows registry + Linux xdg-mime üzerinde
             // `ldchat://`'yu OS handler olarak kaydeder; sadece `init()` yetmez.
             #[cfg(any(windows, target_os = "linux"))]
             {
@@ -96,10 +93,10 @@ pub fn run() {
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             secrets::init(&data_dir);
 
-            // Ã„Â°lk ÃƒÂ¶rnek bir deep link URL'siyle baÃ…Å¸latÃ„Â±ldÃ„Â±ysa (Windows/Linux'ta
-            // CLI argÃƒÂ¼manÃ„Â± olarak gelir) arayÃƒÂ¼ze ilet Ã¢â‚¬â€ frontend onOpenUrl ile
+            // İlk örnek bir deep link URL'siyle başlatıldıysa (Windows/Linux'ta
+            // CLI argümanı olarak gelir) arayüze ilet — frontend onOpenUrl ile
             // yakalar. KÃ„Â±sa gecikme, WebView dinleyicisinin hazÃ„Â±r olmasÃ„Â±nÃ„Â±
-            // garanti eder (event kaÃƒÂ§arsa kullanÃ„Â±cÃ„Â± baÃ„Å¸lantÃ„Â±yÃ„Â± yine de kopyalar).
+            // garanti eder (event kaçarsa kullanıcı bağlantıyı yine de kopyalar).
             let mut first_url: Option<String> = None;
             for arg in std::env::args().skip(1) {
                 if arg.starts_with("ldchat://") || arg.starts_with("veilanon://") || arg.contains("veilanon.com") {
@@ -118,7 +115,7 @@ pub fn run() {
 
             // WebView2 media permissions (Windows): auto-allow microphone,
             // camera and screen capture so the WebView2 permission dialog never
-            // appears Ã¢â‚¬â€ the app owns these choices via its settings UI.
+            // appears — the app owns these choices via its settings UI.
             #[cfg(windows)]
             {
                 if let Some(window) = app.get_webview_window("main") {
@@ -132,8 +129,8 @@ pub fn run() {
                     use webview2_com::PermissionRequestedEventHandler;
                     use windows_core::Interface;
 
-                    // webview2-com-sys 0.38.2, ekran yakalama sabitlerini henÃƒÂ¼z
-                    // ÃƒÂ¼retmez (SDK 1.0.2792+); resmi CoreWebView2PermissionKind
+                    // webview2-com-sys 0.38.2, ekran yakalama sabitlerini henüz
+                    // üretmez (SDK 1.0.2792+); resmi CoreWebView2PermissionKind
                     // numaralarÃ„Â± kullanÃ„Â±lÃ„Â±r: 15=SCREEN_CAPTURE, 16=WITH_AUDIO,
                     // 17=WITHOUT_AUDIO. Yeni SDK'larla eÃ…Å¸leÃ…Å¸ir.
                     const COREWEBVIEW2_PERMISSION_KIND_SCREEN_CAPTURE: COREWEBVIEW2_PERMISSION_KIND =
@@ -148,7 +145,7 @@ pub fn run() {
                         unsafe {
                             if let Ok(core) = controller.CoreWebView2() {
                                 // TarayÃ„Â±cÃ„Â± otomatik doldurma ("kaydedilmiÃ…Å¸ bilgiler")
-                                // ve parola kaydÃ„Â± asla gÃƒÂ¶sterilmez Ã¢â‚¬â€ uygulama kendi
+                                // ve parola kaydı asla gösterilmez — uygulama kendi
                                 // kimlik akÃ„Â±Ã…Å¸Ã„Â±nÃ„Â± kullanÃ„Â±r.
                                 if let Ok(core13) = core.cast::<ICoreWebView2_13>() {
                                     if let Ok(profile) = core13.Profile() {
@@ -156,7 +153,7 @@ pub fn run() {
                                             p6.SetIsGeneralAutofillEnabled(false).ok();
                                             p6.SetIsPasswordAutosaveEnabled(false).ok();
                                         }
-                                        // Ã„Â°zinler uygulama orijini iÃƒÂ§in kalÃ„Â±cÃ„Â± ÃƒÂ¶nceden tanÃ„Â±mlanÃ„Â±r.
+                                        // İzinler uygulama orijini için kalıcı önceden tanımlanır.
                                         if let Ok(p7) =
                                             profile.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7>()
                                         {
@@ -232,7 +229,6 @@ pub fn run() {
                     )
                     .await;
                     drop(db);
-                    messages::purge_expired(&state).await;
                     messages::flush_pending_dm_messages(&state).await;
                     messages::flush_pending_mls_messages(&state).await;
                 }
@@ -269,7 +265,7 @@ pub fn run() {
                 }
             });
 
-            // Ã¢â€â‚¬Ã¢â€â‚¬ Presence Heartbeat Ã¢â‚¬â€ sends "online" presence every 30s Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+            // ── Presence Heartbeat — sends "online" presence every 30s ────────
             // Without a heartbeat, if the Supabase realtime connection drops
             // and reconnects, other clients won't see our presence again until
             // the next message. This ensures presence is always fresh.
@@ -295,23 +291,23 @@ pub fn run() {
                 }
             });
 
-            // Ã¢â€â‚¬Ã¢â€â‚¬ System Tray Icon Setup (Tauri v2) Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+            // â”€â”€ System Tray Icon Setup (Tauri v2) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-            let show_item = MenuItemBuilder::with_id("show", "LD Chat'i AÃƒÂ§").build(app)?;
+            let show_item = MenuItemBuilder::with_id("show", "LD Chat'i Aç").build(app)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let status_online = MenuItemBuilder::with_id("status_online", "ÄŸÅ¸Å¸Â¢ Ãƒâ€¡evrimiÃƒÂ§i").build(app)?;
-            let status_away = MenuItemBuilder::with_id("status_away", "ÄŸÅ¸Å¸Â¡ BoÃ…Å¸ta").build(app)?;
-            let status_dnd = MenuItemBuilder::with_id("status_dnd", "ÄŸÅ¸â€Â´ RahatsÃ„Â±z Etmeyin").build(app)?;
-            let status_invisible = MenuItemBuilder::with_id("status_invisible", "Ã¢Å¡Âª GÃƒÂ¶rÃƒÂ¼nmez").build(app)?;
+            let status_online = MenuItemBuilder::with_id("status_online", "Çevrimiçi").build(app)?;
+            let status_away = MenuItemBuilder::with_id("status_away", "Boşta").build(app)?;
+            let status_dnd = MenuItemBuilder::with_id("status_dnd", "Rahatsız Etmeyin").build(app)?;
+            let status_invisible = MenuItemBuilder::with_id("status_invisible", "Görünmez").build(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let mute_item = MenuItemBuilder::with_id("toggle_mute", "ÄŸÅ¸Ââ„¢ Mikrofonu Sustur / AÃƒÂ§").build(app)?;
-            let deafen_item = MenuItemBuilder::with_id("toggle_deafen", "ÄŸÅ¸ÂÂ§ KulaklÃ„Â±Ã„Å¸Ã„Â± Kapat / AÃƒÂ§").build(app)?;
-            let leave_voice_item = MenuItemBuilder::with_id("leave_voice", "ÄŸÅ¸â€œÂ Sesten AyrÃ„Â±l").build(app)?;
-            let settings_item = MenuItemBuilder::with_id("settings", "Ã¢Å¡â„¢Ã¯Â¸Â Ayarlar").build(app)?;
+            let mute_item = MenuItemBuilder::with_id("toggle_mute", "Mikrofonu Sustur / Aç").build(app)?;
+            let deafen_item = MenuItemBuilder::with_id("toggle_deafen", "Kulaklığı Kapat / Aç").build(app)?;
+            let leave_voice_item = MenuItemBuilder::with_id("leave_voice", "Sesten Ayrıl").build(app)?;
+            let settings_item = MenuItemBuilder::with_id("settings", "Ayarlar").build(app)?;
             let sep3 = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "Ã¢ÂÅ’ Ãƒâ€¡Ã„Â±kÃ„Â±Ã…Å¸").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "Çıkış").build(app)?;
 
             let tray_menu = MenuBuilder::new(app)
                 .item(&show_item)
@@ -329,8 +325,8 @@ pub fn run() {
                 .item(&quit_item)
                 .build()?;
 
-            // Kapatma (X) uygulamayÃ„Â± sonlandÃ„Â±rmaz: pencere tepsiye kÃƒÂ¼ÃƒÂ§ÃƒÂ¼lÃƒÂ¼r.
-            // GerÃƒÂ§ek ÃƒÂ§Ã„Â±kÃ„Â±Ã…Å¸ yalnÃ„Â±zca tepsi menÃƒÂ¼sÃƒÂ¼ndeki "Ãƒâ€¡Ã„Â±kÃ„Â±Ã…Å¸" ile olur.
+            // Kapatma (X) uygulamayı sonlandırmaz: pencere tepsiye küçülür.
+            // Gerçek çıkış yalnızca tepsi menüsündeki "Çıkış" ile olur.
             if let Some(main_window) = app.get_webview_window("main") {
                 let window_for_close = main_window.clone();
                 main_window.on_window_event(move |event| {
@@ -387,7 +383,12 @@ pub fn run() {
                             let _ = app.emit("tray:open-settings", "account");
                         }
                         "quit" => {
-                            app.exit(0);
+                            let _ = app.emit("tray:leave-voice", ());
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                app_handle.exit(0);
+                            });
                         }
                         _ => {}
                     }
@@ -417,7 +418,7 @@ pub fn run() {
 
             Ok(())
         })
-        // Ã¢â€â‚¬Ã¢â€â‚¬ IPC Commands (narrow surface Ã¢â‚¬â€ no raw key/plaintext exposure) Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+        // ── IPC Commands (narrow surface — no raw key/plaintext exposure) ─────
         .invoke_handler(tauri::generate_handler![
             // Auth
             auth::create_identity,
@@ -431,7 +432,6 @@ pub fn run() {
             auth::verify_passphrase,
             auth::sign_out,
             auth::get_recovery_code,
-            auth::verify_recovery_code,
             auth::get_device_info,
             auth::list_sessions,
             auth::revoke_session,
@@ -442,10 +442,6 @@ pub fn run() {
             auth::get_avatar,
             auth::reset_identity,
             // Crypto
-            crypto_cmd::generate_keypair,
-            crypto_cmd::sign_message,
-            crypto_cmd::verify_signature,
-            crypto_cmd::get_public_key,
             crypto_cmd::fingerprint,
             // Messages
             messages::send_message,
@@ -466,29 +462,24 @@ pub fn run() {
             media::join_voice_channel,
             media::leave_voice_channel,
             media::get_livekit_token,
-            media::start_screen_share,
-            media::stop_screen_share,
             media::set_audio_device,
             media::set_video_device,
-            media::toggle_mute,
-            media::toggle_camera,
             media::broadcast_voice_state,
             media::broadcast_call_signal,
+            media::move_voice_member,
+            media::moderate_voice_member,
             media::read_image_as_base64,
             // Files
             files::upload_file,
             files::upload_bytes,
             files::download_file,
-            files::delete_file,
-            files::get_file_info,
             files::get_file_data_url,
-            files::write_text_file_user,
             // Settings
             settings::get_settings,
             settings::update_settings,
-            settings::network_reconnect,
             bots::bot_api_request,
             settings::get_about_info,
+            settings::get_startup_behavior,
             settings::set_startup_behavior,
             settings::export_data,
             settings::import_data,
@@ -514,10 +505,8 @@ pub fn run() {
             spaces::roles_delete,
             spaces::roles_reorder,
             spaces::space_banner,
-            soundboard::soundboard_stats,
             soundboard::soundboard_register_play,
             soundboard::soundboard_toggle_favorite,
-            soundboard::soundboard_favorites,
             soundboard::fetch_myinstants,
             watch::resolve_watch_media,
             auth::banner_public_url,
@@ -552,6 +541,7 @@ pub fn run() {
             social::presence_update,
             social::typing_set,
             activity::get_local_activity,
+            activity::get_activity_artwork,
             activity::broadcast_activity,
             social::get_user_profile,
             social::refresh_profile,
@@ -567,7 +557,6 @@ pub fn run() {
             gifs::gif_search,
             gifs::gif_trending,
             // MLS group E2EE
-            mls::mls_init_channel,
             mls::mls_create_key_package,
             mls::mls_add_member,
             mls::mls_consume_welcome,
@@ -577,28 +566,11 @@ pub fn run() {
             mls::mls_sync_space,
             mls::mls_sync_all,
             mls::mls_channel_status,
-            // In-app Updater
-            updater::check_for_updates,
-            updater::download_and_install_update,
             // Privacy Tools & Diagnostics
-            privacy_tools::check_tor_status,
-            privacy_tools::check_ip_leak,
             privacy_tools::check_password_pwned,
             privacy_tools::scan_urlhaus,
             privacy_tools::fetch_link_preview,
-            privacy_tools::generate_qr_svg,
-            privacy_tools::get_network_asn_info,
-            privacy_tools::generate_privacy_avatar,
-            privacy_tools::detect_clock_skew,
-            privacy_tools::test_proxy_connection,
-            privacy_tools::detect_local_tor_services,
-            privacy_tools::detect_system_vpn_services,
-            privacy_tools::validate_wireguard_profile,
             privacy_tools::probe_local_port,
-            privacy_tools::parse_shadowsocks_uri,
-            privacy_tools::get_privacy_endpoints_and_relays,
-            // Media Scrape
-            media_scrape::scrape_url,
             translate::translate_text,
             media_cards::fetch_media_card,
         ])
@@ -636,7 +608,7 @@ fn init_logging() {
             // Keep the non-blocking writer alive for the whole process lifetime.
             std::mem::forget(guard);
             info!(
-                "LD Chat logging initialized Ã¢â‚¬â€ log file: {}/ld-chat.YYYY-MM-DD.log",
+                "LD Chat logging initialized — log file: {}/ld-chat.YYYY-MM-DD.log",
                 log_dir.display()
             );
             return;

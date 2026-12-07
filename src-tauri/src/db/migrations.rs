@@ -31,6 +31,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0018_dm_pairs", MIGRATION_0018),
     ("0019_dm_session_version", MIGRATION_0019),
     ("0020_message_plaintext_column", MIGRATION_0020),
+    ("0021_user_profile_gradient", MIGRATION_0021),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -66,6 +67,20 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
                     if !has_column {
                         tx.execute(
                             &format!("ALTER TABLE messages ADD COLUMN {column} TEXT"),
+                            [],
+                        )?;
+                    }
+                }
+            } else if *name == "0021_user_profile_gradient" {
+                for table in ["local_identity", "user_profiles"] {
+                    let has_column: bool = tx.query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'profile_gradient')"),
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if !has_column {
+                        tx.execute(
+                            &format!("ALTER TABLE {table} ADD COLUMN profile_gradient TEXT"),
                             [],
                         )?;
                     }
@@ -532,5 +547,11 @@ const MIGRATION_0020: &str = r#"
 ALTER TABLE messages ADD COLUMN content TEXT;
 ALTER TABLE messages ADD COLUMN embed TEXT;
 ALTER TABLE messages ADD COLUMN components TEXT;
+"#;
+
+// ── Migration 0021: User profile background gradient ────────────────────────
+const MIGRATION_0021: &str = r#"
+ALTER TABLE local_identity ADD COLUMN profile_gradient TEXT;
+ALTER TABLE user_profiles ADD COLUMN profile_gradient TEXT;
 "#;
 

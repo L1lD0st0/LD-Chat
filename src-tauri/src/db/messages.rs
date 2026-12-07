@@ -497,17 +497,6 @@ impl Database {
         Ok(())
     }
 
-    /// Hard-delete locally expired disappearing messages. Returns how many
-    /// rows were removed. Expiry is client-side by design: the server only
-    /// ever saw the ciphertext hint.
-    pub fn purge_expired_messages(&self) -> VeilResult<usize> {
-        let deleted = self.execute(
-            "DELETE FROM messages WHERE disappears_at IS NOT NULL AND disappears_at <= unixepoch()",
-            [],
-        )?;
-        Ok(deleted)
-    }
-
     // ── DM message-key cache (ratchet re-read support) ──────────────────────
 
     /// Store a decrypted ratchet message key, wrapped with the DB key.

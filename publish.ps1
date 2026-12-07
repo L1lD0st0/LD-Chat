@@ -135,7 +135,7 @@ Copy-Item -Path $destSetupExe -Destination (Join-Path $publishDir $localSetupNam
 # 5. latest.json Manifestini Oluştur
 $sigContent = (Get-Content -Raw $nsisSig).Trim()
 $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-$downloadUrl = "${BaseUrl}/${localSetupName}"
+$downloadUrl = "${BaseUrl}/${localSetupName}?v=${version}"
 
 $latestManifest = [ordered]@{
     "version" = "v$version"
@@ -176,8 +176,21 @@ try {
 if ($isServerReachable) {
     Write-Host "[BILGI] Sunucu aktif! Dosyalar SCP ile sunucuya yükleniyor..." -ForegroundColor Green
     & ssh -i "$SshKey" -o StrictHostKeyChecking=no root@$ServerHost "mkdir -p $RemoteUpdateDir $RemoteAppsDir"
-    & scp -i "$SshKey" -o StrictHostKeyChecking=no "$latestJsonPath" "$destSetupExe" "$destSetupSig" "root@${ServerHost}:${RemoteUpdateDir}/"
-    $otaOk = ($LASTEXITCODE -eq 0)
+    # Upload the installer under temporary names first, then atomically rename.
+    # Uploading straight to the final name let the CDN cache a half-written
+    # installer, which produced "signature verification failed" on clients.
+    $remoteExeTmp = "$RemoteUpdateDir/.upload-$localSetupName"
+    $remoteSigTmp = "$RemoteUpdateDir/.upload-$localSetupName.sig"
+    & scp -i "$SshKey" -o StrictHostKeyChecking=no "$destSetupExe" "root@${ServerHost}:${remoteExeTmp}"
+    $exeScpOk = ($LASTEXITCODE -eq 0)
+    & scp -i "$SshKey" -o StrictHostKeyChecking=no "$destSetupSig" "root@${ServerHost}:${remoteSigTmp}"
+    $sigScpOk = ($LASTEXITCODE -eq 0)
+    if ($exeScpOk -and $sigScpOk) {
+        & ssh -i "$SshKey" -o StrictHostKeyChecking=no root@$ServerHost "mv -f '$remoteExeTmp' '$RemoteUpdateDir/$localSetupName' && mv -f '$remoteSigTmp' '$RemoteUpdateDir/$localSetupName.sig'"
+        $renameOk = ($LASTEXITCODE -eq 0)
+    } else { $renameOk = $false }
+    & scp -i "$SshKey" -o StrictHostKeyChecking=no "$latestJsonPath" "root@${ServerHost}:${RemoteUpdateDir}/latest.json"
+    $otaOk = ($renameOk -and ($LASTEXITCODE -eq 0))
 
     $appsArgs = @("$destSetupExe")
     if (Test-Path $destMsi) { $appsArgs += $destMsi }

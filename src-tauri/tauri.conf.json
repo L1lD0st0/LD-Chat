@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "LD Chat",
-  "version": "0.1.32",
+  "version": "1.0.13",
   "identifier": "com.ldchat.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -42,7 +42,7 @@
       "icons/64x64.png"
     ],
     "category": "SocialNetworking",
-    "copyright": "Copyright © 2026 LD Apps (AGPL-3.0, based on veilanon)",
+    "copyright": "Based on veilanon © 2026 aegisSoft; modified by L1lD0st0, 2026 (AGPL-3.0-or-later)",
     "longDescription": "LD Chat, uçtan uca şifreli, gizlilik odaklı ve yüksek performanslı masaüstü iletişim platformudur.",
     "shortDescription": "Gizlilik öncelikli masaüstü iletişim platformu",
     "publisher": "LD Apps",

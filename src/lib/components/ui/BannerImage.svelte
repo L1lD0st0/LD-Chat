@@ -50,13 +50,16 @@
 
   const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
   const isAnimated = $derived(!!resolvedSrc && isAnimatedGifUrl(resolvedSrc));
-  const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
   const directPublicSrc = $derived(
     hash && typeof hash === 'string' && !/^(data:|https?:)/.test(hash.trim())
       ? `${PUBLIC_BANNER_BASE}/${encodeURIComponent(hash.trim())}`
       : null,
   );
-  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : (stillSrc ?? directPublicSrc));
+  // When animate={true}, render the animated source directly on the primary <img>
+  // without swapping through a static still frame first.
+  const baseSrc = $derived(animate ? (resolvedSrc ?? directPublicSrc) : (stillSrc ?? directPublicSrc));
+  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : baseSrc);
+  const showHoverAnimated = $derived(!animate && isAnimated && hoverAnimated && !!resolvedSrc && resolvedSrc !== displaySrc);
 
   /** Current image failed to decode: re-ask the backend once (cache-busted),
    *  then fall back to the last image that did load. The hash is never cleared. */
@@ -165,7 +168,7 @@
       onload={() => { if (!imgBroken) lastGoodSrc = displaySrc; }}
       onerror={handleImgError}
     />
-    {#if showAnimated}
+    {#if showHoverAnimated}
       <img
         src={resolvedSrc}
         alt=""
@@ -188,6 +191,17 @@
     display: block;
     background-color: var(--veil-bg-surface, #1e1f22);
   }
+  .veil-banner-wrapper:global(.veil-channel-banner) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    max-height: none;
+    aspect-ratio: auto;
+    padding: 0;
+    margin: 0;
+  }
   .veil-banner-fallback {
     position: absolute;
     inset: 0;
@@ -203,12 +217,19 @@
     inset: 0;
     width: 100%;
     height: 100%;
+    max-width: none;
+    max-height: none;
     object-fit: cover;
-    object-position: center;
+    object-position: center center;
     display: block;
     opacity: 1;
     z-index: var(--z-base);
     transition: opacity 0.2s ease;
+  }
+  .veil-banner-wrapper img.veil-banner-anim {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--z-base) + 1);
   }
   .veil-banner-gradient {
     position: absolute;
@@ -216,5 +237,8 @@
     z-index: var(--z-base);
     pointer-events: none;
     background: linear-gradient(to top, rgba(20, 24, 31, 0.8), transparent);
+  }
+  .veil-banner-wrapper:global(.veil-channel-banner) .veil-banner-gradient {
+    display: none;
   }
 </style>

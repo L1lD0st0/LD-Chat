@@ -413,7 +413,7 @@ impl AppState {
         let restored = {
             let db = self.db.read().await;
             db.query_row(
-                "SELECT id, username, display_name, avatar_hash, banner_hash, dh_public_key, signing_public_key, device_id FROM local_identity LIMIT 1",
+                "SELECT id, username, display_name, avatar_hash, banner_hash, profile_gradient, dh_public_key, signing_public_key, device_id FROM local_identity LIMIT 1",
                 [],
                 |r| {
                     let id_str: String = r.get(0)?;
@@ -422,16 +422,18 @@ impl AppState {
                     let display_name: String = r.get(2)?;
                     let avatar_hash: Option<String> = r.get(3)?;
                     let banner_hash: Option<String> = r.get(4)?;
-                    let identity_key_public: String = r.get(5)?;
-                    let signing_key_public: String = r.get(6)?;
-                    let device_id_str: String = r.get(7)?;
-                    let device_id = uuid::Uuid::parse_str(&device_id_str).map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e)))?;
+                    let profile_gradient: Option<String> = r.get(5)?;
+                    let identity_key_public: String = r.get(6)?;
+                    let signing_key_public: String = r.get(7)?;
+                    let device_id_str: String = r.get(8)?;
+                    let device_id = uuid::Uuid::parse_str(&device_id_str).map_err(|e| rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e)))?;
                     Ok(Identity {
                         id,
                         username,
                         display_name,
                         avatar_hash,
                         banner_hash,
+                        profile_gradient,
                         identity_key_public,
                         signing_key_public,
                         created_at: chrono::Utc::now(),

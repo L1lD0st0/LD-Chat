@@ -1,6 +1,7 @@
 <script lang="ts">
   import { authStore, type IdentityInfo } from '$lib/stores/auth';
   import { privacyToolsApi } from '$lib/api/tauri';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import Icon from '$lib/components/ui/Icon.svelte';
 
   let {
@@ -94,7 +95,7 @@
       } else if (msg.includes('rate limit')) {
         error = 'Çok fazla deneme yapıldı. Lütfen biraz bekleyip tekrar deneyin.';
       } else {
-        error = raw || 'Kimlik oluşturulamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.';
+        error = humanizeError(err, 'Kimlik oluşturulamadı. Lütfen bilgilerinizi kontrol edip tekrar deneyin.');
       }
     } finally {
       loading = false;

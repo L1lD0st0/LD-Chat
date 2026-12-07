@@ -17,6 +17,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import AppLogo from '$lib/components/ui/AppLogo.svelte';
   import { toastStore } from '$lib/stores/notifications';
+  import { humanizeError } from '$lib/utils/humanizeError';
   import CreateIdentity from './CreateIdentity.svelte';
   import UnlockIdentity from './UnlockIdentity.svelte';
   import RecoveryCode from './RecoveryCode.svelte';
@@ -119,7 +120,7 @@
       toastStore.success('Bu cihaz sıfırlandı — artık yeni bir kimlik oluşturabilirsin.');
       go('welcome');
     } catch (err) {
-      resetError = String(err).replace('Error: ', '');
+      resetError = humanizeError(err, 'Kimlik sıfırlanamadı.');
     } finally {
       resetLoading = false;
     }
