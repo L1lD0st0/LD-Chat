@@ -5,6 +5,7 @@
   import Icon, { type IconName } from '$lib/components/ui/Icon.svelte';
   import AccountSettings from './AccountSettings.svelte';
   import PrivacySettings from './PrivacySettings.svelte';
+  import MessagingPermissionsSettings from './MessagingPermissionsSettings.svelte';
   import AudioVideoSettings from './AudioVideoSettings.svelte';
   import KeybindsSettings from './KeybindsSettings.svelte';
   import NotificationSettings from './NotificationSettings.svelte';
@@ -17,22 +18,69 @@
   const ui = $derived($uiStore);
 
   const tabs: Array<{ id: string; label: string; icon: IconName; keywords: string[] }> = [
-    { id: 'account', label: 'Hesap', icon: 'user', keywords: ['hesap', 'profil', 'avatar', 'banner', 'ad', 'kullanıcı', 'username', 'görünür ad', 'kullanıcı adı', 'fotoğraf', 'bio', 'isim', 'ad soyad'] },
-    { id: 'privacy', label: 'Gizlilik & Güvenlik', icon: 'globe-lock', keywords: ['gizlilik', 'güvenlik', 'şifreleme', 'kalkan', 'dm', 'mesajlaşma', 'varlık', 'çevrimiçi', 'okundu', 'bildirim', 'medya', 'indirme', 'bağlantı', 'ekran paylaşımı'] },
+    { id: 'account', label: 'Hesap', icon: 'user', keywords: ['hesap', 'profil', 'avatar', 'banner', 'ad', 'kullanıcı', 'username', 'görünür ad', 'kullanıcı adı', 'fotoğraf', 'bio', 'cihaz', 'parmak izi', 'hesap durumu'] },
+    { id: 'privacy', label: 'Gizlilik & Güvenlik', icon: 'globe-lock', keywords: ['gizlilik', 'güvenlik', 'şifreleme', 'u2ee', 'arama', 'profil gizliliği', 'kalkan', 'dm', 'varlık', 'çevrimiçi', 'okundu', 'yazıyor', 'medya', 'bağlantı', 'ekran paylaşımı'] },
+    { id: 'messaging-permissions', label: 'Mesajlaşma İzinleri', icon: 'chat', keywords: ['mesajlaşma', 'izin', 'içerik filtresi', 'spam', 'direkt mesaj', 'arkadaşlık isteği', 'bağlı oyunlar', 'yoksay', 'engelle'] },
     { id: 'streamer', label: 'Yayıncı Modu', icon: 'broadcast', keywords: ['yayıncı', 'yayın', 'streamer', 'sansür', 'ekran paylaşımı', 'bulanıklaştırma', 'gizleme', 'canlı', 'live', 'stream', 'mask', 'maskeleme'] },
-    { id: 'audio-video', label: 'Ses & Görüntü', icon: 'mic', keywords: ['ses', 'görüntü', 'mikrofon', 'kamera', 'kulaklık', 'cihaz', 'bas-konuş', 'girişi', 'çıkışı', 'susturma', 'yankı', 'gürültü', 'audio', 'video', 'device', 'input', 'output', 'push to talk', 'ptt'] },
-    { id: 'keybinds', label: 'Tuş Atamaları', icon: 'key', keywords: ['tuş', 'kısayol', 'keybind', 'atama', 'sustur', 'sağırlaştır', 'bas konuş', 'ptt', 'global', 'shortcut'] },
-    { id: 'notifications', label: 'Bildirimler', icon: 'bell', keywords: ['bildirim', 'ses', 'masaüstü', 'mesaj', 'bahsetme', 'susturma', 'gece', 'notification', 'sound', 'alert', 'dnd', 'rahatsız etmeyin'] },
+    { id: 'audio-video', label: 'Ses & Görüntü', icon: 'mic', keywords: ['ses', 'görüntü', 'mikrofon', 'kamera', 'kulaklık', 'cihaz', 'bas-konuş', 'giriş profili', 'ses izolasyonu', 'stüdyo', 'ses paneli', 'soundboard', 'yayın', 'aec', 'agc', 'rnnoise'] },
+    { id: 'keybinds', label: 'Tuş Atamaları', icon: 'key', keywords: ['tuş', 'kısayol', 'keybind', 'atama', 'özel tuş', 'varsayılan kısayollar', 'sustur', 'sağırlaştır', 'bas konuş', 'ptt', 'global', 'shortcut'] },
+    { id: 'notifications', label: 'Bildirimler', icon: 'bell', keywords: ['bildirim', 'ses', 'masaüstü', 'mesaj', 'bahsetme', 'rozet', 'e-posta', 'gelişmiş', 'dnd', 'rahatsız etmeyin', 'tepki', 'görev çubuğu'] },
     { id: 'windows', label: 'Windows Ayarları', icon: 'settings', keywords: ['windows', 'otomatik başlat', 'autostart', 'başlangıç', 'tepsi', 'tray', 'sistem'] },
     { id: 'security', label: 'Güvenlik', icon: 'shield', keywords: ['güvenlik', 'parola', 'oturum', 'cihaz', 'şifreleme', 'kurtarma', 'security', 'password', 'session', 'device', 'recovery', 'lock', 'kilit'] },
     { id: 'developer', label: 'Geliştirici', icon: 'terminal', keywords: ['geliştirici', 'developer', 'bot', 'botlar', 'api', 'token', 'entegrasyon', 'terminal', 'env', 'sunucu id', 'kullanıcı id'] },
     { id: 'about', label: 'Hakkında', icon: 'info', keywords: ['hakkında', 'sürüm', 'lisans', 'versiyon', 'geliştirici', 'aegissoft', 'github', 'destek', 'about', 'version', 'license', 'developer', 'update', 'güncelleme'] },
   ];
 
+  const TAB_SUBSECTIONS: Record<string, Array<{ id: string; label: string }>> = {
+    account: [
+      { id: 'account-info', label: 'Hesap Bilgileri' },
+      { id: 'account-device', label: 'Cihaz & Kimlik' },
+      { id: 'account-security', label: 'Güvenlik ve Kimlik' },
+      { id: 'account-status', label: 'Hesap Durumu' },
+    ],
+    privacy: [
+      { id: 'privacy-profile', label: 'Profil Gizliliği' },
+      { id: 'privacy-call-e2ee', label: 'Arama Uçtan Uca Şifreleme' },
+      { id: 'privacy-shield', label: 'Ekran Paylaşımı Kalkanı' },
+      { id: 'privacy-presence', label: 'Varlık' },
+      { id: 'privacy-messages', label: 'Mesajlar & Etkileşim' },
+      { id: 'privacy-media', label: 'Medya & Bağlantılar' },
+    ],
+    'messaging-permissions': [
+      { id: 'mp-content', label: 'İçerik Filtreleri' },
+      { id: 'mp-spam', label: 'Spam Filtreleri' },
+      { id: 'mp-dm', label: 'Direkt Mesajlar' },
+      { id: 'mp-friends', label: 'Arkadaşlık İstekleri' },
+      { id: 'mp-games', label: 'Bağlı Oyunlar' },
+      { id: 'mp-blocked', label: 'Yoksay ve Engelle' },
+    ],
+    'audio-video': [
+      { id: 'av-voice', label: 'Ses' },
+      { id: 'av-camera', label: 'Kamera' },
+      { id: 'av-stream', label: 'Yayın' },
+      { id: 'av-sounds', label: 'Sesler' },
+      { id: 'av-soundboard', label: 'Ses Paneli' },
+      { id: 'av-advanced', label: 'Gelişmiş' },
+    ],
+    notifications: [
+      { id: 'notif-overview', label: 'Genel Görünüm' },
+      { id: 'notif-sounds', label: 'Sesler' },
+      { id: 'notif-badges', label: 'Rozetler' },
+      { id: 'notif-email', label: 'E-posta' },
+      { id: 'notif-advanced', label: 'Gelişmiş' },
+    ],
+    keybinds: [
+      { id: 'kb-global', label: 'Global Ses Kısayolları' },
+      { id: 'kb-custom', label: 'Özel Tuş Atamaları' },
+      { id: 'kb-defaults', label: 'Varsayılan Kısayollar' },
+    ],
+  };
+
   interface DeepSettingOption {
     tabId: string;
     tabLabel: string;
     tabIcon: IconName;
+    sectionId?: string;
     title: string;
     description: string;
     keywords: string[];
@@ -40,75 +88,64 @@
 
   const ALL_SUB_SETTINGS: DeepSettingOption[] = [
     // Account
-    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', title: 'Görünür İsim & Kullanıcı Adı', description: 'Profilinizde diğer kullanıcılara görünen adınızı ve benzersiz @kullanıcı_adınızı belirleyin.', keywords: ['ad', 'isim', 'username', 'kullanıcı adı', 'display name', 'hesap', 'profil'] },
-    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', title: 'Profil Fotoğrafı (Avatar)', description: 'Yerel cihazınızdan avatar yükleyin veya kaldırın.', keywords: ['avatar', 'resim', 'fotoğraf', 'profil resmi', 'görsel', 'foto'] },
-    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', title: 'Profil Banner Görseli', description: 'Profil sayfanızın üst kısmında yer alan özel arka plan görselini belirleyin.', keywords: ['banner', 'afiş', 'kapak fotoğrafı', 'arka plan', 'resim'] },
-    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', title: 'Hakkımda / Biyografi (Bio)', description: 'Uçtan uca şifreli olarak saklanan kişisel profil biyografiniz.', keywords: ['bio', 'hakkımda', 'biyografi', 'açıklama', 'metin'] },
-    
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Görünen Ad & Benzersiz Kullanıcı Adı', description: 'Profilinizde diğer kullanıcılara görünen adınızı, benzersiz @kullanıcı_adınızı ve profil bağlantınızı yönetin.', keywords: ['görünen ad', 'benzersiz kullanıcı adı', 'profil bağlantısı', 'username', 'display name', 'hesap bilgileri'] },
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Profil Fotoğrafı & Banner Görseli', description: 'Hareketli GIF veya görsel avatar ve profil arka plan bannerı yükleyin.', keywords: ['avatar', 'banner', 'afiş', 'fotoğraf', 'gif', 'arka plan'] },
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Profil Arka Planı (Gradyan)', description: '20 hazır açık ve koyu gradyan tema ile profil kartınızın arka planını özelleştirin.', keywords: ['profil arka planı', 'gradyan', 'gradient', 'tema', 'renk', 'buzul nane', 'kuzey ışıkları'] },
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-info', title: 'Hakkımda / Biyografi', description: 'Uçtan uca şifreli olarak saklanan kişisel profil tanıtımınız.', keywords: ['bio', 'hakkımda', 'biyografi', 'açıklama'] },
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-device', title: 'Cihaz Adı, Platform & Cihaz Kimliği', description: 'Mevcut cihaz bilgileri, platform ve tek tıkla kopyalanabilir cihaz kimliği.', keywords: ['cihaz adı', 'platform', 'cihaz kimliği', 'device id', '5 sn göster', 'kopyala'] },
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-security', title: 'Kimlik Parmak İzi & Beni Hatırla', description: '5 sn göster / kopyala destekli kimlik parmak izi doğrulama ve otomatik kilit açma.', keywords: ['kimlik parmak izi', 'fingerprint', '5 sn göster', 'beni hatırla', 'auto unlock', 'oturumu kapat'] },
+    { tabId: 'account', tabLabel: 'Hesap', tabIcon: 'user', sectionId: 'account-status', title: 'Hesap Durumu & Oturum', description: 'Hesap ve uçtan uca şifreleme durumu özeti ile güvenli oturum kapatma.', keywords: ['hesap durumu', 'oturumu kapat', 'güvenlik durumu'] },
+
     // Privacy & Security
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Ekran Paylaşımı & Canlı Yayın Kalkanı', description: 'Ekran paylaşımı sırasında e-posta, parola, kurtarma anahtarları ve hassas bilgileri otomatik gizler.', keywords: ['ekran paylaşımı', 'kalkan', 'shield', 'gizleme', 'screen share', 'sansür'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Çevrimiçi Durum Gizliliği (Varlık)', description: 'Çevrimiçi durumunuzu kimlerin görebileceğini seçin: Herkes, Yalnızca Arkadaşlar veya Kimse.', keywords: ['varlık', 'presence', 'çevrimiçi', 'durum', 'kim görebilir'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Direkt Mesaj (DM) Gizliliği', description: 'Kimlerin size özel mesaj gönderebileceğini belirleyin: Herkes, Aynı Sunucudakiler, Arkadaşlar veya Kimse.', keywords: ['dm', 'direkt mesaj', 'mesaj izni', 'kimler mesaj atabilir', 'özel mesaj', 'izin'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Okundu Bilgisi (Read Receipts)', description: 'Mesajları okuduğunuzda karşı tarafa iletilen okundu bildirimi.', keywords: ['okundu', 'çift tik', 'görüldü', 'read receipts', 'tik'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Yazıyor Göstergesi (Typing Indicator)', description: 'Mesaj yazarken kanalda veya DM odasında yazıyor ibaresini gösterir.', keywords: ['yazıyor', 'yazma göstergesi', 'typing', 'yazı'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Oyun & Müzik Aktivitemi Göster', description: 'Şu an dinlediğiniz şarkı veya oynadığınız oyunun profilinizde ve üye listesinde görünmesini kontrol eder.', keywords: ['aktivite', 'oyun', 'müzik', 'spotify', 'dinliyor', 'oynuyor'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Otomatik Medya İndirme', description: 'Görsellerin ve ses dosyalarının şifresi çözülüp otomatik olarak indirilmesini sağlar.', keywords: ['medya indirme', 'otomatik yükle', 'dosya kaydet', 'indirme'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Bağlantı Önizleme (Link Preview)', description: 'Mesajlardaki web bağlantıları için güvenli SSRF korumalı önizleme oluşturur.', keywords: ['bağlantı', 'link preview', 'önizleme', 'url', 'metadata'] },
-    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', title: 'Bildirim Önizleme Gizliliği', description: 'Sistem bildirimlerinde mesaj içeriğinin görünüp görünmeyeceğini ayarlar.', keywords: ['bildirim', 'önizleme', 'notification preview', 'gizlilik', 'içerik'] },
+    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', sectionId: 'privacy-profile', title: 'Profil Gizliliği', description: 'Profilinizi ve sunucu içi detaylarınızı kimlerin görebileceğini ayarlayın.', keywords: ['profil gizliliği', 'görünürlük', 'sunucu profili', 'kim görebilir'] },
+    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', sectionId: 'privacy-call-e2ee', title: 'Arama Uçtan Uca Şifreleme (SFrame)', description: 'Sesli ve görüntülü aramalar için SFrame uçtan uca medya şifrelemesi ve doğrulama rozeti.', keywords: ['arama uçtan uca şifreleme', 'u2ee', 'e2ee', 'sframe', 'sesli arama', 'görüntülü arama'] },
+    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', sectionId: 'privacy-shield', title: 'Otomatik Ekran Paylaşımı & Canlı Yayın Kalkanı', description: 'Hassas bilgileri, e-posta/cihaz kimliklerini, parolaları, davetleri ve medyaları otomatik sansürler ve yeniden kilitler.', keywords: ['ekran paylaşımı', 'kalkan', 'shield', 'hassas bilgiler', 'e-posta', 'parola', 'kurtarma anahtarları', 'davet', 'medyaları bulanıklaştır', 'yeniden kilitleme', 'sansür maskeleme stili', 'canlı kalkan önizlemesi'] },
+    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', sectionId: 'privacy-presence', title: 'Varlık (Çevrimiçi Durum Gizliliği)', description: 'Çevrimiçi durumunuzu kimlerin görebileceğini seçin: Herkes, Yalnızca Arkadaşlar veya Kimse.', keywords: ['varlık', 'presence', 'çevrimiçi durumumu kim görebilir', 'durum'] },
+    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', sectionId: 'privacy-messages', title: 'Direkt Mesaj Gizliliği, Okundu & Yazıyor & Aktivite', description: 'DM gizliliği, okundu bildirimleri, yazıyor göstergesi ve oyun/müzik aktivite görünürlüğü.', keywords: ['direkt mesaj gizliliği', 'okundu bildirimleri', 'yazıyor göstergesi', 'oyun & müzik aktivitemi göster'] },
+    { tabId: 'privacy', tabLabel: 'Gizlilik & Güvenlik', tabIcon: 'globe-lock', sectionId: 'privacy-media', title: 'Medya & Bağlantı Önizlemeleri', description: 'Medyayı otomatik indir, SSRF korumalı bağlantı önizlemeleri ve bildirim önizlemesi.', keywords: ['medyayı otomatik indir', 'bağlantı önizlemeleri', 'bildirim önizlemesi'] },
+
+    // Messaging Permissions
+    { tabId: 'messaging-permissions', tabLabel: 'Mesajlaşma İzinleri', tabIcon: 'chat', sectionId: 'mp-content', title: 'İçerik Filtreleri & Yaş Sınırlı DM Komutları', description: 'Arkadaşlardan gelen DM, başkalarından gelen DM ve sunucu kanalları için görünürlük/engelleme ve komut filtreleri.', keywords: ['içerik filtreleri', 'dm filtre', 'sunucu kanalları', 'yaş sınırlı', 'uygulama komutları'] },
+    { tabId: 'messaging-permissions', tabLabel: 'Mesajlaşma İzinleri', tabIcon: 'chat', sectionId: 'mp-spam', title: 'Spam Filtreleri', description: 'Tüm spam içeriklerini, arkadaş olmayanlardan gelenleri filtreleme veya kapatma.', keywords: ['spam filtreleri', 'tüm spam', 'arkadaş olmayan', 'istenmeyen mesaj'] },
+    { tabId: 'messaging-permissions', tabLabel: 'Mesajlaşma İzinleri', tabIcon: 'chat', sectionId: 'mp-dm', title: 'Direkt Mesajlar & Mesaj İstekleri', description: 'Sunucu bazlı Direkt Mesajlar ve mesaj istekleri izinleri.', keywords: ['direkt mesajlar', 'mesaj istekleri', 'sunucu kapsamı', 'dm izinleri'] },
+    { tabId: 'messaging-permissions', tabLabel: 'Mesajlaşma İzinleri', tabIcon: 'chat', sectionId: 'mp-friends', title: 'Arkadaşlık İsteği İzinleri', description: 'Herkes, arkadaşların arkadaşları, sunucu üyeleri ve kişiselleştirilmiş mesaj seçenekleri.', keywords: ['arkadaşlık istekleri', 'herkes', 'arkadaşların arkadaşları', 'sunucu üyeleri', 'kişiselleştirilmiş mesajlar'] },
+    { tabId: 'messaging-permissions', tabLabel: 'Mesajlaşma İzinleri', tabIcon: 'chat', sectionId: 'mp-games', title: 'Bağlı Oyunlarda Mesajlaşma', description: 'Oyun içi arkadaş DM/davetleri ve aynı oyunu oynayanlardan DM filtreleme.', keywords: ['bağlı oyunlar', 'oyun içi dm', 'sadece oyunu oynayan', 'oyun daveti'] },
+    { tabId: 'messaging-permissions', tabLabel: 'Mesajlaşma İzinleri', tabIcon: 'chat', sectionId: 'mp-blocked', title: 'Yoksay ve Engelle Listesi', description: 'Engellenmiş ve yok sayılmış kullanıcıları yönetin veya engeli kaldırın.', keywords: ['yoksay', 'engelle', 'engelli kullanıcılar', 'yok saymayı kaldır'] },
 
     // Streamer Mode
-    { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Yayıncı Modu (Streamer Mode)', description: 'Ekran paylaşımı ve yayın esnasında hassas kimlik, kullanıcı ID ve bildirimleri otomatik sansürler.', keywords: ['yayıncı modu', 'streamer', 'sansür', 'ekran gizleme', 'live', 'yayın'] },
-    { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Ekran Paylaşımında Otomatik Etkinleştir', description: 'Ekran paylaşımı başlatıldığında yayıncı modunu otomatik olarak aktif eder.', keywords: ['otomatik etkinleştir', 'auto enable', 'ekran paylaşımı', 'screen share'] },
-    { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Ekran Paylaşımı Bitince Otomatik Kapat', description: 'Ekran paylaşımı sona erdiğinde yayıncı modunu otomatik olarak devre dışı bırakır.', keywords: ['otomatik kapat', 'auto disable', 'ekran paylaşımı', 'screen share'] },
-    { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Hesap, Kullanıcı ID ve Davetleri Gizle', description: 'E-posta, cihaz kimliği, davet linkleri ve DM içeriklerini canlı yayında maskeler.', keywords: ['id maskele', 'davet', 'dm sansür', 'gizle', 'mask'] },
-    { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Ses Katılımcıları, Bildirim & Medya Koruması', description: 'Ses kanalı katılımcılarını, bildirim seslerini/balonlarını, medyaları ve sistem log yollarını gizler.', keywords: ['ses kanalı', 'bildirim', 'medya', 'bulanıklaştır', 'log'] },
-    { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Maske Stili', description: 'Sansürleme için kullanılacak görsel maske stilini seçin: bulanık, yıldızlar veya gizlendi etiketi.', keywords: ['maske stili', 'mask style', 'bulanık', 'yıldız', 'gizlendi'] },
+    { tabId: 'streamer', tabLabel: 'Yayıncı Modu', tabIcon: 'broadcast', title: 'Yayıncı Modu & Ekran Paylaşımı Otomasyonu', description: 'Ekran paylaşımında otomatik başlat/kapat, gizlilik profilleri, canlı önizleme ve sansür stili.', keywords: ['yayıncı modu', 'streamer', 'sansür stili', 'bulanıklaştırma', 'canlı önizleme', 'ses katılımcıları', 'medya'] },
 
-    // Windows
-    { tabId: 'windows', tabLabel: 'Windows Ayarları', tabIcon: 'settings', title: 'Windows ile Otomatik Başlat', description: 'Bilgisayar açıldığında LD Chat uygulamasının otomatik olarak başlatılmasını sağlar.', keywords: ['windows', 'otomatik başlat', 'autostart', 'başlangıç', 'sistem açılış', 'boot'] },
-    { tabId: 'windows', tabLabel: 'Windows Ayarları', tabIcon: 'settings', title: 'Kapatınca Sistem Tepsisine Küçült', description: 'Pencere kapatıldığında uygulamanın sistem tepsisinde çalışmaya devam etmesini sağlar.', keywords: ['tepsi', 'tray', 'küçült', 'arka plan'] },
-    // Keybinds
-    { tabId: 'keybinds', tabLabel: 'Tuş Atamaları', tabIcon: 'key', title: 'Global Susturma / Sağırlaştırma / Bas-Konuş', description: 'Oyun içindeyken veya arka planda çalışan global kısayollar atayın.', keywords: ['tuş atama', 'kısayol', 'keybind', 'global', 'sustur', 'sağırlaştır', 'bas konuş', 'ptt'] },
     // Audio / Video
-    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Giriş & Çıkış Cihazı (Mikrofon / Hoparlör)', description: 'Sesli görüşmelerde kullanılacak mikrofon ve hoparlör/kulaklık aygıtı.', keywords: ['mikrofon', 'hoparlör', 'kulaklık', 'giriş cihazı', 'çıkış cihazı', 'ses aygıtı', 'mic'] },
-    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Kamera Aygıtı & Aynalama', description: 'Görüntülü aramalarda kullanılacak kamera donanımı ve ayna modu tercihi.', keywords: ['kamera', 'video', 'ayna', 'mirror', 'webcam', 'görüntü', 'camera'] },
-    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Ekran Paylaşımı Kalitesi', description: 'Varsayılan yayın çözünürlüğünü ve kare hızını ayarlayın (Kaynak/1080p/720p, 30/60 FPS).', keywords: ['ekran paylaşımı', 'çözünürlük', 'kalite', 'kare hızı', 'fps', '1080p', '720p'] },
-    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Yapay Zeka Gürültü Engelleme', description: 'Arka plan gürültülerini, klavye ve fan seslerini filtreler.', keywords: ['gürültü engelleme', 'noise suppression', 'filtre', 'rnnoise', 'temizleme'] },
-    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Yankı Engelleme (Echo Cancellation)', description: 'Hoparlörden mikrofona geri dönen ses döngüsünü engeller.', keywords: ['yankı engelleme', 'echo', 'eko', 'döngü'] },
-    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', title: 'Bas-Konuş (Push to Talk)', description: 'Yalnızca belirlenen kısayol tuşuna basıldığında mikrofonu açar.', keywords: ['bas konuş', 'ptt', 'push to talk', 'tuş', 'kısayol'] },
+    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', sectionId: 'av-voice', title: 'Mikrofon, Hoparlör, Giriş Profili & Hassasiyet', description: 'Ses İzolasyonu, Stüdyo ve Özel profilleri, otomatik/manuel giriş hassasiyeti, bas-konuş ve mikrofon testi.', keywords: ['mikrofon', 'hoparlör', 'giriş profili', 'ses izolasyonu', 'stüdyo', 'özel', 'giriş duyarlılığı', 'bas-konuş', 'mikrofon testi'] },
+    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', sectionId: 'av-voice', title: 'Yapay Zeka Gürültü Bastırma, AEC & AGC', description: 'DeepFilterNet3 / RNNoise AI gürültü bastırma, yankı iptali (AEC) ve otomatik ses seviyesi (AGC).', keywords: ['gürültü bastırma', 'rnnoise', 'deepfilternet', 'aec', 'yankı iptali', 'agc', 'otomatik ses seviyesi'] },
+    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', sectionId: 'av-camera', title: 'Kamera, Kalite, Aynalama & Önizleme', description: 'Kamera seçimi, uyarlanabilir kalite profilleri, yatay aynalama ve canlı kamera testi.', keywords: ['kamera', 'kamera kalitesi', 'aynala', 'önizleme', 'webcam'] },
+    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', sectionId: 'av-stream', title: 'Varsayılan Yayın Kalitesi', description: 'Ekran paylaşımı çözünürlük ve FPS seçimi (Kaynak/1080p/720p, 30/60 FPS).', keywords: ['yayın', 'ekran paylaşımı', 'varsayılan yayın kalitesi', '1080p', '60 fps'] },
+    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', sectionId: 'av-sounds', title: 'Ses Efektleri & Efekt Test Düğmeleri', description: 'Katıl, Ayrıl, Taşın, Sustur, Aç, Sağırlaş, Duy, Yayın Başla/Durdur ve Mesaj ses efektlerini test edin.', keywords: ['ses efektleri', 'efekt test', 'katıl', 'ayrıl', 'taşın', 'sustur', 'sağırlaş', 'yayın başla'] },
+    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', sectionId: 'av-soundboard', title: 'Ses Paneli & Kanal Giriş Sesleri', description: 'Gelen ses paneli ses seviyesi, sunucu seçici ve kanal giriş sesi (Yok dahil).', keywords: ['ses paneli', 'soundboard', 'kanal giriş sesi', 'giriş sesi'] },
+    { tabId: 'audio-video', tabLabel: 'Ses & Görüntü', tabIcon: 'mic', sectionId: 'av-advanced', title: 'Gelişmiş Ses & Ayarları Sıfırla', description: 'Zayıflatma, donanım hızlandırma, tanılama, ses alt sistemi ve tüm ses/görüntü ayarlarını sıfırlama.', keywords: ['gelişmiş', 'zayıflatma', 'donanım hızlandırma', 'sıfırla', 'hata bulma'] },
+
+    // Keybinds
+    { tabId: 'keybinds', tabLabel: 'Tuş Atamaları', tabIcon: 'key', sectionId: 'kb-global', title: 'Global Ses Kısayolları', description: 'Mikrofonu Sustur / Aç, Sağırlaştır / Aç ve Bas-Konuş (Push-to-Talk) global kısayolları.', keywords: ['global', 'sustur', 'sağırlaştır', 'bas-konuş', 'ptt', 'tuş atama'] },
+    { tabId: 'keybinds', tabLabel: 'Tuş Atamaları', tabIcon: 'key', sectionId: 'kb-custom', title: 'Özel Tuş Atamaları (+ Bir Tuş Ata)', description: 'Kendi eylem ve tuş kombinasyonlarınızı ekleyin, açıp kapatın veya silin.', keywords: ['özel tuş atamaları', 'bir tuş ata', 'kısayol ekle', 'kombinasyon'] },
+    { tabId: 'keybinds', tabLabel: 'Tuş Atamaları', tabIcon: 'key', sectionId: 'kb-defaults', title: 'Varsayılan Klavye Kısayolları Rehberi', description: 'Genel, Mesajlar, Gezinme, Sohbet ve Ses & Görüntü için yerleşik uygulama kısayolları.', keywords: ['varsayılan kısayollar', 'genel', 'mesajlar', 'gezinme', 'sohbet', 'klavye'] },
 
     // Notifications
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Masaüstü Bildirimleri', description: 'Uygulama arka plandayken işletim sistemi bildirimlerini gösterir.', keywords: ['masaüstü bildirim', 'desktop notification', 'açılır pencere', 'uyarı'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Sadece Bahsetmeler (Mention Only)', description: 'Yalnızca doğrudan bahsetildiğinizde bildirim gösterir.', keywords: ['bahsetme', 'mention only', 'sadece mention', 'bildirim'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Sesli Uyarılar (Mesaj & Bahsetme)', description: 'Yeni mesaj veya etiketleme geldiğinde hafif ses efektleri çalar.', keywords: ['sesli uyarı', 'mesaj sesi', 'bahsetme sesi', 'notification sound', 'ses'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Rahatsız Etme Modunda Sessize Al', description: 'DND durumundayken bildirim seslerini ve açılır pencereleri bastırır.', keywords: ['dnd', 'rahatsız etme', 'sessiz', 'do not disturb'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Mesaj Sesi Seviyesi', description: 'Yeni mesaj bildirimlerini ne kadar sesli alacağınızı ayarlayın.', keywords: ['ses seviyesi', 'volume', 'mesaj sesi', 'sound level'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Bahsetme Sesi Seviyesi', description: 'Etiketlendiğinizde duyulacak bildirim sesi seviyesi.', keywords: ['bahsetme sesi', 'mention sound', 'ses seviyesi'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Arkadaşlık İsteği Sesi', description: 'Yeni arkadaşlık isteklerinde duyulacak bildirim sesi.', keywords: ['arkadaşlık isteği', 'friend request', 'ses'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Arama Bildirimi Sesi', description: 'Gelen ses veya görüntü aramasında duyulacak bildirim sesi.', keywords: ['arama', 'call', 'ses', 'bildirim'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Genel Ses Seviyesi', description: 'Tüm bildirim seslerinin genel ses seviyesi ayarı.', keywords: ['ses seviyesi', 'volume', 'genel ses', 'master'] },
-    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', title: 'Test Bildirimi', description: 'Bildirim ayarlarınızın doğru çalıştığını test etmek için örnek bildirim gönderir.', keywords: ['test', 'deneme', 'örnek bildirim', 'test notification'] },
+    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', sectionId: 'notif-overview', title: 'Genel Görünüm & Masaüstü Bildirimleri', description: 'Bildirim önizlemesi, masaüstü bildirimleri, @mention filtresi, DND susturma, görev çubuğu yanıp sönme, yayın, arkadaş ve tepki bildirimleri.', keywords: ['genel görünüm', 'masaüstü bildirim', 'önizleme', 'mention', 'dnd', 'görev çubuğu', 'yayın başlangıcı', 'çevrimiçi arkadaşlar', 'etkinlikler', 'tepki'] },
+    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', sectionId: 'notif-sounds', title: 'Bildirim Sesleri & Tonları', description: 'Tüm sesleri kapatma, ana bildirim sesi, seviye, okunan kanal mesajı, gelen çaldırma ve tek tek Dinle testleri.', keywords: ['sesler', 'ana bildirim sesi', 'ses seviyesi', 'dinle', 'okunan kanal', 'çaldırma sesi', 'tüm bildirim seslerini kapat'] },
+    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', sectionId: 'notif-badges', title: 'Okunmamış Mesaj Rozetleri', description: 'Sunucu, kanal ve uygulama simgesi üzerindeki okunmamış mesaj sayısı rozetleri.', keywords: ['rozetler', 'okunmamış mesaj rozeti', 'sayaç', 'badge'] },
+    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', sectionId: 'notif-email', title: 'E-posta Bildirim Tercihleri', description: 'Kaçırılan mesaj özetleri, güvenlik uyarıları ve ürün güncellemeleri.', keywords: ['e-posta', 'email', 'özet', 'güvenlik uyarıları'] },
+    { tabId: 'notifications', tabLabel: 'Bildirimler', tabIcon: 'bell', sectionId: 'notif-advanced', title: 'Gelişmiş Bildirimler & Örnek Bildirim', description: 'Bekleme süresi, alt başlık yanıtları ve Örnek Bildirim Gönder testi.', keywords: ['gelişmiş', 'örnek bildirim gönder', 'bekleme süresi', 'thread'] },
 
-    // Security
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Parola Değiştirme', description: 'Hesap anahtar kasanızın şifreleme parolasını güncelleyin.', keywords: ['parola', 'şifre değiştir', 'password', 'güvenlik', 'kasa'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Kurtarma Kodu (Emergency Kit)', description: 'Cihaz kayıplarında hesabınızı geri yüklemek için gerekli kurtarma kodu.', keywords: ['kurtarma kodu', 'recovery code', 'yedek', 'emergency', 'kelimeler'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Parola Sızıntısı Kontrolü', description: 'Parolanızın bilinen veri sızıntılarında yer alıp almadığını k-anonymity ile kontrol eder.', keywords: ['parola sızıntısı', 'password leak', 'haveibeenpwned', 'sızıntı kontrolü'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Aktif Cihazlar & Oturumlar', description: 'Hesabınızın açık olduğu tüm bağlı cihazları görüntüleyin ve oturumlarını sonlandırın.', keywords: ['cihazlar', 'oturumlar', 'sessions', 'bağlı aygıtlar', 'çıkış'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Otomatik Kilit Açma (Auto Unlock)', description: 'Bu cihazda güvenli depolama ile parola sormadan anında giriş yapın.', keywords: ['otomatik giriş', 'auto unlock', 'parola sorma', 'hızlı'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Güvenilir Alan Adları', description: 'Harici bağlantıları sormadan veya uyarıyla açma davranışını yönetin.', keywords: ['güvenilir alan', 'trusted domain', 'bağlantı yönlendirme'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Verileri Dışa Aktar', description: 'Mesaj geçmişinizi ve hesap verilerinizi şifreli olarak dışa aktarın.', keywords: ['dışa aktar', 'export', 'veri aktarım', 'yedekleme'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Verileri İçe Aktar', description: 'Daha önce dışa aktarılmış şifreli veri yedeklerini geri yükleyin.', keywords: ['içe aktar', 'import', 'geri yükle', 'yedek geri yükleme'] },
-    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Tüm Verileri Temizle', description: 'Yerel depolanan tüm mesaj geçmişini, anahtarları ve önbelleği kalıcı olarak siler.', keywords: ['temizle', 'clear', 'sil', 'veri temizleme', 'sifırla'] },
-
-    // About
-    { tabId: 'about', tabLabel: 'Hakkında', tabIcon: 'info', title: 'LD Chat Sürümü & Güncellemeler', description: 'Tek tıkla güncelleme, otomatik denetim, sürüm notları ve lisans bilgileri.', keywords: ['sürüm', 'güncelleme', 'update', 'güncelle ve kur', 'otomatik denetim', 'sürüm notu', 'hakkında', 'lisans', 'versiyon'] },
-
-    // Developer
-    { tabId: 'developer', tabLabel: 'Geliştirici', tabIcon: 'terminal', title: 'Geliştirici Modu', description: 'Bot panelini ve sağ tık menülerindeki "ID kopyala" seçeneklerini açar.', keywords: ['geliştirici modu', 'dev mode', 'developer', 'id kopyala', 'terminal'] },
-    { tabId: 'developer', tabLabel: 'Geliştirici', tabIcon: 'terminal', title: 'Bot Yönetimi', description: 'Bot oluştur, token yenile, .env kopyala, sunucuya ekle veya botu sil.', keywords: ['bot', 'bot oluştur', 'token', 'env', '.env', 'bot id', 'davet', 'api', 'entegrasyon'] },
+    // Windows, Security, Developer, About
+    { tabId: 'windows', tabLabel: 'Windows Ayarları', tabIcon: 'settings', title: 'Windows ile Otomatik Başlat & Sistem Tepsisi', description: 'Bilgisayar açılışında başlatma ve kapatınca sistem tepsisine küçültme.', keywords: ['windows', 'otomatik başlat', 'autostart', 'tepsi', 'tray'] },
+    { tabId: 'security', tabLabel: 'Güvenlik', tabIcon: 'shield', title: 'Parola, Kurtarma Kodu, Aktif Oturumlar & Yedekleme', description: 'Parola değiştirme, sızıntı kontrolü, kurtarma kodu, bağlı cihazlar, dışa/içe aktarma ve veri temizleme.', keywords: ['parola', 'kurtarma kodu', 'sızıntı', 'oturumlar', 'cihazlar', 'güvenilir alan adları', 'dışa aktar', 'içe aktar'] },
+    { tabId: 'developer', tabLabel: 'Geliştirici', tabIcon: 'terminal', title: 'Geliştirici Modu & Bot Yönetimi', description: 'Geliştirici modu, bot oluşturma, token ve entegrasyon yönetimi.', keywords: ['geliştirici', 'bot', 'token', 'api', 'id kopyala'] },
+    { tabId: 'about', tabLabel: 'Hakkında', tabIcon: 'info', title: 'LD Chat Sürümü, Güncellemeler & Lisans', description: 'Uygulama sürümü, tek tıkla güncelleme ve açık kaynak lisans bilgileri.', keywords: ['hakkında', 'sürüm', 'güncelleme', 'lisans'] },
   ];
 
   let searchQuery = $state('');
+  let activeSectionId = $state<string | null>(null);
+  let contentEl = $state<HTMLDivElement | null>(null);
 
   const deepSearchResults = $derived(
     searchQuery.trim()
@@ -125,7 +162,7 @@
 
   const GROUPS: Array<{ label: string; ids: string[] }> = [
     { label: 'Profil', ids: ['account'] },
-    { label: 'Tercihler', ids: ['privacy', 'streamer', 'audio-video', 'keybinds', 'notifications'] },
+    { label: 'Tercihler', ids: ['privacy', 'messaging-permissions', 'streamer', 'audio-video', 'keybinds', 'notifications'] },
     { label: 'Sistem', ids: ['windows', 'security', 'developer', 'about'] },
   ];
 
@@ -158,9 +195,31 @@
     if (e.target === overlayEl) uiStore.closeModal();
   }
 
-  function jumpToSetting(tabId: string) {
+  async function scrollToSection(sectionId: string) {
+    activeSectionId = sectionId;
+    await tick();
+    const target = contentEl?.querySelector(`#${CSS.escape(sectionId)}`) as HTMLElement | null;
+    target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function selectTab(tabId: string) {
+    searchQuery = '';
+    const subs = TAB_SUBSECTIONS[tabId];
+    activeSectionId = subs?.[0]?.id ?? null;
+    uiStore.setSettingsTab(tabId);
+    if (contentEl) contentEl.scrollTop = 0;
+  }
+
+  async function jumpToSetting(tabId: string, sectionId?: string) {
     uiStore.setSettingsTab(tabId);
     searchQuery = '';
+    if (sectionId) {
+      await tick();
+      await scrollToSection(sectionId);
+    } else {
+      activeSectionId = TAB_SUBSECTIONS[tabId]?.[0]?.id ?? null;
+      if (contentEl) contentEl.scrollTop = 0;
+    }
   }
 </script>
 
@@ -205,24 +264,43 @@
           {#each tabs.filter(t => group.ids.includes(t.id)) as tab (tab.id)}
             {@const matchCount = deepSearchResults.filter(r => r.tabId === tab.id).length}
             {@const hasMatches = !searchQuery.trim() || matchCount > 0}
+            {@const isActiveTab = !searchQuery && ui.settingsTab === tab.id}
+            {@const subs = TAB_SUBSECTIONS[tab.id]}
             <button
+              type="button"
               class="veil-settings-nav-item"
-              class:active={!searchQuery && ui.settingsTab === tab.id}
+              class:active={isActiveTab}
               class:dimmed={searchQuery.trim() && !hasMatches}
-              aria-current={!searchQuery && ui.settingsTab === tab.id ? 'page' : undefined}
-              onclick={() => { searchQuery = ''; uiStore.setSettingsTab(tab.id); }}
+              aria-current={isActiveTab ? 'page' : undefined}
+              onclick={() => selectTab(tab.id)}
             >
-              <span class="veil-settings-nav-icon" aria-hidden="true"><Icon name={tab.icon} size={18} /></span>
+              <span class="veil-settings-nav-icon" aria-hidden="true"><Icon name={tab.icon} size={17} /></span>
               <span class="veil-settings-nav-label">{tab.label}</span>
               {#if searchQuery.trim() && matchCount > 0}
                 <span class="veil-nav-match-pill">{matchCount}</span>
               {/if}
             </button>
+
+            {#if isActiveTab && subs && subs.length > 0}
+              <div class="veil-settings-subnav" role="group" aria-label="{tab.label} alt bölümleri">
+                {#each subs as sub (sub.id)}
+                  <button
+                    type="button"
+                    class="veil-settings-subnav-item"
+                    class:active={activeSectionId === sub.id}
+                    onclick={() => void scrollToSection(sub.id)}
+                  >
+                    <span class="veil-subnav-dot" aria-hidden="true"></span>
+                    <span>{sub.label}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
           {/each}
         {/each}
       </nav>
 
-      <div class="veil-settings-content" tabindex="-1">
+      <div class="veil-settings-content" bind:this={contentEl} tabindex="-1">
         <button
           type="button"
           class="btn-icon veil-settings-close-btn"
@@ -246,7 +324,7 @@
               </div>
             {:else}
               <div class="veil-search-results-list">
-                {#each deepSearchResults as res}
+                {#each deepSearchResults as res (res.tabId + res.title)}
                   <div class="veil-search-result-card">
                     <div class="veil-search-card-meta">
                       <span class="veil-search-tab-pill">
@@ -259,7 +337,7 @@
                     <button
                       type="button"
                       class="btn btn-secondary btn-sm"
-                      onclick={() => jumpToSetting(res.tabId)}
+                      onclick={() => void jumpToSetting(res.tabId, res.sectionId)}
                     >
                       <span>Ayara Git</span>
                       <Icon name="arrow-right" size={14} />
@@ -273,6 +351,8 @@
           <AccountSettings />
         {:else if ui.settingsTab === 'privacy'}
           <PrivacySettings />
+        {:else if ui.settingsTab === 'messaging-permissions'}
+          <MessagingPermissionsSettings />
         {:else if ui.settingsTab === 'streamer'}
           <StreamerSettings />
         {:else if ui.settingsTab === 'audio-video'}
@@ -299,8 +379,8 @@
 
 <style>
   .veil-settings-modal {
-    max-width: 920px;
-    height: min(700px, 86dvh);
+    max-width: 1020px;
+    height: min(760px, 88dvh);
   }
   .veil-settings-modal :global(.veil-modal-body) { display: none; }
   .veil-settings-content {
@@ -311,9 +391,9 @@
     top: 0;
     float: right;
     z-index: 4;
-    width: 30px;
-    height: 30px;
-    border-radius: var(--radius-md);
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-full);
     border: 1px solid var(--veil-border-subtle);
     background: var(--veil-bg-elevated);
     color: var(--veil-text-secondary);
@@ -323,30 +403,77 @@
     border-color: var(--veil-border-default);
   }
   .veil-settings-nav-item {
-    height: 40px;
+    height: 36px;
     padding: 0 var(--space-3);
     display: flex;
     align-items: center;
-    gap: var(--space-3);
+    gap: var(--space-2);
     width: 100%;
     border: none;
     background: transparent;
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     cursor: pointer;
-    font-size: var(--text-base);
+    font-size: var(--text-sm);
+    font-weight: 500;
     font-family: var(--font-sans);
     color: var(--veil-text-secondary);
-    transition: background var(--t-fast), color var(--t-fast), transform var(--t-fast);
+    transition: background var(--t-fast), color var(--t-fast);
     margin-bottom: 2px;
     position: relative;
     text-align: left;
   }
   .veil-settings-nav-item:hover {
-    background: var(--veil-bg-surface);
+    background: var(--veil-bg-elevated);
     color: var(--veil-text-primary);
+  }
+  .veil-settings-nav-item.active {
+    background: var(--veil-brand-subtle);
+    color: var(--veil-text-primary);
+    font-weight: 600;
   }
   .veil-settings-nav-item.dimmed {
     opacity: 0.45;
+  }
+  .veil-settings-subnav {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin: 2px 0 6px 14px;
+    padding-left: 10px;
+    border-left: 1px solid var(--veil-border-subtle);
+  }
+  .veil-settings-subnav-item {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 5px 8px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--veil-text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--t-fast), color var(--t-fast);
+  }
+  .veil-settings-subnav-item:hover {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--veil-text-primary);
+  }
+  .veil-settings-subnav-item.active {
+    color: var(--veil-brand);
+    background: color-mix(in srgb, var(--veil-brand) 10%, transparent);
+    font-weight: 600;
+  }
+  .veil-subnav-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.7;
+    flex-shrink: 0;
   }
   .veil-nav-match-pill {
     font-size: 10px;
@@ -357,15 +484,15 @@
     color: #fff;
   }
   .veil-settings-nav-icon {
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
     background: transparent;
-    transition: background var(--t-fast);
+    transition: background var(--t-fast), color var(--t-fast);
   }
   .veil-settings-nav-item.active .veil-settings-nav-icon {
     background: var(--veil-brand);
@@ -379,8 +506,10 @@
     text-overflow: ellipsis;
   }
   .veil-settings-section-label {
-    padding-top: var(--space-4);
-    padding-bottom: var(--space-2);
+    padding-top: var(--space-3);
+    padding-bottom: var(--space-1);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
   }
   .veil-settings-section-label:first-child { padding-top: 0; }
 
@@ -390,9 +519,9 @@
     gap: var(--space-2);
     padding: 0 var(--space-3);
     margin-bottom: var(--space-2);
-    background: var(--veil-bg-surface);
+    background: var(--veil-bg-elevated);
     border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     color: var(--veil-text-muted);
     transition: border-color var(--t-fast);
   }
@@ -407,7 +536,7 @@
     color: var(--veil-text-primary);
     font-size: var(--text-sm);
     font-family: var(--font-sans);
-    padding: var(--space-2) 0;
+    padding: 7px 0;
     outline: none;
   }
   .veil-settings-search-input::placeholder {
@@ -447,15 +576,15 @@
     justify-content: space-between;
     gap: var(--space-4);
     padding: var(--space-4);
-    background: var(--veil-bg-surface);
+    background: var(--veil-bg-elevated);
     border: 1px solid var(--veil-border-subtle);
-    border-radius: var(--radius-xl);
+    border-radius: var(--radius-lg);
     transition: all 0.15s ease;
   }
 
   .veil-search-result-card:hover {
-    border-color: var(--veil-brand-border, rgba(88, 101, 242, 0.4));
-    background: var(--veil-bg-elevated);
+    border-color: var(--veil-brand);
+    background: var(--veil-bg-surface);
   }
 
   .veil-search-card-meta {

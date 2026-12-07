@@ -164,7 +164,9 @@
       </div>
       <span class="veil-sim-badge" class:live={$streamerMode.enabled}>
         <span class="veil-sim-dot"></span>
-        {$streamerMode.enabled ? 'Sansür Aktif' : 'Normal Görünüm'}
+        {$streamerMode.enabled
+          ? `Sansür Aktif · ${maskStyles.find((m) => m.id === $streamerMode.maskStyle)?.label ?? ''}`
+          : `Normal Görünüm · ${maskStyles.find((m) => m.id === $streamerMode.maskStyle)?.label ?? ''}`}
       </span>
     </div>
 
@@ -217,7 +219,7 @@
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Kullanıcı & Cihaz Kimliklerini Gizle</div>
-          <div class="veil-settings-row-desc">Benzersiz kullanıcı ID'leri, parmak izleri ve UUID'ler.</div>
+          <div class="veil-settings-row-desc">Benzersiz kullanıcı ID'leri, parmak izleri ve benzersiz kimlik kodları.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideUserIds}
@@ -229,7 +231,7 @@
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Davet Bağlantılarını Gizle</div>
-          <div class="veil-settings-row-desc">Topluluk davet linkleri ve özel vanity URL'ler.</div>
+          <div class="veil-settings-row-desc">Topluluk davet linkleri ve özel bağlantılar.</div>
         </div>
         <Toggle
           checked={$streamerMode.hideInviteLinks}
@@ -289,7 +291,7 @@
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Medya & Ekleri Bulanıklaştır</div>
-          <div class="veil-settings-row-desc">Resim ve video ekleri hover'a kadar sansürlü kalır.</div>
+          <div class="veil-settings-row-desc">Resim ve video ekleri fareyle üzerine gelinene kadar sansürlü kalır.</div>
         </div>
         <Toggle
           checked={$streamerMode.blurMediaAttachments}
@@ -531,6 +533,7 @@
   .veil-mask-pill.active {
     border-color: var(--veil-brand);
     background: var(--veil-brand-subtle);
+    box-shadow: 0 0 0 1px var(--veil-brand);
   }
 
   .veil-mask-pill-label {
@@ -547,7 +550,12 @@
   }
 
   .style-blur {
-    filter: blur(3px);
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--veil-text-primary);
+    filter: blur(1.6px);
     user-select: none;
   }
 

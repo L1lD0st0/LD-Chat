@@ -50,13 +50,16 @@
 
   const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
   const isAnimated = $derived(!!resolvedSrc && isAnimatedGifUrl(resolvedSrc));
-  const showAnimated = $derived(isAnimated && (animate || hoverAnimated));
   const directPublicSrc = $derived(
     hash && typeof hash === 'string' && !/^(data:|https?:)/.test(hash.trim())
       ? `${PUBLIC_BANNER_BASE}/${encodeURIComponent(hash.trim())}`
       : null,
   );
-  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : (stillSrc ?? directPublicSrc));
+  // When animate={true}, render the animated source directly on the primary <img>
+  // without swapping through a static still frame first.
+  const baseSrc = $derived(animate ? (resolvedSrc ?? directPublicSrc) : (stillSrc ?? directPublicSrc));
+  const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : baseSrc);
+  const showHoverAnimated = $derived(!animate && isAnimated && hoverAnimated && !!resolvedSrc && resolvedSrc !== displaySrc);
 
   /** Current image failed to decode: re-ask the backend once (cache-busted),
    *  then fall back to the last image that did load. The hash is never cleared. */
@@ -165,7 +168,7 @@
       onload={() => { if (!imgBroken) lastGoodSrc = displaySrc; }}
       onerror={handleImgError}
     />
-    {#if showAnimated}
+    {#if showHoverAnimated}
       <img
         src={resolvedSrc}
         alt=""
@@ -222,6 +225,11 @@
     opacity: 1;
     z-index: var(--z-base);
     transition: opacity 0.2s ease;
+  }
+  .veil-banner-wrapper img.veil-banner-anim {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--z-base) + 1);
   }
   .veil-banner-gradient {
     position: absolute;

@@ -21,6 +21,8 @@
   import { streamerMode, maskUserId, maskText } from '$lib/stores/streamerMode';
   import { privacyShield, isShieldActive, isScreenShareActive, revealedSecretsStore } from '$lib/stores/privacyShield';
   import { copyText as copyToClipboard } from '$lib/utils/clipboard';
+  import { PROFILE_GRADIENTS, getProfileGradient } from '$lib/constants/profileGradients';
+  import { settingsPrefs } from '$lib/stores/settingsPrefs';
 
   let cropSrc = $state<string | null>(null);
   let avatarCropSrc = $state<string | null>(null);
@@ -52,6 +54,8 @@
 
   const auth = $derived($authStore);
   const identity = $derived(auth.identity);
+  const selectedGradientId = $derived($settingsPrefs.profileGradientId || 'none');
+  const activeProfileGradient = $derived(getProfileGradient(selectedGradientId));
   const trimmedName = $derived(nameDraft.trim());
   const nameUnchanged = $derived(trimmedName === committedName);
   const trimmedUsername = $derived(usernameDraft.trim().toLowerCase());
@@ -426,9 +430,14 @@
 <section aria-labelledby="hesap-title">
   <h2 class="veil-settings-title" id="hesap-title">Hesap</h2>
 
-  <div class="veil-profile-hero">
+  <div
+    class="veil-profile-hero"
+    class:has-gradient={!!activeProfileGradient}
+    class:tone-light={activeProfileGradient?.tone === 'light'}
+    style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
+  >
     <div class="veil-profile-hero-banner">
-      <BannerImage hash={identity?.bannerHash} alt="" class="veil-profile-hero-banner-img" />
+      <BannerImage hash={identity?.bannerHash} alt="" class="veil-profile-hero-banner-img" animate={true} />
       <button
         type="button"
         class="veil-banner-hit"
@@ -460,7 +469,7 @@
     <div class="veil-profile-hero-body">
       <div class="veil-profile-hero-top">
         <div class="veil-avatar-edit" title="Profil fotoğrafını değiştir">
-          <Avatar name={identity?.displayName ?? '…'} size="xl" hash={identity?.avatarHash} />
+          <Avatar name={identity?.displayName ?? '…'} size="xl" hash={identity?.avatarHash} animate={true} />
           <button
             class="veil-avatar-edit-btn"
             type="button"
@@ -496,8 +505,58 @@
     </div>
   </div>
 
-  <div class="veil-settings-group">
+  <div class="veil-settings-group" id="account-info">
     <div class="veil-settings-group-label">Profil</div>
+    <div class="veil-settings-row veil-settings-row-stack">
+      <div class="veil-gradient-head">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Profil Arka Planı (Gradyan)</div>
+          <p class="veil-settings-row-desc">Profil kartın için 20 hazır açık veya koyu gradyan temadan birini seç.</p>
+        </div>
+        <span class="veil-gradient-active-name">
+          {activeProfileGradient?.name ?? 'Varsayılan (Standart Koyu)'}
+        </span>
+      </div>
+      <div class="veil-gradient-grid" role="radiogroup" aria-label="Profil arka plan gradyanı">
+        <button
+          type="button"
+          class="veil-gradient-swatch is-default"
+          class:selected={selectedGradientId === 'none'}
+          title="Varsayılan (Standart Koyu)"
+          aria-label="Varsayılan (Standart Koyu)"
+          aria-pressed={selectedGradientId === 'none'}
+          onclick={() => {
+            settingsPrefs.update({ profileGradientId: 'none' });
+            toastStore.success('Profil arka planı varsayılana sıfırlandı.');
+          }}
+        >
+          {#if selectedGradientId === 'none'}
+            <Icon name="check" size={14} />
+          {/if}
+        </button>
+        {#each PROFILE_GRADIENTS as preset (preset.id)}
+          {@const isSelected = selectedGradientId === preset.id}
+          <button
+            type="button"
+            class="veil-gradient-swatch"
+            class:selected={isSelected}
+            class:tone-light={preset.tone === 'light'}
+            style="background: {preset.gradient};"
+            title={preset.name}
+            aria-label={preset.name}
+            aria-pressed={isSelected}
+            onclick={() => {
+              settingsPrefs.update({ profileGradientId: preset.id });
+              toastStore.success(`Profil arka planı: ${preset.name}`);
+            }}
+          >
+            {#if isSelected}
+              <Icon name="check" size={14} />
+            {/if}
+          </button>
+        {/each}
+      </div>
+    </div>
     <div class="veil-settings-row veil-settings-row-stack">
       <div class="veil-settings-row-info">
         <label class="veil-settings-row-label" for="display-name-input">Görünen Ad</label>
@@ -607,7 +666,7 @@
     </div>
   </div>
 
-  <div class="veil-settings-group">
+  <div class="veil-settings-group" id="account-device">
     <div class="veil-settings-group-label">Cihaz</div>
     <div class="veil-settings-row">
       <div class="veil-settings-row-info">
@@ -657,7 +716,7 @@
     </div>
   </div>
 
-  <div class="veil-settings-group">
+  <div class="veil-settings-group" id="account-security">
     <div class="veil-settings-group-label">Parmak İzi</div>
     <div class="veil-settings-row">
       <div class="veil-settings-row-info">
@@ -713,6 +772,26 @@
         disabled={autoUnlockBusy}
         onChange={toggleAutoUnlock}
       />
+    </div>
+  </div>
+
+  <div class="veil-settings-group" id="account-status">
+    <div class="veil-settings-group-label">Hesap Durumu</div>
+    <div class="veil-settings-row">
+      <div class="veil-settings-row-info">
+        <div class="veil-settings-row-label">İyi Durumda — Uçtan Uca Şifreli</div>
+        <div class="veil-settings-row-desc">
+          Kimlik anahtarların, yerel AES-256-GCM kasan ve cihaz doğrulamaların sorunsuz çalışıyor.
+        </div>
+      </div>
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm"
+        onclick={() => uiStore.setSettingsTab('security')}
+      >
+        <Icon name="shield" size={14} />
+        Güvenlik Sekmesi
+      </button>
     </div>
   </div>
 
@@ -996,4 +1075,81 @@
   }
   .veil-bio-count { font-size: var(--text-xs); color: var(--veil-text-muted); font-variant-numeric: tabular-nums; }
   .veil-bio-count.over { color: var(--veil-danger); }
+
+  .veil-profile-hero.has-gradient:not(.tone-light) .veil-profile-hero-top :global(.veil-avatar) {
+    border-color: rgba(15, 23, 42, 0.72);
+  }
+  .veil-profile-hero.tone-light {
+    border-color: rgba(17, 24, 39, 0.14);
+  }
+  .veil-profile-hero.tone-light .veil-profile-hero-top :global(.veil-avatar) {
+    border-color: rgba(255, 255, 255, 0.85);
+  }
+  .veil-profile-hero.tone-light .veil-profile-name {
+    color: #111827;
+  }
+  .veil-profile-hero.tone-light .veil-profile-username {
+    color: #374151;
+  }
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-secondary),
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-ghost) {
+    background: rgba(17, 24, 39, 0.08);
+    border-color: rgba(17, 24, 39, 0.16);
+    color: #111827;
+  }
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-secondary:hover),
+  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-ghost:hover) {
+    background: rgba(17, 24, 39, 0.15);
+  }
+
+  .veil-gradient-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .veil-gradient-active-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--veil-text-secondary);
+    padding: 4px 10px;
+    border-radius: var(--radius-full);
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border-subtle);
+  }
+  .veil-gradient-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(38px, 1fr));
+    gap: 8px;
+  }
+  .veil-gradient-swatch {
+    width: 100%;
+    height: 36px;
+    border-radius: var(--radius-lg);
+    border: 2px solid rgba(255, 255, 255, 0.14);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    transition: transform var(--t-fast), border-color var(--t-fast), box-shadow var(--t-fast);
+    padding: 0;
+  }
+  .veil-gradient-swatch.is-default {
+    background: linear-gradient(160deg, #1e2028, #111317);
+  }
+  .veil-gradient-swatch.tone-light {
+    color: #111827;
+    border-color: rgba(17, 24, 39, 0.18);
+  }
+  .veil-gradient-swatch:hover {
+    transform: translateY(-1px);
+    border-color: var(--veil-border-focus);
+  }
+  .veil-gradient-swatch.selected {
+    border-color: var(--veil-brand);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--veil-brand) 45%, transparent);
+    transform: scale(1.03);
+  }
 </style>

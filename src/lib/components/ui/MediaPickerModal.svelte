@@ -92,7 +92,7 @@
             <Icon name="upload" size={22} />
           </div>
           <span class="veil-mp-card-title">Görsel Yükle</span>
-          <span class="veil-mp-card-sub">PNG, JPG veya WEBP seç</span>
+          <span class="veil-mp-card-sub">PNG, JPG, GIF veya WEBP seç</span>
         </button>
 
         <button

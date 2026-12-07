@@ -1759,10 +1759,11 @@ textarea,
 }
 
 .veil-settings-nav {
-  width: 220px;
+  width: 244px;
   flex-shrink: 0;
   padding: var(--space-3) var(--space-3);
   overflow-y: auto;
+  background: var(--veil-bg-surface);
   border-right: 1px solid var(--veil-border-subtle);
 }
 
@@ -1779,7 +1780,7 @@ textarea,
   margin-bottom: 2px;
 }
 .veil-settings-nav-item:hover {
-  background: var(--veil-bg-surface);
+  background: var(--veil-bg-elevated);
   color: var(--veil-text-primary);
 }
 .veil-settings-nav-item.active {
@@ -1800,19 +1801,25 @@ textarea,
 .veil-settings-content {
   flex: 1;
   overflow-y: auto;
-  padding: var(--space-8) var(--space-8);
-  max-width: 680px;
+  padding: var(--space-6) var(--space-8);
+  max-width: 740px;
 }
 
 .veil-settings-title {
   font-size: var(--text-2xl);
   font-weight: 700;
-  margin-bottom: var(--space-6);
+  margin-bottom: var(--space-5);
   letter-spacing: var(--tracking-tight);
 }
 
 .veil-settings-group {
-  margin-bottom: var(--space-8);
+  margin-bottom: var(--space-6);
+  padding-bottom: var(--space-5);
+  border-bottom: 1px solid var(--veil-border-subtle);
+}
+.veil-settings-group:last-child {
+  border-bottom: none;
+  margin-bottom: var(--space-2);
 }
 
 .veil-settings-group-label {
@@ -1828,7 +1835,7 @@ textarea,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--space-3) var(--space-4);
+  padding: 12px var(--space-4);
   background: var(--veil-bg-elevated);
   border: 1px solid var(--veil-border-subtle);
   border-radius: var(--radius-lg);

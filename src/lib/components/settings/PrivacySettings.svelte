@@ -11,6 +11,7 @@
   } from '$lib/api/tauri';
   import { privacyShield, isShieldActive, isScreenShareActive, revealedSecretsStore } from '$lib/stores/privacyShield';
   import { privacySettingsStore } from '$lib/stores/privacySettings';
+  import { settingsPrefs, type ProfileDiscoverability } from '$lib/stores/settingsPrefs';
   import { toastStore } from '$lib/stores/notifications';
   import { authStore } from '$lib/stores/auth';
 
@@ -71,8 +72,78 @@
   {#if loading}
     <div class="veil-spinner" style="margin:3rem auto;"></div>
   {:else if settings}
+    <!-- ── PROFIL GİZLİLİĞİ ─────────────────────────────────────────────── -->
+    <div class="veil-settings-group" id="privacy-profile">
+      <div class="veil-settings-group-label">Profil Gizliliği</div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Profilimi ve hakkımda kartımı kim görebilir?</div>
+          <div class="veil-settings-row-desc">
+            Profil kartın, bannerın ve biyografi bilgilerinin kimlere açılacağını belirle.
+          </div>
+        </div>
+        <VeilSelect
+          options={[
+            { value: 'everyone', label: 'Herkes' },
+            { value: 'friends', label: 'Yalnızca Arkadaşlar' },
+            { value: 'nobody', label: 'Kimse' },
+          ]}
+          value={$settingsPrefs.profileDiscoverability}
+          label="Profil görünürlüğü"
+          onChange={(v) => {
+            settingsPrefs.update({ profileDiscoverability: v as ProfileDiscoverability });
+            toastStore.success('Profil gizliliği güncellendi.');
+          }}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Sunucularda profil detaylarını göster</div>
+          <div class="veil-settings-row-desc">
+            Ortak sunuculardaki üyelerin profil kartı üzerinden durum ve rozetlerini görmesine izin ver.
+          </div>
+        </div>
+        <Toggle
+          checked={$settingsPrefs.profileActivityShare}
+          onChange={(v) => settingsPrefs.update({ profileActivityShare: v })}
+          label="Sunucularda profil detaylarını göster"
+        />
+      </div>
+    </div>
+
+    <!-- ── ARAMA UÇTAN UCA ŞİFRELEME ────────────────────────────────────── -->
+    <div class="veil-settings-group" id="privacy-call-e2ee">
+      <div class="veil-settings-group-label">Arama Uçtan Uca Şifreleme</div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Sesli ve Görüntülü Aramalarda U2EE (SFrame)</div>
+          <div class="veil-settings-row-desc">
+            Ses, kamera ve ekran paylaşımı akışlarını sunucuya gitmeden istemci tarafında uçtan uca şifreler.
+          </div>
+        </div>
+        <Toggle
+          checked={$settingsPrefs.callE2eeEnabled}
+          onChange={(v) => settingsPrefs.update({ callE2eeEnabled: v })}
+          label="Arama uçtan uca şifreleme"
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Doğrulanmamış katılımcı uyarı rozeti</div>
+          <div class="veil-settings-row-desc">
+            Şifreleme anahtarı henüz eşleşmemiş veya bot katılımcı bulunduğunda görüşme üst çubuğunda uyarı göster.
+          </div>
+        </div>
+        <Toggle
+          checked={$settingsPrefs.callE2eeVerifyPrompt}
+          onChange={(v) => settingsPrefs.update({ callE2eeVerifyPrompt: v })}
+          label="Doğrulanmamış katılımcı uyarı rozeti"
+        />
+      </div>
+    </div>
+
     <!-- ── ZERO-LEAK OTOMATİK EKRAN PAYLAŞIMI KALKANI ──────────────────────── -->
-    <div class="veil-settings-group privacy-shield-box">
+    <div class="veil-settings-group privacy-shield-box" id="privacy-shield">
       <div class="veil-settings-group-label shield-header">
         <div class="shield-header-left">
           <Icon name="shield" size={16} />
@@ -232,7 +303,7 @@
     </div>
 
     <!-- ── VARLIK (PRESENCE) ─────────────────────────────────────────────── -->
-    <div class="veil-settings-group">
+    <div class="veil-settings-group" id="privacy-presence">
       <div class="veil-settings-group-label">Varlık (Presence)</div>
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
@@ -252,7 +323,7 @@
     </div>
 
     <!-- ── MESAJLAR & ETKİLEŞİM ───────────────────────────────────────────── -->
-    <div class="veil-settings-group">
+    <div class="veil-settings-group" id="privacy-messages">
       <div class="veil-settings-group-label">Mesajlar & Etkileşim</div>
       
       <div class="veil-settings-row">
@@ -300,7 +371,7 @@
     </div>
 
     <!-- ── MEDYA & BAĞLANTILAR ────────────────────────────────────────────── -->
-    <div class="veil-settings-group">
+    <div class="veil-settings-group" id="privacy-media">
       <div class="veil-settings-group-label">Medya & Bağlantılar</div>
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">

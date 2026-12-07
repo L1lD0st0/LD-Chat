@@ -299,7 +299,7 @@
       {#if isAnimated}
         <div class="veil-animated-avatar-notice">
           <Icon name="sparkles" size={15} />
-          <span>Bu görsel hareketli bir animasyon içeriyor (GIF / WebP).</span>
+          <span>Bu görsel hareketli (GIF / WebP). Animasyonu korumak için doğrudan kaydedin; kırpma tek kare (sabit) kaydeder.</span>
         </div>
       {/if}
 
@@ -357,7 +357,7 @@
       </button>
       {#if isAnimated}
         <button
-          class="btn btn-secondary btn-sm"
+          class="btn btn-primary btn-sm"
           onclick={saveOriginalAnimated}
           disabled={isProcessing || !resolvedSrc || loadError}
           title="Animasyonu koruyarak orijinal haliyle yükle"
@@ -366,13 +366,13 @@
           Animasyonu Koru
         </button>
       {/if}
-      <button class="btn btn-primary btn-sm" onclick={applyCrop} disabled={isProcessing || !resolvedSrc || loadError}>
+      <button class="btn {isAnimated ? 'btn-secondary btn-sm' : 'btn-primary btn-sm'}" onclick={applyCrop} disabled={isProcessing || !resolvedSrc || loadError}>
         {#if isProcessing}
           <div class="veil-spinner veil-spinner-sm"></div>
           İşleniyor…
         {:else}
           <Icon name="check" size={14} />
-          {isAnimated ? 'Kırpılmış Kare Kaydet' : 'Uygula & Kaydet'}
+          {isAnimated ? 'Tek Kare Kırp (Sabit)' : 'Uygula & Kaydet'}
         {/if}
       </button>
     </div>

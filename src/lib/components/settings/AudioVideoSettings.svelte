@@ -5,8 +5,17 @@
   import Icon from '../ui/Icon.svelte';
   import { settingsApi, voiceApi, type AppSettings, type NoiseSuppressionMode } from '$lib/api/tauri';
   import { toastStore } from '$lib/stores/notifications';
+  import { uiStore } from '$lib/stores/ui';
+  import { spaceStore } from '$lib/stores/spaces';
+  import { soundboardState, setIncomingGain } from '$lib/stores/soundboard';
   import { mediaStore, CAMERA_QUALITY_OPTIONS, type CameraQualityPreset } from '$lib/stores/media';
   import {
+    settingsPrefs,
+    type AvSubsystem,
+    type InputProfile,
+  } from '$lib/stores/settingsPrefs';
+  import {
+    DEFAULT_SCREEN_SHARE_QUALITY,
     effectiveContentHint,
     loadScreenShareQuality,
     saveScreenShareQuality,
@@ -67,6 +76,40 @@
     { event: 'message', label: 'Mesaj', title: 'Yeni mesaj efekti' },
   ];
 
+  const INPUT_PROFILES: Array<{ id: InputProfile; label: string; desc: string }> = [
+    {
+      id: 'voice_isolation',
+      label: 'Ses İzolasyonu',
+      desc: 'RNNoise AI gürültü bastırma, yankı iptali (AEC) ve otomatik kazanç (AGC) aktif.',
+    },
+    {
+      id: 'studio',
+      label: 'Stüdyo',
+      desc: 'Müzik ve stüdyo mikrofonları için tüm ses filtrelerini devre dışı bırakır.',
+    },
+    {
+      id: 'custom',
+      label: 'Özel',
+      desc: 'Gürültü bastırma, AEC ve AGC tercihlerini tek tek kendin belirle.',
+    },
+  ];
+
+  const spaceOptions = $derived([
+    { value: 'all', label: 'Tüm Sunucular' },
+    ...$spaceStore.spaces.map((s) => ({ value: s.id, label: s.name })),
+  ]);
+
+  const entranceSoundOptions = $derived([
+    { value: 'none', label: 'Yok' },
+    { value: 'airhorn', label: 'Havalı Korna (Varsayılan)' },
+    { value: 'ding', label: 'Zil Sesi' },
+    { value: 'drumroll', label: 'Trampet' },
+    { value: 'applause', label: 'Alkış' },
+    ...$soundboardState.custom.map((c) => ({ value: c.id, label: c.name })),
+  ]);
+
+  const incomingSbPct = $derived(Math.round($soundboardState.incomingGain * 100));
+
   const currentNsMode = $derived<NoiseSuppressionMode>(resolveNoiseSuppressionMode(settings));
   const currentNsOption = $derived(
     NOISE_SUPPRESSION_MODE_OPTIONS.find((o) => o.value === currentNsMode) ??
@@ -120,7 +163,7 @@
   });
 
   async function save(patch: Partial<AppSettings>) {
-    if (!settings) return;
+    if (!settings) return false;
     const next = { ...settings, ...patch };
     try {
       settings = await settingsApi.update(next);
@@ -129,6 +172,38 @@
       settings = next;
       toastStore.error('Ayarlar kaydedilemedi.');
       return false;
+    }
+  }
+
+  async function applyInputProfile(profile: InputProfile) {
+    settingsPrefs.update({ inputProfile: profile });
+    if (profile === 'voice_isolation') {
+      const ok = await save({
+        noiseSuppressionMode: 'rnnoise',
+        noiseSuppression: true,
+        echoCancellation: true,
+        autoGainControl: true,
+      });
+      if (ok) {
+        preloadNoiseSuppressionAssets('rnnoise');
+        void mediaStore.applyAudioProcessingSettings();
+        if (testing) await restartMicTest();
+        toastStore.success('Giriş profili: Ses İzolasyonu');
+      }
+    } else if (profile === 'studio') {
+      const ok = await save({
+        noiseSuppressionMode: 'off',
+        noiseSuppression: false,
+        echoCancellation: false,
+        autoGainControl: false,
+      });
+      if (ok) {
+        void mediaStore.applyAudioProcessingSettings();
+        if (testing) await restartMicTest();
+        toastStore.success('Giriş profili: Stüdyo (Ham Ses)');
+      }
+    } else {
+      toastStore.info('Özel profil seçildi.');
     }
   }
 
@@ -205,6 +280,7 @@
     });
     if (!ok) return;
 
+    settingsPrefs.update({ inputProfile: 'custom' });
     preloadNoiseSuppressionAssets(mode);
     void mediaStore.applyAudioProcessingSettings();
 
@@ -227,6 +303,7 @@
   }
 
   async function setEchoCancellation(enabled: boolean) {
+    settingsPrefs.update({ inputProfile: 'custom' });
     const ok = await save({ echoCancellation: enabled });
     if (!ok) return;
     void mediaStore.applyAudioProcessingSettings();
@@ -236,6 +313,7 @@
   }
 
   async function setAutoGainControl(enabled: boolean) {
+    settingsPrefs.update({ inputProfile: 'custom' });
     const ok = await save({ autoGainControl: enabled });
     if (!ok) return;
     void mediaStore.applyAudioProcessingSettings();
@@ -420,6 +498,46 @@
     toastStore.success(`Varsayılan yayın kalitesi ${label} olarak ayarlandı.`);
   }
 
+  async function resetAllAudioVideo() {
+    const ok = await uiStore.confirm(
+      'Tüm ses, mikrofon, kamera, yayın kalitesi ve ses paneli ayarları varsayılan değerlere döndürülsün mü?',
+      {
+        title: 'Ses ve Görüntü Ayarlarını Sıfırla',
+        confirmLabel: 'Sıfırla',
+        danger: true,
+      }
+    );
+    if (!ok) return;
+
+    await save({
+      inputDeviceId: null,
+      outputDeviceId: null,
+      videoDeviceId: null,
+      noiseSuppression: true,
+      noiseSuppressionMode: 'rnnoise',
+      echoCancellation: true,
+      autoGainControl: true,
+      pushToTalk: false,
+      pushToTalkKey: 'V',
+      mirrorCamera: true,
+      soundCalls: true,
+    });
+    setSoundEnabled(true);
+    setSoundVolume(0.3);
+    setSoundSink(null);
+    sfxEnabled = true;
+    sfxVolume = 30;
+    setIncomingGain(0.8);
+    void mediaStore.setCameraQuality('auto');
+    const defaultQuality = { ...DEFAULT_SCREEN_SHARE_QUALITY };
+    saveScreenShareQuality(defaultQuality);
+    void mediaStore.applyScreenShareQuality(defaultQuality);
+    defaultQualityKey = qualityToKey(defaultQuality.resolution, defaultQuality.fps);
+    settingsPrefs.resetAudioVideoPrefs();
+    void mediaStore.applyAudioProcessingSettings();
+    toastStore.success('Tüm Ses ve Görüntü ayarları varsayılana sıfırlandı.');
+  }
+
   onDestroy(() => {
     void stopMicTest(true);
     stopVideoTest();
@@ -432,12 +550,14 @@
   {#if loading}
     <div class="veil-spinner" style="margin:2rem auto;"></div>
   {:else if settings}
-    <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Cihazlar</div>
+    <!-- ── SES ────────────────────────────────────────────────────────── -->
+    <div class="veil-settings-group" id="av-voice">
+      <div class="veil-settings-group-label">Ses</div>
       <p class="veil-settings-row-desc veil-note">
         Cihaz adları, mikrofonu bir aramada veya ses testinde ilk kez kullandığında
         sistem tarafından açıklanır — uygulama açılışında izin istemez.
       </p>
+
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Mikrofon</div>
@@ -451,6 +571,7 @@
           onChange={setAudio}
         />
       </div>
+
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Hoparlör</div>
@@ -464,75 +585,119 @@
           onChange={setOutput}
         />
       </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kamera</div>
-          <div class="veil-settings-row-desc">Görüntülü aramalarda kullanılacak giriş cihazı.</div>
-        </div>
-        <VeilSelect
-          options={deviceOptions(videoDevices, 'Kamera')}
-          value={settings.videoDeviceId ?? ''}
-          label="Kamera"
-          disabled={loadingDevices || videoDevices.length === 0}
-          onChange={setVideo}
-        />
-      </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kamera Kalitesi</div>
-          <div class="veil-settings-row-desc">
-            {CAMERA_QUALITY_OPTIONS.find((o) => o.value === $mediaStore.cameraQuality)?.desc ?? ''}
-          </div>
-        </div>
-        <VeilSelect
-          options={CAMERA_QUALITY_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
-          value={$mediaStore.cameraQuality}
-          label="Kamera Kalitesi"
-          onChange={(v) => void mediaStore.setCameraQuality(v as CameraQualityPreset)}
-        />
-      </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kamerayı Aynala (Ters Çevir)</div>
-          <div class="veil-settings-row-desc">Kamera görüntüsünü ayna gibi yatay çevirir. Kapalıyken düz görünür.</div>
-        </div>
-        <Toggle
-          checked={settings.mirrorCamera ?? true}
-          onChange={(v) => void save({ mirrorCamera: v })}
-          label="Kamerayı Aynala"
-        />
-      </div>
+
+      <!-- Giriş Profili -->
       <div class="veil-settings-row veil-settings-row-stack">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Kamera Önizlemesi & Testi</div>
-          <div class="veil-settings-row-desc">Kameranı test et ve ayna modunun görüntüsünü kontrol et.</div>
+          <div class="veil-settings-row-label">Giriş Profili</div>
+          <div class="veil-settings-row-desc">Kullanım senaryona göre tek tıkla ses işleme ön ayarı seç.</div>
         </div>
-        <div class="veil-camera-test-box">
-          {#if testingVideo}
-            <video
-              class="veil-camera-preview-video"
-              class:mirrored={settings.mirrorCamera ?? true}
-              autoplay
-              playsinline
-              muted
-              bind:this={videoPreviewEl}
-            ></video>
-            <button class="btn btn-secondary btn-sm veil-cam-btn" onclick={stopVideoTest}>
-              <Icon name="video-off" size={14} />
-              Önizlemeyi Kapat
+        <div class="veil-profile-pills" role="radiogroup" aria-label="Giriş profili">
+          {#each INPUT_PROFILES as p (p.id)}
+            {@const active = $settingsPrefs.inputProfile === p.id}
+            <button
+              type="button"
+              class="veil-profile-card"
+              class:active={active}
+              role="radio"
+              aria-checked={active}
+              onclick={() => void applyInputProfile(p.id)}
+            >
+              <div class="veil-profile-card-title">{p.label}</div>
+              <div class="veil-profile-card-desc">{p.desc}</div>
             </button>
-          {:else}
-            <button class="btn btn-secondary btn-sm" onclick={startVideoTest}>
-              <Icon name="video" size={14} />
-              Kamerayı Test Et
-            </button>
-          {/if}
+          {/each}
         </div>
       </div>
-    </div>
 
-    <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Ses kalitesi & Yapay Zeka Gürültü Bastırma</div>
+      <!-- Giriş Hassasiyeti -->
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Giriş duyarlılığını otomatik belirle</div>
+          <div class="veil-settings-row-desc">Konuşma eşiğini arka plan gürültüsüne göre otomatik ayarlar.</div>
+        </div>
+        <Toggle
+          checked={$settingsPrefs.autoInputSensitivity}
+          onChange={(v) => settingsPrefs.update({ autoInputSensitivity: v })}
+          label="Otomatik giriş duyarlılığı"
+        />
+      </div>
+
+      {#if !$settingsPrefs.autoInputSensitivity}
+        <div class="veil-settings-row">
+          <div class="veil-settings-row-info">
+            <div class="veil-settings-row-label">Manuel Giriş Eşiği</div>
+            <div class="veil-settings-row-desc">Mikrofonun ses almaya başlayacağı dB sınırı ({$settingsPrefs.manualInputThreshold} dB).</div>
+          </div>
+          <div class="veil-range-wrap">
+            <input
+              type="range"
+              min="-80"
+              max="0"
+              step="1"
+              value={$settingsPrefs.manualInputThreshold}
+              aria-label="Manuel giriş eşiği"
+              oninput={(e) => settingsPrefs.update({ manualInputThreshold: Number(e.currentTarget.value) })}
+            />
+            <span class="veil-range-val">{$settingsPrefs.manualInputThreshold} dB</span>
+          </div>
+        </div>
+      {/if}
+
+      <!-- Konuşma Modu (Bas-Konuş) -->
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Bas-konuş (Push-to-talk)</div>
+          <div class="veil-settings-row-desc">Mikrofon yalnızca tuşa basılıyken açık olsun.</div>
+        </div>
+        <Toggle
+          checked={settings.pushToTalk ?? false}
+          onChange={(v) => void save({ pushToTalk: v })}
+          label="Bas-konuş"
+        />
+      </div>
+      {#if settings.pushToTalk}
+        <div class="veil-settings-row">
+          <div class="veil-settings-row-info">
+            <div class="veil-settings-row-label">Kısayol tuşu</div>
+            <div class="veil-settings-row-desc">
+              Mikrofonu açacak tuşu seçmek için kutuya tıkla ve tuşa bas.
+            </div>
+          </div>
+          <input
+            class="veil-input veil-ptt-key"
+            value={settings.pushToTalkKey ?? 'V'}
+            aria-label="Kısayol tuşu"
+            placeholder="Tuşa bas…"
+            readonly
+            onkeydown={(e) => {
+              if (e.key === 'Tab') return;
+              e.preventDefault();
+              if (e.key === 'Escape') {
+                (e.currentTarget as HTMLInputElement).blur();
+                return;
+              }
+              let k = '';
+              if (e.key === ' ' || e.code === 'Space') {
+                k = 'Space';
+              } else if (/^F(?:[1-9]|1[0-2])$/i.test(e.key)) {
+                k = e.key.toUpperCase();
+              } else if (e.key === 'Control' || e.key === 'Alt' || e.key === 'Shift' || e.key === 'CapsLock') {
+                k = e.key;
+              } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+                k = e.key.toUpperCase();
+              }
+              if (k && settings && settings.pushToTalkKey !== k) {
+                settings = { ...settings, pushToTalkKey: k };
+                void save({ pushToTalkKey: k });
+                toastStore.success(`Bas-konuş tuşu: ${k === 'Space' ? 'Boşluk (Space)' : k}`);
+              }
+            }}
+          />
+        </div>
+      {/if}
+
+      <!-- Ses Kalitesi & Yapay Zeka Gürültü Bastırma -->
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">
@@ -591,119 +756,8 @@
           label="Otomatik ses seviyesi"
         />
       </div>
-    </div>
 
-    <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Ses Efektleri & Bildirim Sesleri</div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Ses Kanalı Bağlantı / Ayrılış Efektleri</div>
-          <div class="veil-settings-row-desc">Bir ses odasına katıldığınızda veya ayrıldığınızda ses efekti çal.</div>
-        </div>
-        <Toggle
-          checked={settings.soundCalls ?? true}
-          onChange={(v) => void save({ soundCalls: v })}
-          label="Ses kanalı bağlantı sesleri"
-        />
-      </div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Ses efektleri</div>
-          <div class="veil-settings-row-desc">Yumuşak arayüz ve kanal tonları. Kapatınca hiçbir efekt çalmaz.</div>
-        </div>
-        <Toggle checked={sfxEnabled} onChange={applySfxEnabled} label="Ses efektleri" />
-      </div>
-      <div class="veil-settings-row veil-settings-row-stack">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Ses Efektlerini Test Et</div>
-          <div class="veil-settings-row-desc">Her düğme ilgili efekti hemen çalar ve ana ses seviyesini kullanır.</div>
-        </div>
-        <div class="veil-sfx-test">
-          {#each SFX_TEST_CUES as cue (cue.event)}
-            <button
-              type="button"
-              class="veil-sfx-btn"
-              title={cue.title}
-              onclick={() => void playTestCue(cue.event)}
-              disabled={!sfxEnabled}
-            >
-              {cue.label}
-            </button>
-          {/each}
-          <label class="veil-sfx-volume">
-            <Icon name="volume" size={13} />
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="1"
-              value={sfxVolume}
-              aria-label="Ses efekti seviyesi"
-              oninput={(e) => applySfxVolume(Number(e.currentTarget.value))}
-            />
-            <span class="veil-sfx-pct">{sfxVolume}%</span>
-          </label>
-        </div>
-      </div>
-    </div>
-
-    <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Konuşma modu</div>
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Bas-konuş (Push-to-talk)</div>
-          <div class="veil-settings-row-desc">Mikrofon yalnızca tuşa basılıyken açık olsun.</div>
-        </div>
-        <Toggle
-          checked={settings.pushToTalk ?? false}
-          onChange={(v) => void save({ pushToTalk: v })}
-          label="Bas-konuş"
-        />
-      </div>
-      {#if settings.pushToTalk}
-        <div class="veil-settings-row">
-          <div class="veil-settings-row-info">
-            <div class="veil-settings-row-label">Kısayol tuşu</div>
-            <div class="veil-settings-row-desc">
-              Mikrofonu açacak tuşu seçmek için kutuya tıkla ve tuşa bas.
-            </div>
-          </div>
-          <input
-            class="veil-input veil-ptt-key"
-            value={settings.pushToTalkKey ?? 'V'}
-            aria-label="Kısayol tuşu"
-            placeholder="Tuşa bas…"
-            readonly
-            onkeydown={(e) => {
-              if (e.key === 'Tab') return;
-              e.preventDefault();
-              if (e.key === 'Escape') {
-                (e.currentTarget as HTMLInputElement).blur();
-                return;
-              }
-              let k = '';
-              if (e.key === ' ' || e.code === 'Space') {
-                k = 'Space';
-              } else if (/^F(?:[1-9]|1[0-2])$/i.test(e.key)) {
-                k = e.key.toUpperCase();
-              } else if (e.key === 'Control' || e.key === 'Alt' || e.key === 'Shift' || e.key === 'CapsLock') {
-                k = e.key;
-              } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
-                k = e.key.toUpperCase();
-              }
-              if (k && settings && settings.pushToTalkKey !== k) {
-                settings = { ...settings, pushToTalkKey: k };
-                void save({ pushToTalkKey: k });
-                toastStore.success(`Bas-konuş tuşu: ${k === 'Space' ? 'Boşluk (Space)' : k}`);
-              }
-            }}
-          />
-        </div>
-      {/if}
-    </div>
-
-    <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Ses testi</div>
+      <!-- Mikrofon Testi -->
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Mikrofon testi</div>
@@ -780,8 +834,79 @@
       {/if}
     </div>
 
-    <div class="veil-settings-group">
-      <div class="veil-settings-group-label">Ekran Paylaşımı & Yayın</div>
+    <!-- ── KAMERA ─────────────────────────────────────────────────────── -->
+    <div class="veil-settings-group" id="av-camera">
+      <div class="veil-settings-group-label">Kamera</div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kamera</div>
+          <div class="veil-settings-row-desc">Görüntülü aramalarda kullanılacak giriş cihazı.</div>
+        </div>
+        <VeilSelect
+          options={deviceOptions(videoDevices, 'Kamera')}
+          value={settings.videoDeviceId ?? ''}
+          label="Kamera"
+          disabled={loadingDevices || videoDevices.length === 0}
+          onChange={setVideo}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kamera Kalitesi</div>
+          <div class="veil-settings-row-desc">
+            {CAMERA_QUALITY_OPTIONS.find((o) => o.value === $mediaStore.cameraQuality)?.desc ?? ''}
+          </div>
+        </div>
+        <VeilSelect
+          options={CAMERA_QUALITY_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+          value={$mediaStore.cameraQuality}
+          label="Kamera Kalitesi"
+          onChange={(v) => void mediaStore.setCameraQuality(v as CameraQualityPreset)}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kamerayı Aynala (Ters Çevir)</div>
+          <div class="veil-settings-row-desc">Kamera görüntüsünü ayna gibi yatay çevirir. Kapalıyken düz görünür.</div>
+        </div>
+        <Toggle
+          checked={settings.mirrorCamera ?? true}
+          onChange={(v) => void save({ mirrorCamera: v })}
+          label="Kamerayı Aynala"
+        />
+      </div>
+      <div class="veil-settings-row veil-settings-row-stack">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kamera Önizlemesi & Testi</div>
+          <div class="veil-settings-row-desc">Kameranı test et ve ayna modunun görüntüsünü kontrol et.</div>
+        </div>
+        <div class="veil-camera-test-box">
+          {#if testingVideo}
+            <video
+              class="veil-camera-preview-video"
+              class:mirrored={settings.mirrorCamera ?? true}
+              autoplay
+              playsinline
+              muted
+              bind:this={videoPreviewEl}
+            ></video>
+            <button class="btn btn-secondary btn-sm veil-cam-btn" onclick={stopVideoTest}>
+              <Icon name="video-off" size={14} />
+              Önizlemeyi Kapat
+            </button>
+          {:else}
+            <button class="btn btn-secondary btn-sm" onclick={startVideoTest}>
+              <Icon name="video" size={14} />
+              Kamerayı Test Et
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+
+    <!-- ── YAYIN ──────────────────────────────────────────────────────── -->
+    <div class="veil-settings-group" id="av-stream">
+      <div class="veil-settings-group-label">Yayın</div>
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Varsayılan Yayın Kalitesi</div>
@@ -802,6 +927,196 @@
       </div>
     </div>
 
+    <!-- ── SESLER ─────────────────────────────────────────────────────── -->
+    <div class="veil-settings-group" id="av-sounds">
+      <div class="veil-settings-group-label">Sesler</div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ses Kanalı Bağlantı / Ayrılış Efektleri</div>
+          <div class="veil-settings-row-desc">Bir ses odasına katıldığınızda veya ayrıldığınızda ses efekti çal.</div>
+        </div>
+        <Toggle
+          checked={settings.soundCalls ?? true}
+          onChange={(v) => void save({ soundCalls: v })}
+          label="Ses kanalı bağlantı sesleri"
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ses efektleri</div>
+          <div class="veil-settings-row-desc">Yumuşak arayüz ve kanal tonları. Kapatınca hiçbir efekt çalmaz.</div>
+        </div>
+        <Toggle checked={sfxEnabled} onChange={applySfxEnabled} label="Ses efektleri" />
+      </div>
+      <div class="veil-settings-row veil-settings-row-stack">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ses Efektlerini Test Et</div>
+          <div class="veil-settings-row-desc">Her düğme ilgili efekti hemen çalar ve ana ses seviyesini kullanır.</div>
+        </div>
+        <div class="veil-sfx-test">
+          {#each SFX_TEST_CUES as cue (cue.event)}
+            <button
+              type="button"
+              class="veil-sfx-btn"
+              title={cue.title}
+              onclick={() => void playTestCue(cue.event)}
+              disabled={!sfxEnabled}
+            >
+              {cue.label}
+            </button>
+          {/each}
+          <label class="veil-sfx-volume">
+            <Icon name="volume" size={13} />
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={sfxVolume}
+              aria-label="Ses efekti seviyesi"
+              oninput={(e) => applySfxVolume(Number(e.currentTarget.value))}
+            />
+            <span class="veil-sfx-pct">{sfxVolume}%</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <!-- ── SES PANELİ ─────────────────────────────────────────────────── -->
+    <div class="veil-settings-group" id="av-soundboard">
+      <div class="veil-settings-group-label">Ses Paneli</div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Gelen ses paneli ses seviyesi</div>
+          <div class="veil-settings-row-desc">
+            Ses kanalındaki diğer katılımcıların çaldığı ses paneli efektlerinin düzeyi (%{incomingSbPct}).
+          </div>
+        </div>
+        <div class="veil-range-wrap">
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            value={incomingSbPct}
+            aria-label="Gelen ses paneli ses seviyesi"
+            oninput={(e) => {
+              const pct = Number(e.currentTarget.value);
+              setIncomingGain(pct / 100);
+              settingsPrefs.update({ soundboardIncomingVolume: pct });
+            }}
+          />
+          <span class="veil-range-val">%{incomingSbPct}</span>
+        </div>
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Sunucu seçici</div>
+          <div class="veil-settings-row-desc">Kanal giriş sesinin uygulanacağı sunucu kapsamı.</div>
+        </div>
+        <VeilSelect
+          options={spaceOptions}
+          value={$settingsPrefs.entranceSoundSpaceId}
+          label="Ses paneli sunucu seçici"
+          onChange={(v) => settingsPrefs.update({ entranceSoundSpaceId: v })}
+        />
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Kanal giriş sesi</div>
+          <div class="veil-settings-row-desc">Ses kanalına katıldığında otomatik çalınacak kısa ses efekti.</div>
+        </div>
+        <VeilSelect
+          options={entranceSoundOptions}
+          value={$settingsPrefs.entranceSoundId}
+          label="Kanal giriş sesi"
+          onChange={(v) => settingsPrefs.update({ entranceSoundId: v })}
+        />
+      </div>
+    </div>
+
+    <!-- ── GELİŞMİŞ & SIFIRLAMA ───────────────────────────────────────── -->
+    <div class="veil-settings-group" id="av-advanced">
+      <div class="veil-settings-group-label">Gelişmiş</div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Zayıflatma (Konuşurken diğer sesleri kıs)</div>
+          <div class="veil-settings-row-desc">
+            Sen veya başkası konuşurken diğer ses efektlerinin ve medya düzeyinin kısılma oranı (%{$settingsPrefs.attenuationPercent}).
+          </div>
+        </div>
+        <div class="veil-range-wrap">
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="5"
+            value={$settingsPrefs.attenuationPercent}
+            aria-label="Ses zayıflatma oranı"
+            oninput={(e) => settingsPrefs.update({ attenuationPercent: Number(e.currentTarget.value) })}
+          />
+          <span class="veil-range-val">%{$settingsPrefs.attenuationPercent}</span>
+        </div>
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Video Donanım Hızlandırması (H.264 / VP8)</div>
+          <div class="veil-settings-row-desc">Kamera ve ekran paylaşımı kodlamasında GPU ivmelendirmesini kullan.</div>
+        </div>
+        <Toggle
+          checked={$settingsPrefs.hardwareAcceleration}
+          onChange={(v) => settingsPrefs.update({ hardwareAcceleration: v })}
+          label="Donanım hızlandırma"
+        />
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ses / Yayın Hata Bulma Tanılaması</div>
+          <div class="veil-settings-row-desc">WebRTC istatistik ve paket kaybı teşhis bilgilerini yerel olarak kaydet.</div>
+        </div>
+        <Toggle
+          checked={$settingsPrefs.audioDiagnostics}
+          onChange={(v) => settingsPrefs.update({ audioDiagnostics: v })}
+          label="Hata bulma tanılaması"
+        />
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Ses Alt Sistemi</div>
+          <div class="veil-settings-row-desc">Ses yakalama ve oynatma için kullanılacak sürücü profili.</div>
+        </div>
+        <VeilSelect
+          options={[
+            { value: 'standard', label: 'Standart (Önerilen)' },
+            { value: 'legacy', label: 'Eski Uyumluluk Modu' },
+            { value: 'experimental', label: 'Deneysel Düşük Gecikme' },
+          ]}
+          value={$settingsPrefs.avSubsystem}
+          label="Ses alt sistemi"
+          onChange={(v) => settingsPrefs.update({ avSubsystem: v as AvSubsystem })}
+        />
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Tüm Ses ve Görüntü Ayarlarını sıfırla</div>
+          <div class="veil-settings-row-desc">
+            Mikrofon, kamera, gürültü bastırma, yayın kalitesi ve ses paneli tercihlerini varsayılana döndürür.
+          </div>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm" onclick={() => void resetAllAudioVideo()}>
+          <Icon name="refresh-cw" size={14} />
+          Tüm Ayarları Sıfırla
+        </button>
+      </div>
+    </div>
+
     <p class="veil-settings-row-desc veil-note">
       Cihaz ve ses tercihleri uygulama ayarlarına kaydedilir.
     </p>
@@ -816,7 +1131,63 @@
     font-weight: 700;
     text-transform: uppercase;
   }
-  .veil-note { margin-top: var(--space-2); }
+  .veil-note { margin-top: var(--space-2); margin-bottom: var(--space-3); }
+  .veil-profile-pills {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--space-2);
+  }
+  @media (max-width: 640px) {
+    .veil-profile-pills { grid-template-columns: 1fr; }
+  }
+  .veil-profile-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--veil-border-subtle);
+    background: var(--veil-bg-surface);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color var(--t-fast), background var(--t-fast);
+  }
+  .veil-profile-card:hover {
+    border-color: var(--veil-border);
+  }
+  .veil-profile-card.active {
+    border-color: var(--veil-brand);
+    background: var(--veil-brand-subtle);
+    box-shadow: 0 0 0 1px var(--veil-brand);
+  }
+  .veil-profile-card-title {
+    font-size: var(--text-sm);
+    font-weight: 700;
+    color: var(--veil-text-primary);
+  }
+  .veil-profile-card-desc {
+    font-size: 11px;
+    color: var(--veil-text-muted);
+    line-height: 1.4;
+  }
+  .veil-range-wrap {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 190px;
+  }
+  .veil-range-wrap input[type='range'] {
+    flex: 1;
+    accent-color: var(--veil-brand);
+    cursor: pointer;
+  }
+  .veil-range-val {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--veil-text-secondary);
+    min-width: 4.5ch;
+    text-align: right;
+  }
   .veil-test-result {
     display: flex;
     align-items: center;

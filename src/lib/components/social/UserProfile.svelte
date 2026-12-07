@@ -30,6 +30,8 @@
   import BannerCropModal from '../ui/BannerCropModal.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { isDevMode } from '$lib/utils/devMode';
+  import { getProfileGradient } from '$lib/constants/profileGradients';
+  import { settingsPrefs } from '$lib/stores/settingsPrefs';
 
   const ui = $derived($uiStore);
 
@@ -98,6 +100,7 @@
 
   const status = $derived(full?.friendStatus ?? 'none');
   const isSelf = $derived(!!profile && profile.userId === $authStore.identity?.id);
+  const activeProfileGradient = $derived(isSelf ? getProfileGradient($settingsPrefs.profileGradientId) : null);
   const onlineStatus = $derived(
     (isBot
       ? 'online'
@@ -519,7 +522,14 @@
 </script>
 
 {#if profile}
-  <div class="ldp" role="dialog" aria-label="Kullanıcı profili">
+  <div
+    class="ldp"
+    class:has-gradient={!!activeProfileGradient}
+    class:tone-light={activeProfileGradient?.tone === 'light'}
+    style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
+    role="dialog"
+    aria-label="Kullanıcı profili"
+  >
     <div
       class="ldp-banner"
       style={bannerHash ? '' : `background:linear-gradient(135deg, hsl(${(profile.userId.charCodeAt(0) * 7) % 360} 35% 18%), hsl(${(profile.userId.charCodeAt(1) * 11) % 360} 40% 10%));`}
@@ -763,9 +773,11 @@
     height: 176px;
     background: linear-gradient(135deg, #1b2430, #0f1419);
   }
-  .ldp-banner :global(img) { width: 100%; height: 100%; object-fit: cover; display: block; position: relative; z-index: var(--z-base); }
+  .ldp-banner :global(.ldp-banner-img) { width: 100%; height: 100%; }
+  .ldp-banner :global(img) { width: 100%; height: 100%; object-fit: cover; display: block; }
   .ldp-banner-fade {
     position: absolute; inset: 0;
+    pointer-events: none;
     background: linear-gradient(180deg, rgba(17,19,23,0) 40%, rgba(17,19,23,.85) 100%);
   }
   .ldp-banner-actions {
@@ -963,6 +975,94 @@
     color: #cbd5e1;
   }
 
+  .ldp.has-gradient .ldp-banner-fade {
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0) 45%, rgba(0, 0, 0, 0.35) 100%);
+  }
+  .ldp.has-gradient .ldp-avatar {
+    box-shadow: 0 0 0 5px rgba(15, 23, 42, 0.55);
+    background: rgba(15, 23, 42, 0.55);
+  }
+  .ldp.has-gradient .ldp-tabs,
+  .ldp.has-gradient .ldp-divider {
+    border-color: rgba(255, 255, 255, 0.14);
+  }
 
+  .ldp.tone-light {
+    color: #111827;
+    border-color: rgba(17, 24, 39, 0.14);
+  }
+  .ldp.tone-light .ldp-banner-fade {
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0) 45%, rgba(255, 255, 255, 0.45) 100%);
+  }
+  .ldp.tone-light .ldp-avatar {
+    box-shadow: 0 0 0 5px rgba(255, 255, 255, 0.78);
+    background: rgba(255, 255, 255, 0.78);
+  }
+  .ldp.tone-light .ldp-avatar-edit {
+    border-color: rgba(255, 255, 255, 0.85);
+    background: #1f2937;
+    color: #f9fafb;
+  }
+  .ldp.tone-light .ldp-name,
+  .ldp.tone-light .ldp-meta-row b,
+  .ldp.tone-light .ldp-tab.active,
+  .ldp.tone-light .ldp-list-row,
+  .ldp.tone-light .ldp-act-name {
+    color: #111827;
+  }
+  .ldp.tone-light .ldp-username,
+  .ldp.tone-light .ldp-bio,
+  .ldp.tone-light .ldp-muted,
+  .ldp.tone-light .ldp-meta-row,
+  .ldp.tone-light .ldp-section-head,
+  .ldp.tone-light .ldp-tab,
+  .ldp.tone-light .ldp-tab em,
+  .ldp.tone-light .ldp-e2ee,
+  .ldp.tone-light .ldp-act-detail,
+  .ldp.tone-light .ldp-act-elapsed {
+    color: #374151;
+  }
+  .ldp.tone-light .ldp-tabs {
+    border-bottom-color: rgba(17, 24, 39, 0.14);
+  }
+  .ldp.tone-light .ldp-divider {
+    background: rgba(17, 24, 39, 0.12);
+  }
+  .ldp.tone-light .ldp-presence {
+    background: rgba(17, 24, 39, 0.08);
+    border-color: rgba(17, 24, 39, 0.14);
+    color: #374151;
+  }
+  .ldp.tone-light .ldp-presence.on {
+    color: #047857;
+    border-color: rgba(4, 120, 87, 0.32);
+    background: rgba(16, 185, 129, 0.14);
+  }
+  .ldp.tone-light .ldp-bot {
+    color: #047857;
+    background: rgba(16, 185, 129, 0.18);
+  }
+  .ldp.tone-light .ldp-role,
+  .ldp.tone-light .ldp-picker-item,
+  .ldp.tone-light .ldp-add-role,
+  .ldp.tone-light .ldp-btn:not(.primary) {
+    background: rgba(17, 24, 39, 0.07);
+    border-color: rgba(17, 24, 39, 0.16);
+    color: #111827;
+  }
+  .ldp.tone-light .ldp-list-row:hover,
+  .ldp.tone-light .ldp-btn:not(.primary):hover {
+    background: rgba(17, 24, 39, 0.12);
+  }
+  .ldp.tone-light .ldp-activity-card {
+    background: rgba(255, 255, 255, 0.58);
+    border-color: rgba(17, 24, 39, 0.14);
+  }
+  .ldp.tone-light .ldp-act-kicker {
+    color: #047857;
+  }
+  .ldp.tone-light .ldp-activity-card.listening .ldp-act-kicker {
+    color: #0369a1;
+  }
 </style>
 

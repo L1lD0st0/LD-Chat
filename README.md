@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/release-v1.0.5-10b981?style=flat-square&logo=github" alt="Release v1.0.5" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.6"><img src="https://img.shields.io/badge/release-v1.0.6-10b981?style=flat-square&logo=github" alt="Release v1.0.6" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,13 @@
 
 ---
 
-### 🚀 LD Chat v1.0.5 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.6 Öne Çıkan Yenilikler
+
+- **20 Hazır Gradyan Profil Arka Planı & Otomatik Kontrast:** Profil ayarlarına canlı önizlemeli 20 açık/koyu gradyan arka plan seçici (`Varsayılan` dahil) eklendi; açık tonlu gradyanlarda profil kartı metinleri, çerçeveler ve rozetler otomatik yüksek kontrastlı koyu tonlara geçer.
+- **Discord Tarzı Yenilenen Ayarlar & Mesajlaşma İzinleri:** Sol menüde alt kırılım gezintisi ve tam arama destekli yeni `Mesajlaşma İzinleri` sekmesi (`İçerik Filtreleri`, `Spam Filtreleri`, `Direkt Mesajlar`, `Arkadaşlık İstekleri`, `Bağlı Oyunlar`, `Yoksay ve Engelle`), `Profil Gizliliği` & `Arama Uçtan Uca Şifreleme (SFrame)`, `Bildirimler` (`Genel Görünüm / Sesler / Rozetler / E-posta / Gelişmiş`), `Ses & Görüntü` (`Giriş Profilleri`, `Ses Paneli`, `Gelişmiş` + sıfırlama), `Tuş Atamaları` (`+ Bir Tuş Ata` + `Varsayılan Kısayollar`) ve `Yayıncı Modu` cilaları eklendi.
+- **Profil Banner GIF Oynatma Düzeltmesi:** Profil kartındaki CSS konum çakışması ve `BannerImage.svelte` durağan kare kilidi giderildi; Hesap Ayarları önizlemesi canlı animasyonlu hale getirildi ve kırpma modalında animasyon koruma birincil aksiyon yapıldı.
+
+### 📦 LD Chat v1.0.5 Öne Çıkan Yenilikler
 
 - **Sade Ok İşaretli (Chevron) Katılımcı Şeridi:** Odak/sahne görünümünde metinli "Diğerlerini Gizle / Katılımcıları Göster" ve göz butonları kaldırıldı; yerine katılımcı şeridini açıp kapatan tek ve sade bir ok işareti (`chevron`) yerleştirildi.
 - **Kenarsız Gerçek Tam Ekran & Yüzen Kontroller:** Odak/tam ekran modunda `requestFullscreen()` ve kenarsız `fixed inset-0` yerleşimiyle kenar boşlukları kaldırıldı; üst bar ve kontrol tuşları sahnenin üzerinde yüzen katman (`overlay`) olarak konumlandırıldı.
@@ -218,7 +224,13 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.5 Highlights
+### 🚀 LD Chat v1.0.6 Highlights
+
+- **20 Preset Gradient Profile Backgrounds & Auto-Contrast:** Added a live-preview 20-preset light/dark gradient picker (plus `Default`) in Account Settings; light-tone gradients automatically switch profile card text, badges, borders, and dividers to high-contrast dark tones.
+- **Discord-Style Settings Overhaul & Messaging Permissions:** Added sidebar sub-navigation and deep search across all tabs alongside the new `Messaging Permissions` tab (`Content Filters`, `Spam Filters`, `Direct Messages`, `Friend Requests`, `Connected Games`, `Ignored & Blocked`), `Profile Privacy` & `Call E2EE (SFrame)`, expanded `Notifications`, `Voice & Video` input profiles / soundboard / reset controls, custom `+ Add Keybind` + default shortcuts guide, and `Streamer Mode` polish.
+- **Animated Profile Banner GIF Fix:** Fixed CSS positioning collision in `UserProfile.svelte` and `BannerImage.svelte` still-frame lock, enabled live animation in Account Settings previews, and promoted "Keep Animation" to the primary crop modal action.
+
+### 📦 LD Chat v1.0.5 Highlights
 
 - **Minimal Chevron Participant Strip Toggle:** Removed text-based "Hide Others / Show Participants" and eye toggle buttons from focused stage views, leaving a single clean Discord-style chevron button centered to expand or collapse the bottom participant strip.
 - **Edge-to-Edge True Fullscreen & Floating Overlay Controls:** Switched focused/fullscreen stages to seamless `requestFullscreen()` and edge-to-edge `fixed inset-0` rendering with zero outer margins, floating top/bottom control bars directly over the stage.
