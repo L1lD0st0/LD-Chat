@@ -569,7 +569,7 @@
       <div class="veil-member-loading"><div class="veil-spinner veil-spinner-sm"></div></div>
     {:else}
       {#each memberGroups as group (group.name)}
-        <div class="veil-member-category" style={group.color ? `color:${group.color};` : ''}>
+        <div class="veil-member-category">
           {group.name} — {group.count}
         </div>
         {#each group.members as m (m.userId)}
@@ -587,7 +587,7 @@
             <Avatar name={myDisplayName(m)} size="md" hash={myAvatar(m)} presence={myPresence(m)} />
             <div class="veil-member-info">
               <span class="veil-member-name-row">
-                <span class="veil-member-name" style={roleColor ? `color:${roleColor};font-weight:600;` : ''}>
+                <span class="veil-member-name" style={roleColor ? `color:${roleColor};` : ''}>
                   {myDisplayName(m)}
                 </span>
                 {#if m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot}
@@ -645,10 +645,9 @@
     gap: 1px;
   }
   .veil-member-category {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.01em;
     color: var(--veil-text-muted);
     padding: 14px 8px 4px;
   }
@@ -713,7 +712,7 @@
     gap: 4px;
     font-size: 11.5px;
     line-height: 1.25;
-    color: #9CA3AF;
+    color: var(--veil-text-muted);
     min-width: 0;
     white-space: nowrap;
     overflow: hidden;
@@ -723,30 +722,30 @@
     width: 6px;
     height: 6px;
     border-radius: 999px;
-    background: #10B981;
+    background: var(--veil-success);
     flex-shrink: 0;
   }
   .veil-act-dot.listening {
-    background: #38BDF8;
+    background: var(--veil-brand);
   }
   .veil-act-verb {
-    color: #8B95A5;
+    color: var(--veil-text-muted);
     flex-shrink: 0;
   }
   .veil-act-title {
-    color: #E2E8F0;
+    color: var(--veil-text-secondary);
     font-weight: 500;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .veil-act-time {
-    color: #94A3B8;
+    color: var(--veil-text-muted);
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
   }
-  .veil-member-row.offline { opacity: 0.55; }
+  .veil-member-row.offline { opacity: 0.58; }
 
   .veil-bot-badge {
     background: rgba(16, 185, 129, 0.15);

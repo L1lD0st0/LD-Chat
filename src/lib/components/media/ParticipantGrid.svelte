@@ -498,9 +498,10 @@
 
   .veil-activity-strip-tile {
     height: 100%;
+    min-height: 64px;
     aspect-ratio: 16 / 9;
     max-width: 196px;
-    min-width: 136px;
+    min-width: 114px;
     flex: 0 0 auto;
     display: flex;
     align-items: stretch;
@@ -521,8 +522,8 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 18px;
-    padding: 8px 16px;
+    gap: 10px;
+    padding: 6px 14px;
     box-sizing: border-box;
   }
 
@@ -530,9 +531,9 @@
     width: 100%;
     max-width: 780px;
     aspect-ratio: 16 / 9;
-    max-height: calc(100% - 62px);
+    max-height: calc(100% - 46px);
     min-width: 0;
-    min-height: 0;
+    min-height: 88px;
     display: flex;
     align-items: stretch;
     justify-content: stretch;
@@ -555,12 +556,12 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    height: 36px;
-    padding: 0 16px;
+    height: 34px;
+    padding: 0 14px;
     border-radius: 20px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    background: #1e1f22;
-    color: #dbdee1;
+    border: 1px solid var(--veil-border-subtle);
+    background: var(--veil-bg-surface);
+    color: var(--veil-text-primary);
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
@@ -568,9 +569,9 @@
   }
 
   .veil-solo-action-btn:hover {
-    background: #2b2d31;
-    color: #ffffff;
-    border-color: rgba(255, 255, 255, 0.16);
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-primary);
+    border-color: var(--veil-border);
   }
 
   /* Equal-size balanced grid with centered last row */
@@ -780,8 +781,8 @@
 
   /* Compact Horizontal Bottom Filmstrip */
   .veil-filmstrip-wrap {
-    height: clamp(82px, 19%, 118px);
-    min-height: 76px;
+    height: clamp(72px, 22%, 118px);
+    min-height: 68px;
     max-height: 124px;
     width: 100%;
     flex-shrink: 0;
@@ -807,8 +808,9 @@
 
   .veil-filmstrip-card {
     height: 100%;
+    min-height: 64px;
     aspect-ratio: 16 / 9;
-    min-width: 132px;
+    min-width: 114px;
     max-width: 204px;
     flex: 0 0 auto;
     display: flex;

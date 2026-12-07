@@ -373,6 +373,90 @@
   }
 
   let callStageMode = $state<'full' | 'split'>('split');
+
+  const DM_CALL_RATIO_KEY = 'veil_dm_call_ratio';
+  const DM_CALL_DEFAULT_RATIO = 0.5;
+  const DM_CALL_MIN_CHAT_H = 180;
+
+  function readDmCallRatio(): number {
+    if (typeof window === 'undefined') return DM_CALL_DEFAULT_RATIO;
+    try {
+      const raw = localStorage.getItem(DM_CALL_RATIO_KEY);
+      if (!raw) return DM_CALL_DEFAULT_RATIO;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return DM_CALL_DEFAULT_RATIO;
+      return Math.min(0.75, Math.max(0.25, n));
+    } catch {
+      return DM_CALL_DEFAULT_RATIO;
+    }
+  }
+
+  function saveDmCallRatio(val: number) {
+    try {
+      localStorage.setItem(DM_CALL_RATIO_KEY, String(val));
+    } catch { /* quota */ }
+  }
+
+  let dmCallRatio = $state(readDmCallRatio());
+  let dmSplitAvailHeight = $state(0);
+  let dmCallDrag = $state<{ pointerId: number; startY: number; startHeight: number } | null>(null);
+  const isResizingDmCall = $derived(dmCallDrag !== null);
+
+  function computeDmCallBounds(availH: number) {
+    if (availH <= 0) return { minH: 220, maxH: 520 };
+    const rawMin = Math.max(220, Math.round(availH * 0.25));
+    const maxFromChat = Math.max(120, availH - DM_CALL_MIN_CHAT_H);
+    const maxH = Math.min(Math.round(availH * 0.75), maxFromChat);
+    const minH = Math.min(rawMin, maxH);
+    return { minH, maxH: Math.max(minH, maxH) };
+  }
+
+  const dmCallBounds = $derived(computeDmCallBounds(dmSplitAvailHeight));
+  const dmCallHeightPx = $derived.by(() => {
+    if (dmSplitAvailHeight <= 0) return 360;
+    const desired = Math.round(dmSplitAvailHeight * dmCallRatio);
+    return Math.min(dmCallBounds.maxH, Math.max(dmCallBounds.minH, desired));
+  });
+
+  function onDmResizerPointerDown(e: PointerEvent) {
+    if (e.button !== 0 || dmSplitAvailHeight <= 0) return;
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch { /* fallback if unsupported */ }
+    dmCallDrag = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      startHeight: dmCallHeightPx,
+    };
+  }
+
+  function onDmResizerPointerMove(e: PointerEvent) {
+    if (!dmCallDrag || e.pointerId !== dmCallDrag.pointerId || dmSplitAvailHeight <= 0) return;
+    const dy = e.clientY - dmCallDrag.startY;
+    const { minH, maxH } = computeDmCallBounds(dmSplitAvailHeight);
+    const nextH = Math.min(maxH, Math.max(minH, Math.round(dmCallDrag.startHeight + dy)));
+    dmCallRatio = Math.min(0.75, Math.max(0.25, nextH / dmSplitAvailHeight));
+  }
+
+  function onDmResizerPointerEnd(e: PointerEvent) {
+    if (!dmCallDrag || e.pointerId !== dmCallDrag.pointerId) return;
+    dmCallDrag = null;
+    const el = e.currentTarget as HTMLElement;
+    try {
+      if (el.hasPointerCapture(e.pointerId)) {
+        el.releasePointerCapture(e.pointerId);
+      }
+    } catch { /* ignore */ }
+    saveDmCallRatio(dmCallRatio);
+  }
+
+  function resetDmCallRatio() {
+    dmCallDrag = null;
+    dmCallRatio = DM_CALL_DEFAULT_RATIO;
+    saveDmCallRatio(DM_CALL_DEFAULT_RATIO);
+  }
 </script>
 
 <div class="veil-chat" class:is-voice-stage={isVoiceChannel}>
@@ -904,106 +988,131 @@
       {/if}
     </div>
   {:else}
-    {#if isInThisDmCall}
-      {#if callStageMode === 'full'}
-        <div class="veil-voice-stage-full veil-dm-full-stage">
-          <div class="veil-dm-stage-header">
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              onclick={() => (callStageMode = 'split')}
-              title="Sohbeti Göster (Bölünmüş Görünüm)"
-            >
-              <Icon name="chat" size={14} />
-              <span>Sohbeti Göster</span>
-            </button>
-          </div>
-          <VideoCall />
-        </div>
-      {:else}
-        <div class="veil-dm-call-panel">
-          <div class="veil-dm-stage-header-mini">
-            <button
-              type="button"
-              class="btn-icon veil-dm-expand-btn"
-              onclick={() => (callStageMode = 'full')}
-              title="Tam Sahne Görünümü"
-              aria-label="Tam sahne görünümü"
-            >
-              <Icon name="maximize-2" size={14} />
-            </button>
-          </div>
-          <VideoCall />
-        </div>
-      {/if}
-    {/if}
-
-    {#if !isInThisDmCall || callStageMode === 'split'}
-      <!-- Text channel / DM view -->
-      {#if loading}
-        <div class="veil-loading-messages">
-          <div class="veil-spinner"></div>
-        </div>
-      {:else if channelMessages.length === 0}
-        {#if isDm && !isGroupDm}
-          <div class="veil-dm-welcome">
-            <div class="veil-dm-welcome-card">
-              <Avatar name={peerDisplayName} hash={peerAvatarHash} presence={peerPresence} size="2xl" />
-              <h3 class="veil-dm-welcome-name">{peerDisplayName}</h3>
-              {#if peerUsername}
-                <span class="veil-dm-welcome-handle">@{peerUsername}</span>
-              {/if}
-              <p class="veil-dm-welcome-desc">
-                Bu, <strong>{peerDisplayName}</strong> ile uçtan uca şifreli özel sohbet geçmişinin başlangıcı.
-              </p>
-              <div class="veil-dm-welcome-actions">
-                <button
-                  type="button"
-                  class="btn btn-primary btn-sm"
-                  disabled={joiningVoice}
-                  onclick={() => void handleDmCall(false)}
-                >
-                  <Icon name="phone" size={14} />
-                  <span>Sesli Ara</span>
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  disabled={joiningVoice}
-                  onclick={() => void handleDmCall(true)}
-                >
-                  <Icon name="video" size={14} />
-                  <span>Görüntülü Ara</span>
-                </button>
-                {#if peerUserId}
-                  <button type="button" class="btn btn-ghost btn-sm" onclick={openPeerProfile}>
-                    <Icon name="user" size={14} />
-                    <span>Profil</span>
-                  </button>
-                {/if}
-              </div>
+    <div
+      class="veil-dm-split-container"
+      class:is-resizing-dm-call={isResizingDmCall}
+      bind:clientHeight={dmSplitAvailHeight}
+    >
+      {#if isInThisDmCall}
+        {#if callStageMode === 'full'}
+          <div class="veil-voice-stage-full veil-dm-full-stage">
+            <div class="veil-dm-stage-header">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onclick={() => (callStageMode = 'split')}
+                title="Sohbeti Göster (Bölünmüş Görünüm)"
+              >
+                <Icon name="chat" size={14} />
+                <span>Sohbeti Göster</span>
+              </button>
             </div>
+            <VideoCall />
           </div>
         {:else}
-          <div class="veil-empty-state">
-            <Icon name="chat" size={32} />
-            <p>Henüz mesaj yok</p>
+          <div class="veil-dm-call-panel" style="height: {dmCallHeightPx}px;">
+            <div class="veil-dm-stage-header-mini">
+              <button
+                type="button"
+                class="btn-icon veil-dm-expand-btn"
+                onclick={() => (callStageMode = 'full')}
+                title="Tam Sahne Görünümü"
+                aria-label="Tam sahne görünümü"
+              >
+                <Icon name="maximize-2" size={14} />
+              </button>
+            </div>
+            <VideoCall />
+          </div>
+
+          <div
+            class="veil-dm-call-resizer"
+            class:active={isResizingDmCall}
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Arama ve sohbet yüksekliğini ayarla"
+            title="Sürükleyerek arama yüksekliğini ayarla (sıfırlamak için çift tıkla)"
+            onpointerdown={onDmResizerPointerDown}
+            onpointermove={onDmResizerPointerMove}
+            onpointerup={onDmResizerPointerEnd}
+            onpointercancel={onDmResizerPointerEnd}
+            onlostpointercapture={onDmResizerPointerEnd}
+            ondblclick={resetDmCallRatio}
+          >
+            <span class="veil-dm-call-resizer-pill" aria-hidden="true"></span>
           </div>
         {/if}
-      {:else}
-        <MessageList {channelId} channelName={isDm && !isGroupDm ? peerDisplayName : (currentChannel?.name ?? 'kanal')} />
       {/if}
 
-      <TypingIndicator {channelId} />
+      {#if !isInThisDmCall || callStageMode === 'split'}
+        <div class="veil-dm-chat-pane">
+          <!-- Text channel / DM view -->
+          {#if loading}
+            <div class="veil-loading-messages">
+              <div class="veil-spinner"></div>
+            </div>
+          {:else if channelMessages.length === 0}
+            {#if isDm && !isGroupDm}
+              <div class="veil-dm-welcome">
+                <div class="veil-dm-welcome-card">
+                  <Avatar name={peerDisplayName} hash={peerAvatarHash} presence={peerPresence} size="2xl" />
+                  <h3 class="veil-dm-welcome-name">{peerDisplayName}</h3>
+                  {#if peerUsername}
+                    <span class="veil-dm-welcome-handle">@{peerUsername}</span>
+                  {/if}
+                  <p class="veil-dm-welcome-desc">
+                    Bu, <strong>{peerDisplayName}</strong> ile uçtan uca şifreli özel sohbet geçmişinin başlangıcı.
+                  </p>
+                  <div class="veil-dm-welcome-actions">
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-sm"
+                      disabled={joiningVoice}
+                      onclick={() => void handleDmCall(false)}
+                    >
+                      <Icon name="phone" size={14} />
+                      <span>Sesli Ara</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      disabled={joiningVoice}
+                      onclick={() => void handleDmCall(true)}
+                    >
+                      <Icon name="video" size={14} />
+                      <span>Görüntülü Ara</span>
+                    </button>
+                    {#if peerUserId}
+                      <button type="button" class="btn btn-ghost btn-sm" onclick={openPeerProfile}>
+                        <Icon name="user" size={14} />
+                        <span>Profil</span>
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              </div>
+            {:else}
+              <div class="veil-empty-state">
+                <Icon name="chat" size={32} />
+                <p>Henüz mesaj yok</p>
+              </div>
+            {/if}
+          {:else}
+            <MessageList {channelId} channelName={isDm && !isGroupDm ? peerDisplayName : (currentChannel?.name ?? 'kanal')} />
+          {/if}
 
-      <div class="veil-input-area">
-        <MessageInput
-          {channelId}
-          placeholder={inputPlaceholder}
-          slowModeSeconds={currentChannel?.slowModeSeconds ?? 0}
-        />
-      </div>
-    {/if}
+          <TypingIndicator {channelId} />
+
+          <div class="veil-input-area">
+            <MessageInput
+              {channelId}
+              placeholder={inputPlaceholder}
+              slowModeSeconds={currentChannel?.slowModeSeconds ?? 0}
+            />
+          </div>
+        </div>
+      {/if}
+    </div>
   {/if}
 </div>
 
@@ -1152,16 +1261,85 @@
     border: 1px solid var(--veil-border-subtle, rgba(255, 255, 255, 0.1));
   }
 
+  .veil-dm-split-container {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .veil-dm-split-container.is-resizing-dm-call,
+  .veil-dm-split-container.is-resizing-dm-call * {
+    user-select: none !important;
+    cursor: row-resize !important;
+  }
+  .veil-dm-split-container.is-resizing-dm-call .veil-dm-call-panel,
+  .veil-dm-split-container.is-resizing-dm-call .veil-dm-chat-pane {
+    pointer-events: none !important;
+  }
+
   .veil-dm-call-panel {
-    height: clamp(260px, 46vh, 520px);
-    min-height: 240px;
-    border-bottom: 1px solid var(--veil-border-subtle);
-    background: var(--veil-bg-void);
+    min-height: 220px;
+    background: var(--veil-bg-base);
     display: flex;
     flex-direction: column;
     overflow: hidden;
     flex-shrink: 0;
     position: relative;
+  }
+
+  .veil-dm-call-resizer {
+    position: relative;
+    height: 10px;
+    flex-shrink: 0;
+    cursor: row-resize;
+    touch-action: none;
+    background: var(--veil-bg-base);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: var(--z-header);
+  }
+  .veil-dm-call-resizer::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 4px;
+    height: 1px;
+    background: var(--veil-border-subtle);
+    transition: background-color 140ms ease, height 140ms ease;
+    pointer-events: none;
+  }
+  .veil-dm-call-resizer-pill {
+    position: relative;
+    z-index: 1;
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--veil-border);
+    transition: background-color 140ms ease, width 140ms ease;
+    pointer-events: none;
+  }
+  .veil-dm-call-resizer:hover::before,
+  .veil-dm-call-resizer.active::before {
+    height: 2px;
+    background: color-mix(in srgb, var(--veil-brand) 75%, transparent);
+  }
+  .veil-dm-call-resizer:hover .veil-dm-call-resizer-pill,
+  .veil-dm-call-resizer.active .veil-dm-call-resizer-pill {
+    width: 52px;
+    background: var(--veil-brand);
+  }
+
+  .veil-dm-chat-pane {
+    flex: 1;
+    min-height: 180px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
   .veil-header-divider {
     width: 1px;
