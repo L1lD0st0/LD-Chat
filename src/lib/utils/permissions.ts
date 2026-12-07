@@ -30,22 +30,28 @@ export function isChannelPrivate(
   const overrides = channel.permissionOverrides;
   if (!overrides || overrides.length === 0) return false;
 
-  const everyoneRole = roles.find((r) => r.isDefault || r.name === '@everyone');
-  const everyoneOv = overrides.find(
-    (ov) =>
-      ov.targetType === 'role' &&
-      ((everyoneRole && ov.targetId === everyoneRole.id) || ov.targetId === channel.spaceId),
-  );
+  const everyoneRole = roles.find((r) => r.isDefault || r.name?.trim().toLowerCase() === '@everyone');
+  const everyoneOv = overrides.find((ov) => {
+    if (ov.targetType !== 'role') return false;
+    const tid = ov.targetId?.trim().toLowerCase();
+    return (
+      (everyoneRole && ov.targetId === everyoneRole.id) ||
+      ov.targetId === channel.spaceId ||
+      tid === 'everyone' ||
+      tid === '@everyone'
+    );
+  });
   if (!everyoneOv || !everyoneOv.deny || everyoneOv.deny.length === 0) return false;
 
+  const denySet = new Set(everyoneOv.deny.map((p) => String(p).toLowerCase()));
   if (channel.channelType === 'voice') {
     return (
-      everyoneOv.deny.includes('connect_voice') ||
-      everyoneOv.deny.includes('read_messages') ||
-      everyoneOv.deny.includes('view_channel')
+      denySet.has('connect_voice') ||
+      denySet.has('read_messages') ||
+      denySet.has('view_channel')
     );
   }
-  return everyoneOv.deny.includes('read_messages') || everyoneOv.deny.includes('view_channel');
+  return denySet.has('read_messages') || denySet.has('view_channel');
 }
 import type { IconName } from '$lib/types/icon';
 

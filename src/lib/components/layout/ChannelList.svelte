@@ -1435,7 +1435,9 @@
                 <Icon name={channelIcon(ch.channelType)} size={17} />
                 {#if chPrivate}
                   <span class="veil-channel-lock-badge" aria-label="Özel kanal">
-                    <Icon name="lock" size={9} />
+                    <svg width="9" height="9" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                      <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2h1a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 13.5v-5A1.5 1.5 0 0 1 4.5 7h1Zm1.5 0h2V5a1 1 0 1 0-2 0v2Z" />
+                    </svg>
                   </span>
                 {/if}
               </span>
@@ -1562,7 +1564,9 @@
                     {/if}
                     {#if chPrivate || !canConnect}
                       <span class="veil-channel-lock-badge" aria-label={!canConnect ? 'Kilitli ses kanalı' : 'Özel kanal'}>
-                        <Icon name="lock" size={9} />
+                        <svg width="9" height="9" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                          <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2h1a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 13.5v-5A1.5 1.5 0 0 1 4.5 7h1Zm1.5 0h2V5a1 1 0 1 0-2 0v2Z" />
+                        </svg>
                       </span>
                     {/if}
                   </span>
@@ -1886,8 +1890,9 @@
     width: 12px;
     height: 12px;
     border-radius: 999px;
-    background: var(--veil-bg-sidebar, #14171d);
-    color: #cbd5e1;
+    background: var(--veil-lock-cutout, var(--veil-channel-bg));
+    box-shadow: 0 0 0 1.5px var(--veil-lock-cutout, var(--veil-channel-bg));
+    color: currentColor;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2193,7 +2198,11 @@
   .veil-channel-item.drag-after::after {
     bottom: -1px;
   }
+  .veil-channel-item:hover {
+    --veil-lock-cutout: var(--veil-channel-hover);
+  }
   .veil-channel-item.active {
+    --veil-lock-cutout: var(--veil-channel-active);
     background: rgba(255, 255, 255, 0.08);
     color: #ffffff;
     font-weight: 600;

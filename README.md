@@ -9,7 +9,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.10"><img src="https://img.shields.io/badge/release-v1.0.10-10b981?style=flat-square&logo=github" alt="Release v1.0.10" /></a>
+    <a href="https://github.com/L1lD0st0/LD-Chat/releases/tag/v1.0.11"><img src="https://img.shields.io/badge/release-v1.0.11-10b981?style=flat-square&logo=github" alt="Release v1.0.11" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-10b981?style=flat-square" alt="License AGPL-3.0-or-later" /></a>
     <a href="https://v2.tauri.app"><img src="https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri" alt="Tauri v2" /></a>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-stable-dea584?style=flat-square&logo=rust" alt="Rust" /></a>
@@ -44,7 +44,11 @@
 
 ---
 
-### 🚀 LD Chat v1.0.10 Öne Çıkan Yenilikler
+### 🚀 LD Chat v1.0.11 Öne Çıkan Yenilikler
+- **Daha Belirgin İnce Sol Ayırıcı (`app.css`)**: Sunucu şeridi ile kanal listesi arasındaki `1px` dikey ayırıcı tüm 10 temada net görünecek `--veil-rail-divider` token'ına geçirildi (koyu temalarda `rgba(255, 255, 255, 0.09)`, OLED `0.11`, açık temalarda `rgba(15, 23, 42, 0.11)`) ve altta `BottomUserBar` üstünde temiz sonlanır.
+- **`@everyone` Gizli Kanallar İçin Discord Tarzı Kilit Rozeti (`ChannelList.svelte`, `permissions.ts`)**: `isChannelPrivate` kontrolü güçlendirildi; `@everyone` rolünün `view_channel` / `read_messages` izni reddedildiğinde metin, duyuru ve ses kanalı ikonlarının sağ üst köşesinde arka plan kesimli kompakt kilit rozeti sayfa yenilemeden anında güncellenir.
+
+### 📦 LD Chat v1.0.10 Öne Çıkan Yenilikler
 - **Discord Tipografisinde Sade Üye Listesi (`MemberList.svelte`)**: Rol kategori başlıkları (`12px`, `font-weight: 500`, doğal yazım) nötr `var(--veil-text-muted)` rengine geçirildi; üye adları rol rengini korurken `font-weight: 500` ile sadeleştirildi ve çevrimdışı tonu tüm 10 temaya uyarlandı.
 - **Esnek DM Arama Sahnesi & Sürüklenebilir Yükseklik Ayırıcı (`ChatView.svelte`, `VideoCall.svelte`, `ParticipantGrid.svelte`)**: DM arama sahnesindeki ezilme/sıkışma hataları giderildi, arka plan/kontrol yüzeyleri tema değişkenlerine bağlandı ve arama ile sohbet arasına `min 220px (%25)` – `max %75` (`sohbet min 180px`, çift tık `%50`, `localStorage` kalıcılık) sınırlı sürüklenebilir ayırıcı eklendi.
 
@@ -240,7 +244,11 @@ npm run tauri:build
 
 ---
 
-### 🚀 LD Chat v1.0.10 Highlights
+### 🚀 LD Chat v1.0.11 Highlights
+- **Crisper Left Vertical Rail Divider (`app.css`)**: Added `--veil-rail-divider` across all 10 themes (`rgba(255, 255, 255, 0.09)` dark, `0.11` OLED, `rgba(15, 23, 42, 0.11)` light) on `.veil-sidebar` while ending cleanly above `BottomUserBar`.
+- **Discord-Style Lock Badge for `@everyone`-Restricted Channels (`ChannelList.svelte`, `permissions.ts`)**: Hardened `isChannelPrivate` `@everyone` `view_channel` / `read_messages` detection and rendered a compact solid padlock overlay with theme-aware background cutout (`--veil-lock-cutout`) on text, announcement, and voice channel icons that reacts immediately on permission updates.
+
+### 📦 LD Chat v1.0.10 Highlights
 - **Discord-Style Member List Typography (`MemberList.svelte`)**: Switched role group headings to neutral `var(--veil-text-muted)`, `12px`, `font-weight: 500` without forced uppercase; standardized member usernames to `font-weight: 500` preserving role colors and legible theme-aware offline dimming across all 10 themes.
 - **Flexible Theme-Aware DM Call Stage & Draggable Vertical Resizer (`ChatView.svelte`, `VideoCall.svelte`, `ParticipantGrid.svelte`)**: Fixed vertical compression of Watch Together, screen share, and filmstrip tiles inside DM calls, replaced hardcoded dark surfaces with theme CSS tokens, and added a `row-resize` splitter between call and chat (`220px / 25%` min, `75%` max, `180px` min chat guard, double-click `50%` reset, `localStorage` persistence).
 
