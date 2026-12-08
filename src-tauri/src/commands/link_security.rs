@@ -5,6 +5,8 @@
 //! explicitly by the link-guard modal after the user presses "Linki Tara".
 
 use serde::{Deserialize, Serialize};
+
+use crate::error::VeilError;
 use std::net::IpAddr;
 use url::{Host, Url};
 
@@ -229,6 +231,51 @@ pub fn static_scan(raw: &str) -> LinkVerdict {
 
 /// Open a URL in the OS default browser from Rust. This is the single
 /// fallback path used by the webview when the JS opener scope rejects a URL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineScanResult {
+    pub status: String,
+    pub final_url: String,
+    pub redirects: u32,
+    pub content_type: String,
+    pub matches: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn scan_key() -> &'static str {
+    option_env!("LD_SCAN_KEY").unwrap_or("24d57f36b01a6139c9ae95c70ec22346395a64238ba096b1")
+}
+
+/// Phase 2: ask the Turkey-hosted zero-log scanner to resolve redirects and
+/// check live threat feeds. No URL is ever logged by the service.
+#[tauri::command]
+pub async fn scan_link_online(url: String) -> Result<OnlineScanResult, VeilError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .user_agent("LD-Chat-LinkScan/1.0")
+        .build()
+        .map_err(VeilError::NetworkError)?;
+    let response = client
+        .post("https://translate.ttmadethat.shop/api/scan-link")
+        .header("X-LD-Scan-Key", scan_key())
+        .json(&serde_json::json!({ "url": url }))
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!("online link scan failed: {e}");
+            VeilError::Network("Çevrimiçi tarama servisine şu an ulaşılamadı.".into())
+        })?;
+    if !response.status().is_success() {
+        return Err(VeilError::Network(
+            "Çevrimiçi tarama servisine şu an ulaşılamadı.".into(),
+        ));
+    }
+    response.json::<OnlineScanResult>().await.map_err(|e| {
+        tracing::warn!("online link scan response invalid: {e}");
+        VeilError::Network("Çevrimiçi tarama servisine şu an ulaşılamadı.".into())
+    })
+}
+
 #[tauri::command]
 pub async fn open_external_url(url: String, app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;

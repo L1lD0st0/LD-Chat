@@ -38,6 +38,36 @@
         <p class="lg-url" title={guard.url}>{guard.url}</p>
       </div>
 
+      {#if guard.online}
+        <div class="lg-online" class:ok={guard.online.status === 'clean'} class:warn={guard.online.status === 'suspicious'} class:danger={guard.online.status === 'malicious'}>
+          <div class="lg-online-head">
+            <Icon name={guard.online.status === 'clean' ? 'shield-check' : guard.online.status === 'malicious' ? 'shield-alert' : 'shield'} size={14} />
+            <strong>
+              {guard.online.status === 'clean' ? 'Temiz' : guard.online.status === 'malicious' ? 'Zararlı' : 'Şüpheli'}
+            </strong>
+            {#if guard.online.matches.length}
+              <span class="lg-online-matches">{guard.online.matches.join(' · ')}</span>
+            {/if}
+          </div>
+          {#if guard.online.finalUrl && guard.online.finalUrl !== guard.url}
+            <div class="lg-final-target">
+              <span>Gerçek Hedef</span>
+              <p>{guard.online.finalUrl}</p>
+            </div>
+          {/if}
+          {#if guard.online.warnings.length}
+            <ul class="lg-online-warnings">
+              {#each guard.online.warnings as warning (warning)}
+                <li>{warning}</li>
+              {/each}
+            </ul>
+          {/if}
+          {#if guard.online.redirects > 0}
+            <div class="lg-redirect-count">{guard.online.redirects} yönlendirme</div>
+          {/if}
+        </div>
+      {/if}
+
       {#if guard.loading}
         <div class="lg-status"><span class="veil-spinner veil-spinner-sm"></span> Yerel güvenlik taraması yapılıyor…</div>
       {:else if guard.verdict?.reasons?.length}
@@ -52,9 +82,9 @@
       {/if}
 
       {#if guard.scanning}
-        <div class="lg-status"><span class="veil-spinner veil-spinner-sm"></span> URLhaus tehdit veritabanı sorgulanıyor…</div>
+        <div class="lg-status"><span class="veil-spinner veil-spinner-sm"></span> Bağlantı kontrol ediliyor…</div>
       {:else if guard.scanClean}
-        <div class="lg-status ok"><Icon name="check" size={14} /> URLhaus'ta bilinen bir tehdit bulunamadı.</div>
+        <div class="lg-status ok"><Icon name="check" size={14} /> Çevrimiçi taramada bilinen bir tehdit bulunamadı.</div>
       {:else if guard.scanError}
         <div class="lg-status warn">{guard.scanError}</div>
       {/if}
@@ -62,23 +92,13 @@
       <div class="lg-actions">
         {#if dangerous}
           <button type="button" class="lg-btn" onclick={() => linkGuardStore.close()}>Kapat</button>
-          {#if !guard.scanClean}
-            <button type="button" class="lg-btn secondary" disabled={guard.scanning} onclick={() => void linkGuardStore.scan()}>
-              {guard.scanning ? 'Taranıyor…' : 'Linki Tara'}
-            </button>
-          {/if}
         {:else}
           <button type="button" class="lg-btn" onclick={() => linkGuardStore.close()}>İptal</button>
-          {#if !guard.scanClean}
-            <button type="button" class="lg-btn secondary" disabled={guard.scanning} onclick={() => void linkGuardStore.scan()}>
-              {guard.scanning ? 'Taranıyor…' : 'Linki Tara'}
-            </button>
-          {/if}
-          <button type="button" class="lg-btn secondary" onclick={() => void linkGuardStore.trustAndOpen()}>
-            Bu siteye hep güven ve aç
-          </button>
           <button type="button" class="lg-btn primary" onclick={() => void linkGuardStore.openAnyway()}>
             <Icon name="external-link" size={14} /> Bağlantıyı Aç
+          </button>
+          <button type="button" class="lg-btn secondary" onclick={() => void linkGuardStore.trustAndOpen()}>
+            Bu siteye hep güven ve aç
           </button>
         {/if}
       </div>
@@ -141,6 +161,25 @@
     margin: 3px 0 0; font-size: 10.5px; line-height: 1.35;
     color: var(--veil-text-muted); overflow-wrap: anywhere;
   }
+  .lg-online {
+    margin-top: 10px; padding: 9px 11px; border-radius: 9px;
+    border: 1px solid var(--veil-border-subtle); background: var(--veil-bg-surface);
+    font-size: 11.5px;
+  }
+  .lg-online.ok { border-color: color-mix(in srgb, var(--veil-success) 30%, transparent); }
+  .lg-online.warn { border-color: color-mix(in srgb, var(--veil-warning) 35%, transparent); }
+  .lg-online.danger { border-color: color-mix(in srgb, var(--veil-danger) 40%, transparent); }
+  .lg-online-head { display: flex; align-items: center; gap: 6px; font-weight: 700; }
+  .lg-online.ok .lg-online-head { color: var(--veil-success); }
+  .lg-online.warn .lg-online-head { color: var(--veil-warning); }
+  .lg-online.danger .lg-online-head { color: var(--veil-danger); }
+  .lg-online-matches { margin-left: auto; font-size: 10px; font-weight: 600; color: var(--veil-text-muted); }
+  .lg-final-target { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--veil-border-subtle); }
+  .lg-final-target span { font-size: 10px; font-weight: 700; color: var(--veil-text-muted); }
+  .lg-final-target p { margin: 2px 0 0; font-size: 10.5px; color: var(--veil-text-secondary); overflow-wrap: anywhere; }
+  .lg-online-warnings { margin: 7px 0 0; padding-left: 16px; color: var(--veil-text-secondary); }
+  .lg-online-warnings li { margin: 2px 0; line-height: 1.35; }
+  .lg-redirect-count { margin-top: 5px; font-size: 10px; color: var(--veil-text-muted); }
   .lg-reasons {
     margin-top: 10px; padding: 9px 11px; border-radius: 9px;
     border: 1px solid color-mix(in srgb, var(--veil-danger) 24%, transparent);

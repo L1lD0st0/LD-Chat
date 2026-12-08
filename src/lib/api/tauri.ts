@@ -924,6 +924,15 @@ export interface LinkVerdict {
   isHttp: boolean;
 }
 
+export interface OnlineScanResult {
+  status: 'clean' | 'suspicious' | 'malicious' | string;
+  finalUrl: string;
+  redirects: number;
+  contentType: string;
+  matches: string[];
+  warnings: string[];
+}
+
 export interface LinkPreviewResult {
   url: string;
   title: string | null;
@@ -938,11 +947,11 @@ export const privacyToolsApi = {
   checkPasswordPwned(password: string) {
     return invoke<PwnedCheckResponse>('check_password_pwned', { password });
   },
-  scanUrl(url: string) {
-    return invoke<UrlScanResult>('scan_urlhaus', { url });
-  },
   scanLinkStatic(url: string) {
     return invoke<LinkVerdict>('scan_link', { url });
+  },
+  scanLinkOnline(url: string) {
+    return invoke<OnlineScanResult>('scan_link_online', { url });
   },
   fetchLinkPreview(url: string) {
     return invoke<LinkPreviewResult>('fetch_link_preview', { url });

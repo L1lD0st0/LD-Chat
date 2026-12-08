@@ -572,6 +572,7 @@ pub fn run() {
             // Privacy Tools & Diagnostics
             privacy_tools::check_password_pwned,
             link_security::scan_link,
+            link_security::scan_link_online,
             link_security::open_external_url,
             privacy_tools::scan_urlhaus,
             privacy_tools::fetch_link_preview,

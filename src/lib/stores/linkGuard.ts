@@ -1,6 +1,6 @@
 import { get, writable } from 'svelte/store';
 import { openExternalUrl } from '$lib/utils/openExternal';
-import { privacyToolsApi, type LinkVerdict, type LinkThreatLevel } from '$lib/api/tauri';
+import { privacyToolsApi, type LinkVerdict, type LinkThreatLevel, type OnlineScanResult } from '$lib/api/tauri';
 import { trustedDomainsStore, extractDomain } from '$lib/stores/trustedDomains';
 import { toastStore } from '$lib/stores/notifications';
 
@@ -12,6 +12,7 @@ export interface LinkGuardState {
   scanning: boolean;
   scanError: string | null;
   scanClean: boolean;
+  online: OnlineScanResult | null;
 }
 
 const initial: LinkGuardState = {
@@ -22,9 +23,45 @@ const initial: LinkGuardState = {
   scanning: false,
   scanError: null,
   scanClean: false,
+  online: null,
 };
 
 const state = writable<LinkGuardState>(initial);
+const ONLINE_CACHE_TTL = 10 * 60 * 1000;
+const onlineCache = new Map<string, { at: number; result: OnlineScanResult }>();
+
+function applyOnlineResult(url: string, result: OnlineScanResult) {
+  state.update((v) => {
+    if (result.status === 'malicious') {
+      return {
+        ...v,
+        scanning: false,
+        online: result,
+        verdict: {
+          ...(v.verdict ?? {
+            normalizedUrl: url,
+            displayDomain: extractDomain(url),
+            registrableDomain: null,
+            isPunycode: false,
+            isHttp: url.startsWith('http://'),
+          }),
+          level: 'dangerous',
+          reasons: [
+            ...(v.verdict?.reasons ?? []),
+            ...(result.matches.length ? [`Tehdit listesi: ${result.matches.join(', ')}`] : []),
+            ...result.warnings,
+          ],
+        },
+      };
+    }
+    return {
+      ...v,
+      scanning: false,
+      online: result,
+      scanClean: result.status === 'clean',
+    };
+  });
+}
 
 const DANGEROUS_EXT = new Set([
   'exe', 'msi', 'scr', 'bat', 'cmd', 'ps1', 'lnk', 'jar', 'vbs', 'vbe', 'hta', 'com',
@@ -149,6 +186,7 @@ export const linkGuardStore = {
     try {
       const verdict = await privacyToolsApi.scanLinkStatic(url);
       state.update((s) => ({ ...s, verdict, loading: false }));
+      void linkGuardStore.scan();
     } catch {
       state.update((s) => ({
         ...s,
@@ -163,6 +201,7 @@ export const linkGuardStore = {
           isHttp: url.startsWith('http://'),
         },
       }));
+      void linkGuardStore.scan();
     }
   },
 
@@ -189,39 +228,24 @@ export const linkGuardStore = {
   async scan() {
     const s = get(state);
     if (!s.open || !s.url || s.scanning) return;
+    const cached = onlineCache.get(s.url);
+    if (cached && Date.now() - cached.at < ONLINE_CACHE_TTL) {
+      applyOnlineResult(s.url, cached.result);
+      return;
+    }
     state.update((v) => ({ ...v, scanning: true, scanError: null, scanClean: false }));
     try {
-      const result = await privacyToolsApi.scanUrl(s.url);
-      if (result.isMalicious) {
-        state.update((v) => ({
-          ...v,
-          scanning: false,
-          scanClean: false,
-          verdict: {
-            ...(v.verdict ?? {
-              normalizedUrl: s.url,
-              displayDomain: extractDomain(s.url),
-              registrableDomain: null,
-              isPunycode: false,
-              isHttp: s.url.startsWith('http://'),
-            }),
-            level: 'dangerous',
-            reasons: [
-              ...(v.verdict?.reasons ?? []),
-              result.threat
-                ? `URLhaus tehdidi: ${result.threat}`
-                : 'URLhaus bu bağlantıyı tehdit olarak işaretledi.',
-            ],
-          },
-        }));
-      } else {
-        state.update((v) => ({ ...v, scanning: false, scanClean: true }));
-      }
+      const result = await privacyToolsApi.scanLinkOnline(s.url);
+      onlineCache.set(s.url, { at: Date.now(), result });
+      applyOnlineResult(s.url, result);
     } catch {
+      const dangerous = s.verdict?.level === 'dangerous';
       state.update((v) => ({
         ...v,
         scanning: false,
-        scanError: 'Tarama servisine ulaşılamadı. Bağlantıyı yine de açabilirsiniz.',
+        scanError: dangerous
+          ? 'Çevrimiçi tarama servisine şu an ulaşılamadı.'
+          : 'Çevrimiçi tarama servisine şu an ulaşılamadı. Dikkatli devam edebilirsiniz.',
       }));
     }
   },
