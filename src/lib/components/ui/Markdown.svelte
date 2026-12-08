@@ -1,14 +1,11 @@
 <script lang="ts">
-  import { openUrl } from '@tauri-apps/plugin-opener';
   import { renderMarkdown, setupSpoilerReveal } from '$lib/utils/markdown';
+  import { linkGuardStore, quickClassify } from '$lib/stores/linkGuard';
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
-  import ExternalLinkModal from './ExternalLinkModal.svelte';
 
   let { content = '', onMention }: { content?: string; onMention?: (username: string) => void } = $props();
 
   let containerEl = $state<HTMLDivElement | null>(null);
-  let linkModalOpen = $state(false);
-  let selectedUrl = $state('');
 
   $effect(() => {
     void content;
@@ -16,6 +13,7 @@
     if (!el) return;
     const cleanupSpoiler = setupSpoilerReveal(el);
     const cleanupMentions = decorateMentions(el, onMention);
+    const cleanupBadges = decorateLinkBadges(el);
 
     const onLinkClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
@@ -28,14 +26,7 @@
       e.preventDefault();
       e.stopPropagation();
 
-      if (trustedDomainsStore.shouldDirectRedirect(url)) {
-        openUrl(url).catch(() => {
-          window.open(url, '_blank', 'noopener,noreferrer');
-        });
-      } else {
-        selectedUrl = url;
-        linkModalOpen = true;
-      }
+      void linkGuardStore.request(url);
     };
 
     el.addEventListener('click', onLinkClick);
@@ -43,6 +34,7 @@
     return () => {
       cleanupSpoiler?.();
       cleanupMentions?.();
+      cleanupBadges?.();
       el.removeEventListener('click', onLinkClick);
     };
   });
@@ -53,6 +45,28 @@
    * Replace rendered @mentions with interactive pills. Runs on text nodes only,
    * so markdown formatting/code/links keep working and no HTML is injected.
    */
+  function decorateLinkBadges(root: HTMLElement): () => void {
+    const badges: HTMLElement[] = [];
+    for (const anchor of root.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+      if (anchor.dataset.linkBadged) continue;
+      const href = anchor.getAttribute('data-external-url') || anchor.href;
+      if (!href || !/^https?:/i.test(href)) continue;
+      const level = trustedDomainsStore.isTrusted(href) ? 'safe' : quickClassify(href);
+      anchor.dataset.linkBadged = '1';
+      if (level === 'dangerous') anchor.classList.add('link-danger');
+      if (level !== 'unknown') {
+        const badge = document.createElement('span');
+        badge.className = `link-badge ${level}`;
+        badge.textContent = level === 'safe' ? '✓' : '⛨';
+        badge.title = level === 'safe' ? 'Güvenilir site' : 'Zararlı bağlantı';
+        badge.setAttribute('aria-hidden', 'true');
+        anchor.insertAdjacentElement('afterend', badge);
+        badges.push(badge);
+      }
+    }
+    return () => { for (const badge of badges) badge.remove(); };
+  }
+
   function decorateMentions(root: HTMLElement, onMention?: (username: string) => void): () => void {
     if (!onMention) return () => {};
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
@@ -106,12 +120,6 @@
   {@html renderMarkdown(content)}
 </div>
 
-<ExternalLinkModal
-  open={linkModalOpen}
-  url={selectedUrl}
-  onClose={() => { linkModalOpen = false; selectedUrl = ''; }}
-/>
-
 <style>
   .veil-markdown {
     white-space: normal;
@@ -130,6 +138,20 @@
     cursor: pointer;
     transition: color var(--t-fast), text-decoration var(--t-fast);
   }
+  .veil-markdown :global(a.link-danger) {
+    color: var(--veil-danger);
+    text-decoration-color: color-mix(in srgb, var(--veil-danger) 65%, transparent);
+  }
+  .veil-markdown :global(.link-badge) {
+    display: inline-block;
+    margin-left: 2px;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    vertical-align: 1px;
+  }
+  .veil-markdown :global(.link-badge.safe) { color: var(--veil-success); }
+  .veil-markdown :global(.link-badge.dangerous) { color: var(--veil-danger); }
   .veil-markdown :global(a:hover) {
     text-decoration: underline;
     color: var(--veil-brand-hover);

@@ -88,7 +88,6 @@ function createTrustedDomainsStore() {
 
     isTrusted(urlOrDomain: string): boolean {
       const state = get({ subscribe });
-      if (state.alwaysOpenWithoutPrompt) return true;
       const domain = extractDomain(urlOrDomain);
       return state.trustedDomains.some(td => {
         const cleanTd = td.toLowerCase().trim().replace(/^www\./, '');
@@ -98,9 +97,9 @@ function createTrustedDomainsStore() {
 
     shouldDirectRedirect(urlOrDomain: string): boolean {
       const state = get({ subscribe });
-      if (state.alwaysOpenWithoutPrompt) return true;
-      if (state.directRedirectForTrusted && this.isTrusted(urlOrDomain)) return true;
-      return false;
+      // `alwaysOpenWithoutPrompt` is intentionally ignored: only an explicit
+      // trusted domain may bypass the link guard.
+      return state.directRedirectForTrusted && this.isTrusted(urlOrDomain);
     },
 
     addTrustedDomain(domain: string) {

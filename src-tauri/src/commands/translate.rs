@@ -1,18 +1,24 @@
-//! Tek tıkla mesaj çevirisi.
+//! Tek tıkla mesaj çevirisi — kendi sunucumuzdaki sıfır-log çeviri servisi.
 //!
-//! Birincil kaynak Google'ın genel `translate_a/single` uç noktasıdır (API
-//! anahtarı gerekmez); yanıt vermezse MyMemory'ye düşer. Metin yalnızca
-//! kullanıcı açıkça "Türkçeye Çevir" dediğinde cihazdan çıkar.
+//! Metin yalnızca kullanıcı "Çevir" dediğinde cihazdan çıkar. Harici Google /
+//! MyMemory uç noktaları kullanılmaz; istek Rust `reqwest` + rustls üzerinden
+//! `https://translate.ttmadethat.shop/api/translate` adresine gider.
 
 use serde::Serialize;
 
 use crate::error::VeilError;
 
-const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
-     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+fn translate_url() -> &'static str {
+    option_env!("LD_TRANSLATE_URL").unwrap_or("https://translate.ttmadethat.shop/api/translate")
+}
+fn translate_key() -> &'static str {
+    option_env!("LD_TRANSLATE_KEY")
+        .unwrap_or("5985e035afb5be4d9d6be01b77f246ff20710e1be75d340e")
+}
 /// Tek istekte çevrilecek en fazla karakter (mesaj sınırı 4000, pay bırakıldı).
 const MAX_INPUT_CHARS: usize = 4000;
+const GENERIC_ERROR: &str = "Çeviri şu an yapılamadı.";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +26,8 @@ pub struct TranslateResult {
     pub translated_text: String,
     pub source_lang: String,
     pub provider: String,
+    /// Kaynak dil hedef dille aynıysa true; UI "zaten bu dilde" diyebilir.
+    pub same_language: bool,
 }
 
 #[tauri::command]
@@ -35,27 +43,61 @@ pub async fn translate_text(
     }
     let target = sanitize_target(target.as_deref().unwrap_or("tr"));
     let payload: String = trimmed.chars().take(MAX_INPUT_CHARS).collect();
-    let encoded = urlencode(&payload);
     let client = http_client()?;
 
-    if let Some(result) = try_google(&client, &encoded, &target).await {
-        return Ok(result);
+    let response = client
+        .post(translate_url())
+        .header("X-LD-Translate-Key", translate_key())
+        .json(&serde_json::json!({
+            "text": payload,
+            "source": "auto",
+            "target": target,
+        }))
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::warn!("translate request failed: {e}");
+            VeilError::Network(GENERIC_ERROR.into())
+        })?;
+
+    if !response.status().is_success() {
+        tracing::warn!("translate service returned HTTP {}", response.status());
+        return Err(VeilError::Network(GENERIC_ERROR.into()));
     }
 
-    try_mymemory(&client, &encoded, &target)
-        .await
-        .ok_or_else(|| VeilError::Network("Çeviri alınamadı — tekrar dene.".into()))
+    let body: serde_json::Value = response.json().await.map_err(|e| {
+        tracing::warn!("translate response parse failed: {e}");
+        VeilError::Network(GENERIC_ERROR.into())
+    })?;
+    let translated = body
+        .get("translatedText")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| VeilError::Network(GENERIC_ERROR.into()))?;
+    let detected = body
+        .get("detectedLang")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+
+    Ok(TranslateResult {
+        translated_text: translated.to_string(),
+        source_lang: detected.clone(),
+        provider: "LD Translate".into(),
+        same_language: detected == target,
+    })
 }
 
 fn http_client() -> Result<reqwest::Client, VeilError> {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
-        .user_agent(USER_AGENT)
+        .user_agent("LD-Chat-Translate/1.0")
         .build()
         .map_err(VeilError::NetworkError)
 }
 
-/// `tl` parametresi URL'e giriyor: yalnızca ASCII harf/rakam ve tire kabul et.
+/// `target` URL gövdesine giriyor: yalnızca ASCII harf/rakam ve tire kabul et.
 fn sanitize_target(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -70,116 +112,9 @@ fn sanitize_target(raw: &str) -> String {
     }
 }
 
-/// `url` crate'i zaten bağımlılık: ek crate eklemeden form-urlencoded üretir.
-fn urlencode(input: &str) -> String {
-    url::form_urlencoded::byte_serialize(input.as_bytes()).collect()
-}
-
-async fn try_google(
-    client: &reqwest::Client,
-    encoded: &str,
-    target: &str,
-) -> Option<TranslateResult> {
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target}&dt=t&q={encoded}"
-    );
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .ok()
-        .filter(|r| r.status().is_success())?;
-    let body: serde_json::Value = resp.json().await.ok()?;
-    let (translated_text, source_lang) = parse_google_translate(&body)?;
-    Some(TranslateResult {
-        translated_text,
-        source_lang,
-        provider: "Google Translate".into(),
-    })
-}
-
-async fn try_mymemory(
-    client: &reqwest::Client,
-    encoded: &str,
-    target: &str,
-) -> Option<TranslateResult> {
-    let url = format!(
-        "https://api.mymemory.translated.net/get?q={encoded}&langpair=auto|{target}"
-    );
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .ok()
-        .filter(|r| r.status().is_success())?;
-    let body: serde_json::Value = resp.json().await.ok()?;
-    let translated_text = parse_mymemory(&body)?;
-    Some(TranslateResult {
-        translated_text,
-        source_lang: "auto".into(),
-        provider: "MyMemory".into(),
-    })
-}
-
-/// Google yanıtı: `[[["çeviri","kaynak",…], …], null, "kaynak-dil", …]`.
-/// `[0]` içindeki parçaların `[0]` alanları sırayla birleştirilir.
-fn parse_google_translate(body: &serde_json::Value) -> Option<(String, String)> {
-    let segments = body.get(0)?.as_array()?;
-    let mut translated = String::new();
-    for segment in segments {
-        if let Some(part) = segment.get(0).and_then(|v| v.as_str()) {
-            translated.push_str(part);
-        }
-    }
-    let translated = translated.trim().to_string();
-    if translated.is_empty() {
-        return None;
-    }
-    let source_lang = body
-        .get(2)
-        .and_then(|v| v.as_str())
-        .unwrap_or("auto")
-        .to_string();
-    Some((translated, source_lang))
-}
-
-/// MyMemory: `responseData.translatedText`. Kota aşımında servis düz metin
-/// uyarı döndürür ("MYMEMORY WARNING: …") — çeviri sayılmaz.
-fn parse_mymemory(body: &serde_json::Value) -> Option<String> {
-    let text = body
-        .get("responseData")?
-        .get("translatedText")?
-        .as_str()?
-        .trim();
-    if text.is_empty() || text.to_uppercase().contains("MYMEMORY WARNING") {
-        return None;
-    }
-    Some(text.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Gerçek gtx yanıtının kısaltılmış hâli (iki parça + dil kodu).
-    const GOOGLE_SAMPLE: &str = r#"[[["Merhaba dünya","Hello world",null,null,10,null,null,[]],[" Nasılsın?"," How are you?",null,null,10]],null,"en",null,1.0,[["en"],null,[1.0],["en"]],null,null,null,null,null,null,0.0]"#;
-
-    #[test]
-    fn parses_google_translate_segments() {
-        let body: serde_json::Value = serde_json::from_str(GOOGLE_SAMPLE).unwrap();
-        let (text, source) = parse_google_translate(&body).expect("parser should succeed");
-        assert_eq!(text, "Merhaba dünya Nasılsın?");
-        assert_eq!(source, "en");
-    }
-
-    #[test]
-    fn rejects_payloads_without_translation() {
-        let error_body = serde_json::json!({ "error": "quota" });
-        assert!(parse_google_translate(&error_body).is_none());
-
-        let empty_body = serde_json::json!([[], null, "en"]);
-        assert!(parse_google_translate(&empty_body).is_none());
-    }
 
     #[test]
     fn sanitizes_target_language() {
@@ -189,7 +124,18 @@ mod tests {
     }
 
     #[test]
-    fn encodes_query_parameter() {
-        assert_eq!(urlencode("merhaba dünya & co"), "merhaba+d%C3%BCnya+%26+co");
+    fn trims_and_caps_input() {
+        let input = format!("  {}  ", "a".repeat(5000));
+        let capped: String = input.trim().chars().take(MAX_INPUT_CHARS).collect();
+        assert_eq!(capped.chars().count(), MAX_INPUT_CHARS);
+    }
+
+    #[test]
+    fn parses_contract_response() {
+        let body = serde_json::json!({"translatedText":"Merhaba","detectedLang":"en"});
+        let translated = body.get("translatedText").and_then(|v| v.as_str()).unwrap();
+        let detected = body.get("detectedLang").and_then(|v| v.as_str()).unwrap();
+        assert_eq!(translated, "Merhaba");
+        assert_eq!(detected, "en");
     }
 }

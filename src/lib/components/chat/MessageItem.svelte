@@ -170,10 +170,8 @@
   import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi } from '$lib/api/tauri';
   import { fetchMediaCard, translateText } from '$lib/api/cards';
   import { permissionsStore } from '$lib/stores/permissions';
-  import { openUrl } from '@tauri-apps/plugin-opener';
-  import { trustedDomainsStore } from '$lib/stores/trustedDomains';
+  import { linkGuardStore } from '$lib/stores/linkGuard';
   import { privacySettingsStore } from '$lib/stores/privacySettings';
-  import ExternalLinkModal from '../ui/ExternalLinkModal.svelte';
   import { save } from '@tauri-apps/plugin-dialog';
   import { tick, onMount } from 'svelte';
   import Icon from '../ui/Icon.svelte';
@@ -758,19 +756,10 @@
   let linkPreview = $state<LinkPreviewResult | null>(null);
   let linkPreviewLoading = $state(false);
   let linkPreviewError = $state(false);
-  let linkModalOpen = $state(false);
-  let selectedExternalUrl = $state('');
 
   function openExternalLink(url: string) {
     if (!url) return;
-    if (trustedDomainsStore.shouldDirectRedirect(url)) {
-      openUrl(url).catch(() => {
-        window.open(url, '_blank', 'noopener,noreferrer');
-      });
-    } else {
-      selectedExternalUrl = url;
-      linkModalOpen = true;
-    }
+    void linkGuardStore.request(url);
   }
 
   // ── Zengin medya kartı: Steam / AniList ─────────────────────────────────
@@ -1312,14 +1301,6 @@
 <!-- Global context menu for this message (mounted lazily only when open) -->
 {#if menuOpen}
   <ContextMenu open={menuOpen} x={menuX} y={menuY} items={menuItems} onClose={() => (menuOpen = false)} />
-{/if}
-
-{#if linkModalOpen}
-  <ExternalLinkModal
-    open={linkModalOpen}
-    url={selectedExternalUrl}
-    onClose={() => { linkModalOpen = false; selectedExternalUrl = ''; }}
-  />
 {/if}
 
 <style>

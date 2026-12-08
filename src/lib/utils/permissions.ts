@@ -46,7 +46,22 @@ export function isChannelPrivate(
     if (ov.targetType !== 'role') return false;
     return everyoneIds.has(String(ov.targetId ?? '').trim().toLowerCase());
   });
-  if (!everyoneOv) return false;
+
+  const restrictedNames = (ov: ChannelOverrideItem): boolean => {
+    const allow = new Set((ov.allow ?? []).map((p) => String(p).toLowerCase()));
+    const deny = new Set((ov.deny ?? []).map((p) => String(p).toLowerCase()));
+    const relevant = ['view_channel', 'read_messages', 'connect_voice'];
+    if (relevant.some((p) => deny.has(p))) return true;
+    // A role/member-specific view grant means the channel is restricted to
+    // that target even when there is no explicit deny entry.
+    return ov.targetType !== 'role' || relevant.some((p) => allow.has(p));
+  };
+  const roleRestricted = overrides.some((ov) => {
+    const target = String(ov.targetId ?? '').trim().toLowerCase();
+    return !everyoneIds.has(target) && restrictedNames(ov);
+  });
+  if (!everyoneOv) return roleRestricted;
+  if (roleRestricted) return true;
 
   const deny = [...(everyoneOv.deny ?? []), ...(everyoneOv.allow ?? [])];
   const denyNames = new Set(

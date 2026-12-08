@@ -8,6 +8,7 @@ export interface TranslateResult {
   translatedText: string;
   sourceLang: string;
   provider: string;
+  sameLanguage?: boolean;
 }
 
 export interface MediaCard {

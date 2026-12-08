@@ -64,6 +64,10 @@
         { "url": "https://giphy.com/**" },
         { "url": "https://www.giphy.com/**" },
         { "url": "https://media.giphy.com/**" },
+        { "url": "https://*" },
+        { "url": "https://*/*" },
+        { "url": "http://*" },
+        { "url": "http://*/*" },
         { "url": "mailto:*" },
         { "url": "tel:*" }
       ]

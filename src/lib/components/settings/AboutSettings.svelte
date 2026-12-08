@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { openUrl, revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
+  import { revealItemInDir, openPath } from '@tauri-apps/plugin-opener';
+import { openExternalUrl } from '$lib/utils/openExternal';
   import Icon, { type IconName } from '$lib/components/ui/Icon.svelte';
   import AppLogo from '$lib/components/ui/AppLogo.svelte';
   import { settingsApi, diagnosticsApi, type AboutInfo, type Diagnostics } from '$lib/api/tauri';
@@ -39,11 +40,8 @@
   });
 
   async function open(url: string) {
-    try {
-      await openUrl(url);
-    } catch {
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
+    const opened = await openExternalUrl(url);
+    if (!opened) toastStore.error('Bağlantı sistem tarayıcısında açılamadı.');
   }
 
   async function openLogFolder() {

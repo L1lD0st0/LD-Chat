@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { openUrl } from '@tauri-apps/plugin-opener';
+  import Icon from '$lib/components/ui/Icon.svelte';
+  import { linkGuardStore, quickClassify } from '$lib/stores/linkGuard';
+  import { trustedDomainsStore } from '$lib/stores/trustedDomains';
 
   interface Props {
     text: string;
@@ -7,6 +9,10 @@
     class?: string;
   }
   let { text, class: className = '' }: Props = $props();
+  const trustedConfig = $derived($trustedDomainsStore);
+  function levelFor(href: string) {
+    return trustedConfig && trustedDomainsStore.isTrusted(href) ? 'safe' : quickClassify(href);
+  }
 
   type Segment = { kind: 'text'; value: string } | { kind: 'link'; value: string; href: string };
 
@@ -41,26 +47,29 @@
     return out;
   });
 
-  async function openExternal(event: MouseEvent, href: string) {
+  function activate(event: MouseEvent, href: string) {
     event.preventDefault();
     event.stopPropagation();
-    try {
-      await openUrl(href);
-    } catch {
-      window.open(href, '_blank', 'noopener,noreferrer');
-    }
+    void linkGuardStore.request(href);
   }
 </script>
 
 <span class="ld-linkified {className}">
   {#each segments as segment, i (i)}
     {#if segment.kind === 'link'}
+      {@const level = levelFor(segment.href)}
       <button
         type="button"
         class="ld-linkified-link"
-        title={segment.href}
-        onclick={(e) => void openExternal(e, segment.href)}
+        class:dangerous={level === 'dangerous'}
+        title={level === 'dangerous' ? 'Zararlı bağlantı — ayrıntı için tıklayın' : segment.href}
+        onclick={(e) => activate(e, segment.href)}
       >{segment.value}</button>
+      {#if level === 'safe'}
+        <span class="ld-link-badge safe" title="Güvenilir site" aria-label="Güvenilir site">✓</span>
+      {:else if level === 'dangerous'}
+        <span class="ld-link-badge dangerous" title="Zararlı bağlantı" aria-label="Zararlı bağlantı"><Icon name="shield-alert" size={11} /></span>
+      {/if}
     {:else}
       {segment.value}
     {/if}
@@ -93,6 +102,22 @@
     text-decoration-color: currentColor;
     text-decoration-thickness: 1.5px;
   }
+  .ld-linkified-link.dangerous {
+    text-decoration-color: color-mix(in srgb, var(--veil-danger) 70%, transparent);
+  }
+  .ld-link-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    vertical-align: 1px;
+    margin-left: 2px;
+    line-height: 1;
+    font-size: 10px;
+    font-weight: 700;
+    cursor: default;
+  }
+  .ld-link-badge.safe { color: var(--veil-success); }
+  .ld-link-badge.dangerous { color: var(--veil-danger); }
 
   .ld-linkified-link:focus-visible {
     outline: 1px solid currentColor;

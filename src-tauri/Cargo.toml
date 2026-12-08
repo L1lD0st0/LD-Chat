@@ -1,6 +1,6 @@
 [package]
 name = "ld-chat"
-version = "1.0.17"
+version = "1.0.18"
 description = "LD Chat â€” Privacy-first desktop communication platform"
 authors = ["LD Apps"]
 license = "AGPL-3.0-or-later"
@@ -86,6 +86,7 @@ keyring = { version = "3", features = ["windows-native", "apple-native", "linux-
 # â”€â”€ HTTP Client â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream", "multipart", "socks"] }
 url = "2"
+psl = "2"
 
 # â”€â”€ UUID / ID Generation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 uuid = { version = "1", features = ["v4", "v7", "serde"] }

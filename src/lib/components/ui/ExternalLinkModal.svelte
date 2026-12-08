@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { openUrl } from '@tauri-apps/plugin-opener';
+  import { openExternalUrl } from '$lib/utils/openExternal';
   import { trustedDomainsStore, extractDomain } from '$lib/stores/trustedDomains';
   import { toastStore } from '$lib/stores/notifications';
   import { privacyToolsApi, type UrlScanResult } from '$lib/api/tauri';
@@ -59,18 +59,9 @@
     if (rememberDomain && domain) {
       trustedDomainsStore.addTrustedDomain(domain);
     }
-    try {
-      await openUrl(url);
-    } catch (err) {
-      const msg = String(err ?? '');
-      if (msg.includes('not allowed') || msg.includes('forbidden') || msg.includes('capability')) {
-        toastStore.warning('Bu domain Tauri allowlist dışındadır. Bağlantı panoya kopyalandı.');
-        try {
-          await navigator.clipboard.writeText(url);
-        } catch {}
-      } else {
-        window.open(url, '_blank', 'noopener,noreferrer');
-      }
+    const opened = await openExternalUrl(url);
+    if (!opened) {
+      toastStore.error('Bağlantı sistem tarayıcısında açılamadı.');
     }
     onClose?.();
   }

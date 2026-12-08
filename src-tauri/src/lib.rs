@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, auth, bots, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
+use commands::{activity, auth, bots, link_security, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -571,6 +571,8 @@ pub fn run() {
             mls::mls_channel_status,
             // Privacy Tools & Diagnostics
             privacy_tools::check_password_pwned,
+            link_security::scan_link,
+            link_security::open_external_url,
             privacy_tools::scan_urlhaus,
             privacy_tools::fetch_link_preview,
             privacy_tools::probe_local_port,

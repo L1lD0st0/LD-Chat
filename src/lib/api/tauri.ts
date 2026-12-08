@@ -912,6 +912,18 @@ export interface UrlScanResult {
   urlhausReference?: string | null;
 }
 
+export type LinkThreatLevel = 'safe' | 'unknown' | 'dangerous';
+
+export interface LinkVerdict {
+  level: LinkThreatLevel;
+  reasons: string[];
+  normalizedUrl: string;
+  displayDomain: string;
+  registrableDomain?: string | null;
+  isPunycode: boolean;
+  isHttp: boolean;
+}
+
 export interface LinkPreviewResult {
   url: string;
   title: string | null;
@@ -928,6 +940,9 @@ export const privacyToolsApi = {
   },
   scanUrl(url: string) {
     return invoke<UrlScanResult>('scan_urlhaus', { url });
+  },
+  scanLinkStatic(url: string) {
+    return invoke<LinkVerdict>('scan_link', { url });
   },
   fetchLinkPreview(url: string) {
     return invoke<LinkPreviewResult>('fetch_link_preview', { url });

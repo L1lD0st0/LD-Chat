@@ -664,14 +664,10 @@
 
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Tüm Bağlantıları Sormadan Aç</div>
-          <div class="veil-settings-row-desc">Harici bağlantılarda onay penceresini devre dışı bırakır.</div>
+          <div class="veil-settings-row-label">Bağlantı Güvenlik Taraması</div>
+          <div class="veil-settings-row-desc">Tüm harici bağlantılar yerel olarak taranır; bilinmeyen siteler onay ister, riskli bağlantılar engellenir.</div>
         </div>
-        <Toggle
-          checked={trustedConfig.alwaysOpenWithoutPrompt}
-          onChange={(v) => trustedDomainsStore.setAlwaysOpenWithoutPrompt(v)}
-          label="Tüm bağlantıları sormadan aç"
-        />
+        <span class="veil-settings-badge">Aktif</span>
       </div>
 
       <div class="veil-domains-manager">
@@ -993,5 +989,12 @@
   .veil-data-action-desc {
     font-size: var(--text-xs);
     color: var(--veil-text-muted);
+  }
+  .veil-settings-badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 22px; padding: 0 9px; border-radius: 999px;
+    background: color-mix(in srgb, var(--veil-success) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--veil-success) 28%, transparent);
+    color: var(--veil-success); font-size: 10.5px; font-weight: 700;
   }
 </style>

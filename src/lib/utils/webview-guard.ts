@@ -4,7 +4,7 @@
  * Installs only inside the Tauri WebView (guarded by `__TAURI_INTERNALS__`);
  * the browser preview keeps normal browser behaviour.
  */
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { openExternalUrl } from '$lib/utils/openExternal';
 import { uiStore } from '$lib/stores/ui';
 import { toastStore } from '$lib/stores/notifications';
 
@@ -69,42 +69,6 @@ export function installWebviewGuard(): () => void {
     return null;
   };
 
-  const ALLOWED_EXTERNAL_HOSTS = new Set([
-    'ttmadethat.shop',
-    'www.ttmadethat.shop',
-    'github.com',
-    'aegissoft.com.tr',
-    'www.aegissoft.com.tr',
-    'buymeacoffee.com',
-    'google.com',
-    'youtube.com',
-    'youtu.be',
-    'gitlab.com',
-    'wikipedia.org',
-    'twitter.com',
-    'x.com',
-    'discord.com',
-    'tenor.com',
-    'giphy.com',
-    'media.tenor.com',
-    'media.giphy.com'
-  ]);
-
-  function isAllowedExternalUrl(href: string): boolean {
-    try {
-      const u = new URL(href);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-      const host = u.hostname.toLowerCase();
-      if (ALLOWED_EXTERNAL_HOSTS.has(host)) return true;
-      for (const allowed of ALLOWED_EXTERNAL_HOSTS) {
-        if (host.endsWith('.' + allowed)) return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  }
-
   // 5. Route external (http/https) links and target="_blank" links through
   //    tauri-plugin-opener so the WebView itself never navigates away.
   function onClick(e: MouseEvent) {
@@ -117,15 +81,11 @@ export function installWebviewGuard(): () => void {
     const href = anchor.getAttribute('href') ?? '';
     const isExternal = /^https?:\/\//i.test(href);
     if (!isExternal) return;
-    if (!isAllowedExternalUrl(href)) {
-      e.preventDefault();
-      e.stopPropagation();
-      toastStore.warning('Bu bağlantı güvenli allowlist dışındadır ve engellendi.');
-      return;
-    }
     e.preventDefault();
     e.stopPropagation();
-    void openUrl(href).catch(() => {});
+    void openExternalUrl(href).then((opened) => {
+      if (!opened) toastStore.error('Bağlantı sistem tarayıcısında açılamadı.');
+    });
   }
   document.addEventListener('click', onClick, true);
 

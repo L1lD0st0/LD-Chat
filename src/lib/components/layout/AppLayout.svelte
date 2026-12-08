@@ -1,4 +1,5 @@
 <script lang="ts">
+  import LinkGuardModal from '$lib/components/ui/LinkGuardModal.svelte';
   import { onMount } from 'svelte';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
