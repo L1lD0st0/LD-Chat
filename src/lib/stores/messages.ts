@@ -23,6 +23,8 @@ import {
 
 export interface Message {
   id: string;
+  /** Stable DOM key across optimistic temp id -> server id replacement. */
+  localKey?: string;
   channelId: string;
   senderId: string;
   content: string | null;
@@ -208,6 +210,27 @@ function mergeMessages(
       base?.isBot === true;
     const keepBotPlaintext =
       botRow && (remote.status === 'locked' || remote.status === 'waiting_key');
+    // A server placeholder (locked/waiting_key or empty content) must never
+    // replace a bubble that is still in the local send pipeline. This was the
+    // first-message flicker: sync/load returned the MLS placeholder with the
+    // same temp id and the optimistic bubble vanished until send completed.
+    const keepLocalPending =
+      !!base &&
+      !remote.deletedAt &&
+      (base.status === 'sending' || base.status === 'queued') &&
+      (remote.status === 'locked' || remote.status === 'waiting_key' || !remote.content);
+    if (keepLocalPending && base) {
+      merged.push({
+        ...base,
+        ...remote,
+        id: base.id,
+        localKey: base.localKey ?? base.id,
+        content: base.content,
+        status: base.status,
+        sendError: base.sendError ?? null,
+      });
+      continue;
+    }
     merged.push({
       ...(base ?? {}),
       ...remote,
@@ -221,6 +244,7 @@ function mergeMessages(
       sendError: keepLocalFailure ? (base?.sendError ?? null) : null,
       status: keepLocalFailure ? 'failed' : (keepBotPlaintext ? 'sent' : remote.status),
       authorIsBot: botRow,
+      localKey: base?.localKey ?? base?.id,
       createdAt: remote.createdAt || base?.createdAt || 0,
     });
   }
@@ -1138,6 +1162,7 @@ function createMessageStore() {
           }
         : {
             id: tempId,
+            localKey: tempId,
             channelId,
             senderId: currentUser?.id ?? 'self',
             senderName: currentUser?.displayName || currentUser?.username || 'Sen',
@@ -1221,6 +1246,7 @@ function createMessageStore() {
               ...sent,
               attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : (m.attachments ?? attachments),
               isOwn: true,
+              localKey: m.localKey ?? tempId,
               sendError: null,
             };
           });
@@ -1229,6 +1255,7 @@ function createMessageStore() {
               ...sent,
               attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
               isOwn: true,
+              localKey: tempId,
               sendError: null,
             }];
           }

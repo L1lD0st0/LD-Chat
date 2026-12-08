@@ -280,7 +280,7 @@
     </div>
   {/if}
 
-  {#each renderedItems as item (item.msg.id)}
+  {#each renderedItems as item (item.msg.localKey ?? item.msg.id)}
     {#if item.showDivider}
       <div class="veil-day-divider" role="separator" aria-label={item.dayText}>
         {item.dayText}
