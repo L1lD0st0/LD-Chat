@@ -686,6 +686,7 @@
 <ConfirmDialog />
 <!-- Custom input dialog — replaces browser/webview prompt() -->
 <InputDialog />
+<LinkGuardModal />
 
 <style>
   .veil-main { position: relative; }
