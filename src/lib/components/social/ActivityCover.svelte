@@ -6,7 +6,7 @@
   const letter = $derived((name.trim()[0] ?? '?').toUpperCase());
 </script>
 
-<div class="activity-cover" class:music={kind === 'music'} aria-hidden="true">
+<div class="activity-cover" class:music={kind === 'music'} class:game={kind === 'game'} aria-hidden="true">
   {#if url && !failed}
     <img src={url} alt="" loading="lazy" onerror={() => (failed = true)} />
   {:else}
@@ -29,6 +29,7 @@
     justify-content: center;
     flex-shrink: 0;
   }
+  .activity-cover.game { aspect-ratio: 2 / 3; }
   .activity-cover img {
     width: 100%;
     height: 100%;

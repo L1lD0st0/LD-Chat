@@ -57,7 +57,8 @@ const GAMES: &[(&str, &str, Option<u32>)] = &[
 ];
 
 fn steam_header_url(app_id: u32) -> String {
-    format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg")
+    // Vertical library capsule keeps logos uncropped in the profile showcase.
+    format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg")
 }
 
 #[cfg(target_os = "windows")]
@@ -127,6 +128,14 @@ mod windows_sources {
     }
 
     /// SMTC current session → (title, artist, started_at). None unless playing.
+    fn clean_artist(raw: &str) -> String {
+        let trimmed = raw.trim();
+        let bullet = trimmed.split('•').next().unwrap_or(trimmed).trim();
+        let dash = bullet.split(" - ").next().unwrap_or(bullet).trim();
+        normalize_artist(dash)
+    }
+
+    /// Pick the first actively playing SMTC session, not just the current one.
     pub fn detect_music() -> Option<LocalActivity> {
         use windows::Media::Control::{
             GlobalSystemMediaTransportControlsSessionManager as Manager,
@@ -134,16 +143,15 @@ mod windows_sources {
         };
 
         let manager = Manager::RequestAsync().ok()?.GetResults().ok()?;
-        let session = manager.GetCurrentSession().ok()?;
-        let playing = session
-            .GetPlaybackInfo()
-            .ok()
-            .and_then(|info| info.PlaybackStatus().ok())
-            .map(|status| status == PlaybackStatus::Playing)
-            .unwrap_or(false);
-        if !playing {
-            return None;
-        }
+        let sessions = manager.GetSessions().ok()?;
+        let session = sessions.into_iter().find(|session| {
+            session
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|info| info.PlaybackStatus().ok())
+                .map(|status| status == PlaybackStatus::Playing)
+                .unwrap_or(false)
+        })?;
 
         let props = session.TryGetMediaPropertiesAsync().ok()?.GetResults().ok()?;
         let title = props
@@ -155,17 +163,28 @@ mod windows_sources {
         if title.is_empty() {
             return None;
         }
-        let artist = normalize_artist(
-            &props
-                .Artist()
+        let mut raw_artist = props
+            .Artist()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        if raw_artist.trim().is_empty() {
+            raw_artist = props
+                .AlbumArtist()
                 .map(|value| value.to_string())
-                .unwrap_or_default(),
-        );
+                .unwrap_or_default();
+        }
+        if raw_artist.trim().is_empty() {
+            raw_artist = props
+                .Subtitle()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+        }
+        let artist = clean_artist(&raw_artist);
         if !is_music_metadata(&title, &artist) {
             return None;
         }
 
-        // Timeline position → wall-clock start (100 ns ticks).
+        // Timeline position -> wall-clock start (100 ns ticks).
         let started_at = session
             .GetTimelineProperties()
             .ok()
@@ -181,7 +200,6 @@ mod windows_sources {
             started_at,
         })
     }
-
     /// YouTube Music reports label channels as "Artist - Topic"; strip the suffix
 /// before displaying or searching iTunes.
 pub(crate) fn normalize_artist(artist: &str) -> String {
@@ -466,7 +484,7 @@ mod tests {
     fn steam_header_url_formats_known_appid() {
         assert_eq!(
             steam_header_url(413150),
-            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/413150/header.jpg"
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/413150/library_600x900.jpg"
         );
     }
 }

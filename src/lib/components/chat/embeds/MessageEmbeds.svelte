@@ -7,6 +7,7 @@
   import SocialEmbedCard from './SocialEmbedCard.svelte';
   import AudioEmbedCard from './AudioEmbedCard.svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
+  import { parseYouTubeUrl } from '$lib/utils/youtube';
 
   let { content = '' }: { content?: string } = $props();
 
@@ -45,29 +46,32 @@
     return linkGuardStore.level(url);
   }
 
-  async function resolve(item: Item) {
-    if (item.embed || item.loading) return;
-    item.loading = true;
-    item.error = false;
-    const cached = cache.get(item.url);
+  function patch(url: string, fn: (item: Item) => Item): void {
+    items = items.map((item) => (item.url === url ? fn(item) : item));
+  }
+
+  async function resolve(url: string, enrich = false): Promise<void> {
+    const current = items.find((item) => item.url === url);
+    if (!current || current.loading || (current.embed && !enrich)) return;
+    patch(url, (item) => ({ ...item, loading: !item.embed, error: false }));
+    const cached = cache.get(url);
     if (cached && Date.now() - cached.at < CACHE_TTL) {
-      item.embed = cached.embed;
-      item.loading = false;
+      patch(url, (item) => ({ ...item, embed: cached.embed, loading: false }));
       return;
     }
     try {
-      const embed = await privacyToolsApi.resolveEmbed(item.url);
+      const timeout = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('embed timeout')), 6000),
+      );
+      const embed = await Promise.race([privacyToolsApi.resolveEmbed(url), timeout]);
       if (embed.blocked || embed.empty) {
-        item.embed = null;
-        item.error = true;
+        patch(url, (item) => ({ ...item, embed: item.embed, error: !item.embed, loading: false }));
         return;
       }
-      cache.set(item.url, { at: Date.now(), embed });
-      item.embed = embed;
+      cache.set(url, { at: Date.now(), embed });
+      patch(url, (item) => ({ ...item, embed, loading: false, error: false }));
     } catch {
-      item.error = true;
-    } finally {
-      item.loading = false;
+      patch(url, (item) => ({ ...item, error: !item.embed, loading: false }));
     }
   }
 
@@ -84,14 +88,30 @@
       if (urls.length >= 2) break;
     }
     const next: Item[] = [];
+    const pending: Array<{ url: string; enrich: boolean }> = [];
     for (const url of urls) {
       if (level(url) === 'dangerous') continue;
       const known = isKnown(url);
-      const item: Item = { url, embed: null, loading: false, unknown: !known, error: false };
-      next.push(item);
-      if (known) void resolve(item);
+      const yt = parseYouTubeUrl(url);
+      const fastEmbed: EmbedResult | null = yt
+        ? {
+            kind: 'youtube',
+            url,
+            title: 'YouTube videosu',
+            author: 'YouTube',
+            image: `https://i.ytimg.com/vi/${yt.videoId}/hqdefault.jpg`,
+            videoId: yt.videoId,
+            start: yt.start,
+            embedUrl: `https://www.youtube-nocookie.com/embed/${yt.videoId}?autoplay=1&rel=0`,
+            blocked: false,
+            empty: false,
+          }
+        : null;
+      next.push({ url, embed: fastEmbed, loading: false, unknown: !known, error: false });
+      if (known) pending.push({ url, enrich: Boolean(fastEmbed) });
     }
     items = next;
+    for (const { url, enrich } of pending) void resolve(url, enrich);
   });
 </script>
 
@@ -109,7 +129,7 @@
       {:else if item.loading}
         <div class="embed-pending"><span class="veil-spinner veil-spinner-sm"></span><span>Önizleme yükleniyor…</span></div>
       {:else if item.unknown}
-        <button type="button" class="embed-load" onclick={() => void resolve(item)}>
+        <button type="button" class="embed-load" onclick={() => void resolve(item.url)}>
           <Icon name="link" size={12} /> Önizlemeyi yükle
         </button>
       {:else if item.error}

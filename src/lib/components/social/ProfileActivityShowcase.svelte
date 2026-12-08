@@ -13,6 +13,11 @@
   }
 
   const hasGames = $derived((summary?.recentGames?.length ?? 0) + (summary?.topGames?.length ?? 0) > 0);
+  const showTopGames = $derived(
+    (summary?.topGames?.length ?? 0) > 0 &&
+    (summary?.recentGames ?? []).map((g) => g.name).join('|') !==
+      (summary?.topGames ?? []).map((g) => g.name).join('|'),
+  );
   const hasTracks = $derived((summary?.recentTracks?.length ?? 0) > 0);
 </script>
 
@@ -32,6 +37,7 @@
         </div>
       </div>
 
+      {#if showTopGames}
       <div class="activity-section">
         <div class="activity-heading">En Çok Oynananlar</div>
         <div class="activity-grid">
@@ -45,6 +51,7 @@
           {/each}
         </div>
       </div>
+      {/if}
     {/if}
 
     {#if hasTracks}

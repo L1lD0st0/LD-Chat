@@ -35,7 +35,10 @@
   const hasMore = $derived(store.hasMore[channelId] ?? false);
 
   let scrollEl = $state<HTMLDivElement | null>(null);
+  let messagesInnerEl = $state<HTMLDivElement | null>(null);
   let isAtBottom = $state(true);
+  let isPinnedToBottom = $state(true);
+  let lastScrollTop = 0;
   let loadingOlder = false;
   let lastScrolledChannelId: string | null = null;
   let lastTailMessageId: string | null = null;
@@ -44,7 +47,7 @@
   // Unread arrivals while the user is scrolled up. Drives the "Yeni mesajlar"
   // label; 0 means the jump control is a neutral "En alta in".
   let unreadWhileAway = $state(0);
-  const BOTTOM_TOLERANCE_PX = 24;
+  const BOTTOM_TOLERANCE_PX = 100;
 
   function findUnreadAnchor(msgs: Message[], unreadCount: number): string | null {
     if (!unreadCount || msgs.length === 0) return null;
@@ -91,30 +94,47 @@
 
   function settleAtBottom() {
     isAtBottom = measureBottom();
+    isPinnedToBottom = isAtBottom;
     if (isAtBottom) {
       unreadWhileAway = 0;
       spaceStore.markRead(channelId);
     }
   }
 
+  function pinToBottom() {
+    if (!scrollEl) return;
+    scrollEl.scrollTop = scrollEl.scrollHeight;
+    lastScrollTop = scrollEl.scrollTop;
+    isAtBottom = true;
+    isPinnedToBottom = true;
+    unreadWhileAway = 0;
+    spaceStore.markRead(channelId);
+  }
+
   onMount(() => {
-    tick().then(() => {
-      if (scrollEl) {
-        scrollEl.scrollTop = scrollEl.scrollHeight;
-      }
-      settleAtBottom();
-    });
+    tick().then(() => requestAnimationFrame(() => pinToBottom()));
     if (typeof ResizeObserver === 'undefined') return;
     const el = scrollEl;
+    const inner = messagesInnerEl;
     if (!el) return;
-    // Deleting/purging messages or toggling embeds changes scrollHeight without
-    // a scroll event; keep the jump control's visibility honest.
     const ro = new ResizeObserver(() => {
-      settleAtBottom();
+      if (isPinnedToBottom) {
+        pinToBottom();
+      } else {
+        settleAtBottom();
+      }
     });
     ro.observe(el);
+    if (inner) ro.observe(inner);
     return () => ro.disconnect();
   });
+
+  function isOwnTail(): boolean {
+    if (messages.length === 0) return false;
+    const tail = messages[messages.length - 1];
+    const selfId = auth.identity?.id ?? null;
+    return Boolean(tail?.isOwn || tail?.senderId === 'self' || (selfId && tail?.senderId === selfId));
+  }
 
   // Auto-scroll when switching channels / initial load (instant) or when a new message arrives while at bottom
   $effect(() => {
@@ -128,15 +148,14 @@
       lastTailMessageId = tailId;
       lastMessageCount = count;
       isAtBottom = true;
+      isPinnedToBottom = true;
+      lastScrollTop = 0;
       unreadWhileAway = 0;
       loadingOlder = false;
       const allChannels = [...$spaceStore.dmChannels, ...Object.values($spaceStore.channelsBySpace).flat()];
       const activeChInfo = allChannels.find(c => c.id === ch);
       firstUnreadMessageId = findUnreadAnchor(messages, activeChInfo?.unreadCount ?? 0);
-      tick().then(() => {
-        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
-        settleAtBottom();
-      });
+      tick().then(() => requestAnimationFrame(() => pinToBottom()));
       return;
     }
 
@@ -148,15 +167,9 @@
       if (shrank) {
         // A delete/tombstone changed the tail: never treat it as a new message.
         tick().then(settleAtBottom);
-      } else if (isAtBottom) {
-        unreadWhileAway = 0;
+      } else if (isPinnedToBottom || isOwnTail()) {
         firstUnreadMessageId = null;
-        spaceStore.markRead(channelId);
-        tick().then(() => {
-          if (!scrollEl) return;
-          scrollEl.scrollTop = scrollEl.scrollHeight;
-          settleAtBottom();
-        });
+        tick().then(() => requestAnimationFrame(() => pinToBottom()));
       } else {
         const selfId = auth.identity?.id ?? null;
         const tail = messages[count - 1];
@@ -175,6 +188,16 @@
   function onScroll() {
     if (!scrollEl) return;
     const { scrollTop } = scrollEl;
+    const distance = scrollEl.scrollHeight - scrollTop - scrollEl.clientHeight;
+    // Content growth fires passive scroll events without moving upward; only a
+    // real upward user gesture should release the pin.
+    if (scrollTop < lastScrollTop - 2 && distance > BOTTOM_TOLERANCE_PX) {
+      isPinnedToBottom = false;
+    }
+    if (distance <= BOTTOM_TOLERANCE_PX) {
+      isPinnedToBottom = true;
+    }
+    lastScrollTop = scrollTop;
     isAtBottom = measureBottom();
     if (isAtBottom) {
       unreadWhileAway = 0;
@@ -255,6 +278,7 @@
   aria-label="Mesajlar"
   aria-live="polite"
 >
+  <div class="veil-messages-inner" bind:this={messagesInnerEl}>
   {#if hasMore}
     <div class="veil-load-more">
       <button
@@ -300,6 +324,7 @@
       isOwn={item.isOwn}
     />
   {/each}
+  </div>
 </div>
 
 <!-- Scroll-to-bottom button -->
@@ -312,6 +337,7 @@
       firstUnreadMessageId = null;
       spaceStore.markRead(channelId);
       scrollEl?.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' });
+      isPinnedToBottom = true;
       tick().then(() => setTimeout(settleAtBottom, 220));
     }}
     aria-label={unreadWhileAway > 0 ? `${unreadWhileAway} yeni mesaj — en alta git` : 'En alta git'}

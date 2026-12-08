@@ -556,6 +556,7 @@
 {#if profile}
   <div
     class="ldp"
+    data-profile-tone={activeProfileGradient ? (activeProfileGradient.tone === 'light' ? 'light' : 'dark') : undefined}
     class:has-gradient={!!activeProfileGradient}
     class:tone-light={activeProfileGradient?.tone === 'light'}
     style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
@@ -594,6 +595,7 @@
     </div>
 
     <div class="ldp-content">
+      <div class="ldp-identity-block">
       <div class="ldp-name-row">
         <span class="ldp-name">{displayName}</span>
         <span class="ldp-presence" class:on={onlineStatus === 'online' || onlineStatus === 'dnd' || onlineStatus === 'away'}>
@@ -604,11 +606,12 @@
       </div>
       <div class="ldp-username">@{username || profile.displayName || 'kullanıcı'}</div>
       {#if description}<p class="ldp-bio"><LinkifiedText text={description} /></p>{/if}
+      </div>
 
       {#if isSelf}
-        <ProfileActivityShowcase summary={activitySummary} />
+        <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={activitySummary} /></div>
       {:else if peerActivitySummary}
-        <ProfileActivityShowcase summary={peerActivitySummary} />
+        <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={peerActivitySummary} /></div>
       {/if}
 
       {#if !isSelf && !isBot}
@@ -733,9 +736,10 @@
           </div>
         {/if}
 
-        <div class="ldp-divider"></div>
+        <div class="ldp-joined-block">
         <div class="ldp-meta">
           <div class="ldp-meta-row"><span>LD Chat'e Katılım</span><b>{full?.createdAt ? formatJoinDate(full.createdAt) : 'Bilinmiyor'}</b></div>
+        </div>
         </div>
       {:else if activeTab === 'mutual_friends'}
         <div class="ldp-list">
@@ -911,7 +915,6 @@
   .ldp-picker { margin-top: 8px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
   .ldp-picker-item { display: flex; align-items: center; gap: 6px; padding: 5px 7px; border-radius: 6px; border: 1px solid rgba(255,255,255,.07); background: rgba(255,255,255,.03); color: #d4d4d8; font-size: 10.5px; cursor: pointer; text-align: left; }
   .ldp-picker-item i { width: 6px; height: 6px; border-radius: 999px; }
-  .ldp-divider { height: 1px; margin: 14px 0 10px; background: rgba(255,255,255,.07); }
   .ldp-meta { display: flex; flex-direction: column; gap: 7px; }
   .ldp-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 11px; color: #71717a; }
   .ldp-meta-row b { font-weight: 500; color: #d4d4d8; text-align: right; }
@@ -1020,8 +1023,7 @@
     box-shadow: 0 0 0 5px rgba(15, 23, 42, 0.55);
     background: rgba(15, 23, 42, 0.55);
   }
-  .ldp.has-gradient .ldp-tabs,
-  .ldp.has-gradient .ldp-divider {
+  .ldp.has-gradient .ldp-tabs {
     border-color: rgba(255, 255, 255, 0.14);
   }
 
@@ -1063,9 +1065,6 @@
   .ldp.tone-light .ldp-tabs {
     border-bottom-color: rgba(17, 24, 39, 0.14);
   }
-  .ldp.tone-light .ldp-divider {
-    background: rgba(17, 24, 39, 0.12);
-  }
   .ldp.tone-light .ldp-presence {
     background: rgba(17, 24, 39, 0.08);
     border-color: rgba(17, 24, 39, 0.14);
@@ -1102,6 +1101,53 @@
   .ldp.tone-light .ldp-activity-card.listening .ldp-act-kicker {
     color: #0369a1;
   }
+
+  .ldp[data-profile-tone='dark'] {
+    --pf-text: rgba(255, 255, 255, 0.96);
+    --pf-text-secondary: rgba(255, 255, 255, 0.82);
+    --pf-label: rgba(255, 255, 255, 0.78);
+    --pf-surface: rgba(0, 0, 0, 0.28);
+    --pf-border: rgba(255, 255, 255, 0.10);
+    --pf-link: #7dd3fc;
+  }
+  .ldp[data-profile-tone='light'] {
+    --pf-text: rgba(15, 23, 42, 0.95);
+    --pf-text-secondary: rgba(15, 23, 42, 0.78);
+    --pf-label: rgba(15, 23, 42, 0.72);
+    --pf-surface: rgba(255, 255, 255, 0.48);
+    --pf-border: rgba(15, 23, 42, 0.10);
+    --pf-link: #0369a1;
+  }
+  .ldp[data-profile-tone] .ldp-name { color: var(--pf-text); }
+  .ldp[data-profile-tone] .ldp-username,
+  .ldp[data-profile-tone] .ldp-bio,
+  .ldp[data-profile-tone] .ldp-muted,
+  .ldp[data-profile-tone] .ldp-meta-row,
+  .ldp[data-profile-tone] .ldp-act-detail { color: var(--pf-text-secondary); }
+  .ldp[data-profile-tone] .ldp-section-head,
+  .ldp[data-profile-tone] .ldp-act-kicker { color: var(--pf-label); font-weight: 700; }
+  .ldp[data-profile-tone] .ldp-bio :global(a) { color: var(--pf-link); text-decoration: underline; text-underline-offset: 2px; }
+  .ldp[data-profile-tone] .ldp-identity-block,
+  .ldp[data-profile-tone] .ldp-activity-showcase,
+  .ldp[data-profile-tone] .ldp-section,
+  .ldp[data-profile-tone] .ldp-joined-block {
+    background: var(--pf-surface);
+    border: 1px solid var(--pf-border);
+    border-radius: 12px;
+    padding: 12px;
+    backdrop-filter: blur(8px);
+  }
+  .ldp[data-profile-tone] .ldp-identity-block { margin-top: 4px; }
+  .ldp[data-profile-tone] .ldp-activity-showcase,
+  .ldp[data-profile-tone] .ldp-section,
+  .ldp[data-profile-tone] .ldp-joined-block { margin-top: 10px; }
+  .ldp[data-profile-tone] .ldp-joined-block .ldp-meta { margin-top: 0; }
+  .ldp[data-profile-tone] .ldp-role {
+    background: color-mix(in srgb, var(--pf-text) 10%, transparent);
+    border-color: var(--pf-border);
+    color: var(--pf-text);
+  }
+  .ldp[data-profile-tone] .ldp-meta-row b { color: var(--pf-text); }
 </style>
 
 
