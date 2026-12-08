@@ -18,6 +18,7 @@
     type LocalActivity,
   } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
+  import LinkifiedText from '$lib/components/ui/LinkifiedText.svelte';
   import { socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
   import { open } from '@tauri-apps/plugin-dialog';
@@ -592,7 +593,7 @@
         <span class="ldp-e2ee" title="Uçtan uca şifreli mesajlaşma"><Icon name="lock" size={10} /></span>
       </div>
       <div class="ldp-username">@{username || profile.displayName || 'kullanıcı'}</div>
-      {#if description}<p class="ldp-bio">{description}</p>{/if}
+      {#if description}<p class="ldp-bio"><LinkifiedText text={description} /></p>{/if}
 
       {#if !isSelf && !isBot}
         <div class="ldp-actions">

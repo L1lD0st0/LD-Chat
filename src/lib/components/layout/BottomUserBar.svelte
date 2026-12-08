@@ -1,4 +1,4 @@
-<script lang="ts">
+﻿<script lang="ts">
   import { onMount } from 'svelte';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
@@ -23,6 +23,10 @@
 
   let openMenu = $state<MenuKind>(null);
   let screenQuality = $state<ScreenShareQuality>(loadScreenShareQuality());
+  let micAnchor = $state<HTMLButtonElement | null>(null);
+  let outputAnchor = $state<HTMLButtonElement | null>(null);
+  let cameraAnchor = $state<HTMLButtonElement | null>(null);
+  let screenAnchor = $state<HTMLButtonElement | null>(null);
   let deviceIds = $state<{ input: string | null; output: string | null; video: string | null }>({
     input: null,
     output: null,
@@ -32,7 +36,7 @@
   const noiseOn = $derived(media.activeNoiseSuppression !== 'off');
 
   const callSubtitle = $derived.by(() => {
-    if (!media.channelId) return 'Ses Kanalı';
+    if (!media.channelId) return 'Ses KanalÄ±';
     const dm = spaces.dmChannels.find(d => d.id === media.channelId);
     if (dm) {
       return dm.name && !(dm.name.length === 36 && dm.name.includes('-')) ? dm.name : 'Direkt Arama';
@@ -40,19 +44,19 @@
     for (const [spaceId, channels] of Object.entries(spaces.channelsBySpace)) {
       const ch = channels.find(c => c.id === media.channelId);
       if (ch) {
-        const chName = ch.name && !(ch.name.length === 36 && ch.name.includes('-')) ? ch.name : 'Ses Kanalı';
+        const chName = ch.name && !(ch.name.length === 36 && ch.name.includes('-')) ? ch.name : 'Ses KanalÄ±';
         const sp = spaces.spaces.find(s => s.id === spaceId);
         return sp?.name ? `${chName} / ${sp.name}` : chName;
       }
     }
-    return 'Ses Kanalı';
+    return 'Ses KanalÄ±';
   });
 
   const pingLabel = $derived(
     media.connectionState === 'reconnecting'
-      ? 'yeniden bağlanıyor…'
+      ? 'yeniden baÄŸlanÄ±yorâ€¦'
       : media.connectionState === 'connecting'
-        ? 'bağlanıyor…'
+        ? 'baÄŸlanÄ±yorâ€¦'
         : `${media.latencyMs ?? 20} ms`
   );
 
@@ -159,7 +163,7 @@
   }
 </script>
 
-<div class="veil-bottom-bar" role="region" aria-label="Kullanıcı ve ses paneli">
+<div class="veil-bottom-bar" role="region" aria-label="KullanÄ±cÄ± ve ses paneli">
   <div class="veil-dock-unified">
     {#if media.isInCall && media.channelId}
       <div class="veil-dock-voice">
@@ -168,7 +172,7 @@
             type="button"
             class="veil-dock-conn"
             onclick={navigateToCallChannel}
-            title="{pingLabel} • {media.isE2ee ? 'E2EE Aktif' : 'E2EE Kapalı'}"
+            title="{pingLabel} â€¢ {media.isE2ee ? 'E2EE Aktif' : 'E2EE KapalÄ±'}"
           >
             <span class="veil-dock-signal-badge" style="color: {signalColor};" aria-hidden="true">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
@@ -180,10 +184,10 @@
             <span class="veil-dock-conn-text">
               <span class="veil-dock-conn-title">
                 {media.connectionState === 'connecting'
-                  ? 'Bağlanıyor…'
+                  ? 'BaÄŸlanÄ±yorâ€¦'
                   : media.connectionState === 'reconnecting'
-                    ? 'Yeniden Bağlanıyor…'
-                    : 'Ses Bağlantısı Kuruldu'}
+                    ? 'Yeniden BaÄŸlanÄ±yorâ€¦'
+                    : 'Ses BaÄŸlantÄ±sÄ± Kuruldu'}
               </span>
               <span class="veil-dock-conn-sub">{callSubtitle}</span>
             </span>
@@ -195,8 +199,8 @@
                 type="button"
                 class="veil-dock-top-btn"
                 class:active-soft={noiseOn}
-                title={noiseOn ? 'Gürültü Azaltma: Açık' : 'Gürültü Azaltma: Kapalı'}
-                aria-label={noiseOn ? 'Gürültü Azaltma: Açık' : 'Gürültü Azaltma: Kapalı'}
+                title={noiseOn ? 'GÃ¼rÃ¼ltÃ¼ Azaltma: AÃ§Ä±k' : 'GÃ¼rÃ¼ltÃ¼ Azaltma: KapalÄ±'}
+                aria-label={noiseOn ? 'GÃ¼rÃ¼ltÃ¼ Azaltma: AÃ§Ä±k' : 'GÃ¼rÃ¼ltÃ¼ Azaltma: KapalÄ±'}
                 aria-expanded={openMenu === 'noise'}
                 onclick={() => toggleMenu('noise')}
               >
@@ -217,8 +221,8 @@
             <button
               type="button"
               class="veil-dock-top-btn danger"
-              title="Bağlantıyı Kes"
-              aria-label="Ses kanalından ayrıl"
+              title="BaÄŸlantÄ±yÄ± Kes"
+              aria-label="Ses kanalÄ±ndan ayrÄ±l"
               onclick={disconnectCall}
             >
               <Icon name="phone-off" size={16} />
@@ -232,11 +236,12 @@
               type="button"
               class="veil-dock-action"
               class:on={media.isCameraOn}
-              title={media.isCameraOn ? 'Kamerayı kapat (cihaz için sağ tık)' : 'Kamerayı aç (cihaz için sağ tık)'}
+              title={media.isCameraOn ? 'KamerayÄ± kapat (cihaz iÃ§in saÄŸ tÄ±k)' : 'KamerayÄ± aÃ§ (cihaz iÃ§in saÄŸ tÄ±k)'}
               aria-label="Kamera"
               aria-pressed={media.isCameraOn}
               onclick={() => mediaStore.toggleCamera()}
               oncontextmenu={(e) => { e.preventDefault(); toggleMenu('camera'); }}
+              bind:this={cameraAnchor}
             >
               <Icon name={media.isCameraOn ? 'video' : 'video-off'} size={16} />
             </button>
@@ -244,6 +249,7 @@
               open={openMenu === 'camera'}
               kind="videoinput"
               currentDeviceId={deviceIds.video}
+              anchor={cameraAnchor}
               onselect={(id) => void pickDevice('videoinput', id)}
               onclose={() => (openMenu = null)}
             />
@@ -254,17 +260,19 @@
               type="button"
               class="veil-dock-action"
               class:on={media.isScreenSharing}
-              title={media.isScreenSharing ? 'Yayını durdur (kalite için sağ tık)' : 'Ekran paylaş (kalite için sağ tık)'}
-              aria-label="Ekran paylaşımı"
+              title={media.isScreenSharing ? 'YayÄ±nÄ± durdur (kalite iÃ§in saÄŸ tÄ±k)' : 'Ekran paylaÅŸ (kalite iÃ§in saÄŸ tÄ±k)'}
+              aria-label="Ekran paylaÅŸÄ±mÄ±"
               aria-pressed={media.isScreenSharing}
               onclick={toggleScreenShare}
               oncontextmenu={(e) => { e.preventDefault(); toggleMenu('screen'); }}
+              bind:this={screenAnchor}
             >
               <Icon name="monitor" size={16} />
             </button>
             <ScreenShareQualityPopover
               open={openMenu === 'screen'}
               quality={screenQuality}
+              anchor={screenAnchor}
               onchange={(q) => void updateScreenQuality(q)}
             />
           </div>
@@ -273,8 +281,8 @@
             type="button"
             class="veil-dock-action"
             class:on={ui.watchTogetherOpen}
-            title="Birlikte İzle"
-            aria-label="Birlikte İzle"
+            title="Birlikte Ä°zle"
+            aria-label="Birlikte Ä°zle"
             aria-pressed={ui.watchTogetherOpen}
             onclick={() => {
               if (ui.activeChannelId !== media.channelId && ui.activeDmId !== media.channelId) {
@@ -297,8 +305,8 @@
               class="veil-dock-action"
               data-soundboard-trigger
               class:on={openMenu === 'soundboard'}
-              title="Ses tahtası"
-              aria-label="Ses tahtası"
+              title="Ses tahtasÄ±"
+              aria-label="Ses tahtasÄ±"
               aria-expanded={openMenu === 'soundboard'}
               onclick={() => toggleMenu('soundboard')}
             >
@@ -333,7 +341,7 @@
         actions={[
           {
             icon: 'user',
-            label: 'Profili Gör',
+            label: 'Profili GÃ¶r',
             onClick: () => uiStore.openModal('user-profile', {
               userId: auth.identity?.id ?? '',
               username: auth.identity?.username ?? '',
@@ -353,7 +361,7 @@
             danger: true,
             onClick: async () => {
               const ok = await uiStore.confirm(
-                'Bu cihazda oturumu kapatmak istediğine emin misin? Mesajların cihazında şifreli kalır.',
+                'Bu cihazda oturumu kapatmak istediÄŸine emin misin? MesajlarÄ±n cihazÄ±nda ÅŸifreli kalÄ±r.',
                 { title: 'Oturumu Kapat', confirmLabel: 'Kapat', danger: true }
               );
               if (ok) {
@@ -370,8 +378,8 @@
             type="button"
             class="veil-dock-icon-btn"
             class:muted={media.isMuted}
-            title={!media.canSpeak ? 'Bu kanalda konuşma iznin yok' : media.isServerMuted ? 'Sunucu yöneticisi tarafından susturuldun' : media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
-            aria-label={!media.canSpeak ? 'Konuşma izni kapalı' : media.isMuted ? 'Mikrofonu aç' : 'Mikrofonu kapat'}
+            title={!media.canSpeak ? 'Bu kanalda konuÅŸma iznin yok' : media.isServerMuted ? 'Sunucu yÃ¶neticisi tarafÄ±ndan susturuldun' : media.isMuted ? 'Mikrofonu aÃ§' : 'Mikrofonu kapat'}
+            aria-label={!media.canSpeak ? 'KonuÅŸma izni kapalÄ±' : media.isMuted ? 'Mikrofonu aÃ§' : 'Mikrofonu kapat'}
             aria-pressed={!media.isMuted}
             onclick={() => mediaStore.toggleMute()}
           >
@@ -381,9 +389,10 @@
             type="button"
             class="veil-dock-chevron-btn"
             class:active={openMenu === 'mic'}
-            title="Mikrofon cihazı seç"
-            aria-label="Mikrofon cihazı seç"
-            onclick={() => toggleMenu('mic')}
+            bind:this={micAnchor}
+            title="Mikrofon cihazÄ± seÃ§"
+            aria-label="Mikrofon cihazÄ± seÃ§"
+            onclick={(e) => { e.stopPropagation(); toggleMenu('mic'); }}
           >
             <Icon name={openMenu === 'mic' ? 'chevron-down' : 'chevron-up'} size={11} />
           </button>
@@ -391,6 +400,7 @@
             open={openMenu === 'mic'}
             kind="audioinput"
             currentDeviceId={deviceIds.input}
+            anchor={micAnchor}
             onselect={(id) => void pickDevice('audioinput', id)}
             onclose={() => (openMenu = null)}
           />
@@ -401,8 +411,8 @@
             type="button"
             class="veil-dock-icon-btn"
             class:muted={media.isDeafened}
-            title={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
-            aria-label={media.isDeafened ? 'Kulaklığı aç' : 'Kulaklığı kapat'}
+            title={media.isDeafened ? 'KulaklÄ±ÄŸÄ± aÃ§' : 'KulaklÄ±ÄŸÄ± kapat'}
+            aria-label={media.isDeafened ? 'KulaklÄ±ÄŸÄ± aÃ§' : 'KulaklÄ±ÄŸÄ± kapat'}
             aria-pressed={!media.isDeafened}
             onclick={() => mediaStore.toggleDeafen()}
           >
@@ -418,9 +428,10 @@
             type="button"
             class="veil-dock-chevron-btn"
             class:active={openMenu === 'output'}
-            title="Çıkış cihazı seç"
-            aria-label="Çıkış cihazı seç"
-            onclick={() => toggleMenu('output')}
+            bind:this={outputAnchor}
+            title="Ã‡Ä±kÄ±ÅŸ cihazÄ± seÃ§"
+            aria-label="Ã‡Ä±kÄ±ÅŸ cihazÄ± seÃ§"
+            onclick={(e) => { e.stopPropagation(); toggleMenu('output'); }}
           >
             <Icon name={openMenu === 'output' ? 'chevron-down' : 'chevron-up'} size={11} />
           </button>
@@ -428,6 +439,7 @@
             open={openMenu === 'output'}
             kind="audiooutput"
             currentDeviceId={deviceIds.output}
+            anchor={outputAnchor}
             onselect={(id) => void pickDevice('audiooutput', id)}
             onclose={() => (openMenu = null)}
           />
@@ -436,7 +448,7 @@
         <button
           type="button"
           class="veil-dock-icon-btn"
-          title="Kullanıcı Ayarları"
+          title="KullanÄ±cÄ± AyarlarÄ±"
           aria-label="Ayarlar"
           onclick={() => uiStore.openModal('settings')}
         >
@@ -638,7 +650,7 @@
     border-radius: 6px;
   }
   .dock-btn-group:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: transparent;
   }
 
   .veil-dock-icon-btn {
@@ -668,7 +680,7 @@
   }
 
   .veil-dock-chevron-btn {
-    width: 14px;
+    width: 18px;
     height: 30px;
     border: none;
     border-radius: 0 6px 6px 0;
@@ -687,3 +699,4 @@
     color: #f2f3f5;
   }
 </style>
+

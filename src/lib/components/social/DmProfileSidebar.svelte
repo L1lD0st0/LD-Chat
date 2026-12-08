@@ -9,6 +9,7 @@
   import Avatar from '../ui/Avatar.svelte';
   import BannerImage from '../ui/BannerImage.svelte';
   import Icon from '../ui/Icon.svelte';
+  import LinkifiedText from '../ui/LinkifiedText.svelte';
 
   let { dmChannel }: { dmChannel: Channel } = $props();
 
@@ -185,7 +186,7 @@
       {#if bio}
         <div class="veil-dmp-section">
           <div class="veil-dmp-label">HAKKIMDA</div>
-          <p class="veil-dmp-bio">{bio}</p>
+          <p class="veil-dmp-bio"><LinkifiedText text={bio} /></p>
         </div>
         <div class="veil-dmp-divider"></div>
       {/if}
