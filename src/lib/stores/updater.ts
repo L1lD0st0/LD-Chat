@@ -86,6 +86,7 @@ function createUpdaterStore() {
   const { subscribe, update } = store;
   let inFlight = false;
   let autoInstalledVersion: string | null = null;
+  let runtimeDismissedVersion: string | null = null;
   let readyWatchStarted = false;
 
   /** In a voice/video call the update is installed quietly and waits for the call to end. */
@@ -203,7 +204,7 @@ function createUpdaterStore() {
       await resolveCurrentVersion();
     },
 
-    async checkForUpdates(silent = false): Promise<UpdateInfo | null> {
+    async checkForUpdates(silent = false, autoInstall = false): Promise<UpdateInfo | null> {
       const current = get(store);
       if (
         current.status === 'downloading' ||
@@ -234,7 +235,7 @@ function createUpdaterStore() {
         const state = get(store);
         const version = info.version;
         const skipped = state.skippedVersion === version;
-        const showBanner = !skipped && !isSnoozed();
+        const showBanner = !skipped && !isSnoozed() && runtimeDismissedVersion !== version;
 
         update((s) => ({
           ...s,
@@ -256,11 +257,18 @@ function createUpdaterStore() {
 
         // Zero-prompt OTA: download and install quietly right away. The banner is
         // only a status strip; nothing asks the user for confirmation.
-        if (!skipped && autoInstalledVersion !== version) {
-          autoInstalledVersion = version;
-          setTimeout(() => {
-            void startInstallImpl();
-          }, 400);
+        if (autoInstall && !skipped && autoInstalledVersion !== version) {
+          if (inCall()) {
+            // Startup found an update while a voice call is already active:
+            // never disconnect the user or auto-install. Fall back to the
+            // runtime banner and let the user press "Güncelle".
+            update((s) => ({ ...s, isBannerVisible: true }));
+          } else {
+            autoInstalledVersion = version;
+            setTimeout(() => {
+              void startInstallImpl();
+            }, 400);
+          }
         }
         return info;
       } catch (err: unknown) {
@@ -287,6 +295,16 @@ function createUpdaterStore() {
     },
 
     async startInstall(): Promise<void> {
+      // User explicitly asked to update: end an active call cleanly first so
+      // the installer never closes the app underneath a live voice session.
+      if (inCall()) {
+        toastStore.info('Sesli görüşme kapatılıyor, güncelleme hazırlanıyor…');
+        try {
+          await mediaStore.leaveVoice();
+        } catch {
+          // Continue; the installer still replaces the app.
+        }
+      }
       await startInstallImpl();
     },
 
@@ -353,7 +371,11 @@ function createUpdaterStore() {
     },
 
     dismissBanner() {
-      this.snoozeBanner();
+      // Hide only for this session. The next cold start runs the startup check
+      // again and installs automatically; periodic checks never re-spam it.
+      const version = get(store).updateInfo?.version ?? null;
+      runtimeDismissedVersion = version;
+      update((s) => ({ ...s, isBannerVisible: false }));
     },
 
     async dispose() {

@@ -416,6 +416,8 @@ const EXPORT_TABLES: &[&str] = &[
     "soundboard_stats",
     "soundboard_favorites",
     "discord_webhooks",
+    "activity_games",
+    "activity_tracks",
 ];
 
 /// Every user-data table — used by the identity reset command to wipe the

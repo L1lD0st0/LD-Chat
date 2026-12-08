@@ -1,0 +1,425 @@
+//! Unified rich-embed resolver.
+//!
+//! Every resolver is gated by the offline link scanner: dangerous URLs return
+//! `blocked` immediately and never trigger an outbound request. Metadata is
+//! cached in memory for 15 minutes.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use once_cell::sync::Lazy;
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use super::link_security::{static_scan, ThreatLevel};
+use crate::error::VeilError;
+
+const TIMEOUT: Duration = Duration::from_secs(8);
+const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const CACHE_MAX: usize = 300;
+const SCAN_KEY: &str = "24d57f36b01a6139c9ae95c70ec22346395a64238ba096b1";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedResult {
+    pub kind: String,
+    pub url: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub author: Option<String>,
+    pub avatar: Option<String>,
+    pub image: Option<String>,
+    pub site_name: Option<String>,
+    pub video_id: Option<String>,
+    pub video_url: Option<String>,
+    pub audio_url: Option<String>,
+    pub embed_url: Option<String>,
+    pub start: u32,
+    pub badge: Option<String>,
+    pub blocked: bool,
+    pub empty: bool,
+}
+
+static CACHE: Lazy<Mutex<HashMap<String, (Instant, EmbedResult)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn cache_get(url: &str) -> Option<EmbedResult> {
+    let guard = CACHE.lock().ok()?;
+    let (at, value) = guard.get(url)?;
+    (at.elapsed() < CACHE_TTL).then(|| value.clone())
+}
+
+fn cache_put(url: &str, value: &EmbedResult) {
+    let Ok(mut guard) = CACHE.lock() else { return };
+    if guard.len() >= CACHE_MAX {
+        guard.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+    }
+    guard.insert(url.to_string(), (Instant::now(), value.clone()));
+}
+
+fn client() -> Result<reqwest::Client, VeilError> {
+    reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(VeilError::NetworkError)
+}
+
+fn empty(url: &str, kind: &str) -> EmbedResult {
+    EmbedResult { url: url.into(), kind: kind.into(), empty: true, ..Default::default() }
+}
+
+fn parse_youtube(url: &Url) -> Option<(String, u32)> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let id = if host == "youtu.be" {
+        url.path_segments()?.next()?.to_string()
+    } else if host.ends_with("youtube.com") {
+        if url.path() == "/watch" {
+            url.query_pairs().find(|(k, _)| k == "v")?.1.to_string()
+        } else if url.path().starts_with("/shorts/") || url.path().starts_with("/embed/") || url.path().starts_with("/live/") {
+            url.path_segments()?.nth(1)?.to_string()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    if id.len() != 11 {
+        return None;
+    }
+    let mut start = 0u32;
+    for (k, v) in url.query_pairs() {
+        if k == "t" || k == "start" {
+            start = v.trim_end_matches('s').parse().unwrap_or(0);
+        }
+    }
+    Some((id, start))
+}
+
+fn direct_media(url: &Url) -> Option<&'static str> {
+    let ext = url.path().rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "webm" | "mov" => Some("video"),
+        "mp3" | "wav" | "ogg" => Some("audio"),
+        "gif" => Some("image"),
+        _ => None,
+    }
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
+    let response = client.get(url).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+async fn preview_og(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
+    let response = client
+        .post("https://translate.ttmadethat.shop/api/preview-og")
+        .header("X-LD-Scan-Key", SCAN_KEY)
+        .json(&serde_json::json!({ "url": url }))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = response.json().await.ok()?;
+    if body.get("empty").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return None;
+    }
+    Some(EmbedResult {
+        kind: "web".into(),
+        url: body.get("url").and_then(|v| v.as_str()).unwrap_or(url).into(),
+        title: body.get("title").and_then(|v| v.as_str()).unwrap_or("").into(),
+        description: body.get("description").and_then(|v| v.as_str()).map(str::to_string),
+        image: body.get("image").and_then(|v| v.as_str()).map(str::to_string),
+        site_name: body.get("siteName").and_then(|v| v.as_str()).map(str::to_string),
+        ..Default::default()
+    })
+}
+
+async fn fetch_spotify(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let target = url.as_str();
+    let body = get_json(client, &format!("https://open.spotify.com/oembed?url={}", urlencoding(target))).await?;
+    let embed = format!(
+        "https://open.spotify.com/embed/{}",
+        url.path().trim_start_matches('/')
+    );
+    Some(EmbedResult {
+        kind: "spotify".into(),
+        url: target.into(),
+        title: body.get("title").and_then(|v| v.as_str()).unwrap_or("Spotify").into(),
+        author: body.get("author_name").and_then(|v| v.as_str()).map(str::to_string),
+        image: body.get("thumbnail_url").and_then(|v| v.as_str()).map(str::to_string),
+        embed_url: Some(embed),
+        site_name: Some("Spotify".into()),
+        ..Default::default()
+    })
+}
+
+async fn fetch_soundcloud(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let target = url.as_str();
+    let body = get_json(
+        client,
+        &format!("https://soundcloud.com/oembed?format=json&url={}", urlencoding(target)),
+    )
+    .await?;
+    let html = body.get("html").and_then(|v| v.as_str()).unwrap_or("");
+    let src = extract_attr(html, "src");
+    Some(EmbedResult {
+        kind: "soundcloud".into(),
+        url: target.into(),
+        title: body.get("title").and_then(|v| v.as_str()).unwrap_or("SoundCloud").into(),
+        author: body.get("author_name").and_then(|v| v.as_str()).map(str::to_string),
+        image: body.get("thumbnail_url").and_then(|v| v.as_str()).map(str::to_string),
+        embed_url: src,
+        site_name: Some("SoundCloud".into()),
+        ..Default::default()
+    })
+}
+
+fn urlencoding(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+fn extract_attr(html: &str, name: &str) -> Option<String> {
+    let marker = format!("{name}=\"");
+    let start = html.find(&marker)? + marker.len();
+    let end = html[start..].find('"')? + start;
+    Some(html[start..end].to_string())
+}
+
+async fn fetch_x(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    let user = *segments.first()?;
+    let status_pos = segments.iter().position(|s| *s == "status")?;
+    let id = *segments.get(status_pos + 1)?;
+    let body = get_json(client, &format!("https://api.fxtwitter.com/{user}/status/{id}")).await?;
+    let tweet = body.get("tweet")?;
+    let media = tweet.get("media").and_then(|m| m.get("all")).and_then(|v| v.as_array());
+    let mut image = None;
+    let mut video = None;
+    if let Some(items) = media {
+        for item in items {
+            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "photo" && image.is_none() {
+                image = item.get("url").and_then(|v| v.as_str()).map(str::to_string);
+            } else if (kind == "video" || kind == "gif") && video.is_none() {
+                video = item.get("url").and_then(|v| v.as_str()).map(str::to_string);
+                if video.is_none() {
+                    video = item.pointer("/variants/0/url").and_then(|v| v.as_str()).map(str::to_string);
+                }
+            }
+        }
+    }
+    Some(EmbedResult {
+        kind: "x".into(),
+        url: url.as_str().into(),
+        title: tweet.get("text").and_then(|v| v.as_str()).unwrap_or("").into(),
+        author: tweet.pointer("/author/name").and_then(|v| v.as_str()).map(str::to_string),
+        avatar: tweet.pointer("/author/avatar_url").and_then(|v| v.as_str()).map(str::to_string),
+        image,
+        video_url: video,
+        site_name: Some("X".into()),
+        ..Default::default()
+    })
+}
+
+async fn fetch_reddit(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let mut target = url.clone();
+    target.set_query(None);
+    let path = target.path().trim_end_matches('/');
+    target.set_path(&format!("{path}.json"));
+    let body = get_json(client, target.as_str()).await?;
+    let data = body.pointer("/0/data/children/0/data")?;
+    let video = data
+        .pointer("/secure_media/reddit_video/fallback_url")
+        .or_else(|| data.pointer("/media/reddit_video/fallback_url"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let image = data.get("url_overridden_by_dest").and_then(|v| v.as_str()).filter(|s| s.starts_with("http")).map(str::to_string);
+    Some(EmbedResult {
+        kind: "reddit".into(),
+        url: url.as_str().into(),
+        title: data.get("title").and_then(|v| v.as_str()).unwrap_or("Reddit").into(),
+        author: data.get("author").and_then(|v| v.as_str()).map(str::to_string),
+        description: data.get("subreddit_name_prefixed").and_then(|v| v.as_str()).map(str::to_string),
+        image,
+        video_url: video,
+        site_name: Some("Reddit".into()),
+        ..Default::default()
+    })
+}
+
+async fn fetch_github(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 { return None; }
+    let api = format!("https://api.github.com/repos/{}/{}", segments[0], segments[1]);
+    let body = get_json(client, &api).await?;
+    Some(EmbedResult {
+        kind: "github".into(),
+        url: url.as_str().into(),
+        title: body.get("full_name").and_then(|v| v.as_str()).unwrap_or("GitHub").into(),
+        description: body.get("description").and_then(|v| v.as_str()).map(str::to_string),
+        image: body.pointer("/owner/avatar_url").and_then(|v| v.as_str()).map(str::to_string),
+        badge: body.get("stargazers_count").and_then(|v| v.as_u64()).map(|n| format!("★ {n}")),
+        site_name: Some("GitHub".into()),
+        ..Default::default()
+    })
+}
+
+async fn fetch_steam(url: &str) -> Option<EmbedResult> {
+    let card = super::media_cards::fetch_media_card(url.to_string()).await.ok()?;
+    Some(EmbedResult {
+        kind: "steam".into(),
+        url: card.url,
+        title: card.title,
+        description: card.summary,
+        image: card.cover_url,
+        badge: card.badge,
+        site_name: Some("Steam".into()),
+        ..Default::default()
+    })
+}
+
+async fn fetch_tiktok(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let body = get_json(client, &format!("https://www.tiktok.com/oembed?url={}", urlencoding(url.as_str()))).await?;
+    Some(EmbedResult {
+        kind: "tiktok".into(),
+        url: url.as_str().into(),
+        title: body.get("title").and_then(|v| v.as_str()).unwrap_or("TikTok").into(),
+        author: body.get("author_name").and_then(|v| v.as_str()).map(str::to_string),
+        image: body.get("thumbnail_url").and_then(|v| v.as_str()).map(str::to_string),
+        embed_url: Some(format!("https://www.tiktok.com/embed/v2/{}", url.path_segments()?.last()?)),
+        site_name: Some("TikTok".into()),
+        ..Default::default()
+    })
+}
+
+async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if let Some((id, start)) = parse_youtube(url) {
+        let oembed = get_json(
+            client,
+            &format!("https://www.youtube.com/oembed?format=json&url={}", urlencoding(url.as_str())),
+        )
+        .await;
+        return Some(EmbedResult {
+            kind: "youtube".into(),
+            url: url.as_str().into(),
+            title: oembed.as_ref().and_then(|v| v.get("title")).and_then(|v| v.as_str()).unwrap_or("YouTube videosu").into(),
+            author: oembed.as_ref().and_then(|v| v.get("author_name")).and_then(|v| v.as_str()).map(str::to_string),
+            image: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")),
+            video_id: Some(id.clone()),
+            embed_url: Some(format!("https://www.youtube-nocookie.com/embed/{id}?autoplay=1&rel=0")),
+            start,
+            site_name: Some("YouTube".into()),
+            ..Default::default()
+        });
+    }
+    if host == "x.com" || host.ends_with("twitter.com") { return fetch_x(client, url).await; }
+    if host.ends_with("tiktok.com") { return fetch_tiktok(client, url).await; }
+    if host.ends_with("reddit.com") || host == "redd.it" || host.ends_with("v.redd.it") { return fetch_reddit(client, url).await; }
+    if host == "github.com" || host == "gitlab.com" { return fetch_github(client, url).await; }
+    if host.ends_with("open.spotify.com") { return fetch_spotify(client, url).await; }
+    if host.ends_with("soundcloud.com") { return fetch_soundcloud(client, url).await; }
+    if host == "store.steampowered.com" || host == "steampowered.com" { return fetch_steam(url.as_str()).await; }
+    if host.ends_with("twitch.tv") {
+        let channel = url.path_segments()?.find(|s| !s.is_empty())?;
+        let embed = if host.starts_with("clips.") {
+            format!("https://clips.twitch.tv/embed?clip={channel}&parent=tauri.localhost&parent=localhost&parent=ttmadethat.shop")
+        } else {
+            format!("https://player.twitch.tv/?channel={channel}&parent=tauri.localhost&parent=localhost&parent=ttmadethat.shop&autoplay=false")
+        };
+        return Some(EmbedResult {
+            kind: "twitch".into(), url: url.as_str().into(), title: format!("Twitch · {channel}"),
+            embed_url: Some(embed), site_name: Some("Twitch".into()), ..Default::default()
+        });
+    }
+    if host.ends_with("kick.com") {
+        let channel = url.path_segments()?.find(|s| !s.is_empty())?;
+        return Some(EmbedResult {
+            kind: "kick".into(), url: url.as_str().into(), title: format!("Kick · {channel}"),
+            embed_url: Some(format!("https://player.kick.com/{channel}")),
+            site_name: Some("Kick".into()), ..Default::default()
+        });
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn resolve_embed(url: String) -> Result<EmbedResult, VeilError> {
+    let raw = url.trim();
+    let verdict = static_scan(raw);
+    if verdict.level == ThreatLevel::Dangerous {
+        return Ok(EmbedResult { kind: "blocked".into(), url: raw.into(), blocked: true, ..Default::default() });
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return Ok(empty(raw, "web"));
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Ok(empty(raw, "web"));
+    }
+    if let Some(kind) = direct_media(&parsed) {
+        return Ok(EmbedResult {
+            kind: kind.into(),
+            url: raw.into(),
+            video_url: (kind == "video").then(|| raw.to_string()),
+            audio_url: (kind == "audio").then(|| raw.to_string()),
+            image: (kind == "image").then(|| raw.to_string()),
+            ..Default::default()
+        });
+    }
+    if let Some(cached) = cache_get(raw) {
+        return Ok(cached);
+    }
+    let client = client()?;
+    let result = if let Some(known) = try_known(&client, &parsed).await {
+        known
+    } else if let Some(og) = preview_og(&client, raw).await {
+        og
+    } else {
+        empty(raw, "web")
+    };
+    cache_put(raw, &result);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_youtube_and_start() {
+        let url = Url::parse("https://youtu.be/PpojKEO9RU0?t=42").unwrap();
+        assert_eq!(parse_youtube(&url), Some(("PpojKEO9RU0".into(), 42)));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_embeds_resolve_examples() {
+        for url in [
+            "https://www.youtube.com/watch?v=PpojKEO9RU0",
+            "https://store.steampowered.com/app/730/CSGO/",
+            "https://github.com/rust-lang/rust",
+            "https://example.com/",
+        ] {
+            match resolve_embed(url.into()).await {
+                Ok(v) => println!("LIVE {} => kind={} title={} video={} image={} empty={}", url, v.kind, v.title, v.video_url.is_some(), v.image.is_some(), v.empty),
+                Err(e) => println!("LIVE {} => ERROR {e}", url),
+            }
+        }
+    }
+
+    #[test]
+    fn detects_direct_media() {
+        let url = Url::parse("https://example.com/a.mp4").unwrap();
+        assert_eq!(direct_media(&url), Some("video"));
+        let url = Url::parse("https://example.com/a.mp3").unwrap();
+        assert_eq!(direct_media(&url), Some("audio"));
+    }
+}

@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, auth, bots, link_security, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
+use commands::{activity, activity_history, auth, bots, embeds, link_security, youtube, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -544,6 +544,9 @@ pub fn run() {
             social::presence_update,
             social::typing_set,
             activity::get_local_activity,
+            activity_history::record_game_activity,
+            activity_history::record_track_activity,
+            activity_history::get_activity_summary,
             activity::get_activity_artwork,
             activity::broadcast_activity,
             social::get_user_profile,
@@ -572,6 +575,8 @@ pub fn run() {
             // Privacy Tools & Diagnostics
             privacy_tools::check_password_pwned,
             link_security::scan_link,
+            embeds::resolve_embed,
+            youtube::resolve_youtube_stream,
             link_security::scan_link_online,
             link_security::open_external_url,
             privacy_tools::scan_urlhaus,

@@ -527,7 +527,7 @@
         } catch { /* keep default */ }
         updaterStore.setAutoCheck(shouldCheck !== false);
         if (shouldCheck !== false && updaterStore.shouldAutoCheck()) {
-          await updaterStore.checkForUpdates(true);
+          await updaterStore.checkForUpdates(true, true);
         }
         // Re-check periodically while the app stays open (6h).
         if (updaterInterval) clearInterval(updaterInterval);

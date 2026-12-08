@@ -22,21 +22,31 @@
       </span>
       <span class="ld-update-banner-text">
         <span class="ld-update-banner-title">
-          v{updater.updateInfo.version} hazır
+          Yeni güncelleme hazır (v{updater.updateInfo.version})
         </span>
         <span class="ld-update-banner-sub">
           {#if updater.status === 'ready'}
-            Güncelleme hazır — sesli görüşme bitince otomatik yeniden başlar
-          {:else if busy}
-            Sessizce indiriliyor… %{updater.progress.percentage}
+            Kurulum hazır — yeniden başlatın
+          {:else if updater.status === 'downloading' || updater.status === 'installing'}
+            Güncelleme indiriliyor… %{updater.progress.percentage}
           {:else}
-            Arka planda hazırlanıyor…
+            Güncellemek için “Güncelle”ye basın
           {/if}
         </span>
       </span>
     </button>
 
     <div class="ld-update-banner-actions">
+      {#if updater.status === 'available'}
+        <button
+          type="button"
+          class="ld-update-banner-btn"
+          onclick={() => updaterStore.startInstall()}
+        >
+          <span>Güncelle</span>
+          <Icon name="download" size={13} />
+        </button>
+      {/if}
       {#if updater.status === 'ready'}
         <button
           type="button"
@@ -57,7 +67,7 @@
           type="button"
           class="ld-update-banner-close"
           onclick={() => updaterStore.dismissBanner()}
-          title="24 saat gizle"
+          title="Bu oturum için gizle"
           aria-label="Güncelleme bildirimini 24 saat gizle"
         >
           <Icon name="x" size={14} />

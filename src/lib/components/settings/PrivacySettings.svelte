@@ -21,6 +21,7 @@
     type SpamFilterMode,
   } from '$lib/stores/settingsPrefs';
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
+  import { richEmbedsEnabled } from '$lib/stores/richEmbeds';
   import { friendsStore } from '$lib/stores/friends';
   import { toastStore } from '$lib/stores/notifications';
   import { authStore } from '$lib/stores/auth';
@@ -668,6 +669,18 @@
           <div class="veil-settings-row-desc">Tüm harici bağlantılar yerel olarak taranır; bilinmeyen siteler onay ister, riskli bağlantılar engellenir.</div>
         </div>
         <span class="veil-settings-badge">Aktif</span>
+      </div>
+
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Sohbette Zengin Link ve Medya Önizlemeleri</div>
+          <div class="veil-settings-row-desc">YouTube, Steam, GitHub ve diğer platformlar için önizleme kartlarını gösterir. Bilinmeyen siteler yalnızca siz tıklayınca yüklenir.</div>
+        </div>
+        <Toggle
+          checked={$richEmbedsEnabled}
+          onChange={(v) => richEmbedsEnabled.set(v)}
+          label="Zengin medya önizlemelerini göster"
+        />
       </div>
 
       <div class="veil-domains-manager">

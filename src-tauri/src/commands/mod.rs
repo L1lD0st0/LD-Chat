@@ -2,6 +2,7 @@
 //! Only these commands are accessible from the WebView.
 
 pub mod activity;
+pub mod activity_history;
 pub mod auth;
 pub mod bots;
 
@@ -13,7 +14,9 @@ pub mod media;
 pub mod messages;
 pub mod mls;
 pub mod privacy_tools;
+pub mod embeds;
 pub mod link_security;
+pub mod youtube;
 pub mod saved_accounts;
 pub mod settings;
 pub mod social;

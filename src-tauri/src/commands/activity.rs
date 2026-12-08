@@ -15,6 +15,7 @@ use tauri::State;
 
 use crate::error::VeilError;
 use crate::state::AppState;
+use super::activity_history;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,7 +107,7 @@ mod windows_sources {
 
     static HTTP: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(3))
             .build()
             .ok()
     });
@@ -154,12 +155,15 @@ mod windows_sources {
         if title.is_empty() {
             return None;
         }
-        let artist = props
-            .Artist()
-            .map(|value| value.to_string())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let artist = normalize_artist(
+            &props
+                .Artist()
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        );
+        if !is_music_metadata(&title, &artist) {
+            return None;
+        }
 
         // Timeline position → wall-clock start (100 ns ticks).
         let started_at = session
@@ -178,7 +182,39 @@ mod windows_sources {
         })
     }
 
-    /// First known game in `GAMES` that currently runs.
+    /// YouTube Music reports label channels as "Artist - Topic"; strip the suffix
+/// before displaying or searching iTunes.
+pub(crate) fn normalize_artist(artist: &str) -> String {
+    let trimmed = artist.trim();
+    let lower = trimmed.to_lowercase();
+    let suffix = " - topic";
+    if lower.ends_with(suffix) {
+        trimmed[..trimmed.len() - suffix.len()].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Reject SMTC entries that are clearly videos, streams, podcasts or browser
+/// placeholders. Empty artists are never counted as listening history.
+pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    let artist = artist.trim().to_lowercase();
+    if title.is_empty() || artist.is_empty() {
+        return false;
+    }
+    if matches!(artist.as_str(), "youtube" | "youtube music" | "spotify" | "browser") {
+        return false;
+    }
+    const REJECT: &[&str] = &[
+        "official video", "music video", "lyrics video", "lyric video", "official audio",
+        "live at", "live performance", "concert", "full album", "podcast", "interview",
+        "trailer", "teaser", "stream", "canlı", "yayın", "radyo", "radio", "mix",
+    ];
+    !REJECT.iter().any(|needle| title.contains(needle))
+}
+
+/// First known game in `GAMES` that currently runs.
     pub fn detect_game() -> Option<LocalActivity> {
         let running: HashSet<String> = running_processes().into_iter().collect();
         if running.is_empty() {
@@ -283,7 +319,7 @@ mod windows_sources {
                     found = body
                         .pointer("/results/0/artworkUrl100")
                         .and_then(|value| value.as_str())
-                        .map(|url| url.replace("100x100bb", "300x300bb"));
+                        .map(|url| url.replace("100x100bb", "600x600bb"));
                 }
             }
         }
@@ -364,11 +400,16 @@ pub async fn broadcast_activity(
     let Some(identity) = state.get_or_restore_identity().await else {
         return Ok(());
     };
+    let summary = {
+        let db = state.db.read().await;
+        activity_history::summary_snapshot(&db)
+    };
     let realtime = state.network.read().await.realtime.clone();
     realtime.broadcast(serde_json::json!({
         "type": "presence_activity",
         "user_id": identity.id.to_string(),
         "activity": activity,
+        "summary": summary,
     }));
     Ok(())
 }
@@ -376,6 +417,18 @@ pub async fn broadcast_activity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    use super::windows_sources::{is_music_metadata, normalize_artist};
+
+    #[test]
+    fn rejects_browser_video_and_empty_artist_metadata() {
+        assert!(is_music_metadata("Song", "Artist"));
+        assert!(!is_music_metadata("Song", ""));
+        assert!(!is_music_metadata("Song (Official Video)", "Artist"));
+        assert!(!is_music_metadata("Live at Wembley", "Artist"));
+        assert!(!is_music_metadata("Song", "YouTube Music"));
+        assert_eq!(normalize_artist("Tarkan - Topic"), "Tarkan");
+    }
 
     #[test]
     fn parses_tasklist_csv_process_names() {

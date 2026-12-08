@@ -176,6 +176,7 @@
   import { tick, onMount } from 'svelte';
   import Icon from '../ui/Icon.svelte';
   import Markdown from '../ui/Markdown.svelte';
+  import MessageEmbeds from './embeds/MessageEmbeds.svelte';
   import Avatar from '../ui/Avatar.svelte';
   import MediaAttachment from './MediaAttachment.svelte';
   import InviteCard from './InviteCard.svelte';
@@ -800,42 +801,6 @@
     if (mediaCard) openExternalLink(mediaCard.url);
   }
 
-  $effect(() => {
-    const allowPreviews = $privacySettingsStore.linkPreviews;
-    const url: string | undefined = gifMessage || mediaCardUrl || !allowPreviews ? undefined : detectedUrls[0];
-    linkPreview = null;
-    linkPreviewError = false;
-    if (!url) {
-      linkPreviewLoading = false;
-      return;
-    }
-    if (linkPreviewCache.has(url)) {
-      linkPreview = linkPreviewCache.get(url) ?? null;
-      linkPreviewLoading = false;
-      return;
-    }
-
-    let cancelled = false;
-    linkPreviewLoading = true;
-    privacyToolsApi.fetchLinkPreview(url).then((result) => {
-      if (cancelled) return;
-      if (result && result.isSafe !== false && (result.title || result.description || result.image)) {
-        cacheLinkPreview(url, result);
-        linkPreview = result;
-      } else {
-        cacheLinkPreview(url, null);
-      }
-      linkPreviewLoading = false;
-    }).catch(() => {
-      if (cancelled) return;
-      linkPreviewLoading = false;
-      linkPreviewError = true;
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  });
 </script>
 
 
@@ -1006,6 +971,8 @@
         </span>
       {/if}
     </div>
+
+    <MessageEmbeds content={message.content ?? ''} />
 
     <!-- ldchat://invite davet kartları (ham bağlantı metinden çıkarılır) -->
     {#if inviteCodes.length > 0}

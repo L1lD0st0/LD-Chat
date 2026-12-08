@@ -933,6 +933,54 @@ export interface OnlineScanResult {
   warnings: string[];
 }
 
+export interface EmbedResult {
+  kind: string;
+  url: string;
+  title: string;
+  description?: string | null;
+  author?: string | null;
+  avatar?: string | null;
+  image?: string | null;
+  siteName?: string | null;
+  videoId?: string | null;
+  videoUrl?: string | null;
+  audioUrl?: string | null;
+  embedUrl?: string | null;
+  start: number;
+  badge?: string | null;
+  blocked: boolean;
+  empty: boolean;
+}
+
+export interface GameActivityStat {
+  name: string;
+  totalMinutes: number;
+  lastPlayedAt: number;
+  coverUrl?: string | null;
+}
+
+export interface TrackActivityStat {
+  title: string;
+  artist: string;
+  artUrl?: string | null;
+  playedAt: number;
+}
+
+export interface ActivitySummary {
+  recentGames: GameActivityStat[];
+  topGames: GameActivityStat[];
+  recentTracks: TrackActivityStat[];
+}
+
+export interface YouTubeStreamResult {
+  mode: 'direct' | 'embed';
+  streamUrl?: string | null;
+  embedUrl: string;
+  mimeType?: string | null;
+  title: string;
+  author: string;
+}
+
 export interface LinkPreviewResult {
   url: string;
   title: string | null;
@@ -952,6 +1000,15 @@ export const privacyToolsApi = {
   },
   scanLinkOnline(url: string) {
     return invoke<OnlineScanResult>('scan_link_online', { url });
+  },
+  resolveYouTubeStream(videoId: string) {
+    return invoke<YouTubeStreamResult>('resolve_youtube_stream', { videoId });
+  },
+  resolveEmbed(url: string) {
+    return invoke<EmbedResult>('resolve_embed', { url });
+  },
+  getActivitySummary(userId?: string) {
+    return invoke<ActivitySummary>('get_activity_summary', { userId: userId ?? null });
   },
   fetchLinkPreview(url: string) {
     return invoke<LinkPreviewResult>('fetch_link_preview', { url });

@@ -19,6 +19,9 @@
   } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
   import LinkifiedText from '$lib/components/ui/LinkifiedText.svelte';
+  import ProfileActivityShowcase from './ProfileActivityShowcase.svelte';
+  import { peerActivitySummaries } from '$lib/stores/activity';
+  import type { ActivitySummary } from '$lib/api/tauri';
   import { socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
   import { open } from '@tauri-apps/plugin-dialog';
@@ -61,6 +64,8 @@
   const isBot = $derived(profile?.isBot === true || spaceSaysBot);
 
   let full = $state<UserProfileInfo | null>(null);
+  let activitySummary = $state<ActivitySummary | null>(null);
+  const peerActivitySummary = $derived(profile ? ($peerActivitySummaries.get(profile.userId) ?? null) : null);
   let profileUnlisten: (() => void) | null = null;
   let loading = $state(false);
 
@@ -225,6 +230,11 @@
         loading = false;
       }
       void loadServerRoles();
+      if (isSelf) {
+        void invoke<ActivitySummary>('get_activity_summary', { userId: profile.userId })
+          .then((summary) => { activitySummary = summary; })
+          .catch(() => {});
+      }
       if (!isSelf) {
         void loadMutuals();
       }
@@ -594,6 +604,12 @@
       </div>
       <div class="ldp-username">@{username || profile.displayName || 'kullanıcı'}</div>
       {#if description}<p class="ldp-bio"><LinkifiedText text={description} /></p>{/if}
+
+      {#if isSelf}
+        <ProfileActivityShowcase summary={activitySummary} />
+      {:else if peerActivitySummary}
+        <ProfileActivityShowcase summary={peerActivitySummary} />
+      {/if}
 
       {#if !isSelf && !isBot}
         <div class="ldp-actions">
