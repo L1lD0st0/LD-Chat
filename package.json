@@ -1,6 +1,6 @@
 {
   "name": "ld-chat",
-  "version": "1.0.21",
+  "version": "1.0.22",
   "description": "LD Chat â€” Gizlilik Ã¶ncelikli, uÃ§tan uca ÅŸifreli masaÃ¼stÃ¼ iletiÅŸim platformu",
   "type": "module",
   "license": "AGPL-3.0-or-later",
@@ -19,7 +19,8 @@
     "tauri:build": "tauri build",
     "audit": "npm audit --audit-level=moderate",
     "lint": "svelte-check --tsconfig ./tsconfig.json",
-    "test:e2e": "node tests/e2e/runner.mjs"
+    "test:e2e": "node tests/e2e/runner.mjs",
+    "test:unit": "vitest run"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.12.0",
@@ -45,7 +46,8 @@
     "svelte": "^5.0.0",
     "svelte-check": "^4.0.0",
     "typescript": "~5.6.2",
-    "vite": "^6.0.3"
+    "vite": "^6.0.3",
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "cookie": "^0.7.2"

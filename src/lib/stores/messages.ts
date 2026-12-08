@@ -42,6 +42,8 @@ export interface Message {
   isOwn?: boolean;
   /** Real rejection reason for a failed send, shown in the retry tooltip. */
   sendError?: string | null;
+  /** Local wall-clock when this client confirmed the send (plaintext pin window). */
+  clientSentAt?: number;
   senderName?: string;
   senderAvatarHash?: string | null;
   senderRoleColor?: string | null;
@@ -124,6 +126,18 @@ const LOCAL_UNCONFIRMED_STATUSES: ReadonlySet<Message['status']> = new Set([
   'waiting_key',
 ]);
 
+/** A sent bubble keeps its local plaintext for this window even if a slower
+ *  server sync later returns a locked/waiting_key placeholder for the id. */
+const RECENT_SENT_PIN_SECONDS = 30;
+function isRecentLocallySent(message: Message, now = Date.now() / 1000): boolean {
+  return (
+    !!message.localKey &&
+    !message.deletedAt &&
+    (message.status === 'sent' || message.status === 'delivered' || message.status === 'read') &&
+    now - (message.clientSentAt ?? message.createdAt ?? 0) <= RECENT_SENT_PIN_SECONDS
+  );
+}
+
 /** Commands whose server side must purge messages (mirrors bot-api). */
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -152,7 +166,7 @@ function isMlsPendingError(err: unknown): boolean {
  * - With `keepAllLocal` (sync / older-page loads) every local row survives;
  *   without it (first page) only still-unconfirmed local rows are kept.
  */
-function mergeMessages(
+export function mergeMessages(
   local: Message[],
   incoming: Message[],
   opts: { keepAllLocal?: boolean; currentUserId?: string | null; reconcileWindowSeconds?: number } = {}
@@ -179,7 +193,7 @@ function mergeMessages(
       let bestDelta = Number.POSITIVE_INFINITY;
       for (const candidate of local) {
         if (usedLocalIds.has(candidate.id)) continue;
-        if (!LOCAL_UNCONFIRMED_STATUSES.has(candidate.status)) continue;
+        if (!LOCAL_UNCONFIRMED_STATUSES.has(candidate.status) && !isRecentLocallySent(candidate)) continue;
         if (!isSameAuthor(candidate)) continue;
         // Do not "confirm" a bubble with a row the server could not decrypt.
         if (remote.status === 'locked') continue;
@@ -217,9 +231,18 @@ function mergeMessages(
     const keepLocalPending =
       !!base &&
       !remote.deletedAt &&
-      (base.status === 'sending' || base.status === 'queued') &&
+      (base.status === 'sending' || base.status === 'queued' || base.status === 'waiting_key') &&
       (remote.status === 'locked' || remote.status === 'waiting_key' || !remote.content);
-    if (keepLocalPending && base) {
+    // Plaintext pinning: a locally confirmed message keeps its content, id and
+    // status for 30 s even if a slower sync returns an encrypted placeholder
+    // or an empty row for the same id. This closes the send -> vanish -> resend
+    // flicker that remained after the sending-only guard.
+    const keepRecentSent =
+      !!base &&
+      !remote.deletedAt &&
+      isRecentLocallySent(base) &&
+      (remote.status === 'locked' || remote.status === 'waiting_key' || !remote.content);
+    if ((keepLocalPending || keepRecentSent) && base) {
       merged.push({
         ...base,
         ...remote,
@@ -245,13 +268,14 @@ function mergeMessages(
       status: keepLocalFailure ? 'failed' : (keepBotPlaintext ? 'sent' : remote.status),
       authorIsBot: botRow,
       localKey: base?.localKey ?? base?.id,
+      clientSentAt: base?.clientSentAt,
       createdAt: remote.createdAt || base?.createdAt || 0,
     });
   }
 
   for (const candidate of local) {
     if (incomingIds.has(candidate.id) || usedLocalIds.has(candidate.id)) continue;
-    if (!keepAllLocal && !LOCAL_UNCONFIRMED_STATUSES.has(candidate.status)) continue;
+    if (!keepAllLocal && !LOCAL_UNCONFIRMED_STATUSES.has(candidate.status) && !isRecentLocallySent(candidate)) continue;
     merged.push(candidate);
   }
 
@@ -1247,6 +1271,7 @@ function createMessageStore() {
               attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : (m.attachments ?? attachments),
               isOwn: true,
               localKey: m.localKey ?? tempId,
+              clientSentAt: Date.now() / 1000,
               sendError: null,
             };
           });
@@ -1256,6 +1281,7 @@ function createMessageStore() {
               attachments: (sent.attachments && sent.attachments.length > 0) ? sent.attachments : attachments,
               isOwn: true,
               localKey: tempId,
+              clientSentAt: Date.now() / 1000,
               sendError: null,
             }];
           }
