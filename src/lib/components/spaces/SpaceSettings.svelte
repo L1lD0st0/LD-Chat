@@ -1703,52 +1703,34 @@
                 <div class="veil-bot-card">
                   <div class="veil-bot-card-head">
                     <div class="veil-bot-avatar" aria-hidden="true">{bot.name.slice(0, 1).toUpperCase() || 'B'}</div>
-                    <div class="veil-bot-card-info">
-                      <div class="veil-bot-card-name">
-                        {bot.name}
-                        <span class="veil-bot-badge">BOT</span>
-                        <span class="veil-bot-dot {status.className}" title={status.label} aria-hidden="true"></span>
-                      </div>
-                      <div class="veil-bot-card-meta">
-                        <span>{status.label}</span>
-                        <span>·</span>
-                        <span>{commandsLoading ? 'komutlar yükleniyor…' : `${botCommandsForBot.length} kayıtlı komut`}</span>
-                      </div>
-                      {#if bot.description}
-                        <p class="veil-bot-card-desc">{bot.description}</p>
-                      {/if}
-                      <div class="veil-bot-chips">
-                        {#if bot.permissions === null}
-                          <span class="veil-bot-chip unknown">İzinler bilinmiyor</span>
-                        {:else if permissionLabels(bot.permissions).length === 0}
-                          <span class="veil-bot-chip unknown">İzin yok</span>
-                        {:else}
-                          {#each permissionLabels(bot.permissions) as label (label)}
-                            <span class="veil-bot-chip">{label}</span>
-                          {/each}
-                        {/if}
-                      </div>
+                    <div class="veil-bot-title">
+                      <span class="veil-bot-card-name" title={bot.name}>{bot.name}</span>
+                      <span class="veil-bot-badge">BOT</span>
+                      <span class="veil-bot-dot {status.className}" title={status.label} aria-hidden="true"></span>
                     </div>
                     <div class="veil-bot-card-actions">
-                      <button
-                        class="btn btn-secondary btn-sm"
-                        onclick={() => openBotPermissions(bot)}
-                        disabled={botBusyId === bot.id}
-                      >İzinleri Düzenle</button>
-                      <button
-                        class="btn btn-ghost btn-sm"
-                        onclick={() => toggleBotCommands(bot.id)}
-                        aria-expanded={commandsFor === bot.id}
-                      >
+                      <button class="btn btn-secondary btn-sm" onclick={() => openBotPermissions(bot)} disabled={botBusyId === bot.id}>İzinleri Düzenle</button>
+                      <button class="btn btn-ghost btn-sm" onclick={() => toggleBotCommands(bot.id)} aria-expanded={commandsFor === bot.id}>
                         Kayıtlı Komutlar ({botCommandsForBot.length})
                         <Icon name={commandsFor === bot.id ? 'chevron-up' : 'chevron-down'} size={13} />
                       </button>
-                      <button
-                        class="btn btn-danger btn-sm"
-                        onclick={() => removeInstalledBot(bot)}
-                        disabled={botBusyId === bot.id}
-                      >Sunucudan Çıkar</button>
+                      <button class="btn btn-danger btn-sm" onclick={() => removeInstalledBot(bot)} disabled={botBusyId === bot.id}>Sunucudan Çıkar</button>
                     </div>
+                  </div>
+                  <div class="veil-bot-card-meta">
+                    <span>{status.label}</span>
+                    <span class="veil-bot-sep">•</span>
+                    <span>{commandsLoading ? 'komutlar yükleniyor…' : `${botCommandsForBot.length} kayıtlı komut`}</span>
+                  </div>
+                  {#if bot.description}<p class="veil-bot-card-desc">{bot.description}</p>{/if}
+                  <div class="veil-bot-chips">
+                    {#if bot.permissions === null}
+                      <span class="veil-bot-chip unknown">İzinler bilinmiyor</span>
+                    {:else if permissionLabels(bot.permissions).length === 0}
+                      <span class="veil-bot-chip unknown">İzin yok</span>
+                    {:else}
+                      {#each permissionLabels(bot.permissions) as label (label)}<span class="veil-bot-chip">{label}</span>{/each}
+                    {/if}
                   </div>
                   {#if commandsFor === bot.id}
                     <div class="veil-bot-commands">
@@ -2612,4 +2594,18 @@
     font-size: 11.5px;
     color: #A7F3D0;
   }
+
+  .veil-bot-card { background: var(--veil-bg-surface); border-color: var(--veil-border-subtle); gap: 8px; }
+  .veil-bot-card-head { align-items: center; flex-wrap: wrap; }
+  .veil-bot-title { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .veil-bot-card-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .veil-bot-card-actions { margin-left: auto; justify-content: flex-end; }
+  .veil-bot-card-meta { width: 100%; gap: 6px; margin-top: 2px; }
+  .veil-bot-sep { color: var(--veil-text-muted); }
+  .veil-bot-chips { width: 100%; gap: 6px; }
+  .veil-bot-chip { white-space: nowrap; background: var(--veil-bg-elevated); border-color: var(--veil-border-subtle); color: var(--veil-text-secondary); }
+  .veil-bot-chip.unknown { color: var(--veil-text-muted); }
+  .veil-bot-perm-panel { border-top-color: var(--veil-border-subtle); }
+  .veil-bot-commands { background: var(--veil-bg-base); border-color: var(--veil-border-subtle); }
+  .veil-bot-commands code { color: var(--veil-brand); }
 </style>
