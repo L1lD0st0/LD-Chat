@@ -451,22 +451,6 @@
       <div class="veil-banner-hover-overlay" aria-hidden="true">
         <span class="veil-banner-hover-icon"><Icon name="edit" size={16} /></span>
       </div>
-      <div class="veil-banner-actions-overlay">
-        <button
-          class="btn btn-secondary btn-sm veil-banner-action-btn"
-          type="button"
-          onclick={() => (mediaPickerMode = 'banner')}
-          disabled={avatarBusy}
-        >
-          <Icon name="edit" size={13} />
-          <span>Değiştir</span>
-        </button>
-        {#if identity?.bannerHash}
-          <button class="btn btn-ghost btn-sm veil-banner-action-btn" type="button" onclick={removeBanner} disabled={avatarBusy} title="Bannerı kaldır" aria-label="Bannerı kaldır">
-            <Icon name="x" size={12} />
-          </button>
-        {/if}
-      </div>
     </div>
 
     <div class="veil-profile-hero-body">
@@ -850,27 +834,6 @@
     object-fit: cover;
     object-position: center;
   }
-  .veil-banner-actions-overlay {
-    position: absolute;
-    top: var(--space-3);
-    right: var(--space-3);
-    display: flex;
-    gap: var(--space-2);
-    z-index: calc(var(--z-base) + 2);
-  }
-  .veil-banner-action-btn {
-    background: rgba(15, 17, 23, 0.88);
-    backdrop-filter: blur(16px);
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    color: #fff;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
-    font-weight: 500;
-  }
-  .veil-banner-action-btn:hover {
-    background: rgba(15, 17, 23, 0.98);
-    border-color: rgba(255, 255, 255, 0.4);
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
-  }
   .veil-gif-picker-anchor {
     position: fixed;
     right: var(--space-6);
@@ -1042,4 +1005,11 @@
   .veil-avatar-edit-btn { flex-direction: column; gap: 3px; background: rgba(0,0,0,.48); color: #fff; opacity: 0; transition: opacity .18s ease; }
   .veil-avatar-edit:hover .veil-avatar-edit-btn { opacity: 1; }
   .avatar-edit-label { font-size: 9.5px; font-weight: 600; }
+
+  .account-edit-col { min-width: 0; overflow: hidden; }
+  .veil-gradient-grid { width: 100%; box-sizing: border-box; }
+  .veil-gradient-swatch { min-width: 0; box-sizing: border-box; }
+  .veil-settings-group { box-sizing: border-box; }
+  .veil-gradient-head { width: 100%; min-width: 0; }
+  .veil-gradient-head .veil-settings-row-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 </style>
