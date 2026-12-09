@@ -964,12 +964,14 @@ export interface TrackActivityStat {
   artist: string;
   artUrl?: string | null;
   playedAt: number;
+  playCount: number;
 }
 
 export interface ActivitySummary {
   recentGames: GameActivityStat[];
   topGames: GameActivityStat[];
   recentTracks: TrackActivityStat[];
+  topTracks: TrackActivityStat[];
 }
 
 export interface YouTubeStreamResult {

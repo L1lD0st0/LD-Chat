@@ -116,7 +116,107 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Val
     response.json().await.ok()
 }
 
-async fn preview_og(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
+fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let key = format!("{name}=");
+    let mut at = 0;
+    while let Some(pos) = lower[at..].find(&key) {
+        let start = at + pos + key.len();
+        let rest = tag[start..].trim_start();
+        if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let body = &rest[1..];
+            if let Some(end) = body.find(quote) { return Some(body[..end].to_string()); }
+        }
+        at = start;
+    }
+    None
+}
+
+fn decode_entities(value: &str) -> String {
+    let basic = value.replace("&amp;", "&").replace("&#39;", "'").replace("&apos;", "'")
+        .replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">");
+    let mut out = String::with_capacity(basic.len());
+    let mut chars = basic.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '&' && basic[i..].starts_with("&#") {
+            if let Some(end) = basic[i..].find(';') {
+                let body = &basic[i + 2..i + end];
+                let parsed = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else { body.parse::<u32>().ok() };
+                if let Some(code) = parsed.and_then(char::from_u32) {
+                    out.push(code);
+                    for _ in 0..end { chars.next(); }
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn meta_content(html: &str, key: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let needle = key.to_ascii_lowercase();
+    let mut at = 0;
+    while let Some(pos) = lower[at..].find("<meta") {
+        let start = at + pos;
+        let end = lower[start..].find('>').map(|e| start + e + 1).unwrap_or(html.len());
+        let tag = &html[start..end];
+        let matches = html_attr(tag, "property").map(|v| v.eq_ignore_ascii_case(key)).unwrap_or(false)
+            || html_attr(tag, "name").map(|v| v.eq_ignore_ascii_case(key)).unwrap_or(false);
+        if matches {
+            if let Some(content) = html_attr(tag, "content") {
+                return Some(decode_entities(content.trim()));
+            }
+        }
+        at = end;
+    }
+    let _ = needle;
+    None
+}
+
+async fn og_direct(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
+    let response = client.get(url)
+        .header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
+        .header("Accept", "text/html,application/xhtml+xml")
+        .header("User-Agent", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)")
+        .timeout(Duration::from_secs(6))
+        .send().await.ok()?;
+    if !response.status().is_success() { return None; }
+    let html = response.text().await.ok()?;
+    let html = &html[..html.len().min(256 * 1024)];
+    let title = meta_content(html, "og:title")
+        .or_else(|| meta_content(html, "twitter:title"))
+        .or_else(|| {
+            let lower = html.to_ascii_lowercase();
+            let start = lower.find("<title")?;
+            let open = html[start..].find('>')? + start + 1;
+            let end = lower[open..].find("</title>")? + open;
+            Some(decode_entities(html[open..end].trim()))
+        })
+        .unwrap_or_default();
+    if title.is_empty() || title.to_ascii_lowercase().contains("login • instagram") { return None; }
+    let description = meta_content(html, "og:description")
+        .or_else(|| meta_content(html, "twitter:description"))
+        .or_else(|| meta_content(html, "description"));
+    let image = meta_content(html, "og:image")
+        .or_else(|| meta_content(html, "twitter:image"))
+        .and_then(|src| Url::parse(url).ok()?.join(&src).ok().map(|u| u.to_string()));
+    let site_name = meta_content(html, "og:site_name");
+    Some(EmbedResult {
+        kind: "web".into(), url: url.into(), title, description,
+        image, site_name, author: Some("og".into()), ..Default::default()
+    })
+}
+
+async fn og_fetch(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
+    if let Some(card) = og_direct(client, url).await { return Some(card); }
+    preview_server(client, url).await
+}
+
+async fn preview_server(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
     let response = client
         .post("https://translate.ttmadethat.shop/api/preview-og")
         .header("X-LD-Scan-Key", SCAN_KEY)
@@ -301,7 +401,13 @@ async fn fetch_tiktok(client: &reqwest::Client, url: &Url) -> Option<EmbedResult
 }
 
 async fn fetch_kick(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
-    let slug = url.path_segments()?.find(|s| !s.is_empty())?;
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() != 1 { return og_fetch(client, url.as_str()).await; }
+    let reserved = ["categories","browse","search","following","terms","privacy","about","community-guidelines","dmca","help","login","register"];
+    if reserved.contains(&segments[0].to_ascii_lowercase().as_str()) || segments.is_empty() {
+        return og_fetch(client, url.as_str()).await;
+    }
+    let slug = segments[0];
     let response = client
         .get(format!("https://kick.com/api/v2/channels/{slug}"))
         .header("Accept", "application/json")
@@ -328,11 +434,13 @@ async fn fetch_kick(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> 
     }
     let bio = user.and_then(|u| u.get("bio")).and_then(|v| v.as_str()).map(str::to_string);
     let followers = body.get("followers_count").and_then(|v| v.as_u64());
+    if bio.as_deref().unwrap_or("").is_empty() && avatar.is_none() {
+        return og_fetch(client, url.as_str()).await;
+    }
     Some(EmbedResult {
         kind: "kick".into(), url: url.as_str().into(), title: name.into(),
         description: bio, image: avatar.clone(), avatar,
         badge: followers.map(|n| format!("{n} takipçi")),
-        embed_url: Some(format!("https://player.kick.com/{slug}")),
         site_name: Some("Kick".into()), ..Default::default()
     })
 }
@@ -359,7 +467,7 @@ async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
         });
     }
     if host.ends_with("youtube.com") {
-        if let Some(og) = preview_og(client, url.as_str()).await { return Some(og); }
+        if let Some(og) = og_fetch(client, url.as_str()).await { return Some(og); }
         let label = url.path_segments().and_then(|mut s| s.next()).unwrap_or("YouTube");
         return Some(EmbedResult {
             kind: "web".into(), url: url.as_str().into(),
@@ -370,10 +478,10 @@ async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
     if host == "x.com" || host.ends_with("twitter.com") { return fetch_x(client, url).await; }
     if host.ends_with("tiktok.com") { return fetch_tiktok(client, url).await; }
     if host.ends_with("instagram.com") {
-        if let Some(og) = preview_og(client, url.as_str()).await { return Some(og); }
+        if let Some(og) = og_fetch(client, url.as_str()).await { return Some(og); }
         for mirror in ["https://ddinstagram.com", "https://kkinstagram.com"] {
             let alt = format!("{mirror}{}", url.path());
-            if let Some(og) = preview_og(client, &alt).await { return Some(og); }
+            if let Some(og) = og_fetch(client, &alt).await { return Some(og); }
         }
         return None;
     }
@@ -395,10 +503,8 @@ async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
         });
     }
     if host.ends_with("kick.com") {
-        return fetch_kick(client, url).await.or_else(|| Some(EmbedResult {
-            kind: "kick".into(), url: url.as_str().into(), title: "Kick kanalı".into(),
-            site_name: Some("Kick".into()), ..Default::default()
-        }));
+        if let Some(card) = fetch_kick(client, url).await { return Some(card); }
+        return og_fetch(client, url.as_str()).await;
     }
     None
 }
@@ -432,7 +538,7 @@ pub async fn resolve_embed(url: String) -> Result<EmbedResult, VeilError> {
     let client = client()?;
     let result = if let Some(known) = try_known(&client, &parsed).await {
         known
-    } else if let Some(og) = preview_og(&client, raw).await {
+    } else if let Some(og) = og_fetch(&client, raw).await {
         og
     } else {
         empty(raw, "web")
@@ -444,6 +550,24 @@ pub async fn resolve_embed(url: String) -> Result<EmbedResult, VeilError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_embed_check() {
+        for url in [
+            "https://kick.com/",
+            "https://kick.com/lildosto",
+            "https://www.youtube.com/@Lil_Dosto",
+            "https://ttmadethat.shop/",
+            "https://www.instagram.com/l1ld0st0/",
+            "https://www.instagram.com/reels/Dgrv5FARyTL/",
+        ] {
+            match resolve_embed(url.into()).await {
+                Ok(v) => println!("LIVE {url} | type={} | title={:?} | image={} | embed={:?} | empty={}", v.kind, v.title, v.image.is_some(), v.embed_url, v.empty),
+                Err(e) => println!("LIVE {url} | ERROR {e}"),
+            }
+        }
+    }
 
     #[test]
     fn detects_youtube_and_start() {

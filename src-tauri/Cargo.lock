@@ -2864,7 +2864,7 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "ld-chat"
-version = "1.0.25"
+version = "1.0.26"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2916,6 +2916,7 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "windows-core 0.62.2",
+ "windows-future 0.3.2",
  "x25519-dalek",
  "zeroize",
 ]

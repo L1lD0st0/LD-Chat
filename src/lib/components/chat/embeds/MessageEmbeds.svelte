@@ -3,6 +3,8 @@
   import { linkGuardStore } from '$lib/stores/linkGuard';
   import { privacyToolsApi, type EmbedResult } from '$lib/api/tauri';
   import { richEmbedsEnabled } from '$lib/stores/richEmbeds';
+  import { trustedDomainsStore } from '$lib/stores/trustedDomains';
+  import { isKnownPlatform } from '$lib/utils/richEmbeds';
   import VideoEmbedCard from './VideoEmbedCard.svelte';
   import SocialEmbedCard from './SocialEmbedCard.svelte';
   import AudioEmbedCard from './AudioEmbedCard.svelte';
@@ -34,12 +36,7 @@
 
   function isKnown(url: string): boolean {
     if (DIRECT.test(url)) return true;
-    try {
-      const host = new URL(url).hostname.toLowerCase();
-      return KNOWN.some((domain) => host === domain || host.endsWith(`.${domain}`));
-    } catch {
-      return false;
-    }
+    return isKnownPlatform(url);
   }
 
   function level(url: string): string {
@@ -78,7 +75,15 @@
 
   $effect(() => {
     const text = content;
-    if (text === lastContent) return;
+    const trustedRevision = $trustedDomainsStore;
+    void trustedRevision;
+    if (text === lastContent) {
+      // A domain may become trusted after the first render; auto-load it now.
+      for (const item of items) {
+        if (!item.embed && !item.loading && level(item.url) === 'safe') void resolve(item.url);
+      }
+      return;
+    }
     lastContent = text;
     items = [];
     if (!$richEmbedsEnabled || !text) return;

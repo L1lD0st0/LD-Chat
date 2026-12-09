@@ -26,6 +26,7 @@ pub struct TrackStat {
     pub artist: String,
     pub art_url: Option<String>,
     pub played_at: i64,
+    pub play_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +35,7 @@ pub struct ActivitySummary {
     pub recent_games: Vec<GameStat>,
     pub top_games: Vec<GameStat>,
     pub recent_tracks: Vec<TrackStat>,
+    pub top_tracks: Vec<TrackStat>,
 }
 
 fn ensure_tables(db: &Database) -> VeilResult<()> {
@@ -53,10 +55,18 @@ fn ensure_tables(db: &Database) -> VeilResult<()> {
             title TEXT NOT NULL,
             artist TEXT NOT NULL,
             art_url TEXT,
-            played_at INTEGER NOT NULL DEFAULT 0
+            played_at INTEGER NOT NULL DEFAULT 0,
+            play_count INTEGER NOT NULL DEFAULT 1
         )",
         [],
     )?;
+    // Migrate databases created before play_count existed.
+    let has_play_count = db.query_map("PRAGMA table_info(activity_tracks)", [], |row| row.get::<_, String>(1))
+        .map(|rows| rows.iter().any(|name| name == "play_count"))
+        .unwrap_or(false);
+    if !has_play_count {
+        db.execute("ALTER TABLE activity_tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 1", [])?;
+    }
     Ok(())
 }
 
@@ -134,10 +144,12 @@ pub async fn record_track_activity(
     let db = state.db.read().await;
     ensure_tables(&db).map_err(|e| e.to_string())?;
     db.execute(
-        "INSERT INTO activity_tracks (track_key, title, artist, art_url, played_at)
-         VALUES (?1, ?2, ?3, ?4, unixepoch())
+        "INSERT INTO activity_tracks (track_key, title, artist, art_url, played_at, play_count)
+         VALUES (?1, ?2, ?3, ?4, unixepoch(), 1)
          ON CONFLICT(track_key) DO UPDATE SET
            art_url = COALESCE(excluded.art_url, activity_tracks.art_url),
+           play_count = activity_tracks.play_count +
+             (CASE WHEN activity_tracks.played_at < unixepoch() - 60 THEN 1 ELSE 0 END),
            played_at = unixepoch()",
         rusqlite::params![
             track_key(&title, &artist),
@@ -167,35 +179,40 @@ fn game_rows(db: &Database, order: &str) -> VeilResult<Vec<GameStat>> {
         ),
         [],
         |row| {
+            let name: String = row.get(0)?;
+            let stored: Option<String> = row.get(3)?;
+            let official = super::activity::builtin_cover(&name).map(str::to_string);
             Ok(GameStat {
-                name: row.get(0)?,
+                name,
                 total_minutes: row.get::<_, i64>(1)? / 60,
                 last_played_at: row.get(2)?,
-                cover_url: vertical_cover(row.get(3)?),
+                cover_url: official.or_else(|| vertical_cover(stored)),
             })
         },
     )
+}
+
+fn track_rows(db: &Database, order: &str, limit: i64) -> Vec<TrackStat> {
+    db.query_map(
+        &format!("SELECT title, artist, art_url, played_at, play_count FROM activity_tracks ORDER BY {order} LIMIT {limit}"),
+        [],
+        |row| Ok(TrackStat {
+            title: row.get(0)?,
+            artist: row.get(1)?,
+            art_url: row.get(2)?,
+            played_at: row.get(3)?,
+            play_count: row.get(4)?,
+        }),
+    ).unwrap_or_default()
 }
 
 pub(crate) fn summary_snapshot(db: &Database) -> ActivitySummary {
     let recent_games = game_rows(db, "last_played_at DESC").unwrap_or_default();
     let top_games = game_rows(db, "total_seconds DESC").unwrap_or_default();
     let _ = ensure_tables(db);
-    let recent_tracks = db
-        .query_map(
-            "SELECT title, artist, art_url, played_at FROM activity_tracks ORDER BY played_at DESC LIMIT 3",
-            [],
-            |row| {
-                Ok(TrackStat {
-                    title: row.get(0)?,
-                    artist: row.get(1)?,
-                    art_url: row.get(2)?,
-                    played_at: row.get(3)?,
-                })
-            },
-        )
-        .unwrap_or_default();
-    ActivitySummary { recent_games, top_games, recent_tracks }
+    let recent_tracks = track_rows(db, "played_at DESC", 5);
+    let top_tracks = track_rows(db, "play_count DESC, played_at DESC", 5);
+    ActivitySummary { recent_games, top_games, recent_tracks, top_tracks }
 }
 
 #[tauri::command]
@@ -256,6 +273,46 @@ mod tests {
         assert_eq!(newest, "A");
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn migrates_old_track_table_without_play_count() {
+        let (db, path) = test_db();
+        db.execute("CREATE TABLE activity_tracks (track_key TEXT PRIMARY KEY,title TEXT NOT NULL,artist TEXT NOT NULL,art_url TEXT,played_at INTEGER NOT NULL DEFAULT 0)", []).unwrap();
+        ensure_tables(&db).unwrap();
+        let cols = db.query_map("PRAGMA table_info(activity_tracks)", [], |r| r.get::<_, String>(1)).unwrap();
+        assert!(cols.iter().any(|c| c == "play_count"));
+        drop(db); let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn polling_does_not_inflate_play_count() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+        let sql = "INSERT INTO activity_tracks (track_key,title,artist,played_at,play_count) VALUES (?1,?2,?3,unixepoch(),1)
+            ON CONFLICT(track_key) DO UPDATE SET play_count=activity_tracks.play_count+(CASE WHEN activity_tracks.played_at < unixepoch()-60 THEN 1 ELSE 0 END), played_at=unixepoch()";
+        for _ in 0..3 { db.execute(sql, rusqlite::params!["a|b","A","B"]).unwrap(); }
+        let count: i64 = db.query_row("SELECT play_count FROM activity_tracks WHERE track_key='a|b'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        db.execute("UPDATE activity_tracks SET played_at=unixepoch()-120 WHERE track_key='a|b'", []).unwrap();
+        db.execute(sql, rusqlite::params!["a|b","A","B"]).unwrap();
+        let count: i64 = db.query_row("SELECT play_count FROM activity_tracks WHERE track_key='a|b'", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        drop(db); let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn top_tracks_order_by_play_count() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+        for (key, title, count) in [("a","A",2),("b","B",9),("c","C",5)] {
+            db.execute("INSERT INTO activity_tracks (track_key,title,artist,art_url,played_at,play_count) VALUES (?1,?2,'X',NULL,unixepoch(),?3)", rusqlite::params![key,title,count]).unwrap();
+        }
+        let summary = summary_snapshot(&db);
+        assert_eq!(summary.top_tracks[0].title, "B");
+        assert_eq!(summary.top_tracks[1].title, "C");
+        assert_eq!(summary.top_tracks[0].play_count, 9);
+        drop(db); let _ = std::fs::remove_file(path);
     }
 
     #[test]

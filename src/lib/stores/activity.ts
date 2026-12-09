@@ -116,12 +116,12 @@ function flushSession(): void {
       coverUrl: s.imageUrl,
       appId: null,
     }).catch(() => {});
-  } else if (s.kind === 'listening' && s.seconds >= 15) {
+  } else if (s.kind === 'listening' && (s.seconds >= 15 || (s.checkpointed && s.seconds >= 1))) {
     invoke('record_track_activity', {
       title: s.name,
       artist: s.detail,
       artUrl: s.imageUrl,
-      seconds: Math.round(s.seconds),
+      seconds: Math.max(1, Math.round(s.seconds)),
     }).catch(() => {});
   }
 }
@@ -134,6 +134,17 @@ function trackActivity(activity: LocalActivity | null): void {
     session.lastAt = now;
     if (activity?.imageUrl) session.imageUrl = activity.imageUrl;
     checkpointGame();
+    if (session.kind === 'listening' && session.seconds >= 15) {
+      const seconds = Math.floor(session.seconds);
+      session.seconds -= seconds;
+      session.checkpointed = true;
+      invoke('record_track_activity', {
+        title: session.name,
+        artist: session.detail,
+        artUrl: session.imageUrl,
+        seconds,
+      }).catch(() => {});
+    }
     return;
   }
   flushSession();
