@@ -36,17 +36,50 @@ function catalogTheme(
   tokens['--veil-msg-bg'] ??= tokens['--veil-bg-surface'];
   tokens['--veil-app-bg-gradient'] ??= 'none';
   tokens['--veil-rail-divider'] ??= tokens['--veil-border'];
+  // The catalog preview block is always the dark variant. Light themes must
+  // derive their card mockup from the actual light token set.
+  if (tone === 'light') {
+    const palette: Record<string, [string, string, string, string, string]> = {
+      'sakura-dawn': ['#fdf2f6', '#fce7f0', '#f8d7e6', '#be185d', '#1e1318'],
+      'desert-sand': ['#faf6ef', '#f3ece0', '#e8decb', '#b45309', '#1f1a14'],
+      'lavender-fog': ['#f5f3ff', '#ece8ff', '#dfd8fc', '#7c3aed', '#181526'],
+      'glacier-blue': ['#f0f7ff', '#e3effd', '#d0e4fa', '#0369a1', '#0f1c2e'],
+    };
+    const values = palette[id];
+    if (values) {
+      const [voidColor, baseColor, surfaceColor, brandColor, textColor] = values;
+      tokens['--veil-bg-void'] = voidColor;
+      tokens['--veil-bg-base'] = baseColor;
+      tokens['--veil-bg-elevated'] = baseColor;
+      tokens['--veil-bg-surface'] = surfaceColor;
+      tokens['--veil-bg-overlay'] = surfaceColor;
+      tokens['--veil-bg-raised'] = voidColor;
+      tokens['--veil-sidebar-bg'] = baseColor;
+      tokens['--veil-sidebar-item'] = surfaceColor;
+      tokens['--veil-sidebar-active'] = surfaceColor;
+      tokens['--veil-channel-bg'] = baseColor;
+      tokens['--veil-channel-hover'] = surfaceColor;
+      tokens['--veil-channel-active'] = surfaceColor;
+      tokens['--veil-msg-bg'] = surfaceColor;
+      tokens['--veil-text-primary'] = textColor;
+      tokens['--veil-text-secondary'] = textColor;
+      tokens['--veil-text-inverse'] = voidColor;
+      tokens['--veil-brand'] = brandColor;
+      tokens['--veil-border-focus'] = brandColor;
+      tokens['--veil-app-background'] = baseColor;
+    }
+  }
   return {
     id,
     name,
     description,
     tone,
     preview: {
-      void: preset.preview.void,
-      base: preset.preview.void,
-      elevated: preset.preview.raised,
-      surface: preset.preview.surface,
-      brand: preset.preview.brand,
+      void: tokens['--veil-bg-void'],
+      base: tokens['--veil-bg-base'],
+      elevated: tokens['--veil-bg-elevated'],
+      surface: tokens['--veil-bg-surface'],
+      brand: tokens['--veil-brand'],
       text: tokens['--veil-text-primary'],
     },
     tokens,

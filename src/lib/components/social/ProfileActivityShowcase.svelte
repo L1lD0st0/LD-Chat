@@ -5,6 +5,8 @@
 
   let { summary }: { summary: ActivitySummary | null } = $props();
   let selectedTab = $state<'games' | 'music'>('games');
+  // Shared sub-filter: switching Oyun/Müzik keeps "recent" or "top".
+  let filter = $state<'recent' | 'top'>('recent');
 
   function formatMinutes(minutes: number): string {
     if (!minutes || minutes < 1) return '1 dk’dan az';
@@ -14,27 +16,26 @@
     return rest > 0 ? `${hours}s ${rest}dk` : `${hours}s`;
   }
 
+  function formatTrackTime(seconds: number): string {
+    if (!seconds) return '';
+    return new Date(seconds * 1000).toLocaleDateString('tr-TR', { day: 'numeric', month: 'short' });
+  }
+
   const hasGames = $derived((summary?.recentGames?.length ?? 0) > 0 || (summary?.topGames?.length ?? 0) > 0);
   const hasMusic = $derived((summary?.recentTracks?.length ?? 0) > 0 || (summary?.topTracks?.length ?? 0) > 0);
-  const showTopGames = $derived(
-    (summary?.topGames?.length ?? 0) > 0 &&
-    (summary?.recentGames ?? []).map((g) => g.name).join('|') !==
-      (summary?.topGames ?? []).map((g) => g.name).join('|'),
-  );
-  const showTopTracks = $derived(
-    (summary?.topTracks?.length ?? 0) > 0 &&
-    (summary?.recentTracks ?? []).map((t) => t.title + '|' + t.artist).join('|') !==
-      (summary?.topTracks ?? []).map((t) => t.title + '|' + t.artist).join('|'),
-  );
+  const hasTopGames = $derived((summary?.topGames?.length ?? 0) > 0);
+  const hasTopTracks = $derived((summary?.topTracks?.length ?? 0) > 0);
 
   const activeTab = $derived(
     !hasGames && hasMusic ? 'music' : !hasMusic && hasGames ? 'games' : selectedTab,
   );
+  const topAvailable = $derived(activeTab === 'games' ? hasTopGames : hasTopTracks);
+  const effectiveFilter = $derived(filter === 'top' && !topAvailable ? 'recent' : filter);
 </script>
 
 {#if hasGames || hasMusic}
   <section class="activity-showcase" aria-label="Oyun ve müzik aktivitesi">
-    <div class="activity-tabs" role="tablist">
+    <div class="activity-tabs" role="tablist" aria-label="Aktivite türü">
       <button type="button" class="activity-tab" class:active={activeTab === 'games'} disabled={!hasGames} onclick={() => (selectedTab = 'games')}>
         <Icon name="gamepad" size={14} /><span>Oyun</span>
       </button>
@@ -43,70 +44,40 @@
       </button>
     </div>
 
+    <div class="activity-subtabs" role="tablist" aria-label="Liste filtresi">
+      <button type="button" class="activity-subtab" class:active={effectiveFilter === 'recent'} onclick={() => (filter = 'recent')}>
+        {activeTab === 'games' ? 'Son Oynananlar' : 'Son Dinlenenler'}
+      </button>
+      <button type="button" class="activity-subtab" class:active={effectiveFilter === 'top'} disabled={!topAvailable} onclick={() => (filter = 'top')}>
+        {activeTab === 'games' ? 'En Çok Oynananlar' : 'En Çok Dinlenenler'}
+      </button>
+    </div>
+
     {#if activeTab === 'games'}
-      {#if hasGames}
-        <div class="activity-section">
-          <div class="activity-heading">Son Oynananlar</div>
-          <div class="activity-grid">
-            {#each (summary?.recentGames ?? []).slice(0, 3) as game (game.name)}
-              <div class="game-card">
-                <div class="game-poster"><ActivityCover url={game.coverUrl} name={game.name} kind="game" /></div>
-                <div class="game-name" title={game.name}>{game.name}</div>
-                <div class="game-time">{formatMinutes(game.totalMinutes)}</div>
-              </div>
-            {/each}
+      <div class="activity-grid">
+        {#each (effectiveFilter === 'top' ? summary?.topGames ?? [] : summary?.recentGames ?? []).slice(0, 3) as game, index (game.name)}
+          <div class="game-card">
+            {#if effectiveFilter === 'top'}<span class="rank-badge">#{index + 1}</span>{/if}
+            <div class="game-poster"><ActivityCover url={game.coverUrl} name={game.name} kind="game" /></div>
+            <div class="game-name" title={game.name}>{game.name}</div>
+            <div class="game-time">{formatMinutes(game.totalMinutes)}</div>
           </div>
-        </div>
-        {#if showTopGames}
-          <div class="activity-section">
-            <div class="activity-heading">En Çok Oynananlar</div>
-            <div class="activity-grid">
-              {#each (summary?.topGames ?? []).slice(0, 3) as game, index (game.name)}
-                <div class="game-card">
-                  <span class="rank-badge">{index + 1}</span>
-                  <div class="game-poster"><ActivityCover url={game.coverUrl} name={game.name} kind="game" /></div>
-                  <div class="game-name" title={game.name}>{game.name}</div>
-                  <div class="game-time">{formatMinutes(game.totalMinutes)}</div>
-                </div>
-              {/each}
-            </div>
-          </div>
-        {/if}
-      {/if}
+        {/each}
+      </div>
     {:else}
-      {#if hasMusic}
-        <div class="activity-section">
-          <div class="activity-heading">Son Dinlenenler</div>
-          <div class="track-list">
-            {#each (summary?.recentTracks ?? []).slice(0, 5) as track (track.title + '|' + track.artist)}
-              <div class="track-row">
-                <div class="track-cover"><ActivityCover url={track.artUrl} name={track.title} kind="music" /></div>
-                <div class="track-meta">
-                  <div class="track-title" title={track.title}>{track.title}</div>
-                  <div class="track-artist" title={track.artist}>{track.artist}</div>
-                </div>
-              </div>
-            {/each}
-          </div>
-        </div>
-        {#if showTopTracks}
-          <div class="activity-section">
-            <div class="activity-heading">En Çok Dinlenenler</div>
-            <div class="track-list">
-              {#each (summary?.topTracks ?? []).slice(0, 5) as track (track.title + '|' + track.artist)}
-                <div class="track-row">
-                  <div class="track-cover"><ActivityCover url={track.artUrl} name={track.title} kind="music" /></div>
-                  <div class="track-meta">
-                    <div class="track-title" title={track.title}>{track.title}</div>
-                    <div class="track-artist" title={track.artist}>{track.artist}</div>
-                  </div>
-                  <span class="play-count">{track.playCount}x</span>
-                </div>
-              {/each}
+      <div class="track-list">
+        {#each (effectiveFilter === 'top' ? summary?.topTracks ?? [] : summary?.recentTracks ?? []).slice(0, 3) as track, index (track.title + '|' + track.artist)}
+          <div class="track-row">
+            {#if effectiveFilter === 'top'}<span class="track-rank">#{index + 1}</span>{/if}
+            <div class="track-cover"><ActivityCover url={track.artUrl} name={track.title} kind="music" /></div>
+            <div class="track-meta">
+              <div class="track-title" title={track.title}>{track.title}</div>
+              <div class="track-artist" title={track.artist}>{track.artist}</div>
             </div>
+            <span class="track-aside">{effectiveFilter === 'top' ? `${track.playCount}x` : formatTrackTime(track.playedAt)}</span>
           </div>
-        {/if}
-      {/if}
+        {/each}
+      </div>
     {/if}
   </section>
 {/if}
@@ -142,15 +113,6 @@
   .activity-tab:hover:not(:disabled) { color: currentColor; background: color-mix(in srgb, currentColor 7%, transparent); }
   .activity-tab.active { background: color-mix(in srgb, currentColor 14%, transparent); color: inherit; box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
   .activity-tab:disabled { opacity: .35; cursor: not-allowed; }
-  .activity-section { display: flex; flex-direction: column; gap: 0; }
-  .activity-heading {
-    margin: 16px 0 10px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: .08em;
-    text-transform: uppercase;
-    color: color-mix(in srgb, currentColor 58%, transparent);
-  }
   .activity-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
   .game-card { position: relative; min-width: 0; }
   .game-poster {
@@ -221,14 +183,16 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .play-count {
-    flex-shrink: 0;
-    padding: 2px 8px;
-    border-radius: 6px;
-    background: color-mix(in srgb, currentColor 10%, transparent);
-    color: color-mix(in srgb, currentColor 82%, transparent);
-    font-size: 11px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
+
+  .activity-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .activity-subtabs { display: flex; align-items: center; gap: 4px; padding: 0 2px; margin-top: -2px; flex-wrap: nowrap; }
+  .activity-subtab {
+    border: 0; background: transparent; color: color-mix(in srgb, currentColor 62%, transparent);
+    font-size: 11.5px; font-weight: 500; padding: 3px 8px; border-radius: 7px; cursor: pointer;
+    white-space: nowrap; transition: background .15s ease, color .15s ease;
   }
+  .activity-subtab.active { background: color-mix(in srgb, currentColor 12%, transparent); color: inherit; font-weight: 600; }
+  .activity-subtab:disabled { opacity: .35; cursor: not-allowed; }
+  .track-rank { flex-shrink: 0; min-width: 22px; font-size: 11px; font-weight: 700; color: color-mix(in srgb, currentColor 70%, transparent); }
+  .track-aside { flex-shrink: 0; font-size: 10.5px; font-weight: 600; color: color-mix(in srgb, currentColor 72%, transparent); font-variant-numeric: tabular-nums; }
 </style>

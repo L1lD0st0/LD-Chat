@@ -15,6 +15,26 @@ describe('app themes', () => {
     expect(new Set(APP_THEMES.map((t) => t.id)).size).toBe(20);
   });
 
+  it('all six light themes have genuinely light preview surfaces', () => {
+    const light = APP_THEMES.filter((t) => t.tone === 'light');
+    expect(light).toHaveLength(6);
+    const rgb = (hex: string) => {
+      const value = hex.replace('#', '');
+      return [0, 2, 4].map((i) => parseInt(value.slice(i, i + 2), 16));
+    };
+    const luminance = (hex: string) => {
+      const [r, g, b] = rgb(hex).map((v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    for (const theme of light) {
+      expect(luminance(theme.preview.void), theme.id).toBeGreaterThan(0.5);
+      expect(luminance(theme.preview.surface), theme.id).toBeGreaterThan(0.5);
+    }
+  });
+
   it('new catalog themes define complete tokens', () => {
     const added = APP_THEMES.filter((t) => t.tokens);
     expect(added).toHaveLength(10);
