@@ -180,6 +180,13 @@ fn meta_content(html: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Byte limit without splitting a UTF-8 codepoint.
+fn utf8_prefix(value: &str, max: usize) -> &str {
+    let mut end = value.len().min(max);
+    while end > 0 && !value.is_char_boundary(end) { end -= 1; }
+    &value[..end]
+}
+
 async fn og_direct(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
     let response = client.get(url)
         .header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
@@ -189,7 +196,7 @@ async fn og_direct(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
         .send().await.ok()?;
     if !response.status().is_success() { return None; }
     let html = response.text().await.ok()?;
-    let html = &html[..html.len().min(256 * 1024)];
+    let html = utf8_prefix(&html, 256 * 1024);
     let title = meta_content(html, "og:title")
         .or_else(|| meta_content(html, "twitter:title"))
         .or_else(|| {
@@ -568,6 +575,14 @@ pub async fn resolve_embed(url: String, state: State<'_, AppState>) -> Result<Em
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_prefix_never_splits_multibyte() {
+        let value = format!("{}ş", "a".repeat(262143));
+        let prefix = utf8_prefix(&value, 256 * 1024);
+        assert_eq!(prefix.len(), 262143);
+        assert!(prefix.is_char_boundary(prefix.len()));
+    }
 
     #[test]
     fn detects_youtube_and_start() {
