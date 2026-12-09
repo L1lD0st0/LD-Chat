@@ -375,6 +375,30 @@
     toastStore.success('Mesaj bağlantısı kopyalandı.');
   }
 
+  const repliedMessage = $derived.by(() => {
+    if (!message.replyToId) return null;
+    return ($messageStore.byChannel[message.channelId] ?? []).find((m) => m.id === message.replyToId) ?? null;
+  });
+  const replyAuthor = $derived(repliedMessage ? (repliedMessage.isOwn ? 'Sen' : repliedMessage.senderName || 'Kullanıcı') : '');
+  const replyPreview = $derived.by(() => {
+    if (!repliedMessage) return 'bir mesaja';
+    if (repliedMessage.deletedAt) return 'Orijinal mesaj silindi';
+    const text = (repliedMessage.content ?? '').trim();
+    if (repliedMessage.messageType === 'gif') return 'GIF';
+    const attachments = (repliedMessage.attachments ?? []) as Array<{ name?: string; mimeType?: string; mimeTypeHint?: string }>;
+    if (attachments.some((a) => (a.mimeType ?? a.mimeTypeHint ?? '').startsWith('image/'))) return text ? `📷 Fotoğraf · ${text}` : '📷 Fotoğraf';
+    if (attachments[0]?.name) return `📎 ${attachments[0].name}${text ? ` · ${text}` : ''}`;
+    return text || 'Mesaj';
+  });
+  function scrollToReplied() {
+    if (!message.replyToId) return;
+    const el = document.getElementById(`msg-${message.replyToId}`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('veil-message-highlight');
+    setTimeout(() => el.classList.remove('veil-message-highlight'), 1400);
+  }
+
   function handleDoubleClick(event: MouseEvent) {
     const target = event.target as HTMLElement | null;
     if (!target) return;
@@ -907,11 +931,11 @@
 
     <!-- Reply bar -->
     {#if message.replyToId}
-      <div class="veil-reply-bar">
-        <span>↩</span>
-        <span class="veil-reply-author">Yanıt</span>
-        <span>bir mesaja</span>
-      </div>
+      <button type="button" class="veil-reply-bar" onclick={scrollToReplied} title="Orijinal mesaja git">
+        <span class="veil-reply-arrow">↪</span>
+        <span class="veil-reply-author" style={repliedMessage?.senderRoleColor ? `color:${repliedMessage.senderRoleColor}` : ''}>@{replyAuthor}</span>
+        <span class="veil-reply-snippet">{replyPreview}</span>
+      </button>
     {/if}
 
     <!-- Message content -->
@@ -1925,6 +1949,13 @@
     overflow: hidden;
   }
 
+
+  .veil-reply-bar { display: flex; align-items: center; gap: 6px; max-width: 100%; border: 0; background: transparent; padding: 2px 6px; margin: 2px 0; border-radius: 6px; color: var(--veil-text-secondary); font-size: 11px; cursor: pointer; text-align: left; overflow: hidden; }
+  .veil-reply-bar:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
+  .veil-reply-arrow { color: var(--veil-brand); flex-shrink: 0; }
+  .veil-reply-author { font-weight: 600; color: var(--veil-brand); flex-shrink: 0; }
+  .veil-reply-snippet { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .veil-message-highlight { background: color-mix(in srgb, var(--veil-brand) 18%, transparent) !important; }
 </style>
 
 
