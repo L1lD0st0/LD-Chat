@@ -36,6 +36,10 @@
   ];
   const DIRECT = /\.(mp4|webm|mov|mp3|wav|ogg|gif)(\?|#|$)/i;
 
+  function isInvite(url: string): boolean {
+    try { const u = new URL(url); return u.hostname.endsWith('ttmadethat.shop') && u.pathname.startsWith('/invite/'); } catch { return false; }
+  }
+
   function isKnown(url: string): boolean {
     if (DIRECT.test(url)) return true;
     return isKnownPlatform(url);
@@ -98,7 +102,7 @@
     if (!$richEmbedsEnabled || !text) return;
     const urls: string[] = [];
     for (const domain of detectDomains(text)) {
-      if (domain.suppressed || isGifOrDirectMediaUrl(domain.url)) continue;
+      if (domain.suppressed || isGifOrDirectMediaUrl(domain.url) || isInvite(domain.url)) continue;
       if (!urls.includes(domain.url)) urls.push(domain.url);
       if (urls.length >= 2) break;
     }

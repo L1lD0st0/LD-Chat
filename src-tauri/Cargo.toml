@@ -1,6 +1,6 @@
 [package]
 name = "ld-chat"
-version = "1.0.36"
+version = "1.0.37"
 description = "LD Chat — Privacy-first desktop communication platform"
 authors = ["LD Apps"]
 license = "AGPL-3.0-or-later"

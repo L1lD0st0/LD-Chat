@@ -69,7 +69,7 @@
   );
 
   function inviteUrl(inv: InviteInfo): string {
-    return inv.url || `ldchat://invite/${inv.code}`;
+    return inv.url || `https://ttmadethat.shop/invite/${inv.code}`;
   }
 
   function displayInviteUrl(inv: InviteInfo): string {

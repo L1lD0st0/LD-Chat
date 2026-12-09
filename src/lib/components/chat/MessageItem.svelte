@@ -375,6 +375,15 @@
     toastStore.success('Mesaj bağlantısı kopyalandı.');
   }
 
+  function handleDoubleClick(event: MouseEvent) {
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    if (isDeleted || editing || message.messageType === 'system') return;
+    if (target.closest('a, button, img, video, audio, input, textarea, .veil-message-avatar, .veil-message-author, .veil-reaction, .veil-reactions, .veil-embed, .message-embeds, .veil-attachment, .veil-gif-card')) return;
+    window.getSelection()?.removeAllRanges();
+    startReply();
+  }
+
   function startReply() {
     uiStore.setReplyTo({
       channelId: message.channelId,
@@ -811,6 +820,7 @@
   id="msg-{message.id}"
   aria-label="Mesaj"
   oncontextmenu={openMenu}
+  ondblclick={handleDoubleClick}
 >
   {#if message.messageType === 'system'}
     <div class="veil-system-notice" role="status">{message.content}</div>

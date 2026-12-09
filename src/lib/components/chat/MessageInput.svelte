@@ -77,6 +77,22 @@
     cursorPos = textareaEl?.selectionStart ?? content.length;
   }
 
+  let lastReplyFocusKey = '';
+  $effect(() => {
+    const reply = ui.replyTo;
+    const key = reply ? `${reply.channelId}:${reply.messageId}` : '';
+    if (!key) { lastReplyFocusKey = ''; return; }
+    if (key === lastReplyFocusKey) return;
+    lastReplyFocusKey = key;
+    tick().then(() => requestAnimationFrame(() => {
+      const el = textareaEl;
+      if (!el) return;
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+    }));
+  });
+
   const mentionToken = $derived.by<{ query: string; start: number; end: number } | null>(() => {
     const end = Math.min(cursorPos, content.length);
     const before = content.slice(0, end);

@@ -23,6 +23,7 @@
   const spaces = $derived($spaceStore);
   const homeView = $derived(spaces.homeView);
 
+  import { parseInviteInput } from '$lib/utils/invite';
   let inviteCode = $state('');
   let redeeming = $state(false);
 
@@ -96,7 +97,8 @@
   }
 
   async function redeemInvite() {
-    const raw = inviteCode.trim();
+    const raw = parseInviteInput(inviteCode);
+    if (!raw) { toastStore.error('Geçersiz davet bağlantısı veya kodu.'); return; }
     if (!raw || redeeming) return;
     redeeming = true;
     try {

@@ -56,7 +56,7 @@
   <div class="veil-invite-body">
     <Avatar name={title} hash={space?.iconHash ?? null} size="md" />
     <div class="veil-invite-info">
-      <span class="veil-invite-kicker">ldchat://invite</span>
+      <span class="veil-invite-kicker">ttmadethat.shop/invite</span>
       <span class="veil-invite-name" title={title}>{title}</span>
       <span class="veil-invite-meta">{memberLabel}</span>
     </div>
