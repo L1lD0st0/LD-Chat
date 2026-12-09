@@ -414,7 +414,7 @@
   <h2 class="veil-settings-title" id="hesap-title">Hesap</h2>
 
   <div class="account-columns">
-    <div class="account-edit-col">
+    <div class="account-preview-col">
   <div
     class="veil-profile-hero"
     class:has-gradient={!!activeProfileGradient}
@@ -444,8 +444,8 @@
           <span>Değiştir</span>
         </button>
         {#if identity?.bannerHash}
-          <button class="btn btn-ghost btn-sm veil-banner-action-btn" type="button" onclick={removeBanner} disabled={avatarBusy}>
-            Kaldır
+          <button class="btn btn-ghost btn-sm veil-banner-action-btn" type="button" onclick={removeBanner} disabled={avatarBusy} title="Bannerı kaldır" aria-label="Bannerı kaldır">
+            <Icon name="x" size={12} />
           </button>
         {/if}
       </div>
@@ -470,17 +470,11 @@
           </button>
         </div>
 
-        <div class="veil-avatar-actions">
-          <button class="btn btn-secondary btn-sm" type="button" onclick={() => (mediaPickerMode = 'avatar')} disabled={avatarBusy}>
-            <Icon name="camera" size={13} />
-            Değiştir
+        {#if identity?.avatarHash}
+          <button class="veil-avatar-remove" type="button" onclick={removeAvatar} disabled={avatarBusy} title="Avatarı kaldır" aria-label="Avatarı kaldır">
+            <Icon name="x" size={11} />
           </button>
-          {#if identity?.avatarHash}
-            <button class="btn btn-ghost btn-sm" type="button" onclick={removeAvatar} disabled={avatarBusy}>
-              Kaldır
-            </button>
-          {/if}
-        </div>
+        {/if}
       </div>
 
       <div class="veil-profile-info">
@@ -490,6 +484,11 @@
     </div>
   </div>
 
+  {#if bioDraft}<p class="account-preview-bio">{bioDraft}</p>{/if}
+  <ProfileActivityShowcase summary={activitySummary} />
+  </div>
+
+  <div class="account-edit-col">
   <div class="veil-settings-group" id="account-info">
     <div class="veil-settings-group-label">Profil</div>
     <div class="veil-settings-row veil-settings-row-stack">
@@ -647,29 +646,6 @@
     </div>
   </div>
     </div>
-
-    <aside class="account-preview-col">
-      <div class="account-preview-label">Önizleme</div>
-      <div
-        class="account-preview-card"
-        data-profile-tone={activeProfileGradient ? (activeProfileGradient.tone === 'light' ? 'light' : 'dark') : undefined}
-        class:tone-light={activeProfileGradient?.tone === 'light'}
-        style={activeProfileGradient ? `background: ${activeProfileGradient.gradient};` : undefined}
-      >
-        <div class="account-preview-banner">
-          <BannerImage hash={identity?.bannerHash} alt="" animate={true} />
-        </div>
-        <div class="account-preview-body">
-          <div class="account-preview-avatar">
-            <Avatar name={nameDraft || identity?.displayName || '…'} size="lg" hash={identity?.avatarHash} animate={true} />
-          </div>
-          <div class="account-preview-name">{nameDraft || identity?.displayName || 'Görünen Ad'}</div>
-          <div class="account-preview-username">@{identity?.username ?? 'kullanıcı'}</div>
-          {#if bioDraft}<p class="account-preview-bio">{bioDraft}</p>{/if}
-          <ProfileActivityShowcase summary={activitySummary} />
-        </div>
-      </div>
-    </aside>
   </div>
 
   <details class="veil-accordion" id="account-device" style="margin-bottom: var(--space-5);">
@@ -979,18 +955,6 @@
     border-radius: var(--radius-full);
     box-shadow: var(--shadow-lg);
   }
-  .veil-avatar-actions {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-    margin-top: 12px;
-    margin-bottom: var(--space-1);
-    align-self: flex-start;
-    position: relative;
-    z-index: var(--z-base);
-    min-width: 0;
-  }
   .veil-profile-info { min-width: 0; }
   .veil-profile-name {
     font-size: var(--text-xl);
@@ -1063,16 +1027,6 @@
   .veil-profile-hero.tone-light .veil-profile-username {
     color: #374151;
   }
-  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-secondary),
-  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-ghost) {
-    background: rgba(17, 24, 39, 0.08);
-    border-color: rgba(17, 24, 39, 0.16);
-    color: #111827;
-  }
-  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-secondary:hover),
-  .veil-profile-hero.tone-light .veil-avatar-actions :global(.btn-ghost:hover) {
-    background: rgba(17, 24, 39, 0.15);
-  }
 
   .veil-gradient-head {
     display: flex;
@@ -1127,110 +1081,10 @@
 
   .account-columns {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 340px;
+    grid-template-columns: 320px minmax(0, 1fr);
     gap: 18px;
     align-items: start;
   }
   .account-edit-col { min-width: 0; }
-  .account-preview-col {
-    position: sticky;
-    top: 16px;
-    width: 100%;
-    max-width: 340px;
-    justify-self: end;
-  }
-  .account-preview-label {
-    margin: 0 0 6px 2px;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: .08em;
-    text-transform: uppercase;
-    color: var(--veil-text-muted);
-  }
-  .account-preview-card {
-    width: 100%;
-    border: 1px solid var(--veil-border-subtle);
-    border-radius: 14px;
-    background: var(--veil-bg-surface);
-    overflow: hidden;
-    color: var(--veil-text-primary);
-    box-shadow: 0 12px 34px color-mix(in srgb, var(--veil-bg-base) 55%, transparent);
-  }
-  .account-preview-banner {
-    height: 120px;
-    background: var(--veil-bg-overlay);
-    overflow: hidden;
-  }
-  .account-preview-banner :global(img) {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-  .account-preview-body { padding: 0 14px 14px; }
-  .account-preview-avatar {
-    width: 84px;
-    height: 84px;
-    margin-top: -42px;
-    border-radius: 999px;
-    border: 4px solid var(--veil-bg-surface);
-    background: var(--veil-bg-surface);
-    overflow: hidden;
-    position: relative;
-    z-index: 1;
-  }
-  .account-preview-avatar :global(.avatar),
-  .account-preview-avatar :global(> *) { width: 100%; height: 100%; }
-  .account-preview-name {
-    margin-top: 7px;
-    font-size: 17px;
-    font-weight: 700;
-    line-height: 1.25;
-    color: var(--veil-text-primary);
-    overflow-wrap: anywhere;
-  }
-  .account-preview-username { margin-top: 1px; font-size: 11px; color: var(--veil-text-muted); }
-  .account-preview-bio {
-    margin: 8px 0 0;
-    font-size: 11.5px;
-    line-height: 1.45;
-    color: var(--veil-text-secondary);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-  .account-preview-card.tone-light { color: var(--veil-text-primary); }
-  @media (max-width: 900px) {
-    .account-columns { grid-template-columns: minmax(0, 1fr); }
-    .account-preview-col {
-      position: static;
-      max-width: 340px;
-      width: 100%;
-      margin: 0 auto;
-      justify-self: center;
-    }
-  }
-
-  .account-preview-card[data-profile-tone='dark'] {
-    --pf-text: rgba(255,255,255,.96); --pf-text-secondary: rgba(255,255,255,.82);
-    --pf-label: rgba(255,255,255,.78); --pf-surface: rgba(0,0,0,.28);
-    --pf-border: rgba(255,255,255,.10);
-  }
-  .account-preview-card[data-profile-tone='light'] {
-    --pf-text: rgba(15,23,42,.95); --pf-text-secondary: rgba(15,23,42,.78);
-    --pf-label: rgba(15,23,42,.72); --pf-surface: rgba(255,255,255,.48);
-    --pf-border: rgba(15,23,42,.10);
-  }
-  .account-preview-card[data-profile-tone] .account-preview-name { color: var(--pf-text); }
-  .account-preview-card[data-profile-tone] .account-preview-username,
-  .account-preview-card[data-profile-tone] .account-preview-bio { color: var(--pf-text-secondary); }
-  .account-preview-card[data-profile-tone] :global(.activity-showcase) {
-    margin-top: 10px; padding: 10px; border-radius: 10px;
-    background: var(--pf-surface); border: 1px solid var(--pf-border);
-    backdrop-filter: blur(8px);
-  }
-  .account-preview-card[data-profile-tone] :global(.activity-heading) { color: var(--pf-label); font-weight: 700; }
-  .account-preview-card[data-profile-tone] :global(.game-name),
-  .account-preview-card[data-profile-tone] :global(.track-title) { color: var(--pf-text); }
-  .account-preview-card[data-profile-tone] :global(.game-time),
-  .account-preview-card[data-profile-tone] :global(.track-artist) { color: var(--pf-text-secondary); }
+  .account-preview-col { width: 100%; min-width: 0; }
 </style>

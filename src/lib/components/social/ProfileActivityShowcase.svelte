@@ -3,7 +3,7 @@
   import ActivityCover from './ActivityCover.svelte';
 
   let { summary }: { summary: ActivitySummary | null } = $props();
-  let activeTab = $state<'games' | 'music'>('games');
+  let selectedTab = $state<'games' | 'music'>('games');
 
   function formatMinutes(minutes: number): string {
     if (!minutes || minutes < 1) return '1 dk’dan az';
@@ -26,17 +26,16 @@
       (summary?.topTracks ?? []).map((t) => t.title + '|' + t.artist).join('|'),
   );
 
-  $effect(() => {
-    if (activeTab === 'games' && !hasGames && hasMusic) activeTab = 'music';
-    else if (activeTab === 'music' && !hasMusic && hasGames) activeTab = 'games';
-  });
+  const activeTab = $derived(
+    !hasGames && hasMusic ? 'music' : !hasMusic && hasGames ? 'games' : selectedTab,
+  );
 </script>
 
 {#if hasGames || hasMusic}
   <section class="activity-showcase" aria-label="Oyun ve müzik aktivitesi">
     <div class="activity-tabs" role="tablist">
-      <button type="button" class="activity-tab" class:active={activeTab === 'games'} disabled={!hasGames} onclick={() => (activeTab = 'games')}>Oyun</button>
-      <button type="button" class="activity-tab" class:active={activeTab === 'music'} disabled={!hasMusic} onclick={() => (activeTab = 'music')}>Müzik</button>
+      <button type="button" class="activity-tab" class:active={activeTab === 'games'} disabled={!hasGames} onclick={() => (selectedTab = 'games')}>Oyun</button>
+      <button type="button" class="activity-tab" class:active={activeTab === 'music'} disabled={!hasMusic} onclick={() => (selectedTab = 'music')}>Müzik</button>
     </div>
 
     {#if activeTab === 'games'}

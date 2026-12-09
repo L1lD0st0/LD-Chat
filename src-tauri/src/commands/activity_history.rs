@@ -194,14 +194,14 @@ fn game_rows(db: &Database, order: &str) -> VeilResult<Vec<GameStat>> {
 
 fn track_rows(db: &Database, order: &str, limit: i64) -> Vec<TrackStat> {
     db.query_map(
-        &format!("SELECT title, artist, art_url, played_at, play_count FROM activity_tracks ORDER BY {order} LIMIT {limit}"),
+        &format!("SELECT title, artist, art_url, played_at, COALESCE(play_count, 1) FROM activity_tracks ORDER BY {order} LIMIT {limit}"),
         [],
         |row| Ok(TrackStat {
             title: row.get(0)?,
             artist: row.get(1)?,
             art_url: row.get(2)?,
             played_at: row.get(3)?,
-            play_count: row.get(4)?,
+            play_count: row.get::<_, Option<i64>>(4)?.unwrap_or(1),
         }),
     ).unwrap_or_default()
 }
@@ -312,6 +312,21 @@ mod tests {
         assert_eq!(summary.top_tracks[0].title, "B");
         assert_eq!(summary.top_tracks[1].title, "C");
         assert_eq!(summary.top_tracks[0].play_count, 9);
+        drop(db); let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn summary_handles_turkish_names_and_null_play_count() {
+        let (db, path) = test_db();
+        db.execute("CREATE TABLE activity_games (game_key TEXT PRIMARY KEY,name TEXT NOT NULL,total_seconds INTEGER NOT NULL DEFAULT 0,last_played_at INTEGER NOT NULL DEFAULT 0,cover_url TEXT)", []).unwrap();
+        db.execute("CREATE TABLE activity_tracks (track_key TEXT PRIMARY KEY,title TEXT NOT NULL,artist TEXT NOT NULL,art_url TEXT,played_at INTEGER NOT NULL DEFAULT 0,play_count INTEGER)", []).unwrap();
+        db.execute("INSERT INTO activity_games (game_key,name,total_seconds,last_played_at,cover_url) VALUES ('g','Çığlık Oyunu',125,unixepoch(),NULL)", []).unwrap();
+        db.execute("INSERT INTO activity_tracks (track_key,title,artist,art_url,played_at,play_count) VALUES ('t','Şımarık','Tarkan',NULL,unixepoch(),NULL)", []).unwrap();
+        let summary = summary_snapshot(&db);
+        assert_eq!(summary.recent_games[0].name, "Çığlık Oyunu");
+        assert_eq!(summary.recent_games[0].total_minutes, 2);
+        assert_eq!(summary.recent_tracks[0].title, "Şımarık");
+        assert_eq!(summary.recent_tracks[0].play_count, 1);
         drop(db); let _ = std::fs::remove_file(path);
     }
 
