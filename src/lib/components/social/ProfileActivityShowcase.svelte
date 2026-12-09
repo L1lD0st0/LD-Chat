@@ -184,7 +184,7 @@
     text-overflow: ellipsis;
   }
 
-  .activity-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .activity-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
   .activity-subtabs { display: flex; align-items: center; gap: 4px; padding: 0 2px; margin-top: -2px; flex-wrap: nowrap; }
   .activity-subtab {
     border: 0; background: transparent; color: color-mix(in srgb, currentColor 62%, transparent);

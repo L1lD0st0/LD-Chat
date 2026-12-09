@@ -58,9 +58,7 @@
   const MARKDOWN_IMAGE_PATTERN = /!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/;
 
   function isGifUrl(url: string): boolean {
-    const lower = url.toLowerCase();
-    if (/^https?:\/\/(?:[a-z0-9-]+\.)*giphy\.com\//.test(lower)) return true;
-    return /\.(?:gif|webp)(?:[?#]|$)/.test(lower);
+    return isGifOrDirectMediaUrl(url);
   }
 
   /** giphy.com/gifs/<slug>-<id> sayfa bağlantısı ise doğrudan medya URL'ine çevirir. */
@@ -189,6 +187,7 @@
   import { isDevMode } from '$lib/utils/devMode';
   import type { Message } from '$lib/stores/messages';
   import { detectDomains } from '$lib/utils/domainDetector';
+  import { isGifOrDirectMediaUrl } from '$lib/utils/mediaUrl';
   import {
     ensureGifFavoritesLoaded,
     gifFavorites,

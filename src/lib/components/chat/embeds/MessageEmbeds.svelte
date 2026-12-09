@@ -5,6 +5,7 @@
   import { richEmbedsEnabled } from '$lib/stores/richEmbeds';
   import { trustedDomainsStore } from '$lib/stores/trustedDomains';
   import { isKnownPlatform } from '$lib/utils/richEmbeds';
+  import { isGifOrDirectMediaUrl } from '$lib/utils/mediaUrl';
   import VideoEmbedCard from './VideoEmbedCard.svelte';
   import SocialEmbedCard from './SocialEmbedCard.svelte';
   import AudioEmbedCard from './AudioEmbedCard.svelte';
@@ -34,18 +35,6 @@
     'soundcloud.com', 'github.com', 'gitlab.com',
   ];
   const DIRECT = /\.(mp4|webm|mov|mp3|wav|ogg|gif)(\?|#|$)/i;
-  const MEDIA_ONLY = /\.(gif|gifv|webp|png|jpe?g|mp4|webm)(\?|#|$)/i;
-  const GIF_HOSTS = ['giphy.com', 'tenor.com'];
-
-  function isMediaOrGif(url: string): boolean {
-    if (MEDIA_ONLY.test(url)) return true;
-    try {
-      const host = new URL(url).hostname.toLowerCase();
-      return GIF_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
-    } catch {
-      return true;
-    }
-  }
 
   function isKnown(url: string): boolean {
     if (DIRECT.test(url)) return true;
@@ -61,7 +50,7 @@
   }
 
   async function resolve(url: string, enrich = false): Promise<void> {
-    if (isMediaOrGif(url)) return;
+    if (isGifOrDirectMediaUrl(url)) return;
     const current = items.find((item) => item.url === url);
     if (!current || current.loading || (current.embed && !enrich)) return;
     patch(url, (item) => ({ ...item, loading: !item.embed, error: false }));
@@ -109,7 +98,7 @@
     if (!$richEmbedsEnabled || !text) return;
     const urls: string[] = [];
     for (const domain of detectDomains(text)) {
-      if (domain.suppressed || isMediaOrGif(domain.url)) continue;
+      if (domain.suppressed || isGifOrDirectMediaUrl(domain.url)) continue;
       if (!urls.includes(domain.url)) urls.push(domain.url);
       if (urls.length >= 2) break;
     }

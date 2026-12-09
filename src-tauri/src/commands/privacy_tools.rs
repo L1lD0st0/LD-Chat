@@ -338,8 +338,22 @@ pub async fn fetch_link_preview(url: String) -> VeilResult<LinkPreviewResult> {
         });
     }
 
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !content_type.contains("text/html") {
+        return Ok(LinkPreviewResult {
+            url: trimmed.into(), title: None, description: None, image: None,
+            site_name: None, favicon: None, is_safe: true,
+        });
+    }
     let body = resp.text().await.map_err(VeilError::NetworkError)?;
-    let sample = if body.len() > 256_000 { &body[..256_000] } else { &body };
+    let mut cut = body.len().min(256_000);
+    while cut > 0 && !body.is_char_boundary(cut) { cut -= 1; }
+    let sample = &body[..cut];
     let (title, description, mut image, mut site_name, mut favicon) = extract_html_meta(sample);
 
     if let Ok(base_url) = url::Url::parse(trimmed) {

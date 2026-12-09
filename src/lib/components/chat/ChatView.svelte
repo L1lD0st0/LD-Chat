@@ -5,7 +5,7 @@
   import { spaceStore } from '$lib/stores/spaces';
   import { uiStore } from '$lib/stores/ui';
   import { authStore } from '$lib/stores/auth';
-  import { toastStore, unreadNotificationCount } from '$lib/stores/notifications';
+  import { notificationStore, toastStore, unreadNotificationCount } from '$lib/stores/notifications';
   import { isChannelPrivate } from '$lib/utils/permissions';
   import { humanizeError } from '$lib/utils/humanizeError';
   import NotificationCenter from '../ui/NotificationCenter.svelte';
@@ -40,6 +40,10 @@
 
   const isGroupDm = $derived(currentChannel?.channelType === 'group_dm');
   const isVoiceChannel = $derived(currentChannel?.channelType === 'voice');
+  $effect(() => {
+    if (channelId) notificationStore.markChannelRead(channelId);
+  });
+
   const isCurrentChannelPrivate = $derived(!isDm && isChannelPrivate(currentChannel, $permCache.roles));
   const isInThisDmCall = $derived(isDm && media.isInCall && media.channelId === channelId);
   let voiceChatOpen = $state(false);

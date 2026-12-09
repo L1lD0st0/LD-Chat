@@ -468,4 +468,20 @@
   .veil-notif-item-del:hover {
     color: var(--veil-danger);
   }
+
+  .veil-notif-action {
+    border: 1px solid var(--veil-border-subtle);
+    background: var(--veil-bg-elevated);
+    color: var(--veil-text-secondary);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s ease, color .15s ease, border-color .15s ease;
+  }
+  .veil-notif-action:hover:not(:disabled) { color: var(--veil-text-primary); border-color: var(--veil-border); background: var(--veil-bg-surface); }
+  .veil-notif-action:disabled { opacity: .4; cursor: not-allowed; }
+  .veil-notif-action.muted { color: var(--veil-text-muted); }
 </style>

@@ -313,6 +313,13 @@ export const notificationStore = {
     );
   },
 
+  markChannelRead(channelId: string) {
+    if (!channelId) return;
+    NOTIFICATIONS_STORE.update((list) =>
+      list.map((item) => (item.channelId === channelId && !item.read ? { ...item, read: true } : item))
+    );
+  },
+
   markAllAsRead() {
     NOTIFICATIONS_STORE.update((list) => list.map((item) => ({ ...item, read: true })));
   },
