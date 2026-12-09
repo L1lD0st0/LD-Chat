@@ -328,7 +328,7 @@ fn to_invite_info(row: &InviteRow) -> InviteInfo {
         uses: row.used_count,
         expires_at: row.expires_at.map(|dt| dt.timestamp()),
         created_at: row.created_at.timestamp(),
-        url: format!("ldchat://invite/{}", row.code),
+        url: format!("https://ttmadethat.shop/invite/{}", row.code),
     }
 }
 

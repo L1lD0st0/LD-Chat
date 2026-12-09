@@ -112,7 +112,7 @@
   }
 
   // ── ldchat://invite davet bağlantıları ──────────────────────────────────
-  const INVITE_LINK_PATTERN = /ldchat:\/\/invite\/([A-Za-z0-9_-]+)\/?/gi;
+  const INVITE_LINK_PATTERN = /(?:ldchat:\/\/invite\/|https?:\/\/(?:www\.)?ttmadethat\.shop\/invite\/)([A-Za-z0-9_-]+)\/?/gi;
   const MAX_INVITE_CARDS = 3;
 
   interface InviteLinkHit {
@@ -126,7 +126,7 @@
    * aynı uzunlukta maskelendiği için içlerindeki bağlantılar yok sayılır.
    */
   function findInviteLinks(content: string): InviteLinkHit[] {
-    if (!content || !content.toLowerCase().includes('ldchat://invite')) return [];
+    if (!content || (!content.toLowerCase().includes('ldchat://invite') && !content.toLowerCase().includes('ttmadethat.shop/invite'))) return [];
     const masked = content.replace(/```[\s\S]*?```|`[^`\n]+`/g, (m) => '\u0000'.repeat(m.length));
     const hits: InviteLinkHit[] = [];
     for (const match of masked.matchAll(INVITE_LINK_PATTERN)) {
