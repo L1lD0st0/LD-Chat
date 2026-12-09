@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { messageStore } from '$lib/stores/messages';
   import { permissionsStore } from '$lib/stores/permissions';
   import { spaceStore } from '$lib/stores/spaces';
@@ -47,10 +48,29 @@
   const isCurrentChannelPrivate = $derived(!isDm && isChannelPrivate(currentChannel, $permCache.roles));
   const isInThisDmCall = $derived(isDm && media.isInCall && media.channelId === channelId);
   let voiceChatOpen = $state(false);
+  let dragActive = $state(false);
+  let lastNativeDropAt = 0;
   $effect(() => {
     void channelId;
     voiceChatOpen = false;
   });
+  onMount(() => {
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === 'enter' || event.payload.type === 'over') dragActive = true;
+      else if (event.payload.type === 'leave') dragActive = false;
+      else if (event.payload.type === 'drop') {
+        dragActive = false;
+        const now = Date.now();
+        if (now - lastNativeDropAt < 800) return;
+        lastNativeDropAt = now;
+        const paths = event.payload.paths ?? [];
+        if (paths.length) window.dispatchEvent(new CustomEvent('ldchat:files-dropped', { detail: paths }));
+      }
+    }).then((fn) => { unlisten = fn; }).catch(() => {});
+    return () => unlisten?.();
+  });
+
   const channelMessages = $derived(messages.byChannel[channelId] ?? []);
   const currentSpaceName = $derived(
     spaces.spaces.find(s => s.id === ui.activeSpaceId)?.name ?? 'Sunucu'
@@ -464,6 +484,7 @@
 </script>
 
 <div class="veil-chat" class:is-voice-stage={isVoiceChannel}>
+  {#if dragActive}<div class="veil-dropzone"><div class="veil-dropzone-card"><Icon name="upload" size={28} /><strong>Fotoğraf veya dosyayı sohbete bırak</strong><span>Birden fazla dosya bırakabilirsin</span></div></div>{/if}
   <!-- Header -->
   <header class="veil-chat-header" class:is-voice={isVoiceChannel}>
     <button
@@ -1754,4 +1775,8 @@
     color: var(--veil-text-muted);
     font-size: var(--text-sm);
   }
+
+  .veil-dropzone { position: absolute; inset: 10px; z-index: 50; border: 2px dashed var(--veil-brand); border-radius: 14px; background: color-mix(in srgb, var(--veil-bg-void) 82%, transparent); display: flex; align-items: center; justify-content: center; pointer-events: none; }
+  .veil-dropzone-card { display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--veil-text-primary); font-size: 14px; }
+  .veil-dropzone-card span { font-size: 11px; color: var(--veil-text-secondary); }
 </style>

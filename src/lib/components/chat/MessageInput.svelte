@@ -345,6 +345,14 @@
     }
   });
 
+  function handleDroppedPaths(event: Event) {
+    const paths = (event as CustomEvent<string[]>).detail;
+    if (!paths?.length || uploading) return;
+    void uploadPaths(paths).then(() => textareaEl?.focus());
+  }
+  onMount(() => window.addEventListener('ldchat:files-dropped', handleDroppedPaths));
+  onDestroy(() => window.removeEventListener('ldchat:files-dropped', handleDroppedPaths));
+
   onMount(() => {
     function handleOutsideMouseDown(e: MouseEvent) {
       const target = e.target as HTMLElement | null;
@@ -728,6 +736,7 @@
       if (paths.length > 0 && !content.trim()) textareaEl?.focus();
     } finally {
       uploading = false;
+      textareaEl?.focus();
     }
   }
 
@@ -795,6 +804,7 @@
       if (!content.trim()) textareaEl?.focus();
     } finally {
       uploading = false;
+      textareaEl?.focus();
     }
   }
 
