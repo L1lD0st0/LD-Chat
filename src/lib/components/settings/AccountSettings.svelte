@@ -472,7 +472,7 @@
     <div class="veil-profile-hero-body">
       <div class="veil-profile-hero-top">
         <div class="veil-avatar-edit" title="Profil fotoğrafını değiştir">
-          <Avatar name={identity?.displayName ?? '…'} size="xl" hash={identity?.avatarHash} animate={true} />
+          <Avatar name={identity?.displayName ?? '…'} size="2xl" hash={identity?.avatarHash} animate={true} />
           <button
             class="veil-avatar-edit-btn"
             type="button"
@@ -484,6 +484,7 @@
               <div class="veil-spinner veil-spinner-sm"></div>
             {:else}
               <Icon name="camera" size={16} />
+              <span class="avatar-edit-label">Değiştir</span>
             {/if}
           </button>
         </div>
@@ -514,7 +515,7 @@
           </div>
         {:else}
           <div class="inline-username-row">
-            <button class="inline-username" type="button" onclick={() => (editing = 'username')} title="Kullanıcı adını düzenle">@{usernameDraft || identity?.username || 'kullanıcı'}</button>
+            <button class="inline-username" type="button" onclick={() => (editing = 'username')} title="Kullanıcı adını düzenle"><span>@{usernameDraft || identity?.username || 'kullanıcı'}</span><Icon name="edit" size={11} /></button>
             <button class="inline-copy" type="button" onclick={copyProfileLink} title="Profil bağlantısını kopyala" aria-label="Profil bağlantısını kopyala">
               <Icon name={linkCopied ? 'check' : 'copy'} size={12} />
             </button>
@@ -547,10 +548,7 @@
     <div class="veil-settings-group-label">Profil</div>
     <div class="veil-settings-row veil-settings-row-stack">
       <div class="veil-gradient-head">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Profil Arka Planı (Gradyan)</div>
-          <p class="veil-settings-row-desc">Profil kartın için 27 hazır açık veya koyu gradyan temadan birini seç.</p>
-        </div>
+        <div class="veil-settings-row-label">Profil Arka Planı</div>
         <span class="veil-gradient-active-name">
           {activeProfileGradient?.name ?? 'Varsayılan (Standart Koyu)'}
         </span>
@@ -1020,4 +1018,28 @@
   .inline-error { margin: 2px 0 0; font-size: 10px; color: #f87171; }
   .inline-hint { margin: 2px 0 0; font-size: 10px; opacity: .65; }
   .inline-hint.ok { color: var(--veil-brand); }
+
+  .veil-avatar-edit { margin-top: -56px; }
+  .veil-avatar-edit :global(.veil-avatar) { width: 112px; height: 112px; }
+  .veil-avatar-edit :global(.veil-avatar-fallback) { font-size: 32px; font-weight: 700; }
+  .veil-profile-hero-top :global(.veil-avatar) { border-width: 5px; box-shadow: 0 0 0 5px rgba(15,23,42,.55); }
+  .inline-name { padding: 1px 8px; margin-left: -8px; border: 1px dashed rgba(255,255,255,.15); border-radius: 8px; transition: border-color .15s ease, background .15s ease; }
+  .inline-name:hover { border-color: rgba(255,255,255,.35); background: rgba(255,255,255,.05); }
+  .inline-name :global(svg) { opacity: .5; }
+  .inline-name:hover :global(svg) { opacity: .95; }
+  .inline-username-row { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; margin-left: -8px; border: 1px dashed rgba(255,255,255,.15); border-radius: 8px; transition: border-color .15s ease, background .15s ease; }
+  .inline-username-row:hover { border-color: rgba(255,255,255,.35); background: rgba(255,255,255,.05); }
+  .inline-username { display: inline-flex; align-items: center; gap: 5px; opacity: .85; }
+  .inline-username :global(svg) { opacity: .55; }
+  .inline-username:hover :global(svg) { opacity: .95; }
+  .inline-bio { padding: 5px 8px; margin-left: -8px; border: 1px dashed rgba(255,255,255,.15); border-radius: 8px; transition: border-color .15s ease, background .15s ease; }
+  .inline-bio:hover { border-color: rgba(255,255,255,.35); background: rgba(255,255,255,.05); }
+  .inline-bio :global(svg) { opacity: .55; }
+  .inline-bio:hover :global(svg) { opacity: .95; }
+  .veil-gradient-head { display: flex; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 6px; }
+  .veil-gradient-active-name { margin-top: 0; }
+
+  .veil-avatar-edit-btn { flex-direction: column; gap: 3px; background: rgba(0,0,0,.48); color: #fff; opacity: 0; transition: opacity .18s ease; }
+  .veil-avatar-edit:hover .veil-avatar-edit-btn { opacity: 1; }
+  .avatar-edit-label { font-size: 9.5px; font-weight: 600; }
 </style>
