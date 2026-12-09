@@ -65,12 +65,8 @@
   ];
 
   function formatChannelName(val: string) {
-    if (channelType === 'voice') return val.trim();
-    // Allow dots, hyphens, underscores, letters, numbers, turkish chars
-    return val
-      .toLowerCase()
-      .replace(/\s+/g, '-')
-      .replace(/[^a-z0-9-_çğıöşü.]/gi, '');
+    // Preserve spelling for every channel type; only trim outer spaces.
+    return val.trim();
   }
 
   async function handleCreate() {
@@ -161,7 +157,7 @@
         id="create-ch-name"
         type="text"
         class="input veil-channel-input"
-        placeholder="örn: genel-sohbet veya sürüm.1"
+        placeholder="örn: genel sohbet veya Denemeler & Prototipler"
         bind:value={channelName}
         maxlength={64}
         autocomplete="off"
