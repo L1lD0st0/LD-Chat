@@ -141,10 +141,13 @@
 
   .veil-theme-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--space-3);
   }
-  @media (max-width: 640px) {
+  @media (min-width: 760px) {
+    .veil-theme-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+  @media (max-width: 420px) {
     .veil-theme-grid { grid-template-columns: 1fr; }
   }
 

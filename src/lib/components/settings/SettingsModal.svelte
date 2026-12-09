@@ -52,7 +52,7 @@
     { tabId: 'privacy', tabLabel: 'Gizlilik ve Güvenlik', tabIcon: 'globe-lock', sectionId: 'privacy-data', title: 'Veri ve Yedekleme', description: 'Şifreli yedek dışa/içe aktarma ve yerel verileri temizleme.', keywords: ['yedek', 'dışa aktar', 'içe aktar', 'verileri temizle'] },
 
     // Görünüm
-    { tabId: 'appearance', tabLabel: 'Görünüm', tabIcon: 'palette', sectionId: 'appearance-themes', title: 'Uygulama Temaları (10 Tema)', description: 'Koyu ve açık 10 tam uygulama teması arasında anında geçiş yapın.', keywords: ['görünüm', 'tema', 'oled', 'nordik', 'okyanus', 'zümrüt', 'ametist', 'kehribar', 'sakura', 'gündüz', 'pastel'] },
+    { tabId: 'appearance', tabLabel: 'Görünüm', tabIcon: 'palette', sectionId: 'appearance-themes', title: 'Uygulama Temaları (20 Tema)', description: 'Koyu ve açık 20 tam uygulama teması arasında anında geçiş yapın.', keywords: ['görünüm', 'tema', 'oled', 'nordik', 'okyanus', 'zümrüt', 'ametist', 'kehribar', 'sakura', 'gündüz', 'pastel'] },
 
     // Ses ve Görüntü
     { tabId: 'audio-video', tabLabel: 'Ses ve Görüntü', tabIcon: 'mic', sectionId: 'av-voice', title: 'Mikrofon, Hoparlör & Ses İşleme', description: 'Cihaz seçimi, giriş profili, gürültü engelleme, yankı iptali ve mikrofon testi.', keywords: ['mikrofon', 'hoparlör', 'gürültü', 'yankı', 'agc', 'bas konuş', 'mikrofon testi'] },

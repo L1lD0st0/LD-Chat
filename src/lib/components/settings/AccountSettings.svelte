@@ -863,6 +863,9 @@
     border-radius: var(--radius-full);
     box-shadow: var(--shadow-lg);
   }
+  .veil-profile-info { color: var(--veil-text-primary); }
+  .veil-profile-hero.tone-light .veil-profile-info { color: #111827; }
+  .veil-profile-hero.has-gradient:not(.tone-light) .veil-profile-info { color: #fff; }
   .veil-profile-info { min-width: 0; }
 
   .veil-settings-row-stack { flex-direction: column; align-items: stretch; gap: var(--space-3); }

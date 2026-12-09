@@ -2047,7 +2047,7 @@
     font-size: 15px;
     font-weight: 700;
     letter-spacing: -0.01em;
-    color: #ffffff;
+    color: var(--veil-text-primary);
     cursor: pointer;
     flex: 1;
     min-width: 0;
@@ -2079,7 +2079,7 @@
     width: 28px;
     height: 28px;
     border-radius: 6px;
-    color: #d1d5db;
+    color: var(--veil-text-secondary);
   }
   .veil-channel-header.overlay .veil-space-header-icon-btn {
     color: #f3f4f6;
@@ -2128,8 +2128,8 @@
   }
   .veil-channel-item:hover,
   .veil-channel-row-wrap:hover .veil-channel-item {
-    background: rgba(255, 255, 255, 0.05);
-    color: #e5e7eb;
+    background: color-mix(in srgb, var(--veil-text-primary) 5%, transparent);
+    color: var(--veil-text-primary);
   }
   .veil-channel-row-wrap:hover .veil-channel-item,
   .veil-channel-row-wrap.active .veil-channel-item {
@@ -2155,7 +2155,7 @@
     border: none;
     border-radius: 4px;
     background: transparent;
-    color: #9ca3af;
+    color: var(--veil-text-muted);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2163,8 +2163,8 @@
     padding: 0;
   }
   .veil-channel-inline-btn:hover {
-    color: #ffffff;
-    background: rgba(255, 255, 255, 0.1);
+    color: var(--veil-text-primary);
+    background: color-mix(in srgb, currentColor 10%, transparent);
   }
   .veil-channel-item.reorderable {
     cursor: grab;
@@ -2224,8 +2224,8 @@
   }
   .veil-channel-item.active {
     --veil-lock-cutout: var(--veil-channel-active);
-    background: rgba(255, 255, 255, 0.08);
-    color: #ffffff;
+    background: color-mix(in srgb, var(--veil-text-primary) 9%, transparent);
+    color: var(--veil-text-primary);
     font-weight: 600;
   }
   .veil-channel-item.muted-channel {
@@ -2564,6 +2564,44 @@
   }
   .veil-dm-avatar-wrap {
     flex-shrink: 0;
+  }
+
+  .veil-channel-row-wrap.active .veil-channel-inline-btn,
+  .veil-channel-item.active .veil-channel-icon,
+  .veil-channel-item.active .veil-channel-name {
+    color: var(--veil-text-primary);
+  }
+  .veil-channel-row-wrap:hover .veil-channel-inline-btn {
+    color: var(--veil-text-primary);
+  }
+
+  /* DM rows follow the same theme tone as channel rows; home nav is untouched. */
+  .veil-dm-item-btn {
+    color: var(--veil-text-secondary);
+  }
+  .veil-dm-item-btn .veil-channel-name {
+    color: inherit;
+  }
+  .veil-dm-item-btn.active {
+    background: color-mix(in srgb, var(--veil-text-primary) 9%, transparent);
+    color: var(--veil-text-primary);
+  }
+  .veil-dm-item-btn.active .veil-channel-name {
+    color: var(--veil-text-primary);
+    font-weight: 600;
+  }
+  .veil-dm-item-btn .veil-dm-sub-label {
+    color: color-mix(in srgb, currentColor 68%, transparent);
+  }
+  .veil-dm-item-btn.active .veil-dm-sub-label {
+    color: var(--veil-text-secondary);
+  }
+  .veil-dm-close-btn {
+    color: var(--veil-text-muted);
+  }
+  .veil-dm-close-btn:hover {
+    color: var(--veil-text-primary);
+    background: color-mix(in srgb, currentColor 10%, transparent);
   }
 </style>
 

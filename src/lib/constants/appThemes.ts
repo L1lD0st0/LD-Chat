@@ -1,3 +1,5 @@
+import { THEME_CATALOG, type ThemePreset } from '$lib/themes/presets';
+
 export type AppThemeTone = 'dark' | 'light';
 
 export interface AppThemePreset {
@@ -12,6 +14,42 @@ export interface AppThemePreset {
     surface: string;
     brand: string;
     text: string;
+  };
+  /** Full token set; when present it is applied inline and overrides CSS presets. */
+  tokens?: Record<string, string>;
+}
+
+function catalogTheme(
+  id: string,
+  tone: AppThemeTone,
+  name: string,
+  description: string,
+): AppThemePreset {
+  const preset = THEME_CATALOG.find((entry: ThemePreset) => entry.id === id);
+  if (!preset) throw new Error(`Missing theme catalog entry: ${id}`);
+  const tokens = { ...(tone === 'light' ? preset.light : preset.dark) } as Record<string, string>;
+  // Compatibility aliases used by older components.
+  tokens['--veil-border-strong'] ??= tokens['--veil-border'];
+  tokens['--veil-border-default'] ??= tokens['--veil-border'];
+  tokens['--veil-channel-item'] ??= tokens['--veil-channel-bg'];
+  tokens['--veil-muted'] ??= tokens['--veil-text-muted'];
+  tokens['--veil-msg-bg'] ??= tokens['--veil-bg-surface'];
+  tokens['--veil-app-bg-gradient'] ??= 'none';
+  tokens['--veil-rail-divider'] ??= tokens['--veil-border'];
+  return {
+    id,
+    name,
+    description,
+    tone,
+    preview: {
+      void: preset.preview.void,
+      base: preset.preview.void,
+      elevated: preset.preview.raised,
+      surface: preset.preview.surface,
+      brand: preset.preview.brand,
+      text: tokens['--veil-text-primary'],
+    },
+    tokens,
   };
 }
 
@@ -155,7 +193,19 @@ export const APP_THEMES: AppThemePreset[] = [
       brand: '#0d9488',
       text: '#0f2428',
     },
-  },
+  }, 
+
+  catalogTheme('veil-origin', 'dark', 'Veil Kökeni', 'Mor imza vurgulu, derin gece yüzeyleri.'),
+  catalogTheme('obsidian-cyan', 'dark', 'Obsidyen Camgöbeği', 'Koyu obsidyen zemin ve canlı camgöbeği aksan.'),
+  catalogTheme('royal-indigo', 'dark', 'Kraliyet Çiviti', 'Safir çiviti katmanlar ve sakin gece tonu.'),
+  catalogTheme('ruby-noir', 'dark', 'Yakut Gece', 'Koyu bordo gölgeler ve yakut kırmızısı vurgu.'),
+  catalogTheme('emerald-signal', 'dark', 'Zümrüt Sinyal', 'Derin orman yeşili ve parlak zümrüt sinyal.'),
+  catalogTheme('solar-flare', 'dark', 'Güneş Patlaması', 'Sıcak kömür zemin ve turuncu güneş vurgusu.'),
+  catalogTheme('sakura-dawn', 'light', 'Sakura Şafağı', 'Yumuşak pembe pastel yüzeyler ve gül tonu.'),
+  catalogTheme('desert-sand', 'light', 'Çöl Kumu', 'Kum ve krem tonlarında sıcak, ferah açık tema.'),
+  catalogTheme('lavender-fog', 'light', 'Lavanta Sisi', 'Açık lavanta yüzeyler ve mor vurgular.'),
+  catalogTheme('glacier-blue', 'light', 'Buzul Mavisi', 'Serin buzul mavisi ve yüksek kontrastlı açık tema.'),
+
 ];
 
 export const APP_THEME_STORAGE_KEY = 'ldchat_app_theme_v1';
@@ -173,15 +223,14 @@ export function applyAppTheme(id: string | null | undefined): AppThemePreset {
     root.setAttribute('data-app-theme', theme.id);
     root.setAttribute('data-theme', theme.tone);
     root.removeAttribute('data-amoled');
-    for (const prop of [
-      '--veil-brand',
-      '--veil-brand-hover',
-      '--veil-brand-active',
-      '--veil-brand-subtle',
-      '--veil-brand-border',
-      '--veil-brand-foreground',
-    ]) {
-      root.style.removeProperty(prop);
+    for (let i = root.style.length - 1; i >= 0; i -= 1) {
+      const prop = root.style.item(i);
+      if (prop.startsWith('--veil-')) root.style.removeProperty(prop);
+    }
+    if (theme.tokens) {
+      for (const [prop, value] of Object.entries(theme.tokens)) {
+        root.style.setProperty(prop, value);
+      }
     }
     const metaThemeColor = document.querySelector('meta[name="theme-color"]');
     if (metaThemeColor) {
