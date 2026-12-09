@@ -300,6 +300,43 @@ async fn fetch_tiktok(client: &reqwest::Client, url: &Url) -> Option<EmbedResult
     })
 }
 
+async fn fetch_kick(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
+    let slug = url.path_segments()?.find(|s| !s.is_empty())?;
+    let response = client
+        .get(format!("https://kick.com/api/v2/channels/{slug}"))
+        .header("Accept", "application/json")
+        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .timeout(Duration::from_secs(5))
+        .send().await.ok()?;
+    if !response.status().is_success() { return None; }
+    let body: serde_json::Value = response.json().await.ok()?;
+    let user = body.get("user");
+    let name = body.get("slug").and_then(|v| v.as_str()).unwrap_or(slug);
+    let avatar = user.and_then(|u| u.get("profile_pic")).and_then(|v| v.as_str()).map(str::to_string);
+    if let Some(live) = body.get("livestream").filter(|v| !v.is_null()) {
+        let title = live.get("session_title").and_then(|v| v.as_str()).unwrap_or(name);
+        let category = live.get("categories").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|c| c.get("name")).and_then(|v| v.as_str());
+        let viewers = live.get("viewer_count").and_then(|v| v.as_u64());
+        let image = live.get("thumbnail").and_then(|v| v.get("url")).and_then(|v| v.as_str()).map(str::to_string).or_else(|| avatar.clone());
+        return Some(EmbedResult {
+            kind: "kick".into(), url: url.as_str().into(), title: title.into(),
+            description: category.map(|c| format!("{c} • {}{}", viewers.unwrap_or(0), " izleyici")),
+            image, avatar, badge: Some("CANLI".into()),
+            embed_url: Some(format!("https://player.kick.com/{slug}")),
+            site_name: Some("Kick".into()), ..Default::default()
+        });
+    }
+    let bio = user.and_then(|u| u.get("bio")).and_then(|v| v.as_str()).map(str::to_string);
+    let followers = body.get("followers_count").and_then(|v| v.as_u64());
+    Some(EmbedResult {
+        kind: "kick".into(), url: url.as_str().into(), title: name.into(),
+        description: bio, image: avatar.clone(), avatar,
+        badge: followers.map(|n| format!("{n} takipçi")),
+        embed_url: Some(format!("https://player.kick.com/{slug}")),
+        site_name: Some("Kick".into()), ..Default::default()
+    })
+}
+
 async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
     let host = url.host_str()?.to_ascii_lowercase();
     if let Some((id, start)) = parse_youtube(url) {
@@ -321,8 +358,25 @@ async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
             ..Default::default()
         });
     }
+    if host.ends_with("youtube.com") {
+        if let Some(og) = preview_og(client, url.as_str()).await { return Some(og); }
+        let label = url.path_segments().and_then(|mut s| s.next()).unwrap_or("YouTube");
+        return Some(EmbedResult {
+            kind: "web".into(), url: url.as_str().into(),
+            title: if label.starts_with('@') { label.to_string() } else { format!("YouTube · {label}") },
+            description: Some("YouTube kanalı".into()), site_name: Some("YouTube".into()), ..Default::default()
+        });
+    }
     if host == "x.com" || host.ends_with("twitter.com") { return fetch_x(client, url).await; }
     if host.ends_with("tiktok.com") { return fetch_tiktok(client, url).await; }
+    if host.ends_with("instagram.com") {
+        if let Some(og) = preview_og(client, url.as_str()).await { return Some(og); }
+        for mirror in ["https://ddinstagram.com", "https://kkinstagram.com"] {
+            let alt = format!("{mirror}{}", url.path());
+            if let Some(og) = preview_og(client, &alt).await { return Some(og); }
+        }
+        return None;
+    }
     if host.ends_with("reddit.com") || host == "redd.it" || host.ends_with("v.redd.it") { return fetch_reddit(client, url).await; }
     if host == "github.com" || host == "gitlab.com" { return fetch_github(client, url).await; }
     if host.ends_with("open.spotify.com") { return fetch_spotify(client, url).await; }
@@ -341,12 +395,10 @@ async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
         });
     }
     if host.ends_with("kick.com") {
-        let channel = url.path_segments()?.find(|s| !s.is_empty())?;
-        return Some(EmbedResult {
-            kind: "kick".into(), url: url.as_str().into(), title: format!("Kick · {channel}"),
-            embed_url: Some(format!("https://player.kick.com/{channel}")),
+        return fetch_kick(client, url).await.or_else(|| Some(EmbedResult {
+            kind: "kick".into(), url: url.as_str().into(), title: "Kick kanalı".into(),
             site_name: Some("Kick".into()), ..Default::default()
-        });
+        }));
     }
     None
 }

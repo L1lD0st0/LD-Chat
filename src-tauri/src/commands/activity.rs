@@ -32,8 +32,16 @@ pub struct LocalActivity {
 /// Executable → (display name, optional Steam AppID). First match wins, so order is priority.
 #[cfg(target_os = "windows")]
 const GAMES: &[(&str, &str, Option<u32>)] = &[
-    ("valorant-win64-shipping.exe", "Valorant", None),
+    ("valorant-win64-shipping.exe", "VALORANT", None),
+    ("valorant.exe", "VALORANT", None),
     ("league of legends.exe", "League of Legends", None),
+    ("leagueclientux.exe", "League of Legends", None),
+    ("lor.exe", "Legends of Runeterra", None),
+    ("fortniteclient-win64-shipping.exe", "Fortnite", None),
+    ("robloxplayerbeta.exe", "Roblox", None),
+    ("overwatch.exe", "Overwatch 2", None),
+    ("wow.exe", "World of Warcraft", None),
+    ("wowclassic.exe", "World of Warcraft", None),
     ("cs2.exe", "Counter-Strike 2", Some(730)),
     ("cyberpunk2077.exe", "Cyberpunk 2077", Some(1091500)),
     ("gta5.exe", "GTA V", Some(271590)),
@@ -56,6 +64,14 @@ const GAMES: &[(&str, &str, Option<u32>)] = &[
     ("hollow_knight.exe", "Hollow Knight", Some(367520)),
 ];
 
+/// Helper/launcher processes that must never count as gameplay.
+#[cfg(target_os = "windows")]
+const NOT_GAMES: &[&str] = &[
+    "riotclientservices.exe", "riotclientux.exe", "riotclientcrashhandler.exe",
+    "vgc.exe", "vgtray.exe", "epicgameslauncher.exe", "epicwebhelper.exe",
+    "crashreportclient.exe", "unrealcefsubprocess.exe",
+];
+
 fn steam_header_url(app_id: u32) -> String {
     // Vertical library capsule keeps logos uncropped in the profile showcase.
     format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg")
@@ -67,6 +83,18 @@ fn known_steam_app_id_by_name(name: &str) -> Option<u32> {
     GAMES
         .iter()
         .find_map(|(_, game_name, app_id)| (game_name.to_lowercase() == lower).then_some(*app_id).flatten())
+}
+
+#[cfg(target_os = "windows")]
+fn parse_epic_manifest(json: &str) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let name = value.get("DisplayName")?.as_str()?.trim();
+    let exe = value.get("LaunchExecutable")?.as_str()?.trim();
+    if name.is_empty() || exe.is_empty() {
+        return None;
+    }
+    let file = std::path::Path::new(exe).file_name()?.to_string_lossy().to_ascii_lowercase();
+    Some((file, name.to_string()))
 }
 
 #[cfg(target_os = "windows")]
@@ -232,6 +260,28 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
     !REJECT.iter().any(|needle| title.contains(needle))
 }
 
+    fn epic_games() -> Vec<(String, String)> {
+        static CACHE: Lazy<Mutex<Option<(Instant, Vec<(String, String)>)>>> = Lazy::new(|| Mutex::new(None));
+        {
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, list)) = guard.as_ref() {
+                if at.elapsed() < Duration::from_secs(300) { return list.clone(); }
+            }
+        }
+        let root = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+        let dir = std::path::Path::new(&root).join("Epic/EpicGamesLauncher/Data/Manifests");
+        let mut games = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().and_then(|v| v.to_str()) != Some("item") { continue; }
+                if let Ok(text) = std::fs::read_to_string(entry.path()) {
+                    if let Some(pair) = super::parse_epic_manifest(&text) { games.push(pair); }
+                }
+            }
+        }
+        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), games.clone()));
+        games
+    }
 /// First known game in `GAMES` that currently runs.
     pub fn detect_game() -> Option<LocalActivity> {
         let running: HashSet<String> = running_processes().into_iter().collect();
@@ -243,18 +293,34 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
         let mut first_seen = FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
         first_seen.retain(|exe, _| running.contains(exe));
 
-        let (exe, name, app_id) = GAMES
+        if let Some((exe, name, app_id)) = GAMES
             .iter()
-            .find(|(exe, _, _)| running.contains(*exe))?;
-        let started_at = *first_seen.entry((*exe).to_string()).or_insert(now);
+            .find(|(exe, _, _)| running.contains(*exe))
+        {
+            let started_at = *first_seen.entry((*exe).to_string()).or_insert(now);
+            return Some(LocalActivity {
+                kind: "playing".to_string(),
+                name: (*name).to_string(),
+                detail: None,
+                image_url: app_id.map(super::steam_header_url),
+                started_at: Some(started_at),
+            });
+        }
 
-        Some(LocalActivity {
-            kind: "playing".to_string(),
-            name: (*name).to_string(),
-            detail: None,
-            image_url: app_id.map(super::steam_header_url),
-            started_at: Some(started_at),
-        })
+        // Epic manifests: match the launch executable from installed *.item data.
+        for (exe, name) in epic_games() {
+            if running.contains(&exe) && !super::NOT_GAMES.contains(&exe.as_str()) {
+                let started_at = *first_seen.entry(exe.clone()).or_insert(now);
+                return Some(LocalActivity {
+                    kind: "playing".to_string(),
+                    name,
+                    detail: Some("Epic Games".to_string()),
+                    image_url: None,
+                    started_at: Some(started_at),
+                });
+            }
+        }
+        None
     }
 
     /// Steam Store public search / known AppID cover art. Cached for 10 minutes; any failure is None.
@@ -437,6 +503,23 @@ mod tests {
     use super::*;
     #[cfg(target_os = "windows")]
     use super::windows_sources::{is_music_metadata, normalize_artist};
+
+    #[test]
+    fn riot_launchers_are_excluded() {
+        for exe in ["riotclientservices.exe", "vgc.exe", "vgtray.exe"] {
+            assert!(NOT_GAMES.contains(&exe));
+        }
+        assert!(GAMES.iter().any(|(exe, name, _)| *exe == "leagueclientux.exe" && *name == "League of Legends"));
+    }
+
+    #[test]
+    fn parses_epic_manifest_launch_executable() {
+        let json = r#"{"DisplayName":"Fortnite","InstallLocation":"C:\\Games\\Fortnite","LaunchExecutable":"FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"}"#;
+        assert_eq!(
+            parse_epic_manifest(json),
+            Some(("fortniteclient-win64-shipping.exe".into(), "Fortnite".into()))
+        );
+    }
 
     #[test]
     fn rejects_browser_video_and_empty_artist_metadata() {

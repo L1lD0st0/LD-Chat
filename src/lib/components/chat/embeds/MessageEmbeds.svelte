@@ -65,13 +65,14 @@
       );
       const embed = await Promise.race([privacyToolsApi.resolveEmbed(url), timeout]);
       if (embed.blocked || embed.empty) {
-        patch(url, (item) => ({ ...item, embed: item.embed, error: !item.embed, loading: false }));
+        // No usable metadata: silently keep/hide the card, never show an error box.
+        patch(url, (item) => ({ ...item, embed: item.embed, unknown: false, error: false, loading: false }));
         return;
       }
       cache.set(url, { at: Date.now(), embed });
       patch(url, (item) => ({ ...item, embed, loading: false, error: false }));
     } catch {
-      patch(url, (item) => ({ ...item, error: !item.embed, loading: false }));
+      patch(url, (item) => ({ ...item, unknown: false, error: false, loading: false }));
     }
   }
 
@@ -92,6 +93,7 @@
     for (const url of urls) {
       if (level(url) === 'dangerous') continue;
       const known = isKnown(url);
+      const safe = level(url) === 'safe';
       const yt = parseYouTubeUrl(url);
       const fastEmbed: EmbedResult | null = yt
         ? {
@@ -107,8 +109,8 @@
             empty: false,
           }
         : null;
-      next.push({ url, embed: fastEmbed, loading: false, unknown: !known, error: false });
-      if (known) pending.push({ url, enrich: Boolean(fastEmbed) });
+      next.push({ url, embed: fastEmbed, loading: false, unknown: !known && !safe, error: false });
+      if (known || safe) pending.push({ url, enrich: Boolean(fastEmbed) });
     }
     items = next;
     for (const { url, enrich } of pending) void resolve(url, enrich);
@@ -132,8 +134,6 @@
         <button type="button" class="embed-load" onclick={() => void resolve(item.url)}>
           <Icon name="link" size={12} /> Önizlemeyi yükle
         </button>
-      {:else if item.error}
-        <div class="embed-pending embed-error">Önizleme yüklenemedi.</div>
       {/if}
     {/each}
   </div>
@@ -142,7 +142,6 @@
 <style>
   .message-embeds { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
   .embed-pending { display: inline-flex; align-items: center; gap: 6px; margin-top: 7px; padding: 7px 9px; border: 1px solid #252b36; border-radius: 8px; background: #0f1218; color: #8b93a1; font-size: 10.5px; }
-  .embed-pending.embed-error { color: #f59e0b; }
   .embed-load { display: inline-flex; align-items: center; gap: 5px; margin-top: 7px; padding: 5px 9px; border: 1px solid #2b3340; border-radius: 7px; background: #141a22; color: #9ca3af; font-size: 10.5px; cursor: pointer; }
   .embed-load:hover { color: #e5e7eb; border-color: #3b4555; }
 </style>

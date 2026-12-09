@@ -67,6 +67,16 @@ fn game_key(name: &str, app_id: Option<&str>) -> String {
         .unwrap_or_else(|| format!("name:{}", name.trim().to_lowercase()))
 }
 
+fn vertical_cover(url: Option<String>) -> Option<String> {
+    let value = url?;
+    let rest = value.split("/apps/").nth(1)?;
+    let app_id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if app_id.is_empty() || value.contains("library_600x900") {
+        return Some(value);
+    }
+    Some(format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg"))
+}
+
 fn track_key(title: &str, artist: &str) -> String {
     format!(
         "{}|{}",
@@ -101,7 +111,7 @@ pub async fn record_game_activity(
             game_key(&name, app_id.as_deref()),
             name.trim(),
             seconds as i64,
-            cover_url
+            vertical_cover(cover_url)
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -161,7 +171,7 @@ fn game_rows(db: &Database, order: &str) -> VeilResult<Vec<GameStat>> {
                 name: row.get(0)?,
                 total_minutes: row.get::<_, i64>(1)? / 60,
                 last_played_at: row.get(2)?,
-                cover_url: row.get(3)?,
+                cover_url: vertical_cover(row.get(3)?),
             })
         },
     )
