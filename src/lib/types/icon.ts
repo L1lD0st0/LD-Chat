@@ -106,6 +106,7 @@ export type IconName =
   | 'disc'
   | 'film'
   | 'music'
+  | 'gamepad'
   | 'droplet'
   | 'smile'
   | 'code'

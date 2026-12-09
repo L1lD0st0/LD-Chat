@@ -1,7 +1,7 @@
 {
   "name": "ld-chat",
-  "version": "1.0.27",
-  "description": "LD Chat â€” Gizlilik Ã¶ncelikli, uÃ§tan uca ÅŸifreli masaÃ¼stÃ¼ iletiÅŸim platformu",
+  "version": "1.0.28",
+  "description": "LD Chat — Gizlilik öncelikli, uçtan uca şifreli masaüstü iletişim platformu",
   "type": "module",
   "license": "AGPL-3.0-or-later",
   "author": {

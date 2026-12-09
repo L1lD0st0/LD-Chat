@@ -188,10 +188,15 @@ mod windows_sources {
         normalize_artist(dash)
     }
 
-    fn blocked_source(aumid: &str) -> bool {
-        let id = aumid.to_lowercase();
-        ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "ld-chat", "ldchat", "tauri"]
-            .iter().any(|s| id.contains(s))
+    pub(super) fn allowed_music_source(aumid: &str) -> bool {
+        let id = aumid.trim().to_lowercase();
+        if id.is_empty() { return false; }
+        const ALLOWED: &[&str] = &[
+            "youtube_music_desktop_app", "ytmdesktop", "th-ch.youtube-music", "youtube-music",
+            "spotify", "applemusic", "appleinc.applemusicwin", "itunes",
+            "tidal", "deezer", "foobar2000", "aimp", "musicbee", "soundcloud",
+        ];
+        ALLOWED.iter().any(|needle| id.contains(needle))
     }
 
     /// Run WinRT on a dedicated MTA thread. The Tauri main thread is STA and
@@ -214,6 +219,7 @@ mod windows_sources {
             GlobalSystemMediaTransportControlsSessionManager as Manager,
             GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
         };
+        use windows::Media::MediaPlaybackType;
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 
         let manager = match Manager::RequestAsync().and_then(|op| tauri::async_runtime::block_on(op.into_future())) {
@@ -232,10 +238,10 @@ mod windows_sources {
                 .and_then(|info| info.PlaybackStatus().ok())
                 .map(|status| status == PlaybackStatus::Playing)
                 .unwrap_or(false);
-            if playing && blocked_source(&aumid) {
-                eprintln!("[activity:music] ignoring browser/webview source: {aumid}");
+            if playing && !allowed_music_source(&aumid) {
+                eprintln!("[activity:music] ignoring non-whitelisted source: {aumid}");
             }
-            playing && !blocked_source(&aumid)
+            playing && allowed_music_source(&aumid)
         });
         let Some(session) = session else {
             eprintln!("[activity:music] no allowed playing SMTC session");
@@ -246,6 +252,12 @@ mod windows_sources {
             Ok(props) => props,
             Err(err) => { eprintln!("[activity:music] media properties failed: {err:?}"); return None; }
         };
+        if let Ok(kind) = props.PlaybackType() {
+            if kind.Value().ok() == Some(MediaPlaybackType::Video) {
+                eprintln!("[activity:music] ignoring video playback");
+                return None;
+            }
+        }
         let title = props
             .Title()
             .map(|value| value.to_string())
@@ -681,6 +693,19 @@ mod tests {
         let value = windows_sources::detect_music();
         println!("LIVE_MUSIC {:?}", value);
         assert!(value.is_some(), "SMTC returned None");
+    }
+
+    #[test]
+    fn strict_music_source_whitelist() {
+        for id in [
+            "com.squirrel.youtube_music_desktop_app.youtube-music-desktop-app",
+            "Spotify.exe",
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+        ] { assert!(windows_sources::allowed_music_source(id), "{id}"); }
+        for id in [
+            "308046B0AF4A39CB", "Chrome", "MSEdge", "Zen", "OperaGX", "VLC", "", "random-unknown",
+        ] { assert!(!windows_sources::allowed_music_source(id), "{id}"); }
     }
 
     #[test]

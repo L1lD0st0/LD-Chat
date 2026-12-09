@@ -1,4 +1,4 @@
-﻿<script lang="ts">
+<script lang="ts">
   import type { EmbedResult } from '$lib/api/tauri';
   import { linkGuardStore } from '$lib/stores/linkGuard';
   import Icon from '$lib/components/ui/Icon.svelte';

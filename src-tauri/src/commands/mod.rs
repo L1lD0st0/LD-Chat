@@ -15,6 +15,7 @@ pub mod messages;
 pub mod mls;
 pub mod privacy_tools;
 pub mod embeds;
+pub mod link_cache;
 pub mod link_security;
 pub mod youtube;
 pub mod saved_accounts;

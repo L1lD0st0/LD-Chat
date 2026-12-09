@@ -25,7 +25,19 @@ use tracing_subscriber::prelude::*;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Load .env from multiple candidate locations (working directory, parent directory, executable directory).
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let dir = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+        let path = std::path::Path::new(&dir).join("com.ldchat.desktop").join("crash.log");
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "\n=== {} ===", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+            let _ = writeln!(file, "thread={:?} location={:?}\n{}", std::thread::current().name(), info.location(), info);
+            let _ = writeln!(file, "{}", std::backtrace::Backtrace::force_capture());
+            let _ = file.flush();
+        }
+    }));
+    // Load .env from multiple candidate locations.
     // Values are consumed by std::env::var readers; nothing is logged.
     dotenvy::dotenv().ok();
     dotenvy::from_path(std::path::Path::new("..").join(".env")).ok();
@@ -38,7 +50,7 @@ pub fn run() {
     init_logging();
 
     tauri::Builder::default()
-        // ── Plugins ──────────────────────────────────────────────────────────
+        // â”€â”€ Plugins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -66,7 +78,7 @@ pub fn run() {
                 }
             }
         }))
-        // ── Application State ─────────────────────────────────────────────────
+        // â”€â”€ Application State â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         .setup(|app| {
             let app_state = AppState::new(app.handle().clone())?;
             app.manage(app_state);
@@ -291,7 +303,7 @@ pub fn run() {
                 }
             });
 
-            // ── System Tray Icon Setup (Tauri v2) ──────────────────────────────
+            // â”€â”€ System Tray Icon Setup (Tauri v2) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
@@ -652,3 +664,40 @@ pub(crate) fn default_log_dir() -> std::path::PathBuf {
 
 
 
+
+
+#[cfg(test)]
+mod mojibake_guard {
+    use std::path::{Path, PathBuf};
+
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "svelte" | "ts" | "js" | "json" | "html" | "css")) {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn source_has_no_utf8_mojibake() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root");
+        let mut files = Vec::new();
+        collect(&root.join("src"), &mut files);
+        collect(&root.join("src-tauri/src"), &mut files);
+        let needles = ["\u{00c3}", "\u{00c4}", "\u{00c5}", "\u{00e2}\u{20ac}", "\u{00f0}\u{0178}", "\u{feff}"];
+        let mut bad = Vec::new();
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            for (index, line) in text.lines().enumerate() {
+                if needles.iter().any(|needle| line.contains(needle)) {
+                    bad.push(format!("{}:{}", path.display(), index + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "UTF-8 mojibake found: {bad:?}");
+    }
+}

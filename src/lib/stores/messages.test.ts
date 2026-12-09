@@ -1,4 +1,4 @@
-﻿import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { mergeMessages, type Message } from './messages';
 
 const now = Date.now() / 1000;

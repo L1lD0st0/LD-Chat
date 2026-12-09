@@ -1,7 +1,7 @@
 [package]
 name = "ld-chat"
-version = "1.0.27"
-description = "LD Chat â€” Privacy-first desktop communication platform"
+version = "1.0.28"
+description = "LD Chat — Privacy-first desktop communication platform"
 authors = ["LD Apps"]
 license = "AGPL-3.0-or-later"
 edition = "2021"
@@ -48,7 +48,7 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# â”€â”€ Cryptography (zero custom crypto â€” audited libs only) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Cryptography (zero custom crypto — audited libs only) ───────────────────
 ring = "0.17"                          # AES-256-GCM, HKDF, SHA-2, random
 ed25519-dalek = { version = "2", features = ["rand_core", "serde"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "serde"] }
@@ -66,7 +66,7 @@ hex = "0.4"
 # â”€â”€ MLS Group E2EE (RFC 9420) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # openmls 0.8 depends on openmls_traits 0.5; provider crates must match that
 # trait version. The hpke-rs 0.6 chain replaces the vulnerable 0.2 chain
-# (RUSTSEC-2026-0069..0072 â€” KDF/nonce-reuse advisories).
+# (RUSTSEC-2026-0069..0072 — KDF/nonce-reuse advisories).
 openmls = "0.8.1"
 openmls_rust_crypto = "0.5.1"
 openmls_basic_credential = "0.5.0"

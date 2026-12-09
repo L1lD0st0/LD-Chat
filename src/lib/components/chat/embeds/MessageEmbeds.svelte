@@ -23,6 +23,7 @@
 
   const CACHE_TTL = 15 * 60 * 1000;
   const cache = new Map<string, { at: number; embed: EmbedResult }>();
+  const inflight = new Map<string, Promise<EmbedResult>>();
   let items = $state<Item[]>([]);
   let lastContent = '';
 
@@ -60,7 +61,13 @@
       const timeout = new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error('embed timeout')), 6000),
       );
-      const embed = await Promise.race([privacyToolsApi.resolveEmbed(url), timeout]);
+      let pending = inflight.get(url);
+      if (!pending) {
+        pending = privacyToolsApi.resolveEmbed(url);
+        inflight.set(url, pending);
+        void pending.finally(() => inflight.delete(url)).catch(() => {});
+      }
+      const embed = await Promise.race([pending, timeout]);
       if (embed.blocked || embed.empty) {
         // No usable metadata: silently keep/hide the card, never show an error box.
         patch(url, (item) => ({ ...item, embed: item.embed, unknown: false, error: false, loading: false }));

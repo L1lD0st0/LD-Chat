@@ -185,6 +185,8 @@
       '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3"/>',
     film:
       '<rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/><line x1="2" y1="7" x2="7" y2="7"/><line x1="2" y1="17" x2="7" y2="17"/><line x1="17" y1="17" x2="22" y2="17"/><line x1="17" y1="7" x2="22" y2="7"/>',
+    gamepad:
+      '<path d="M6 11h4m-2-2v4m6 0h.01M18 13h.01M6 7h12a4 4 0 0 1 4 4v3a3 3 0 0 1-5.2 2.1L15 14H9l-1.8 2.1A3 3 0 0 1 2 14v-3a4 4 0 0 1 4-4z"/>',
     music:
       '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
     droplet:

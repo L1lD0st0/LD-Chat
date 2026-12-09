@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use tauri::State;
 use url::Url;
 
 use super::link_security::{static_scan, ThreatLevel};
 use crate::error::VeilError;
+use crate::state::AppState;
+use super::link_cache;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -510,8 +513,19 @@ async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
 }
 
 #[tauri::command]
-pub async fn resolve_embed(url: String) -> Result<EmbedResult, VeilError> {
+pub async fn resolve_embed(url: String, state: State<'_, AppState>) -> Result<EmbedResult, VeilError> {
     let raw = url.trim();
+    {
+        let db = state.db.read().await;
+        if let Some((payload, cached_at)) = link_cache::read(&db, link_cache::EMBED_TABLE, raw) {
+            if let Ok(card) = serde_json::from_str::<EmbedResult>(&payload) {
+                let ttl = if card.kind == "kick" || card.kind == "twitch" { 300 } else { 14 * 24 * 60 * 60 };
+                if link_cache::unix_now() - cached_at <= ttl {
+                    return Ok(card);
+                }
+            }
+        }
+    }
     let verdict = static_scan(raw);
     if verdict.level == ThreatLevel::Dangerous {
         return Ok(EmbedResult { kind: "blocked".into(), url: raw.into(), blocked: true, ..Default::default() });
@@ -544,6 +558,10 @@ pub async fn resolve_embed(url: String) -> Result<EmbedResult, VeilError> {
         empty(raw, "web")
     };
     cache_put(raw, &result);
+    if !result.empty && !result.blocked {
+        let db = state.db.read().await;
+        let _ = link_cache::write(&db, link_cache::EMBED_TABLE, raw, &serde_json::to_string(&result).unwrap_or_default(), &result.kind);
+    }
     Ok(result)
 }
 
@@ -551,44 +569,10 @@ pub async fn resolve_embed(url: String) -> Result<EmbedResult, VeilError> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    #[ignore]
-    async fn live_embed_check() {
-        for url in [
-            "https://kick.com/",
-            "https://kick.com/lildosto",
-            "https://www.youtube.com/@Lil_Dosto",
-            "https://ttmadethat.shop/",
-            "https://www.instagram.com/l1ld0st0/",
-            "https://www.instagram.com/reels/Dgrv5FARyTL/",
-        ] {
-            match resolve_embed(url.into()).await {
-                Ok(v) => println!("LIVE {url} | type={} | title={:?} | image={} | embed={:?} | empty={}", v.kind, v.title, v.image.is_some(), v.embed_url, v.empty),
-                Err(e) => println!("LIVE {url} | ERROR {e}"),
-            }
-        }
-    }
-
     #[test]
     fn detects_youtube_and_start() {
         let url = Url::parse("https://youtu.be/PpojKEO9RU0?t=42").unwrap();
         assert_eq!(parse_youtube(&url), Some(("PpojKEO9RU0".into(), 42)));
-    }
-
-    #[tokio::test]
-    #[ignore]
-    async fn live_embeds_resolve_examples() {
-        for url in [
-            "https://www.youtube.com/watch?v=PpojKEO9RU0",
-            "https://store.steampowered.com/app/730/CSGO/",
-            "https://github.com/rust-lang/rust",
-            "https://example.com/",
-        ] {
-            match resolve_embed(url.into()).await {
-                Ok(v) => println!("LIVE {} => kind={} title={} video={} image={} empty={}", url, v.kind, v.title, v.video_url.is_some(), v.image.is_some(), v.empty),
-                Err(e) => println!("LIVE {} => ERROR {e}", url),
-            }
-        }
     }
 
     #[test]

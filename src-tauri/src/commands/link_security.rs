@@ -7,6 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::VeilError;
+use crate::state::AppState;
+use super::link_cache;
+use tauri::State;
 use std::net::IpAddr;
 use url::{Host, Url};
 
@@ -249,7 +252,16 @@ fn scan_key() -> &'static str {
 /// Phase 2: ask the Turkey-hosted zero-log scanner to resolve redirects and
 /// check live threat feeds. No URL is ever logged by the service.
 #[tauri::command]
-pub async fn scan_link_online(url: String) -> Result<OnlineScanResult, VeilError> {
+pub async fn scan_link_online(url: String, state: State<'_, AppState>) -> Result<OnlineScanResult, VeilError> {
+    {
+        let db = state.db.read().await;
+        if let Some((payload, at)) = link_cache::read(&db, link_cache::VERDICT_TABLE, &url) {
+            if let Ok(cached) = serde_json::from_str::<OnlineScanResult>(&payload) {
+                let ttl = if cached.status == "clean" || cached.status == "malicious" { 30 * 86400 } else { 3600 };
+                if link_cache::unix_now() - at <= ttl { return Ok(cached); }
+            }
+        }
+    }
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         .user_agent("LD-Chat-LinkScan/1.0")
@@ -289,8 +301,21 @@ pub async fn open_external_url(url: String, app: tauri::AppHandle) -> Result<(),
 }
 
 #[tauri::command]
-pub fn scan_link(url: String) -> LinkVerdict {
-    static_scan(&url)
+pub fn scan_link(url: String, state: State<'_, AppState>) -> LinkVerdict {
+    let verify = || {
+        let db = state.db.try_read().ok()?;
+        let (payload, at) = link_cache::read(&db, link_cache::VERDICT_TABLE, &url)?;
+        let verdict: LinkVerdict = serde_json::from_str(&payload).ok()?;
+        let ttl = if verdict.level == ThreatLevel::Unknown { 3600 } else { 30 * 86400 };
+        (link_cache::unix_now() - at <= ttl).then_some(verdict)
+    };
+    if let Some(hit) = verify() { return hit; }
+    let verdict = static_scan(&url);
+    let level = match verdict.level { ThreatLevel::Safe => "safe", ThreatLevel::Unknown => "unknown", ThreatLevel::Dangerous => "dangerous" };
+    if let Ok(db) = state.db.try_read() {
+        let _ = link_cache::write(&db, link_cache::VERDICT_TABLE, &url, &serde_json::to_string(&verdict).unwrap_or_default(), level);
+    }
+    verdict
 }
 
 #[cfg(test)]

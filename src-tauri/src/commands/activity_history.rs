@@ -316,6 +316,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn live_summary_old_db_check() {
+        let src = std::path::Path::new(&std::env::var("APPDATA").unwrap()).join("com.ldchat.desktop/ldchat.db");
+        let copy = std::env::temp_dir().join("ldchat-live-crash-copy.db");
+        let _ = std::fs::copy(&src, &copy);
+        let db = Database::open(&copy).unwrap();
+        let summary = summary_snapshot(&db);
+        println!("LIVE_SUMMARY games={} tracks={}", summary.recent_games.len(), summary.recent_tracks.len());
+        drop(db); let _ = std::fs::remove_file(copy);
+    }
+
+    #[test]
     fn summary_handles_turkish_names_and_null_play_count() {
         let (db, path) = test_db();
         db.execute("CREATE TABLE activity_games (game_key TEXT PRIMARY KEY,name TEXT NOT NULL,total_seconds INTEGER NOT NULL DEFAULT 0,last_played_at INTEGER NOT NULL DEFAULT 0,cover_url TEXT)", []).unwrap();
