@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { authStore } from '$lib/stores/auth';
-  import { cryptoApi, identityApi, privacyToolsApi, type ActivitySummary } from '$lib/api/tauri';
+  import { cryptoApi, identityApi, privacyToolsApi, socialApi, type ActivitySummary } from '$lib/api/tauri';
   import { formatFingerprint } from '$lib/crypto/verify';
   import { toastStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
@@ -50,6 +50,8 @@
   let mediaPickerMode = $state<'avatar' | 'banner' | null>(null);
   let gifPickerOpen = $state<'avatar' | 'banner' | null>(null);
   let savingGradient = $state(false);
+  let editing = $state<'name' | 'username' | 'bio' | null>(null);
+  let linkCopied = $state(false);
 
   const auth = $derived($authStore);
   const identity = $derived(auth.identity);
@@ -96,8 +98,24 @@
     return privacyShield.isSecretRevealed('fingerprint');
   });
 
+  async function copyProfileLink() {
+    if (!identity?.username) return;
+    await copyText(`https://ttmadethat.shop/u/${identity.username}`, 'Profil bağlantısı');
+    linkCopied = true;
+    setTimeout(() => (linkCopied = false), 1800);
+  }
+
   onMount(async () => {
     void privacyToolsApi.getActivitySummary().then((summary) => { activitySummary = summary; }).catch(() => {});
+    if (identity?.id) {
+      void socialApi.getUserProfile(identity.id).then((full) => {
+        if (full.bio && full.bio !== committedBio && editing !== 'bio') {
+          committedBio = full.bio;
+          bioDraft = full.bio;
+          authStore.updateIdentity({ bio: full.bio });
+        }
+      }).catch(() => {});
+    }
     try {
       const device = await identityApi.getDeviceInfo();
       deviceName = device.name;
@@ -470,22 +488,58 @@
           </button>
         </div>
 
-        {#if identity?.avatarHash}
-          <button class="veil-avatar-remove" type="button" onclick={removeAvatar} disabled={avatarBusy} title="Avatarı kaldır" aria-label="Avatarı kaldır">
-            <Icon name="x" size={11} />
-          </button>
-        {/if}
       </div>
 
       <div class="veil-profile-info">
-        <div class="veil-profile-name">{identity?.displayName ?? '—'}</div>
-        <div class="veil-profile-username">@{identity?.username ?? '…'}</div>
+        {#if editing === 'name'}
+          <div class="inline-edit-row">
+            <input class="inline-input" bind:value={nameDraft} maxlength={32}
+              onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void saveDisplayName().then(() => { if (!nameError) editing = null; }); } if (e.key === 'Escape') { nameDraft = committedName; editing = null; } }} />
+            <button class="inline-ok" type="button" onclick={() => void saveDisplayName().then(() => { if (!nameError) editing = null; })}><Icon name="check" size={13} /></button>
+            <button class="inline-cancel" type="button" onclick={() => { nameDraft = committedName; editing = null; }}><Icon name="x" size={13} /></button>
+          </div>
+        {:else}
+          <button class="inline-name" type="button" onclick={() => (editing = 'name')} title="Görünen adı düzenle">
+            <span>{nameDraft || identity?.displayName || 'Görünen Ad'}</span><Icon name="edit" size={12} />
+          </button>
+        {/if}
+        {#if nameError}<p class="inline-error">{nameError}</p>{/if}
+
+        {#if editing === 'username'}
+          <div class="inline-edit-row">
+            <input class="inline-input inline-username" bind:value={usernameDraft} maxlength={32}
+              onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void saveUsername().then(() => { if (!usernameError && usernameAvailable !== false) editing = null; }); } if (e.key === 'Escape') { usernameDraft = committedUsername; editing = null; } }} />
+            <button class="inline-ok" type="button" onclick={() => void saveUsername().then(() => { if (!usernameError && usernameAvailable !== false) editing = null; })}><Icon name="check" size={13} /></button>
+            <button class="inline-cancel" type="button" onclick={() => { usernameDraft = committedUsername; editing = null; }}><Icon name="x" size={13} /></button>
+          </div>
+        {:else}
+          <div class="inline-username-row">
+            <button class="inline-username" type="button" onclick={() => (editing = 'username')} title="Kullanıcı adını düzenle">@{usernameDraft || identity?.username || 'kullanıcı'}</button>
+            <button class="inline-copy" type="button" onclick={copyProfileLink} title="Profil bağlantısını kopyala" aria-label="Profil bağlantısını kopyala">
+              <Icon name={linkCopied ? 'check' : 'copy'} size={12} />
+            </button>
+          </div>
+        {/if}
+        {#if checkingUsername}<p class="inline-hint">Kullanıcı adı kontrol ediliyor…</p>{:else if usernameAvailable === true && !usernameUnchanged}<p class="inline-hint ok">Bu kullanıcı adı kullanılabilir</p>{:else if usernameAvailable === false}<p class="inline-error">Bu kullanıcı adı kullanılıyor</p>{/if}
+        {#if usernameError}<p class="inline-error">{usernameError}</p>{/if}
+
+        {#if editing === 'bio'}
+          <textarea class="inline-bio-input" bind:value={bioDraft} maxlength={200} rows={3} placeholder="Kendinden kısaca bahset..."></textarea>
+          <div class="inline-bio-actions">
+            <span>{bioDraft.length}/200</span>
+            <button class="inline-ok" type="button" onclick={() => void saveBio().then(() => { if (!bioTooLong) editing = null; })} disabled={savingBio || bioTooLong}><Icon name="check" size={13} /></button>
+            <button class="inline-cancel" type="button" onclick={() => { bioDraft = committedBio; editing = null; }}><Icon name="x" size={13} /></button>
+          </div>
+        {:else}
+          <button class="inline-bio" type="button" onclick={() => (editing = 'bio')} title="Hakkımda düzenle">
+            {#if bioDraft}<span class="inline-bio-text">{bioDraft}</span>{:else}<span class="inline-placeholder">Kendinden kısaca bahset...</span>{/if}
+            <Icon name="edit" size={11} />
+          </button>
+        {/if}
       </div>
+      <ProfileActivityShowcase summary={activitySummary} />
     </div>
   </div>
-
-  {#if bioDraft}<p class="account-preview-bio">{bioDraft}</p>{/if}
-  <ProfileActivityShowcase summary={activitySummary} />
   </div>
 
   <div class="account-edit-col">
@@ -537,116 +591,9 @@
         {/each}
       </div>
     </div>
-    <div class="veil-settings-row veil-settings-row-stack">
-      <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="display-name-input">Görünen Ad</label>
-        <p class="veil-settings-row-desc">Başkalarının senin için gördüğü ad.</p>
-      </div>
-      <form class="veil-displayname-form" onsubmit={handleSubmit}>
-        <input
-          id="display-name-input"
-          class="veil-input"
-          class:error={!!nameError}
-          type="text"
-          bind:value={nameDraft}
-          placeholder="Görünen ad"
-          maxlength={32}
-          autocomplete="off"
-          required
-          disabled={!identity}
-        />
-        <button
-          class="btn btn-primary"
-          type="submit"
-          disabled={!identity || savingName || nameUnchanged}
-        >
-          {savingName ? 'Kaydediliyor…' : 'Kaydet'}
-        </button>
-      </form>
-      {#if nameError}<p class="veil-form-error" role="alert">{nameError}</p>{/if}
-    </div>
-    <div class="veil-settings-row veil-settings-row-stack">
-      <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="username-input">Benzersiz Kullanıcı Adı (@kullaniciadi)</label>
-        <p class="veil-settings-row-desc">Benzersiz kimlik adın (arkadaş ekleme ve etiketlemeler için kullanılır).</p>
-      </div>
-      <form class="veil-displayname-form" onsubmit={(e) => { e.preventDefault(); saveUsername(); }}>
-        <input
-          id="username-input"
-          class="veil-input"
-          class:error={!!usernameError || usernameAvailable === false}
-          class:success={usernameAvailable === true && !usernameUnchanged}
-          type="text"
-          bind:value={usernameDraft}
-          placeholder="Kullanıcı adı (ör. aegis)"
-          minlength={3}
-          maxlength={32}
-          autocomplete="off"
-          required
-          disabled={!identity}
-        />
-        <button
-          class="btn btn-primary"
-          type="submit"
-          disabled={!identity || savingUsername || usernameUnchanged || usernameAvailable === false || checkingUsername}
-        >
-          {savingUsername ? 'Kaydediliyor…' : 'Kaydet'}
-        </button>
-      </form>
-      {#if checkingUsername}
-        <p class="veil-form-hint veil-checking"><span class="veil-spinner veil-spinner-xs"></span> Kullanıcı adı kontrol ediliyor…</p>
-      {:else if usernameAvailable === true && !usernameUnchanged}
-        <p class="veil-form-hint veil-available">✓ Bu kullanıcı adı kullanılabilir</p>
-      {:else if usernameAvailable === false && !usernameUnchanged}
-        <p class="veil-form-error" role="alert">✕ Bu kullanıcı adı başka birisi tarafından kullanılıyor</p>
-      {/if}
-      {#if usernameError}<p class="veil-form-error" role="alert">{usernameError}</p>{/if}
-    </div>
-    {#if identity?.username}
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Profil Bağlantısı</div>
-          <div class="veil-settings-row-desc">Arkadaşlarınla paylaşarak seni kolayca eklemelerini sağla.</div>
-        </div>
-        <button
-          class="btn btn-secondary btn-sm"
-          type="button"
-          onclick={() => copyText(`https://ttmadethat.shop/u/${identity.username}`, 'Profil bağlantısı')}
-        >
-          <Icon name="copy" size={14} />
-          ttmadethat.shop/u/{identity.username}
-        </button>
-      </div>
-    {/if}
-    <div class="veil-settings-row veil-settings-row-stack">
-      <div class="veil-settings-row-info">
-        <label class="veil-settings-row-label" for="bio-input">Hakkımda</label>
-        <p class="veil-settings-row-desc">Profilinde görünecek kısa bir tanıtım (en fazla 200 karakter).</p>
-      </div>
-      <textarea
-        id="bio-input"
-        class="veil-input veil-bio-input"
-        bind:value={bioDraft}
-        rows={3}
-        maxlength={200}
-        placeholder="Örn: Gizlilik meraklısı, kahve bağımlısı ☕"
-        disabled={!identity}
-      ></textarea>
-      <div class="veil-bio-actions">
-        <span class="veil-bio-count" class:over={bioTooLong}>{bioDraft.length}/200</span>
-        <button
-          class="btn btn-primary btn-sm"
-          type="button"
-          onclick={saveBio}
-          disabled={!identity || savingBio || bioUnchanged || bioTooLong}
-        >
-          {savingBio ? 'Kaydediliyor…' : 'Kaydet'}
-        </button>
-      </div>
     </div>
   </div>
     </div>
-  </div>
 
   <details class="veil-accordion" id="account-device" style="margin-bottom: var(--space-5);">
     <summary class="veil-accordion-summary">
@@ -841,9 +788,9 @@
   }
   .veil-profile-hero-banner {
     width: 100%;
-    height: 160px;
+    height: 144px;
     aspect-ratio: 3 / 1;
-    max-height: 160px;
+    max-height: 144px;
     position: relative;
     background:
       radial-gradient(120% 160% at 15% 0%, var(--veil-brand-subtle), transparent 55%),
@@ -956,34 +903,14 @@
     box-shadow: var(--shadow-lg);
   }
   .veil-profile-info { min-width: 0; }
-  .veil-profile-name {
-    font-size: var(--text-xl);
-    font-weight: 700;
-    letter-spacing: var(--tracking-tight);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .veil-profile-username {
-    font-family: var(--font-mono);
-    font-size: var(--text-sm);
-    color: var(--veil-text-muted);
-    margin-top: 2px;
-  }
 
   .veil-settings-row-stack { flex-direction: column; align-items: stretch; gap: var(--space-3); }
-  .veil-displayname-form { display: flex; gap: var(--space-3); }
-  .veil-displayname-form .veil-input { flex: 1; min-width: 0; }
-  .veil-input.success { border-color: var(--veil-success); }
-  .veil-form-hint.veil-available { color: var(--veil-success); font-size: var(--text-xs); font-weight: 600; margin-top: 2px; }
-  .veil-form-hint.veil-checking { color: var(--veil-text-muted); font-size: var(--text-xs); margin-top: 2px; display: inline-flex; align-items: center; gap: 6px; }
-  .veil-spinner-xs { width: 12px; height: 12px; border-width: 1.5px; }
 
   .veil-avatar-edit {
     position: relative;
     z-index: var(--z-sidebar);
     flex-shrink: 0;
-    margin-top: -44px;
+    margin-top: -48px;
   }
   .veil-avatar-edit-btn {
     position: absolute;
@@ -1002,15 +929,6 @@
   .veil-avatar-edit:hover .veil-avatar-edit-btn { opacity: 1; }
   .veil-avatar-edit-btn:disabled { cursor: wait; }
 
-  .veil-bio-input { resize: vertical; min-height: 72px; }
-  .veil-bio-actions {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-3);
-  }
-  .veil-bio-count { font-size: var(--text-xs); color: var(--veil-text-muted); font-variant-numeric: tabular-nums; }
-  .veil-bio-count.over { color: var(--veil-danger); }
 
   .veil-profile-hero.has-gradient:not(.tone-light) .veil-profile-hero-top :global(.veil-avatar) {
     border-color: rgba(15, 23, 42, 0.72);
@@ -1020,12 +938,6 @@
   }
   .veil-profile-hero.tone-light .veil-profile-hero-top :global(.veil-avatar) {
     border-color: rgba(255, 255, 255, 0.85);
-  }
-  .veil-profile-hero.tone-light .veil-profile-name {
-    color: #111827;
-  }
-  .veil-profile-hero.tone-light .veil-profile-username {
-    color: #374151;
   }
 
   .veil-gradient-head {
@@ -1046,12 +958,12 @@
   }
   .veil-gradient-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(38px, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
   }
   .veil-gradient-swatch {
     width: 100%;
-    height: 36px;
+    height: 40px;
     border-radius: var(--radius-lg);
     border: 2px solid rgba(255, 255, 255, 0.14);
     cursor: pointer;
@@ -1081,10 +993,31 @@
 
   .account-columns {
     display: grid;
-    grid-template-columns: 320px minmax(0, 1fr);
-    gap: 18px;
+    grid-template-columns: minmax(0, 1fr) 220px;
+    gap: 20px;
     align-items: start;
   }
   .account-edit-col { min-width: 0; }
   .account-preview-col { width: 100%; min-width: 0; }
+
+  .inline-name { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: inherit; font-size: var(--text-xl); font-weight: 700; padding: 0; cursor: pointer; text-align: left; }
+  .inline-name :global(svg) { opacity: 0; transition: opacity .15s ease; }
+  .inline-name:hover :global(svg) { opacity: .7; }
+  .inline-edit-row { display: flex; align-items: center; gap: 5px; }
+  .inline-input { min-width: 0; flex: 1; height: 30px; border-radius: 7px; border: 1px solid var(--veil-border-strong); background: rgba(0,0,0,.25); color: inherit; padding: 0 8px; font: inherit; font-size: 14px; }
+  .inline-username { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; border: 0; background: transparent; color: inherit; opacity: .8; padding: 0; cursor: pointer; text-align: left; }
+  .inline-username-row { display: flex; align-items: center; gap: 5px; }
+  .inline-copy, .inline-ok, .inline-cancel { width: 26px; height: 26px; border-radius: 6px; border: 1px solid rgba(255,255,255,.14); background: rgba(0,0,0,.2); color: inherit; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; }
+  .inline-ok { color: var(--veil-brand); }
+  .inline-cancel:hover { color: #ef4444; }
+  .inline-bio { display: flex; align-items: flex-start; gap: 6px; width: 100%; margin-top: 7px; padding: 0; border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+  .inline-bio-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.45; opacity: .88; }
+  .inline-placeholder { font-size: 12px; opacity: .5; }
+  .inline-bio :global(svg) { margin-top: 3px; opacity: 0; }
+  .inline-bio:hover :global(svg) { opacity: .65; }
+  .inline-bio-input { width: 100%; margin-top: 7px; resize: vertical; min-height: 62px; border-radius: 8px; border: 1px solid var(--veil-border-strong); background: rgba(0,0,0,.25); color: inherit; padding: 7px 8px; font: inherit; font-size: 12px; }
+  .inline-bio-actions { display: flex; align-items: center; justify-content: flex-end; gap: 5px; margin-top: 4px; font-size: 10px; opacity: .8; }
+  .inline-error { margin: 2px 0 0; font-size: 10px; color: #f87171; }
+  .inline-hint { margin: 2px 0 0; font-size: 10px; opacity: .65; }
+  .inline-hint.ok { color: var(--veil-brand); }
 </style>
