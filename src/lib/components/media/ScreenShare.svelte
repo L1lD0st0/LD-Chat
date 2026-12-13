@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
-  import type { Participant, Room, Track as TrackType } from 'livekit-client';
+  import type { Participant, RemoteTrackPublication, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
   import Icon from '../ui/Icon.svelte';
 
   let {
@@ -35,13 +36,17 @@
     onToggleFullscreen?: () => void;
   } = $props();
 
+  const media = $derived($mediaStore);
   let containerEl = $state<HTMLDivElement | null>(null);
   let videoEl = $state<HTMLVideoElement | null>(null);
   // Track identity guard: attach only when the real track SID changes, so
   // speaking/volume/participant updates never detach→re-attach (black frame).
   let attachedSid: string | null = null;
   let attachedTrackRef: TrackType | null = null;
+  let subscribeRequestedSid: string | null = null;
+  let subscribeRetry: { sid: string; timer: ReturnType<typeof setTimeout> } | null = null;
   let isSharingActive = $state(false);
+  let streamPaused = $state(false);
   let hasScreenAudio = $state(false);
   let streamVolume = $state(100);
   let localNativeFullscreen = $state(false);
@@ -69,6 +74,31 @@
     }
   }
 
+  function clearSubscribeRetry() {
+    if (subscribeRetry) {
+      clearTimeout(subscribeRetry.timer);
+      subscribeRetry = null;
+    }
+  }
+
+  function syncScreenSubscriberQuality(pub: TrackPublication | undefined) {
+    if (!pub || isLocal || !pub.isSubscribed || pub.isMuted) return;
+    const remotePub = pub as RemoteTrackPublication;
+    if (typeof remotePub.setVideoQuality === 'function') {
+      try {
+        const desired = resolveSubscriberVideoQuality({
+          focused,
+          compact,
+          isPiP: false,
+          viewerDataSaver: media.viewerDataSaver,
+          connectionQuality: media.connectionQuality,
+          isScreenShare: true,
+        });
+        remotePub.setVideoQuality(desired);
+      } catch { /* best effort */ }
+    }
+  }
+
   // Keep optional stage props accepted for caller compatibility when stage-level strip controls handle visibility.
   $effect(() => {
     void hideOthers;
@@ -78,6 +108,7 @@
 
   onDestroy(() => {
     clearClickTimer();
+    clearSubscribeRetry();
   });
 
   $effect(() => {
@@ -149,16 +180,53 @@
   });
 
   $effect(() => {
+    void isSharingActive;
+    void focused;
+    void compact;
+    void media.viewerDataSaver;
+    void media.connectionQuality;
+    if (isLocal || !participant) return;
+    syncScreenSubscriberQuality(participant.getTrackPublication(Track.Source.ScreenShare));
+  });
+
+  $effect(() => {
     const el = videoEl;
     const p = participant;
     const currentRoom = room;
     if (!el || !p) {
       isSharingActive = false;
+      streamPaused = false;
       hasScreenAudio = false;
+      clearSubscribeRetry();
       return;
     }
     const tryAttach = () => {
       const pub = p.getTrackPublication(Track.Source.ScreenShare);
+      if (!pub) {
+        subscribeRequestedSid = null;
+        clearSubscribeRetry();
+      } else if (!isLocal && !pub.isSubscribed && !pub.isMuted && pub.trackSid !== subscribeRequestedSid) {
+        subscribeRequestedSid = pub.trackSid;
+        (pub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+        clearSubscribeRetry();
+        const retryPub = pub;
+        const delays = [1500, 3000, 5000];
+        const scheduleRetry = (attempt: number) => {
+          if (attempt >= delays.length) return;
+          subscribeRetry = {
+            sid: retryPub.trackSid,
+            timer: setTimeout(() => {
+              subscribeRetry = null;
+              if (!retryPub.isSubscribed && !retryPub.isMuted) {
+                (retryPub as unknown as { setSubscribed?: (v: boolean) => void }).setSubscribed?.(true);
+                scheduleRetry(attempt + 1);
+              }
+            }, delays[attempt]),
+          };
+        };
+        scheduleRetry(0);
+      }
+
       const track = pub?.track ?? null;
       const canAttach = Boolean(
         track &&
@@ -166,6 +234,8 @@
         track.kind === Track.Kind.Video
       );
       isSharingActive = canAttach;
+      streamPaused = Boolean(!isLocal && track && (track as { streamState?: string }).streamState === Track.StreamState.Paused);
+      if (canAttach) syncScreenSubscriberQuality(pub);
 
       // Track whether remote participant is publishing ScreenShareAudio
       // (audio playback is centrally attached in mediaStore — never double-attach here)
@@ -223,6 +293,7 @@
       currentRoom.on(RoomEvent.TrackUnsubscribed, tryAttach);
       currentRoom.on(RoomEvent.LocalTrackPublished, tryAttach);
       currentRoom.on(RoomEvent.LocalTrackUnpublished, tryAttach);
+      currentRoom.on(RoomEvent.TrackStreamStateChanged, tryAttach);
     }
 
     const onFullscreenChange = () => {
@@ -246,6 +317,7 @@
         currentRoom.off(RoomEvent.TrackUnsubscribed, tryAttach);
         currentRoom.off(RoomEvent.LocalTrackPublished, tryAttach);
         currentRoom.off(RoomEvent.LocalTrackUnpublished, tryAttach);
+        currentRoom.off(RoomEvent.TrackStreamStateChanged, tryAttach);
       }
       if (!onToggleFullscreen) {
         document.removeEventListener('fullscreenchange', onFullscreenChange);
@@ -366,6 +438,11 @@
   ></video>
 
   {#if isSharingActive}
+    {#if streamPaused && !isLocal}
+      <div class="veil-screen-paused-pill" role="status">
+        Bağlantı zayıf — yayın duraklatıldı
+      </div>
+    {/if}
     {#if focused}
       <!-- Focused primary stage overlay -->
       <div class="veil-screen-overlay">
@@ -612,6 +689,23 @@
 
   .veil-screen-video.hidden {
     display: none;
+  }
+
+  .veil-screen-paused-pill {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: var(--z-base);
+    padding: 6px 12px;
+    border-radius: 9999px;
+    background: rgba(10, 12, 20, 0.86);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+    font-size: 12px;
+    font-weight: 600;
+    pointer-events: none;
+    backdrop-filter: blur(8px);
   }
 
   .veil-screen-overlay {

@@ -138,15 +138,42 @@ fn unescape_html_entities(input: &str) -> String {
 pub(crate) fn extract_html_meta(
     html: &str,
 ) -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+    static TITLE_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)<title[^>]*>([^<]+)</title>").ok()
+    });
+    static META_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)<meta\s+[^>]*>").ok()
+    });
+    static LINK_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)<link\s+[^>]*>"#).ok()
+    });
+    static ATTR_PROPERTY_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)property\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()
+    });
+    static ATTR_NAME_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()
+    });
+    static ATTR_ITEMPROP_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)itemprop\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()
+    });
+    static ATTR_CONTENT_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)content\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()
+    });
+    static ATTR_REL_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)rel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()
+    });
+    static ATTR_HREF_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()
+    });
+
     let mut title = None;
     let mut description = None;
     let mut image = None;
     let mut site_name = None;
     let mut favicon = None;
 
-    let extract_attr = |tag: &str, attr: &str| -> Option<String> {
-        let pattern = format!(r#"(?i){}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#, regex::escape(attr));
-        let re = regex::Regex::new(&pattern).ok()?;
+    let extract_with = |tag: &str, re_opt: Option<&regex::Regex>| -> Option<String> {
+        let re = re_opt?;
         if let Some(c) = re.captures(tag) {
             let val = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)).map(|m| m.as_str().trim())?;
             if !val.is_empty() {
@@ -156,7 +183,7 @@ pub(crate) fn extract_html_meta(
         None
     };
 
-    if let Ok(re) = regex::Regex::new(r"(?i)<title[^>]*>([^<]+)</title>") {
+    if let Some(re) = TITLE_RE.as_ref() {
         if let Some(cap) = re.captures(html) {
             let raw_title = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
             if !raw_title.is_empty() {
@@ -165,13 +192,13 @@ pub(crate) fn extract_html_meta(
         }
     }
 
-    if let Ok(re) = regex::Regex::new(r"(?i)<meta\s+[^>]*>") {
+    if let Some(re) = META_RE.as_ref() {
         for cap in re.find_iter(html) {
             let tag = cap.as_str();
-            let prop = extract_attr(tag, "property")
-                .or_else(|| extract_attr(tag, "name"))
-                .or_else(|| extract_attr(tag, "itemprop"));
-            let content = extract_attr(tag, "content");
+            let prop = extract_with(tag, ATTR_PROPERTY_RE.as_ref())
+                .or_else(|| extract_with(tag, ATTR_NAME_RE.as_ref()))
+                .or_else(|| extract_with(tag, ATTR_ITEMPROP_RE.as_ref()));
+            let content = extract_with(tag, ATTR_CONTENT_RE.as_ref());
             if let (Some(p), Some(c)) = (prop, content) {
                 let p_lower = p.to_lowercase();
                 if (p_lower == "og:title" || p_lower == "twitter:title")
@@ -197,12 +224,12 @@ pub(crate) fn extract_html_meta(
         }
     }
 
-    if let Ok(re) = regex::Regex::new(r#"(?i)<link\s+[^>]*>"#) {
+    if let Some(re) = LINK_RE.as_ref() {
         for cap in re.find_iter(html) {
             let tag = cap.as_str();
-            let rel = extract_attr(tag, "rel").unwrap_or_default().to_lowercase();
+            let rel = extract_with(tag, ATTR_REL_RE.as_ref()).unwrap_or_default().to_lowercase();
             if rel.contains("icon") {
-                if let Some(href) = extract_attr(tag, "href") {
+                if let Some(href) = extract_with(tag, ATTR_HREF_RE.as_ref()) {
                     favicon = Some(href);
                     break;
                 }

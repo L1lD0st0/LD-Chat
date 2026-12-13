@@ -30,6 +30,9 @@ pub const API_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// Storage object transfers (encrypted file upload/download) legitimately take
 /// longer than a JSON control-plane call; they opt into this per request.
 pub const STORAGE_TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Per-attempt timeout for probing storage download endpoints so fallback chains
+/// never block the UI for multiple 120s windows.
+pub const STORAGE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Content type for a storage object path. `avatars`/`banners` buckets only
 /// accept image MIME types, so uploads that are stored as images must declare
@@ -491,54 +494,47 @@ impl ApiClient {
     /// Supports public buckets (avatars, banners, space icons) and authenticated buckets.
     pub async fn download_blob(&self, path: &str) -> VeilResult<Vec<u8>> {
         let clean_path = path.trim_start_matches('/');
-        
-        // 1. Try public storage endpoint (standard for avatars, banners, attachments)
-        let public_url = format!("{}/storage/v1/object/public/{}", self.base_url, clean_path);
-        let resp = self.client
-            .get(&public_url)
-            .header("apikey", &self.anon_key)
-            .header("Authorization", self.auth_header())
-            .timeout(STORAGE_TRANSFER_TIMEOUT)
-            .send()
-            .await;
+        let has_token = self.access_token.as_deref().is_some_and(|t| !t.is_empty());
 
-        if let Ok(r) = resp {
-            if r.status().is_success() {
-                if let Ok(bytes) = r.bytes().await {
-                    return Ok(bytes.to_vec());
+        let mut endpoints: Vec<String> = Vec::with_capacity(3);
+        if has_token {
+            endpoints.push(format!("{}/storage/v1/object/authenticated/{}", self.base_url, clean_path));
+        }
+        endpoints.push(format!("{}/storage/v1/object/public/{}", self.base_url, clean_path));
+        endpoints.push(format!("{}/storage/v1/object/{}", self.base_url, clean_path));
+
+        let mut last_err: Option<VeilError> = None;
+        for (idx, url) in endpoints.iter().enumerate() {
+            let timeout = if idx == 0 { STORAGE_TRANSFER_TIMEOUT } else { STORAGE_PROBE_TIMEOUT };
+            let resp = self.client
+                .get(url)
+                .header("apikey", &self.anon_key)
+                .header("Authorization", self.auth_header())
+                .timeout(timeout)
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    return Ok(r.bytes().await?.to_vec());
+                }
+                Ok(r) if matches!(r.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                    // Propagate auth failures immediately so the caller can refresh the JWT.
+                    if idx == 0 || !has_token {
+                        return Err(VeilError::Unauthenticated);
+                    }
+                    last_err = Some(VeilError::Unauthenticated);
+                }
+                Ok(r) => {
+                    last_err = self.check_status(r.status()).err();
+                }
+                Err(e) => {
+                    last_err = Some(VeilError::NetworkError(e));
                 }
             }
         }
 
-        // 2. Try authenticated storage endpoint fallback
-        let auth_url = format!("{}/storage/v1/object/authenticated/{}", self.base_url, clean_path);
-        let resp = self.client
-            .get(&auth_url)
-            .header("apikey", &self.anon_key)
-            .header("Authorization", self.auth_header())
-            .timeout(STORAGE_TRANSFER_TIMEOUT)
-            .send()
-            .await;
-
-        if let Ok(r) = resp {
-            if r.status().is_success() {
-                if let Ok(bytes) = r.bytes().await {
-                    return Ok(bytes.to_vec());
-                }
-            }
-        }
-
-        // 3. Direct object path fallback
-        let direct_url = format!("{}/storage/v1/object/{}", self.base_url, clean_path);
-        let resp = self.client
-            .get(&direct_url)
-            .header("apikey", &self.anon_key)
-            .header("Authorization", self.auth_header())
-            .timeout(STORAGE_TRANSFER_TIMEOUT)
-            .send()
-            .await?;
-        self.check_status(resp.status())?;
-        Ok(resp.bytes().await?.to_vec())
+        Err(last_err.unwrap_or_else(|| VeilError::InvalidInput("file not found".into())))
     }
 
     /// Delete a blob from Supabase Storage.

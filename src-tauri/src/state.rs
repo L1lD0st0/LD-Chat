@@ -46,6 +46,9 @@ pub struct AppState {
     /// Recently modified spaces: key = space_id, value = Instant of last local write (e.g. ownership transfer).
     /// Prevents Supabase round-trip from overwriting a just-completed local space mutation.
     pub spaces_modified: Arc<RwLock<HashMap<String, Instant>>>,
+    /// Last explicit user presence status ("online", "away", "dnd", "invisible", "offline").
+    /// Owned by Rust so background heartbeats & realtime reconnects mirror the real status even when WebView2 sleeps.
+    pub current_presence: Arc<RwLock<String>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -309,7 +312,7 @@ impl Default for AppSettings {
             presence_visibility: PresenceVisibility::ContactsOnly,
             show_read_receipts: false,
             show_typing_indicator: true,
-            auto_download_media: false,
+            auto_download_media: true,
             link_previews: false,
             notification_preview: NotificationPreview::None,
             telemetry_enabled: false,
@@ -389,6 +392,7 @@ impl AppState {
             supabase_refresh_token: Arc::new(RwLock::new(None)),
             role_members_modified: Arc::new(RwLock::new(HashMap::new())),
             spaces_modified: Arc::new(RwLock::new(HashMap::new())),
+            current_presence: Arc::new(RwLock::new("online".to_string())),
         })
     }
 

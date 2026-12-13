@@ -914,11 +914,11 @@
 
   /** Son API çağrısına göre durum noktası: 5 dk içinde = canlı. */
   function botStatus(bot: InstalledBot): { className: string; label: string } {
-    if (!bot.lastUsedAt) return { className: 'offline', label: 'hiç bağlanmadı' };
+    if (!bot.lastUsedAt) return { className: 'offline', label: 'Son görülme: hiç bağlanmadı' };
     const date = new Date(bot.lastUsedAt);
-    if (Number.isNaN(date.getTime())) return { className: 'offline', label: 'hiç bağlanmadı' };
+    if (Number.isNaN(date.getTime())) return { className: 'offline', label: 'Son görülme: hiç bağlanmadı' };
     const fresh = Date.now() - date.getTime() < 5 * 60 * 1000;
-    return { className: fresh ? 'online' : 'idle', label: `son görülme ${date.toLocaleString('tr-TR')}` };
+    return { className: fresh ? 'online' : 'idle', label: `Son görülme: ${date.toLocaleString('tr-TR')}` };
   }
 
   function openBotPermissions(bot: InstalledBot) {

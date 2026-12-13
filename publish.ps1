@@ -1,11 +1,11 @@
-# ==============================================================================
-# LD Chat - Self-Hosted OTA Dağıtım & Yayınlama Otomasyonu
+﻿# ==============================================================================
+# LD Chat - Self-Hosted OTA DaÄŸÄ±tÄ±m & YayÄ±nlama Otomasyonu
 # ==============================================================================
 param(
     [string]$Notes = "",
     [switch]$SkipBuild = $false,
-    [string]$ServerHost = "116.202.14.171",
-    [string]$SshKey = "$env:USERPROFILE\.ssh\id_ed25519",
+    [string]$ServerHost = "80.253.246.50",
+    [string]$SshKey = "$env:USERPROFILE\.ssh\ldchat_vps",
     [string]$RemoteUpdateDir = "/opt/tylorindar-safelink/static/updates/ld-chat",
     [string]$RemoteAppsDir = "/opt/tylorindar-safelink/static/downloads/ld-apps",
     [string]$BaseUrl = "https://ttmadethat.shop/updates/ld-chat"
@@ -25,10 +25,10 @@ Set-Location $projectRoot
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-# 1. Minisign Private Key Kontrolü
+# 1. Minisign Private Key KontrolÃ¼
 $keyPath = Join-Path $projectRoot ".keys\updater.key"
 if (!(Test-Path $keyPath)) {
-    Write-Host "[HATA] Minisign anahtarı bulunamadı: $keyPath" -ForegroundColor Red
+    Write-Host "[HATA] Minisign anahtarÄ± bulunamadÄ±: $keyPath" -ForegroundColor Red
     exit 1
 }
 
@@ -38,13 +38,13 @@ $privateKey = (Get-Content -Raw $keyPath).Trim()
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
 
-# 2. Versiyon Numarasını tauri.conf.json İçinden Oku
+# 2. Versiyon NumarasÄ±nÄ± tauri.conf.json Ä°Ã§inden Oku
 $tauriConfigPath = Join-Path $projectRoot "src-tauri\tauri.conf.json"
 $tauriConfig = Get-Content $tauriConfigPath -Raw | ConvertFrom-Json
 $version = $tauriConfig.version
-Write-Host "[BILGI] Paketlenecek Sürüm: v$version" -ForegroundColor Yellow
+Write-Host "[BILGI] Paketlenecek SÃ¼rÃ¼m: v$version" -ForegroundColor Yellow
 
-# Otomatik sürüm notları: son commit başlıkları, conventional-commit önekleri temizlenir
+# Otomatik sÃ¼rÃ¼m notlarÄ±: son commit baÅŸlÄ±klarÄ±, conventional-commit Ã¶nekleri temizlenir
 if ([string]::IsNullOrWhiteSpace($Notes)) {
     try {
         $logLines = & git log -20 --pretty=format:"%s" 2>$null
@@ -61,14 +61,14 @@ if ([string]::IsNullOrWhiteSpace($Notes)) {
                 $Notes = ((@("LD Chat v$version") + $clean) -join "`n")
             }
         }
-    } catch { /* git yoksa varsayılan nota düş */ }
+    } catch { /* git yoksa varsayÄ±lan nota dÃ¼ÅŸ */ }
     if ([string]::IsNullOrWhiteSpace($Notes)) {
-        $Notes = "LD Chat v$version - iyileştirmeler ve hata düzeltmeleri."
+        $Notes = "LD Chat v$version - iyileÅŸtirmeler ve hata dÃ¼zeltmeleri."
     }
-    Write-Host "[BILGI] Sürüm notları git geçmişinden oluşturuldu." -ForegroundColor DarkGray
+    Write-Host "[BILGI] SÃ¼rÃ¼m notlarÄ± git geÃ§miÅŸinden oluÅŸturuldu." -ForegroundColor DarkGray
 }
 
-# 3. Derleme ve İmzalama (npm run tauri build)
+# 3. Derleme ve Ä°mzalama (npm run tauri build)
 $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "D:\cargo_targets\ld-chat" }
 $targetBase = Join-Path $targetRoot "release"
 $nsisExe = Join-Path $targetBase "bundle\nsis\LD Chat_${version}_x64-setup.exe"
@@ -76,7 +76,7 @@ $nsisSig = Join-Path $targetBase "bundle\nsis\LD Chat_${version}_x64-setup.exe.s
 $msiFile = Join-Path $targetBase "bundle\msi\LD Chat_${version}_x64_en-US.msi"
 
 if (!$SkipBuild) {
-    Write-Host "[1/4] Tauri v2 Release derlemesi ve kriptografik imzalama başlatılıyor..." -ForegroundColor Cyan
+    Write-Host "[1/4] Tauri v2 Release derlemesi ve kriptografik imzalama baÅŸlatÄ±lÄ±yor..." -ForegroundColor Cyan
     $localTmp = Join-Path $projectRoot ".tmp"
     New-Item -ItemType Directory -Path $localTmp -Force | Out-Null
     $prevTemp = $env:TEMP
@@ -89,13 +89,13 @@ if (!$SkipBuild) {
         [System.IO.File]::WriteAllText($noSignCfg, '{"bundle":{"createUpdaterArtifacts":false}}', $utf8NoBomTmp)
         npx tauri build --config "$noSignCfg"
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "[HATA] Tauri build başarısız oldu!" -ForegroundColor Red
+            Write-Host "[HATA] Tauri build baÅŸarÄ±sÄ±z oldu!" -ForegroundColor Red
             exit 1
         }
         if (Test-Path $nsisExe) {
             npx tauri signer sign -f "$keyPath" --password="" "$nsisExe"
             if ($LASTEXITCODE -ne 0) {
-                Write-Host "[HATA] Kurulum paketi imzalanamadı!" -ForegroundColor Red
+                Write-Host "[HATA] Kurulum paketi imzalanamadÄ±!" -ForegroundColor Red
                 exit 1
             }
         }
@@ -105,15 +105,15 @@ if (!$SkipBuild) {
         Remove-Item -Path $localTmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 } else {
-    Write-Host "[BILGI] Derleme adımı (-SkipBuild) atlandı, mevcut release paketleri kullanılıyor." -ForegroundColor Yellow
+    Write-Host "[BILGI] Derleme adÄ±mÄ± (-SkipBuild) atlandÄ±, mevcut release paketleri kullanÄ±lÄ±yor." -ForegroundColor Yellow
 }
 
 if (!(Test-Path $nsisExe) -or !(Test-Path $nsisSig)) {
-    Write-Host "[HATA] Kurulum paketi veya imza dosyası üretilemedi: $nsisExe" -ForegroundColor Red
+    Write-Host "[HATA] Kurulum paketi veya imza dosyasÄ± Ã¼retilemedi: $nsisExe" -ForegroundColor Red
     exit 1
 }
 
-# 4. Yerel Yayın Klasörlerini Hazırla
+# 4. Yerel YayÄ±n KlasÃ¶rlerini HazÄ±rla
 $updatesDir = Join-Path $projectRoot "releases\updates"
 $publishDir = Join-Path $projectRoot "publish"
 if (!(Test-Path $updatesDir)) { New-Item -ItemType Directory -Path $updatesDir -Force | Out-Null }
@@ -132,7 +132,7 @@ if (Test-Path $msiFile) {
 
 Copy-Item -Path $destSetupExe -Destination (Join-Path $publishDir $localSetupName) -Force
 
-# 5. latest.json Manifestini Oluştur
+# 5. latest.json Manifestini OluÅŸtur
 $sigContent = (Get-Content -Raw $nsisSig).Trim()
 $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $downloadUrl = "${BaseUrl}/${localSetupName}?v=${version}"
@@ -155,13 +155,13 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText($latestJsonPath, $jsonString, $utf8NoBom)
 [System.IO.File]::WriteAllText((Join-Path $publishDir "latest.json"), $jsonString, $utf8NoBom)
 
-Write-Host "[2/4] Yerel OTA paketleri ve manifest başarıyla oluşturuldu:" -ForegroundColor Green
+Write-Host "[2/4] Yerel OTA paketleri ve manifest baÅŸarÄ±yla oluÅŸturuldu:" -ForegroundColor Green
 Write-Host "      - Setup    : $destSetupExe" -ForegroundColor White
 Write-Host "      - Signature: $destSetupSig" -ForegroundColor White
 Write-Host "      - Manifest : $latestJsonPath" -ForegroundColor White
 
-# 6. Sunucu Bağlantı Kontrolü ve Dağıtım
-Write-Host "[3/4] Sunucu bağlantı durumu kontrol ediliyor ($ServerHost)..." -ForegroundColor Cyan
+# 6. Sunucu BaÄŸlantÄ± KontrolÃ¼ ve DaÄŸÄ±tÄ±m
+Write-Host "[3/4] Sunucu baÄŸlantÄ± durumu kontrol ediliyor ($ServerHost)..." -ForegroundColor Cyan
 
 $isServerReachable = $false
 try {
@@ -174,7 +174,7 @@ try {
 }
 
 if ($isServerReachable) {
-    Write-Host "[BILGI] Sunucu aktif! Dosyalar SCP ile sunucuya yükleniyor..." -ForegroundColor Green
+    Write-Host "[BILGI] Sunucu aktif! Dosyalar SCP ile sunucuya yÃ¼kleniyor..." -ForegroundColor Green
     & ssh -i "$SshKey" -o StrictHostKeyChecking=no root@$ServerHost "mkdir -p $RemoteUpdateDir $RemoteAppsDir"
     # Upload the installer under temporary names first, then atomically rename.
     # Uploading straight to the final name let the CDN cache a half-written
@@ -203,18 +203,18 @@ if ($isServerReachable) {
         Write-Host "   OTA GUNCELLEMESI SUNUCUYA BASARIYLA YAYINLANDI!        " -ForegroundColor Green
         Write-Host "==========================================================" -ForegroundColor Green
         Write-Host "Manifest URL: ${BaseUrl}/latest.json" -ForegroundColor Cyan
-        Write-Host "İndirme URL : $downloadUrl" -ForegroundColor Cyan
+        Write-Host "Ä°ndirme URL : $downloadUrl" -ForegroundColor Cyan
         Write-Host ""
     } else {
-        Write-Host "[UYARI] SCP kopyalama sırasında bir hata oluştu." -ForegroundColor Yellow
+        Write-Host "[UYARI] SCP kopyalama sÄ±rasÄ±nda bir hata oluÅŸtu." -ForegroundColor Yellow
     }
 } else {
     Write-Host ""
     Write-Host "----------------------------------------------------------" -ForegroundColor Yellow
-    Write-Host "[BİLGİ] Sunucuya şu anda SSH ile ulaşılamadı ($ServerHost)." -ForegroundColor Yellow
-    Write-Host "Tüm imzalı güncelleme dosyaları ve 'latest.json' manifesti" -ForegroundColor White
-    Write-Host "yerel 'releases/updates/' klasöründe başarıyla hazırlandı." -ForegroundColor White
-    Write-Host "Sunucunuz hazır olduğunda 'publish.bat' çalıştırarak" -ForegroundColor White
-    Write-Host "tek tıkla yayına alabilirsiniz!" -ForegroundColor Green
+    Write-Host "[BÄ°LGÄ°] Sunucuya ÅŸu anda SSH ile ulaÅŸÄ±lamadÄ± ($ServerHost)." -ForegroundColor Yellow
+    Write-Host "TÃ¼m imzalÄ± gÃ¼ncelleme dosyalarÄ± ve 'latest.json' manifesti" -ForegroundColor White
+    Write-Host "yerel 'releases/updates/' klasÃ¶rÃ¼nde baÅŸarÄ±yla hazÄ±rlandÄ±." -ForegroundColor White
+    Write-Host "Sunucunuz hazÄ±r olduÄŸunda 'publish.bat' Ã§alÄ±ÅŸtÄ±rarak" -ForegroundColor White
+    Write-Host "tek tÄ±kla yayÄ±na alabilirsiniz!" -ForegroundColor Green
     Write-Host "----------------------------------------------------------" -ForegroundColor Yellow
 }

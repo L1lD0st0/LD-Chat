@@ -1,7 +1,7 @@
 <script lang="ts">
   import { authStore } from '$lib/stores/auth';
   import { invoke } from '@tauri-apps/api/core';
-  import { tick } from 'svelte';
+  import { tick, onMount } from 'svelte';
   import { getProfileGradient } from '$lib/constants/profileGradients';
   import type { IdentityHint } from '$lib/api/tauri';
   import Icon from '$lib/components/ui/Icon.svelte';
@@ -49,11 +49,22 @@
     try {
       const rows = await invoke<typeof savedAccounts>('list_saved_accounts');
       savedAccounts = Array.isArray(rows) ? rows.filter((r) => r.hasSavedPassword) : [];
-      if (savedAccounts.length > 0) { showCredentialForm = false; mode = 'credentials'; }
+      if (savedAccounts.length > 0) {
+        showCredentialForm = false;
+        mode = 'credentials';
+        username = savedAccounts[0].username;
+        rememberPassword = true;
+        rememberMe = true;
+      }
     } catch {
       savedAccounts = [];
+      toastStore.warning('Kayıtlı hesaplar okunamadı; parolanı manuel girebilirsin.');
     }
   }
+
+  onMount(() => {
+    void loadSavedAccounts();
+  });
 
   async function loginSaved(account: (typeof savedAccounts)[number]) {
     if (savedBusy) return;
@@ -209,7 +220,7 @@
     loading = true;
     try {
       if (mode === 'pass') {
-        await authStore.loadIdentity(pass, rememberMe);
+        await authStore.loadIdentity(pass, rememberMe || rememberPassword, rememberPassword);
       } else if (mode === 'credentials') {
         await authStore.loginWithCredentials(username.trim().toLowerCase(), pass, rememberMe, rememberPassword);
       } else {
@@ -322,6 +333,7 @@
           <input
             id="unlockPass"
             class="ld-input has-toggle"
+            name="password"
             type={showPass ? 'text' : 'password'}
             bind:this={passEl}
             bind:value={pass}
@@ -408,6 +420,7 @@
             class="ld-saved-card"
             role="button"
             tabindex="0"
+            aria-label={`${account.displayName || account.username} hesabıyla giriş yap`}
             style={gradient ? `background: linear-gradient(180deg, rgba(14,17,22,.55), rgba(14,17,22,.88)), ${gradient.gradient};` : undefined}
             onclick={() => void loginSaved(account)}
             onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void loginSaved(account); } }}
@@ -416,23 +429,30 @@
             <div class="ld-saved-info">
               <strong>{account.displayName || account.username}</strong>
               <span>@{account.username}</span>
+              <span class="ld-saved-badge"><i class="ld-saved-dot"></i>Şifre kayıtlı • Tek tıkla giriş</span>
             </div>
             {#if savedBusy === account.username}
               <div class="veil-spinner veil-spinner-sm" aria-label="Giriş yapılıyor"></div>
             {:else}
+              <span class="ld-saved-arrow" aria-hidden="true">→</span>
               <button
                 type="button"
                 class="ld-saved-forget"
-                title="Bu cihazdan unut"
-                aria-label="Bu cihazdan unut"
+                title="Bu hesabın kayıtlı şifresini sil"
+                aria-label="Bu hesabın kayıtlı şifresini sil"
                 onclick={(e) => void forgetSaved(e, account)}
-              >×</button>
+              >Unut</button>
             {/if}
           </div>
         {/each}
-        <button type="button" class="ld-saved-other" onclick={() => { showCredentialForm = true; error = null; }}>
-          Başka bir hesapla giriş yap
-        </button>
+        <div class="ld-saved-actions">
+          <button type="button" class="ld-saved-other" onclick={() => { username = savedAccounts[0]?.username ?? ''; pass = ''; rememberPassword = true; showCredentialForm = true; error = null; }}>
+            Parola ile gir
+          </button>
+          <button type="button" class="ld-saved-other" onclick={() => { username = ''; pass = ''; rememberPassword = false; showCredentialForm = true; error = null; }}>
+            Farklı hesapla giriş yap
+          </button>
+        </div>
       </div>
     {:else}
     <form class="ld-form" onsubmit={(e) => { e.preventDefault(); unlock(); }}>
@@ -444,6 +464,7 @@
         <input
           id="loginUsername"
           class="ld-input"
+          name="username"
           type="text"
           bind:value={username}
           placeholder="kullaniciadi"
@@ -463,6 +484,7 @@
           <input
             id="loginPass"
             class="ld-input has-toggle"
+            name="password"
             type={showPass ? 'text' : 'password'}
             bind:value={pass}
             placeholder="••••••••"
@@ -485,6 +507,11 @@
       <label class="ld-remember-row">
         <input class="ld-checkbox" type="checkbox" bind:checked={rememberMe} />
         <span>Bu cihazda beni hatırla (Açılışta parola sorma)</span>
+      </label>
+
+      <label class="ld-remember-row">
+        <input class="ld-checkbox" type="checkbox" bind:checked={rememberPassword} />
+        <span>Bu cihazda şifreyi hatırla</span>
       </label>
 
       <div class="ld-form-actions">
@@ -677,7 +704,7 @@
   .ld-saved-title { font-size: 11px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--veil-text-muted); }
   .ld-saved-card {
     position: relative; display: flex; align-items: center; gap: 10px;
-    min-height: 56px; padding: 9px 40px 9px 10px;
+    min-height: 76px; padding: 10px 46px 18px 10px;
     background: color-mix(in srgb, var(--veil-bg-surface) 88%, transparent);
     border: 1px solid var(--veil-border-subtle); border-radius: 11px;
     cursor: pointer; transition: border-color .15s, background .15s;
@@ -686,17 +713,20 @@
   .ld-saved-info { display: flex; flex-direction: column; min-width: 0; gap: 2px; }
   .ld-saved-info strong { font-size: 13px; color: var(--veil-text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ld-saved-info span { font-size: 11px; color: var(--veil-text-muted); font-family: var(--font-mono); }
+  .ld-saved-info .ld-saved-badge { display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-sans); font-size: 10px; font-weight: 600; color: #50fa20; margin-top: 2px; }
+  .ld-saved-dot { width: 5px; height: 5px; border-radius: 50%; background: #50fa20; display: inline-block; box-shadow: 0 0 6px rgba(80,250,32,.5); }
+  .ld-saved-arrow { position: absolute; right: 13px; top: 50%; transform: translateY(-50%); font-size: 18px; color: var(--veil-brand); }
   .ld-saved-forget {
-    position: absolute; top: 6px; right: 7px; width: 22px; height: 22px;
+    position: absolute; bottom: 3px; right: 8px; width: auto; height: 18px;
     display: inline-flex; align-items: center; justify-content: center;
-    border: 0; border-radius: 6px; background: transparent;
-    color: var(--veil-text-muted); font-size: 15px; line-height: 1;
-    opacity: 0; cursor: pointer; transition: opacity .15s, color .15s, background .15s;
+    border: 0; border-radius: 5px; background: transparent;
+    color: var(--veil-text-muted); font-size: 9.5px; line-height: 1; padding: 0 4px;
+    cursor: pointer; transition: color .15s, background .15s;
   }
-  .ld-saved-card:hover .ld-saved-forget { opacity: 1; }
   .ld-saved-forget:hover { color: var(--veil-danger); background: rgba(220,38,38,.1); }
+  .ld-saved-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
   .ld-saved-other {
-    align-self: flex-start; padding: 6px 0; border: 0; background: transparent;
+    padding: 6px 0; border: 0; background: transparent;
     color: var(--veil-brand); font-size: 12px; font-weight: 600; cursor: pointer;
   }
   .ld-saved-other:hover { text-decoration: underline; }

@@ -654,6 +654,18 @@ export async function clickInteraction(input: {
 
 // ── Message payload normalizers ─────────────────────────────────────────────
 
+function safeHttpUrl(value: unknown): string | null {
+  const raw = nullableText(value);
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 /** `undefined`/garbage → null, so `MessageItem` can guard on one value. */
 export function asEmbed(value: unknown): BotEmbed | null {
   const embed = record(value);
@@ -675,8 +687,8 @@ export function asEmbed(value: unknown): BotEmbed | null {
     typeof embed.author === 'string'
       ? nullableText(embed.author)
       : nullableText(author.name);
-  const authorIcon = nullableText(author.icon_url ?? author.iconUrl ?? author.iconURL);
-  const authorUrl = nullableText(author.url);
+  const authorIcon = safeHttpUrl(author.icon_url ?? author.iconUrl ?? author.iconURL);
+  const authorUrl = safeHttpUrl(author.url);
 
   return {
     title: nullableText(embed.title),
@@ -685,8 +697,8 @@ export function asEmbed(value: unknown): BotEmbed | null {
     authorName,
     authorIcon,
     authorUrl,
-    thumbnail: nullableText(embed.thumbnail),
-    image: nullableText(embed.image),
+    thumbnail: safeHttpUrl(embed.thumbnail),
+    image: safeHttpUrl(embed.image),
     fields,
     footer: nullableText(embed.footer),
   };

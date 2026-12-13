@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
-  import { ParticipantEvent, RoomEvent, Track, VideoQuality } from 'livekit-client';
+  import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
   import type {
     Participant,
     RemoteTrackPublication,
@@ -10,6 +10,7 @@
     TrackPublication,
   } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
   import { authStore } from '$lib/stores/auth';
   import { uiStore } from '$lib/stores/ui';
   import { toastStore } from '$lib/stores/notifications';
@@ -288,7 +289,7 @@
       return;
     }
 
-    ensureHighQualityIfFocused(pub);
+    syncSubscriberQuality(pub);
 
     // A tile mounted before the publisher's camera appeared never gets a
     // TrackSubscribed event for it: request the subscription ourselves, once per
@@ -382,20 +383,32 @@
     }
   }
 
-  function ensureHighQualityIfFocused(pub: TrackPublication | undefined) {
-    if (!pub || isLocal || !focused) return;
+  function syncSubscriberQuality(pub: TrackPublication | undefined) {
+    if (!pub || isLocal || !pub.isSubscribed || pub.isMuted) return;
     const remotePub = pub as RemoteTrackPublication;
     if (typeof remotePub.setVideoQuality === 'function') {
       try {
-        remotePub.setVideoQuality(VideoQuality.HIGH);
+        const desired = resolveSubscriberVideoQuality({
+          focused,
+          compact,
+          isPiP: false,
+          viewerDataSaver: media.viewerDataSaver,
+          connectionQuality: media.connectionQuality,
+          isScreenShare: false,
+        });
+        remotePub.setVideoQuality(desired);
       } catch { /* best effort */ }
     }
   }
 
   $effect(() => {
     void remoteVideoActive;
-    if (!focused || isLocal) return;
-    ensureHighQualityIfFocused(cameraPublication(participant, room));
+    void focused;
+    void compact;
+    void media.viewerDataSaver;
+    void media.connectionQuality;
+    if (isLocal) return;
+    syncSubscriberQuality(cameraPublication(participant, room));
   });
 
   // Event-driven reactive sync — zero setInterval polling!

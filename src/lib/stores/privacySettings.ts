@@ -19,7 +19,7 @@ const DEFAULT_SNAPSHOT: PrivacySettingsSnapshot = {
   presenceVisibility: 'contacts_only',
   showReadReceipts: false,
   showTypingIndicator: true,
-  autoDownloadMedia: false,
+  autoDownloadMedia: true,
   linkPreviews: false,
   loaded: false,
 };
@@ -43,7 +43,9 @@ function createPrivacySettingsStore() {
       const s = await settingsApi.get();
       if (s) set(fromAppSettings(s));
     } catch {
-      /* ignore when unauthenticated or outside Tauri */
+      // Never leave `loaded=false` (and any UI waiting on it) stuck forever:
+      // fall back to safe defaults outside Tauri or when unauthenticated.
+      set({ ...DEFAULT_SNAPSHOT, loaded: true });
     }
   }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeMessages, type Message } from './messages';
+import { mergeMessages, saveChannelCache, scrubLegacyAttachmentKeysFromStorage, shouldSurfaceIncomingMessage, type Message } from './messages';
 
 const now = Date.now() / 1000;
 function msg(overrides: Partial<Message>): Message {
@@ -25,6 +25,18 @@ function msg(overrides: Partial<Message>): Message {
   };
 }
 
+describe('incoming message notification gate', () => {
+  it('stays silent when active channel is focused and scrolled to bottom', () => {
+    expect(shouldSurfaceIncomingMessage(true, true, true)).toBe(false);
+  });
+
+  it('surfaces messages for another channel, a background window, or a scrolled-up list', () => {
+    expect(shouldSurfaceIncomingMessage(false, true, true)).toBe(true);
+    expect(shouldSurfaceIncomingMessage(true, false, true)).toBe(true);
+    expect(shouldSurfaceIncomingMessage(true, true, false)).toBe(true);
+  });
+});
+
 describe('mergeMessages optimistic send', () => {
   it('keeps the optimistic message through empty, locked, and confirmed syncs', () => {
     const optimistic = msg({ id: 'temp-id', status: 'sending', clientSentAt: undefined });
@@ -46,5 +58,48 @@ describe('mergeMessages optimistic send', () => {
     expect(afterConfirmed).toHaveLength(1);
     expect(afterConfirmed[0].id).toBe('real-id');
     expect(afterConfirmed[0].content).toBe('hello');
+  });
+});
+
+describe('attachment key scrubbing from localStorage', () => {
+  it('strips legacy contentKeyCiphertext from cache writes and existing storage entries', () => {
+    const store = new Map<string, string>();
+    const mockStorage = {
+      get length() { return store.size; },
+      key(index: number) { return [...store.keys()][index] ?? null; },
+      getItem(k: string) { return store.get(k) ?? null; },
+      setItem(k: string, v: string) { store.set(k, v); },
+      removeItem(k: string) { store.delete(k); },
+      clear() { store.clear(); },
+    };
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevLocalStorage = (globalThis as { localStorage?: unknown }).localStorage;
+    Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, configurable: true });
+    Object.defineProperty(globalThis, 'window', { value: { localStorage: mockStorage }, configurable: true });
+
+    try {
+      const att = {
+        fileId: 'f-1',
+        r2Key: 'files/c/f-1.bin',
+        sizeBytes: 42,
+        contentKeyCiphertext: 'LEAKED_KEY:LEAKED_NONCE',
+        mimeTypeHint: 'image/png',
+        fileName: 'photo.png',
+      };
+      saveChannelCache('chan-1', [msg({ attachments: [att] })]);
+      expect(mockStorage.getItem('veilanon_msg_cache_chan-1')).not.toContain('LEAKED_KEY');
+
+      mockStorage.setItem(
+        'veilanon_msg_cache_legacy',
+        JSON.stringify([msg({ channelId: 'legacy', attachments: [att] })]),
+      );
+      scrubLegacyAttachmentKeysFromStorage();
+      const scrubbed = mockStorage.getItem('veilanon_msg_cache_legacy') ?? '';
+      expect(scrubbed).not.toContain('contentKeyCiphertext');
+      expect(scrubbed).not.toContain('LEAKED_KEY');
+    } finally {
+      Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+      Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true });
+    }
   });
 });

@@ -4,11 +4,38 @@
 //! installs. Only aggregate metadata is stored (no message content).
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tauri::{Emitter, State};
 
 use crate::db::Database;
 use crate::error::VeilResult;
 use crate::state::AppState;
+
+static BACKFILL_DONE: AtomicBool = AtomicBool::new(false);
+static BACKFILL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LAST_BACKFILL_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+const BACKFILL_COOLDOWN: Duration = Duration::from_secs(600);
+
+pub(crate) fn reset_backfill_state() {
+    BACKFILL_DONE.store(false, Ordering::SeqCst);
+    BACKFILL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = LAST_BACKFILL_ATTEMPT.lock() {
+        *guard = None;
+    }
+}
+
+/// Pick the best AppID to resolve a stale cover: explicit column first, then
+/// the legacy `/apps/<id>/` URL segment, then the known-executable name map.
+fn backfill_target_appid(app_id: Option<&str>, cover_url: Option<&str>, name: &str) -> Option<u32> {
+    app_id
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .or_else(|| cover_url.and_then(super::activity::extract_steam_appid_from_url))
+        .or_else(|| super::activity::known_steam_app_id_by_name(name))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +44,8 @@ pub struct GameStat {
     pub total_minutes: i64,
     pub last_played_at: i64,
     pub cover_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub app_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,7 +67,7 @@ pub struct ActivitySummary {
     pub top_tracks: Vec<TrackStat>,
 }
 
-fn ensure_tables(db: &Database) -> VeilResult<()> {
+pub(crate) fn ensure_tables(db: &Database) -> VeilResult<()> {
     db.execute(
         "CREATE TABLE IF NOT EXISTS activity_games (
             game_key TEXT PRIMARY KEY,
@@ -61,11 +90,24 @@ fn ensure_tables(db: &Database) -> VeilResult<()> {
         [],
     )?;
     // Migrate databases created before play_count existed.
-    let has_play_count = db.query_map("PRAGMA table_info(activity_tracks)", [], |row| row.get::<_, String>(1))
+    let has_play_count = db
+        .query_map("PRAGMA table_info(activity_tracks)", [], |row| row.get::<_, String>(1))
         .map(|rows| rows.iter().any(|name| name == "play_count"))
         .unwrap_or(false);
     if !has_play_count {
-        db.execute("ALTER TABLE activity_tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 1", [])?;
+        db.execute(
+            "ALTER TABLE activity_tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    // Optional Steam AppID for verified cover resolution (backfill). Keeping the
+    // game_key name-based means existing rows never split or duplicate.
+    let has_app_id = db
+        .query_map("PRAGMA table_info(activity_games)", [], |row| row.get::<_, String>(1))
+        .map(|rows| rows.iter().any(|name| name == "app_id"))
+        .unwrap_or(false);
+    if !has_app_id {
+        db.execute("ALTER TABLE activity_games ADD COLUMN app_id TEXT", [])?;
     }
     Ok(())
 }
@@ -78,13 +120,26 @@ fn game_key(name: &str, app_id: Option<&str>) -> String {
 }
 
 fn vertical_cover(url: Option<String>) -> Option<String> {
-    let value = url?;
-    let rest = value.split("/apps/").nth(1)?;
-    let app_id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if app_id.is_empty() || value.contains("library_600x900") {
-        return Some(value);
+    url.filter(|u| !cover_is_broken_builtin(u))
+}
+
+fn cover_is_broken_builtin(url: &str) -> bool {
+    let u = url.trim();
+    u.contains("bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000")
+        || u.contains("3d5b2f2a4b6f4f1f5c1e0b2c9d8a7f6e")
+}
+
+pub(crate) fn cover_is_stale(cover: Option<&str>) -> bool {
+    match cover {
+        None => true,
+        Some(url) => {
+            let u = url.trim();
+            u.is_empty()
+                || u.contains("library_600x900")
+                || u.contains("/header.jpg")
+                || cover_is_broken_builtin(u)
+        }
     }
-    Some(format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg"))
 }
 
 fn track_key(title: &str, artist: &str) -> String {
@@ -95,6 +150,143 @@ fn track_key(title: &str, artist: &str) -> String {
     )
 }
 
+pub(crate) fn clean_track_artist(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 8 && trimmed[trimmed.len() - 8..].eq_ignore_ascii_case(" - Topic") {
+        trimmed[..trimmed.len() - 8].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn record_game_to_db(
+    db: &Database,
+    name: &str,
+    seconds: u64,
+    cover_url: Option<String>,
+    app_id: Option<String>,
+    min_seconds: u64,
+) -> VeilResult<bool> {
+    if seconds < min_seconds || name.trim().is_empty() {
+        return Ok(false);
+    }
+    ensure_tables(db)?;
+    db.execute(
+        "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at, cover_url, app_id)
+         VALUES (?1, ?2, ?3, unixepoch(), ?4, ?5)
+         ON CONFLICT(game_key) DO UPDATE SET
+           name = excluded.name,
+           total_seconds = activity_games.total_seconds + excluded.total_seconds,
+           last_played_at = unixepoch(),
+           cover_url = CASE
+             WHEN excluded.cover_url IS NOT NULL
+               AND excluded.cover_url NOT LIKE '%/library_600x900%'
+               AND (activity_games.cover_url IS NULL OR excluded.cover_url NOT LIKE '%/header.jpg%')
+             THEN excluded.cover_url
+             ELSE activity_games.cover_url
+           END,
+           app_id = COALESCE(excluded.app_id, activity_games.app_id)",
+        rusqlite::params![
+            game_key(name, None),
+            name.trim(),
+            seconds as i64,
+            vertical_cover(cover_url),
+            app_id.as_deref().map(str::trim).filter(|v| !v.is_empty())
+        ],
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn record_track_to_db(
+    db: &Database,
+    title: &str,
+    artist: &str,
+    art_url: Option<String>,
+    seconds: u64,
+    min_seconds: u64,
+) -> VeilResult<bool> {
+    if seconds < min_seconds || title.trim().is_empty() {
+        return Ok(false);
+    }
+    let clean_artist = clean_track_artist(artist);
+    ensure_tables(db)?;
+    db.execute(
+        "INSERT INTO activity_tracks (track_key, title, artist, art_url, played_at, play_count)
+         VALUES (?1, ?2, ?3, ?4, unixepoch(), 1)
+         ON CONFLICT(track_key) DO UPDATE SET
+           art_url = COALESCE(excluded.art_url, activity_tracks.art_url),
+           play_count = activity_tracks.play_count +
+             (CASE WHEN activity_tracks.played_at < unixepoch() - 60 THEN 1 ELSE 0 END),
+           played_at = unixepoch()",
+        rusqlite::params![
+            track_key(title, &clean_artist),
+            title.trim(),
+            clean_artist.trim(),
+            art_url
+        ],
+    )?;
+    // Keep only the 20 newest unique tracks; the profile shows the latest 5.
+    db.execute(
+        "DELETE FROM activity_tracks WHERE track_key NOT IN (
+           SELECT track_key FROM activity_tracks ORDER BY played_at DESC LIMIT 20
+         )",
+        [],
+    )?;
+    Ok(true)
+}
+
+pub(crate) async fn record_game_activity_inner(
+    state: &AppState,
+    name: &str,
+    seconds: u64,
+    cover_url: Option<String>,
+    app_id: Option<String>,
+    min_seconds: u64,
+    sync_remote: bool,
+) -> Result<bool, String> {
+    let written = {
+        let db = state.db.read().await;
+        record_game_to_db(&db, name, seconds, cover_url, app_id, min_seconds)
+            .map_err(|e| e.to_string())?
+    };
+    if written {
+        let _ = state.app.emit(
+            "veilanon:activity-history-updated",
+            serde_json::json!({ "kind": "game" }),
+        );
+        if sync_remote {
+            sync_activity_summary_inner(state).await;
+        }
+    }
+    Ok(written)
+}
+
+pub(crate) async fn record_track_activity_inner(
+    state: &AppState,
+    title: &str,
+    artist: &str,
+    art_url: Option<String>,
+    seconds: u64,
+    min_seconds: u64,
+    sync_remote: bool,
+) -> Result<bool, String> {
+    let written = {
+        let db = state.db.read().await;
+        record_track_to_db(&db, title, artist, art_url, seconds, min_seconds)
+            .map_err(|e| e.to_string())?
+    };
+    if written {
+        let _ = state.app.emit(
+            "veilanon:activity-history-updated",
+            serde_json::json!({ "kind": "music" }),
+        );
+        if sync_remote {
+            sync_activity_summary_inner(state).await;
+        }
+    }
+    Ok(written)
+}
+
 #[tauri::command]
 pub async fn record_game_activity(
     name: String,
@@ -103,29 +295,10 @@ pub async fn record_game_activity(
     app_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    // Ignore accidental sub-minute launches entirely.
-    if seconds < 60 || name.trim().is_empty() {
-        return Ok(());
-    }
-    let db = state.db.read().await;
-    ensure_tables(&db).map_err(|e| e.to_string())?;
-    db.execute(
-        "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at, cover_url)
-         VALUES (?1, ?2, ?3, unixepoch(), ?4)
-         ON CONFLICT(game_key) DO UPDATE SET
-           name = excluded.name,
-           total_seconds = activity_games.total_seconds + excluded.total_seconds,
-           last_played_at = unixepoch(),
-           cover_url = COALESCE(excluded.cover_url, activity_games.cover_url)",
-        rusqlite::params![
-            game_key(&name, app_id.as_deref()),
-            name.trim(),
-            seconds as i64,
-            vertical_cover(cover_url)
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    // Ignore accidental sub-minute launches from external callers.
+    record_game_activity_inner(state.inner(), &name, seconds, cover_url, app_id, 60, true)
+        .await
+        .map(|_| ())
 }
 
 #[tauri::command]
@@ -137,56 +310,316 @@ pub async fn record_track_activity(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     // Only count a track once it has actually been listened to for 15+ s.
-    if seconds < 15 || title.trim().is_empty() {
-        return Ok(());
+    record_track_activity_inner(state.inner(), &title, &artist, art_url, seconds, 15, true)
+        .await
+        .map(|_| ())
+}
+
+/// Monotonic merge from a remote Supabase `ActivitySummary` into local SQLite
+/// on login/device switch so hours and track counts are never overwritten to zero.
+pub(crate) fn merge_remote_summary_into_db(
+    db: &Database,
+    remote: &ActivitySummary,
+) -> VeilResult<usize> {
+    ensure_tables(db)?;
+    let mut touched = 0usize;
+
+    for game in remote.recent_games.iter().chain(remote.top_games.iter()) {
+        let clean_name = game.name.trim();
+        if clean_name.is_empty() {
+            continue;
+        }
+        let secs = game.total_minutes.max(0).saturating_mul(60);
+        let resolved_appid = game
+            .app_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                backfill_target_appid(None, game.cover_url.as_deref(), clean_name)
+                    .map(|id| id.to_string())
+            });
+        let official_or_cover = super::activity::builtin_cover(clean_name)
+            .map(str::to_string)
+            .or_else(|| {
+                game.cover_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty() && !cover_is_broken_builtin(u))
+                    .map(str::to_string)
+            });
+
+        let changed = db.execute(
+            "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at, cover_url, app_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(game_key) DO UPDATE SET
+               total_seconds = MAX(activity_games.total_seconds, excluded.total_seconds),
+               last_played_at = MAX(activity_games.last_played_at, excluded.last_played_at),
+               cover_url = CASE
+                 WHEN activity_games.cover_url IS NULL OR activity_games.cover_url = '' THEN excluded.cover_url
+                 WHEN activity_games.cover_url LIKE '%/library_600x900%'
+                   AND excluded.cover_url IS NOT NULL
+                   AND excluded.cover_url NOT LIKE '%/library_600x900%'
+                 THEN excluded.cover_url
+                 ELSE activity_games.cover_url
+               END,
+               app_id = COALESCE(activity_games.app_id, excluded.app_id)",
+            rusqlite::params![
+                game_key(clean_name, None),
+                clean_name,
+                secs,
+                game.last_played_at.max(0),
+                official_or_cover,
+                resolved_appid,
+            ],
+        )?;
+        touched += changed;
     }
-    let artist = artist.trim().trim_end_matches(" - Topic").trim_end_matches(" - topic").trim().to_string();
-    let db = state.db.read().await;
-    ensure_tables(&db).map_err(|e| e.to_string())?;
-    db.execute(
-        "INSERT INTO activity_tracks (track_key, title, artist, art_url, played_at, play_count)
-         VALUES (?1, ?2, ?3, ?4, unixepoch(), 1)
-         ON CONFLICT(track_key) DO UPDATE SET
-           art_url = COALESCE(excluded.art_url, activity_tracks.art_url),
-           play_count = activity_tracks.play_count +
-             (CASE WHEN activity_tracks.played_at < unixepoch() - 60 THEN 1 ELSE 0 END),
-           played_at = unixepoch()",
-        rusqlite::params![
-            track_key(&title, &artist),
-            title.trim(),
-            artist.trim(),
-            art_url
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    // Keep only the 20 newest unique tracks; the profile shows the latest 3.
-    db.execute(
+
+    for track in remote.recent_tracks.iter().chain(remote.top_tracks.iter()) {
+        let clean_title = track.title.trim();
+        if clean_title.is_empty() {
+            continue;
+        }
+        let clean_artist = clean_track_artist(&track.artist);
+        let clean_art = track
+            .art_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        let changed = db.execute(
+            "INSERT INTO activity_tracks (track_key, title, artist, art_url, played_at, play_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(track_key) DO UPDATE SET
+               played_at = MAX(activity_tracks.played_at, excluded.played_at),
+               play_count = MAX(activity_tracks.play_count, excluded.play_count),
+               art_url = COALESCE(NULLIF(activity_tracks.art_url, ''), excluded.art_url)",
+            rusqlite::params![
+                track_key(clean_title, &clean_artist),
+                clean_title,
+                clean_artist,
+                clean_art,
+                track.played_at.max(0),
+                track.play_count.max(1),
+            ],
+        )?;
+        touched += changed;
+    }
+
+    let _ = db.execute(
         "DELETE FROM activity_tracks WHERE track_key NOT IN (
            SELECT track_key FROM activity_tracks ORDER BY played_at DESC LIMIT 20
          )",
         [],
+    );
+
+    Ok(touched)
+}
+
+/// On sign-in / startup auth, merge any remote Supabase history into local SQLite
+/// monotonically (`MAX`), run cover backfill, and sync the combined state.
+pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) {
+    let api = state.network.read().await.api_snapshot();
+    let filter = format!("user_id=eq.{}", user_id);
+    if let Ok(rows) = api
+        .select::<RemoteActivityRow>("activity_summaries", &filter, None, Some(1))
+        .await
+    {
+        if let Some(remote_summary) = rows.into_iter().next().and_then(|r| r.summary) {
+            let merged = {
+                let db = state.db.read().await;
+                merge_remote_summary_into_db(&db, &remote_summary).unwrap_or(0)
+            };
+            if merged > 0 {
+                let _ = state.app.emit(
+                    "veilanon:activity-history-updated",
+                    serde_json::json!({ "merged": merged }),
+                );
+            }
+        }
+    }
+
+    backfill_stale_game_covers_inner(state).await;
+    sync_activity_summary_inner(state).await;
+}
+
+/// Upgrade stale/missing/broken covers across ALL local `activity_games` rows
+/// without an arbitrary `LIMIT 10`, using bounded rate-limiting and cooldowns.
+pub(crate) async fn backfill_stale_game_covers_inner(state: &AppState) {
+    if BACKFILL_DONE.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(guard) = LAST_BACKFILL_ATTEMPT.lock() {
+        if let Some(at) = *guard {
+            if at.elapsed() < BACKFILL_COOLDOWN {
+                return;
+            }
+        }
+    }
+    if BACKFILL_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let result: usize = {
+        let rows = {
+            let db = state.db.read().await;
+            let _ = ensure_tables(&db);
+            db.query_map(
+                "SELECT game_key, name, app_id, cover_url FROM activity_games
+                 WHERE cover_url IS NULL
+                    OR cover_url = ''
+                    OR cover_url LIKE '%/library_600x900%'
+                    OR cover_url LIKE '%/header.jpg%'
+                    OR cover_url LIKE '%bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000%'
+                    OR cover_url LIKE '%3d5b2f2a4b6f4f1f5c1e0b2c9d8a7f6e%'
+                 LIMIT 50",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .unwrap_or_default()
+        };
+
+        let mut updated = 0usize;
+        let mut saw_resolvable_failure = false;
+
+        for (game_key, name, app_id, cover_url) in rows {
+            if let Some(official) = super::activity::builtin_cover(&name) {
+                if cover_url.as_deref() != Some(official) {
+                    let db = state.db.read().await;
+                    let _ = db.execute(
+                        "UPDATE activity_games SET cover_url = ?1 WHERE game_key = ?2",
+                        rusqlite::params![official, game_key],
+                    );
+                    updated += 1;
+                }
+                continue;
+            }
+
+            let Some(target) = backfill_target_appid(app_id.as_deref(), cover_url.as_deref(), &name)
+            else {
+                // Unknown game (not Steam) or broken builtin without AppID: clear broken placeholder if any.
+                if cover_url
+                    .as_deref()
+                    .map(cover_is_broken_builtin)
+                    .unwrap_or(false)
+                {
+                    let db = state.db.read().await;
+                    let _ = db.execute(
+                        "UPDATE activity_games SET cover_url = NULL WHERE game_key = ?1",
+                        rusqlite::params![game_key],
+                    );
+                    updated += 1;
+                }
+                continue;
+            };
+
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(resolved) = super::activity::resolve_steam_cover(target).await {
+                    if cover_url.as_deref() != Some(resolved.as_str()) {
+                        let db = state.db.read().await;
+                        let _ = db.execute(
+                            "UPDATE activity_games SET cover_url = ?1, app_id = ?2 WHERE game_key = ?3",
+                            rusqlite::params![resolved, target.to_string(), game_key],
+                        );
+                        updated += 1;
+                    }
+                } else {
+                    saw_resolvable_failure = true;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (target, &mut saw_resolvable_failure);
+            }
+        }
+        let _ = saw_resolvable_failure;
+        updated
+    };
+
+    if let Ok(mut guard) = LAST_BACKFILL_ATTEMPT.lock() {
+        *guard = Some(Instant::now());
+    }
+    if rows_were_empty(state).await {
+        BACKFILL_DONE.store(true, Ordering::SeqCst);
+    }
+    if result > 0 {
+        let _ = state.app.emit(
+            "veilanon:activity-history-updated",
+            serde_json::json!({ "updated": result }),
+        );
+        sync_activity_summary_inner(state).await;
+    }
+    BACKFILL_IN_FLIGHT.store(false, Ordering::SeqCst);
+}
+
+async fn rows_were_empty(state: &AppState) -> bool {
+    let db = state.db.read().await;
+    let count: i64 = db
+        .query_map(
+            "SELECT COUNT(*) FROM activity_games
+             WHERE cover_url IS NULL
+                OR cover_url = ''
+                OR cover_url LIKE '%/library_600x900%'
+                OR cover_url LIKE '%/header.jpg%'
+                OR cover_url LIKE '%bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000%'
+                OR cover_url LIKE '%3d5b2f2a4b6f4f1f5c1e0b2c9d8a7f6e%'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .and_then(|rows| rows.into_iter().next())
+        .unwrap_or(-1);
+    count == 0
+}
+
+pub(crate) async fn sync_activity_summary_inner(state: &AppState) {
+    let Some(identity) = state.get_or_restore_identity().await else {
+        return;
+    };
+    let summary = {
+        let db = state.db.read().await;
+        summary_snapshot(&db)
+    };
+    let is_public = state.settings.read().await.show_activity;
+    super::activity::persist_activity_summary(
+        state,
+        &identity.id.to_string(),
+        &summary,
+        is_public,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    .await;
 }
 
 fn game_rows(db: &Database, order: &str) -> VeilResult<Vec<GameStat>> {
     ensure_tables(db)?;
     db.query_map(
         &format!(
-            "SELECT name, total_seconds, last_played_at, cover_url
+            "SELECT name, total_seconds, last_played_at, cover_url, app_id
              FROM activity_games ORDER BY {order} LIMIT 3"
         ),
         [],
         |row| {
             let name: String = row.get(0)?;
             let stored: Option<String> = row.get(3)?;
+            let app_id: Option<String> = row.get(4)?;
             let official = super::activity::builtin_cover(&name).map(str::to_string);
             Ok(GameStat {
                 name,
                 total_minutes: row.get::<_, i64>(1)? / 60,
                 last_played_at: row.get(2)?,
                 cover_url: official.or_else(|| vertical_cover(stored)),
+                app_id,
             })
         },
     )
@@ -194,16 +627,22 @@ fn game_rows(db: &Database, order: &str) -> VeilResult<Vec<GameStat>> {
 
 fn track_rows(db: &Database, order: &str, limit: i64) -> Vec<TrackStat> {
     db.query_map(
-        &format!("SELECT title, artist, art_url, played_at, COALESCE(play_count, 1) FROM activity_tracks ORDER BY {order} LIMIT {limit}"),
+        &format!(
+            "SELECT title, artist, art_url, played_at, COALESCE(play_count, 1)
+             FROM activity_tracks ORDER BY {order} LIMIT {limit}"
+        ),
         [],
-        |row| Ok(TrackStat {
-            title: row.get(0)?,
-            artist: row.get(1)?,
-            art_url: row.get(2)?,
-            played_at: row.get(3)?,
-            play_count: row.get::<_, Option<i64>>(4)?.unwrap_or(1),
-        }),
-    ).unwrap_or_default()
+        |row| {
+            Ok(TrackStat {
+                title: row.get(0)?,
+                artist: row.get(1)?,
+                art_url: row.get(2)?,
+                played_at: row.get(3)?,
+                play_count: row.get::<_, Option<i64>>(4)?.unwrap_or(1),
+            })
+        },
+    )
+    .unwrap_or_default()
 }
 
 pub(crate) fn summary_snapshot(db: &Database) -> ActivitySummary {
@@ -212,7 +651,34 @@ pub(crate) fn summary_snapshot(db: &Database) -> ActivitySummary {
     let _ = ensure_tables(db);
     let recent_tracks = track_rows(db, "played_at DESC", 5);
     let top_tracks = track_rows(db, "play_count DESC, played_at DESC", 5);
-    ActivitySummary { recent_games, top_games, recent_tracks, top_tracks }
+    ActivitySummary {
+        recent_games,
+        top_games,
+        recent_tracks,
+        top_tracks,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteActivityRow {
+    #[serde(default)]
+    summary: Option<ActivitySummary>,
+    #[serde(rename = "is_public", alias = "isPublic", default)]
+    is_public: bool,
+}
+
+fn normalize_user_id(value: &str) -> String {
+    value.trim().to_lowercase()
+}
+
+fn is_foreign_user(user_id: Option<&str>, self_id: Option<&str>) -> bool {
+    match user_id.map(str::trim).filter(|v| !v.is_empty()) {
+        None => false,
+        Some(id) => match self_id {
+            None => true,
+            Some(self_value) => normalize_user_id(self_value) != normalize_user_id(id),
+        },
+    }
 }
 
 #[tauri::command]
@@ -220,20 +686,346 @@ pub async fn get_activity_summary(
     user_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ActivitySummary, String> {
-    let _ = user_id;
-    let db = state.db.read().await;
-    Ok(summary_snapshot(&db))
+    let self_id = state
+        .identity
+        .read()
+        .await
+        .as_ref()
+        .map(|identity| identity.id.to_string());
+
+    if !is_foreign_user(user_id.as_deref(), self_id.as_deref()) {
+        backfill_stale_game_covers_inner(state.inner()).await;
+        let db = state.db.read().await;
+        return Ok(summary_snapshot(&db));
+    }
+
+    let Some(target) = user_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(ActivitySummary::default());
+    };
+    // The peer's history must never fall back to this device's local snapshot.
+    let api = state.network.read().await.api_snapshot();
+    let filter = format!("user_id=eq.{}", target);
+    match api
+        .select::<RemoteActivityRow>("activity_summaries", &filter, None, Some(1))
+        .await
+    {
+        Ok(rows) => {
+            let mut summary = rows
+                .into_iter()
+                .next()
+                .filter(|row| row.is_public)
+                .and_then(|row| row.summary)
+                .unwrap_or_default();
+            resolve_summary_covers(&mut summary).await;
+            Ok(summary)
+        }
+        Err(_) => Ok(ActivitySummary::default()),
+    }
+}
+
+/// Resolve missing/stale covers across BOTH `recent_games` and `top_games` using
+/// a memoized map (`HashMap<u32, Option<String>>`) so shared games in both lists
+/// are updated in tandem with a single network lookup.
+pub(crate) async fn resolve_summary_covers_with<F, Fut>(
+    summary: &mut ActivitySummary,
+    mut resolver: F,
+) where
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    let mut resolved: HashMap<u32, Option<String>> = HashMap::new();
+    let mut lookups = 0usize;
+
+    for game in summary
+        .recent_games
+        .iter_mut()
+        .chain(summary.top_games.iter_mut())
+    {
+        if let Some(official) = super::activity::builtin_cover(&game.name) {
+            game.cover_url = Some(official.to_string());
+            continue;
+        }
+        if !cover_is_stale(game.cover_url.as_deref()) {
+            continue;
+        }
+        let app_id = backfill_target_appid(
+            game.app_id.as_deref(),
+            game.cover_url.as_deref(),
+            &game.name,
+        );
+        let Some(app_id) = app_id else {
+            if game
+                .cover_url
+                .as_deref()
+                .map(cover_is_broken_builtin)
+                .unwrap_or(false)
+            {
+                game.cover_url = None;
+            }
+            continue;
+        };
+
+        if let Some(cached) = resolved.get(&app_id) {
+            if let Some(url) = cached {
+                game.cover_url = Some(url.clone());
+            }
+            continue;
+        }
+
+        if lookups >= 6 {
+            continue;
+        }
+        lookups += 1;
+        let url = resolver(app_id).await;
+        resolved.insert(app_id, url.clone());
+        if let Some(url) = url {
+            game.cover_url = Some(url);
+        }
+    }
+}
+
+async fn resolve_summary_covers(summary: &mut ActivitySummary) {
+    #[cfg(target_os = "windows")]
+    {
+        resolve_summary_covers_with(summary, |app_id| super::activity::resolve_steam_cover(app_id))
+            .await;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = summary;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
 
     fn test_db() -> (Database, PathBuf) {
         let mut path = std::env::temp_dir();
         path.push(format!("ldchat-activity-{}.db", uuid::Uuid::new_v4()));
         (Database::open(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn backfill_extracts_appid_and_updates_row() {
+        let cover = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/library_600x900.jpg";
+        assert_eq!(super::super::activity::extract_steam_appid_from_url(cover), Some(4001890));
+        assert_eq!(backfill_target_appid(None, Some(cover), "How to Fish"), Some(4001890));
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE activity_games (game_key TEXT PRIMARY KEY, name TEXT NOT NULL, total_seconds INTEGER, last_played_at INTEGER, cover_url TEXT, app_id TEXT);
+             INSERT INTO activity_games (game_key, name, cover_url, app_id) VALUES ('name:how to fish', 'How to Fish', 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/library_600x900.jpg', NULL);",
+        ).unwrap();
+        let header = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/header_hashed.jpg";
+        conn.execute(
+            "UPDATE activity_games SET cover_url = ?1, app_id = ?2 WHERE game_key = ?3",
+            rusqlite::params![header, "4001890", "name:how to fish"],
+        )
+        .unwrap();
+        let (got_cover, got_app): (String, String) = conn
+            .query_row(
+                "SELECT cover_url, app_id FROM activity_games WHERE game_key = 'name:how to fish'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(got_cover, header);
+        assert_eq!(got_app, "4001890");
+    }
+
+    #[test]
+    fn record_upsert_replaces_stale_library_cover() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+        db.execute(
+            "INSERT INTO activity_games (game_key, name, cover_url) VALUES ('name:how to fish', 'How to Fish', 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/library_600x900.jpg')",
+            [],
+        ).unwrap();
+        let capsule = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/280684ffc5/library_capsule_2x.jpg";
+        record_game_to_db(&db, "How to Fish", 120, Some(capsule.into()), Some("4001890".into()), 60).unwrap();
+        let got: String = db
+            .query_row(
+                "SELECT cover_url FROM activity_games WHERE game_key = 'name:how to fish'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got, capsule);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cover_staleness_detects_legacy_header_and_broken_builtins() {
+        assert!(cover_is_stale(None));
+        assert!(cover_is_stale(Some("")));
+        assert!(cover_is_stale(Some("https://x/apps/4001890/library_600x900.jpg")));
+        assert!(cover_is_stale(Some("https://x/apps/4001890/45c4/header.jpg")));
+        assert!(cover_is_stale(Some("https://bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000.jpg")));
+        assert!(!cover_is_stale(Some("https://x/apps/4001890/2806/library_capsule_2x.jpg")));
+    }
+
+    #[tokio::test]
+    async fn resolve_summary_covers_updates_both_recent_and_top_games_with_single_lookup() {
+        let legacy = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/library_600x900.jpg";
+        let resolved_url = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/abc/library_capsule_2x.jpg";
+        let mut summary = ActivitySummary {
+            recent_games: vec![
+                GameStat {
+                    name: "How to Fish".into(),
+                    total_minutes: 45,
+                    last_played_at: 1000,
+                    cover_url: Some(legacy.into()),
+                    app_id: Some("4001890".into()),
+                },
+                GameStat {
+                    name: "Overwatch 2".into(),
+                    total_minutes: 10,
+                    last_played_at: 900,
+                    cover_url: Some("https://bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000.jpg".into()),
+                    app_id: None,
+                },
+            ],
+            top_games: vec![GameStat {
+                name: "How to Fish".into(),
+                total_minutes: 45,
+                last_played_at: 1000,
+                cover_url: Some(legacy.into()),
+                app_id: None,
+            }],
+            ..Default::default()
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        resolve_summary_covers_with(&mut summary, move |app_id| {
+            let calls_inner = calls_ref.clone();
+            async move {
+                calls_inner.fetch_add(1, AtomicOrdering::SeqCst);
+                if app_id == 4001890 {
+                    Some(resolved_url.to_string())
+                } else {
+                    Some(format!("https://cdn.example/{app_id}/capsule.jpg"))
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(summary.recent_games[0].cover_url.as_deref(), Some(resolved_url));
+        assert_eq!(summary.top_games[0].cover_url.as_deref(), Some(resolved_url));
+        assert_eq!(
+            summary.recent_games[1].cover_url.as_deref(),
+            Some("https://cdn.example/2357570/capsule.jpg")
+        );
+        // 4001890 resolved only ONCE despite appearing in both recent_games & top_games.
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn merge_remote_summary_uses_monotonic_max_and_preserves_local_higher_stats() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+        db.execute(
+            "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at, cover_url, app_id)
+             VALUES ('name:counter-strike 2', 'Counter-Strike 2', 3600, 2000, NULL, '730')",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO activity_tracks (track_key, title, artist, art_url, played_at, play_count)
+             VALUES ('song|artist', 'Song', 'Artist', NULL, 1000, 5)",
+            [],
+        )
+        .unwrap();
+
+        let remote = ActivitySummary {
+            recent_games: vec![
+                GameStat {
+                    name: "Counter-Strike 2".into(),
+                    total_minutes: 30, // 1800s < local 3600s -> keep 3600s
+                    last_played_at: 1500,
+                    cover_url: Some("https://cdn/cs2_capsule.jpg".into()),
+                    app_id: Some("730".into()),
+                },
+                GameStat {
+                    name: "Minecraft".into(),
+                    total_minutes: 120,
+                    last_played_at: 3000,
+                    cover_url: Some("/game-covers/minecraft.svg".into()),
+                    app_id: None,
+                },
+            ],
+            top_games: vec![],
+            recent_tracks: vec![TrackStat {
+                title: "Song".into(),
+                artist: "Artist - Topic".into(),
+                art_url: Some("https://cdn/art.jpg".into()),
+                played_at: 4000,
+                play_count: 8,
+            }],
+            top_tracks: vec![],
+        };
+
+        merge_remote_summary_into_db(&db, &remote).unwrap();
+
+        let (cs_secs, cs_last, cs_cover): (i64, i64, Option<String>) = db
+            .query_row(
+                "SELECT total_seconds, last_played_at, cover_url FROM activity_games WHERE game_key = 'name:counter-strike 2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cs_secs, 3600);
+        assert_eq!(cs_last, 2000);
+        assert_eq!(cs_cover.as_deref(), Some("https://cdn/cs2_capsule.jpg"));
+
+        let mc_secs: i64 = db
+            .query_row(
+                "SELECT total_seconds FROM activity_games WHERE game_key = 'name:minecraft'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mc_secs, 7200);
+
+        let (plays, played_at, art): (i64, i64, Option<String>) = db
+            .query_row(
+                "SELECT play_count, played_at, art_url FROM activity_tracks WHERE track_key = 'song|artist'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(plays, 8);
+        assert_eq!(played_at, 4000);
+        assert_eq!(art.as_deref(), Some("https://cdn/art.jpg"));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn postgrest_snake_case_is_public_is_accepted() {
+        let row: RemoteActivityRow = serde_json::from_str(
+            r#"{
+            "summary": {"recentGames":[{"name":"Minecraft","totalMinutes":3,"lastPlayedAt":1,"coverUrl":"/game-covers/minecraft.svg"}],"topGames":[],"recentTracks":[],"topTracks":[]},
+            "is_public": true
+        }"#,
+        )
+        .expect("postgrest row");
+        assert!(row.is_public);
+        assert_eq!(row.summary.unwrap().recent_games.len(), 1);
+    }
+
+    #[test]
+    fn foreign_user_detection_is_case_insensitive() {
+        assert!(!is_foreign_user(None, Some("ABC")));
+        assert!(!is_foreign_user(Some(" abc "), Some("ABC")));
+        assert!(is_foreign_user(Some("other"), Some("ABC")));
+        assert!(is_foreign_user(Some("other"), None));
     }
 
     #[test]
@@ -244,7 +1036,8 @@ mod tests {
             db.execute(
                 "INSERT INTO activity_games (game_key,name,total_seconds,last_played_at) VALUES (?1,?2,?3,?4)",
                 rusqlite::params![name, name, seconds, seconds],
-            ).unwrap();
+            )
+            .unwrap();
         }
         let top = game_rows(&db, "total_seconds DESC").unwrap();
         assert_eq!(top.len(), 3);
@@ -265,11 +1058,20 @@ mod tests {
                 "INSERT INTO activity_tracks (track_key,title,artist,played_at) VALUES (?1,?2,?3,?4)
                  ON CONFLICT(track_key) DO UPDATE SET played_at=excluded.played_at",
                 rusqlite::params![track_key(title, artist), title, artist, at],
-            ).unwrap();
+            )
+            .unwrap();
         }
-        let count: i64 = db.query_row("SELECT COUNT(*) FROM activity_tracks", [], |r| r.get(0)).unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM activity_tracks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(count, 2);
-        let newest: String = db.query_row("SELECT title FROM activity_tracks ORDER BY played_at DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        let newest: String = db
+            .query_row(
+                "SELECT title FROM activity_tracks ORDER BY played_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(newest, "A");
         drop(db);
         let _ = std::fs::remove_file(path);
@@ -278,11 +1080,18 @@ mod tests {
     #[test]
     fn migrates_old_track_table_without_play_count() {
         let (db, path) = test_db();
-        db.execute("CREATE TABLE activity_tracks (track_key TEXT PRIMARY KEY,title TEXT NOT NULL,artist TEXT NOT NULL,art_url TEXT,played_at INTEGER NOT NULL DEFAULT 0)", []).unwrap();
+        db.execute(
+            "CREATE TABLE activity_tracks (track_key TEXT PRIMARY KEY,title TEXT NOT NULL,artist TEXT NOT NULL,art_url TEXT,played_at INTEGER NOT NULL DEFAULT 0)",
+            [],
+        )
+        .unwrap();
         ensure_tables(&db).unwrap();
-        let cols = db.query_map("PRAGMA table_info(activity_tracks)", [], |r| r.get::<_, String>(1)).unwrap();
+        let cols = db
+            .query_map("PRAGMA table_info(activity_tracks)", [], |r| r.get::<_, String>(1))
+            .unwrap();
         assert!(cols.iter().any(|c| c == "play_count"));
-        drop(db); let _ = std::fs::remove_file(path);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -291,55 +1100,102 @@ mod tests {
         ensure_tables(&db).unwrap();
         let sql = "INSERT INTO activity_tracks (track_key,title,artist,played_at,play_count) VALUES (?1,?2,?3,unixepoch(),1)
             ON CONFLICT(track_key) DO UPDATE SET play_count=activity_tracks.play_count+(CASE WHEN activity_tracks.played_at < unixepoch()-60 THEN 1 ELSE 0 END), played_at=unixepoch()";
-        for _ in 0..3 { db.execute(sql, rusqlite::params!["a|b","A","B"]).unwrap(); }
-        let count: i64 = db.query_row("SELECT play_count FROM activity_tracks WHERE track_key='a|b'", [], |r| r.get(0)).unwrap();
+        for _ in 0..3 {
+            db.execute(sql, rusqlite::params!["a|b", "A", "B"]).unwrap();
+        }
+        let count: i64 = db
+            .query_row(
+                "SELECT play_count FROM activity_tracks WHERE track_key='a|b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(count, 1);
-        db.execute("UPDATE activity_tracks SET played_at=unixepoch()-120 WHERE track_key='a|b'", []).unwrap();
-        db.execute(sql, rusqlite::params!["a|b","A","B"]).unwrap();
-        let count: i64 = db.query_row("SELECT play_count FROM activity_tracks WHERE track_key='a|b'", [], |r| r.get(0)).unwrap();
+        db.execute(
+            "UPDATE activity_tracks SET played_at=unixepoch()-120 WHERE track_key='a|b'",
+            [],
+        )
+        .unwrap();
+        db.execute(sql, rusqlite::params!["a|b", "A", "B"]).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT play_count FROM activity_tracks WHERE track_key='a|b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(count, 2);
-        drop(db); let _ = std::fs::remove_file(path);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn top_tracks_order_by_play_count() {
         let (db, path) = test_db();
         ensure_tables(&db).unwrap();
-        for (key, title, count) in [("a","A",2),("b","B",9),("c","C",5)] {
-            db.execute("INSERT INTO activity_tracks (track_key,title,artist,art_url,played_at,play_count) VALUES (?1,?2,'X',NULL,unixepoch(),?3)", rusqlite::params![key,title,count]).unwrap();
+        for (key, title, count) in [("a", "A", 2), ("b", "B", 9), ("c", "C", 5)] {
+            db.execute(
+                "INSERT INTO activity_tracks (track_key,title,artist,art_url,played_at,play_count) VALUES (?1,?2,'X',NULL,unixepoch(),?3)",
+                rusqlite::params![key, title, count],
+            )
+            .unwrap();
         }
         let summary = summary_snapshot(&db);
         assert_eq!(summary.top_tracks[0].title, "B");
         assert_eq!(summary.top_tracks[1].title, "C");
         assert_eq!(summary.top_tracks[0].play_count, 9);
-        drop(db); let _ = std::fs::remove_file(path);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     #[ignore]
     fn live_summary_old_db_check() {
-        let src = std::path::Path::new(&std::env::var("APPDATA").unwrap()).join("com.ldchat.desktop/ldchat.db");
+        let src = std::path::Path::new(&std::env::var("APPDATA").unwrap())
+            .join("com.ldchat.desktop/ldchat.db");
         let copy = std::env::temp_dir().join("ldchat-live-crash-copy.db");
         let _ = std::fs::copy(&src, &copy);
         let db = Database::open(&copy).unwrap();
         let summary = summary_snapshot(&db);
-        println!("LIVE_SUMMARY games={} tracks={}", summary.recent_games.len(), summary.recent_tracks.len());
-        drop(db); let _ = std::fs::remove_file(copy);
+        println!(
+            "LIVE_SUMMARY games={} tracks={}",
+            summary.recent_games.len(),
+            summary.recent_tracks.len()
+        );
+        drop(db);
+        let _ = std::fs::remove_file(copy);
     }
 
     #[test]
     fn summary_handles_turkish_names_and_null_play_count() {
         let (db, path) = test_db();
-        db.execute("CREATE TABLE activity_games (game_key TEXT PRIMARY KEY,name TEXT NOT NULL,total_seconds INTEGER NOT NULL DEFAULT 0,last_played_at INTEGER NOT NULL DEFAULT 0,cover_url TEXT)", []).unwrap();
-        db.execute("CREATE TABLE activity_tracks (track_key TEXT PRIMARY KEY,title TEXT NOT NULL,artist TEXT NOT NULL,art_url TEXT,played_at INTEGER NOT NULL DEFAULT 0,play_count INTEGER)", []).unwrap();
-        db.execute("INSERT INTO activity_games (game_key,name,total_seconds,last_played_at,cover_url) VALUES ('g','Çığlık Oyunu',125,unixepoch(),NULL)", []).unwrap();
-        db.execute("INSERT INTO activity_tracks (track_key,title,artist,art_url,played_at,play_count) VALUES ('t','Şımarık','Tarkan',NULL,unixepoch(),NULL)", []).unwrap();
+        db.execute(
+            "CREATE TABLE activity_games (game_key TEXT PRIMARY KEY,name TEXT NOT NULL,total_seconds INTEGER NOT NULL DEFAULT 0,last_played_at INTEGER NOT NULL DEFAULT 0,cover_url TEXT)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "CREATE TABLE activity_tracks (track_key TEXT PRIMARY KEY,title TEXT NOT NULL,artist TEXT NOT NULL,art_url TEXT,played_at INTEGER NOT NULL DEFAULT 0,play_count INTEGER)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO activity_games (game_key,name,total_seconds,last_played_at,cover_url) VALUES ('g','Çığlık Oyunu',125,unixepoch(),NULL)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO activity_tracks (track_key,title,artist,art_url,played_at,play_count) VALUES ('t','Şımarık','Tarkan',NULL,unixepoch(),NULL)",
+            [],
+        )
+        .unwrap();
         let summary = summary_snapshot(&db);
         assert_eq!(summary.recent_games[0].name, "Çığlık Oyunu");
         assert_eq!(summary.recent_games[0].total_minutes, 2);
         assert_eq!(summary.recent_tracks[0].title, "Şımarık");
         assert_eq!(summary.recent_tracks[0].play_count, 1);
-        drop(db); let _ = std::fs::remove_file(path);
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! cached in memory for 15 minutes.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -14,9 +15,102 @@ use tauri::State;
 use url::Url;
 
 use super::link_security::{static_scan, ThreatLevel};
-use crate::error::VeilError;
+use crate::error::{VeilError, VeilResult};
 use crate::state::AppState;
 use super::link_cache;
+
+const MAX_OG_BYTES: usize = 256 * 1024;
+
+fn is_forbidden_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_forbidden_v4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || v6.is_multicast()
+        }
+    }
+}
+
+pub(crate) fn validate_public_url_host(url: &Url) -> VeilResult<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(VeilError::InvalidInput("Yalnızca HTTP/HTTPS desteklenir".into()));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(VeilError::InvalidInput("Geçersiz URL".into()));
+    };
+    let lower_host = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+    {
+        return Err(VeilError::InvalidInput("Yerel adres engellendi".into()));
+    }
+    if let Ok(ip) = lower_host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(VeilError::InvalidInput("Özel IP adresi engellendi".into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_public_url(url: &Url) -> VeilResult<()> {
+    validate_public_url_host(url)?;
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(|c| c == '[' || c == ']');
+    if host.parse::<IpAddr>().is_err() {
+        if let Some(port) = url.port_or_known_default() {
+            if let Ok(addrs) = (host, port).to_socket_addrs() {
+                for addr in addrs {
+                    if is_forbidden_ip(addr.ip()) {
+                        return Err(VeilError::InvalidInput("Özel ağa çözümlenen URL engellendi".into()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_bounded_chunk(buf: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if remaining == 0 {
+        return false;
+    }
+    let take = chunk.len().min(remaining);
+    buf.extend_from_slice(&chunk[..take]);
+    buf.len() < max_bytes
+}
+
+async fn read_bounded_utf8(response: &mut reqwest::Response, max_bytes: usize) -> Option<String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(16 * 1024));
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if !append_bounded_chunk(&mut buf, &chunk, max_bytes) {
+            break;
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
@@ -66,6 +160,15 @@ fn client() -> Result<reqwest::Client, VeilError> {
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if let Err(err) = validate_public_url(attempt.url()) {
+                attempt.error(err.to_string())
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .map_err(VeilError::NetworkError)
 }
@@ -188,15 +291,15 @@ fn utf8_prefix(value: &str, max: usize) -> &str {
 }
 
 async fn og_direct(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
-    let response = client.get(url)
+    let mut response = client.get(url)
         .header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
         .header("Accept", "text/html,application/xhtml+xml")
         .header("User-Agent", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)")
         .timeout(Duration::from_secs(6))
         .send().await.ok()?;
     if !response.status().is_success() { return None; }
-    let html = response.text().await.ok()?;
-    let html = utf8_prefix(&html, 256 * 1024);
+    let html_owned = read_bounded_utf8(&mut response, MAX_OG_BYTES).await?;
+    let html = html_owned.as_str();
     let title = meta_content(html, "og:title")
         .or_else(|| meta_content(html, "twitter:title"))
         .or_else(|| {
@@ -543,6 +646,13 @@ pub async fn resolve_embed(url: String, state: State<'_, AppState>) -> Result<Em
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Ok(empty(raw, "web"));
     }
+    let url_for_ssrf = parsed.clone();
+    let ssrf_ok = tauri::async_runtime::spawn_blocking(move || validate_public_url(&url_for_ssrf))
+        .await
+        .map_err(|_| VeilError::Network("URL doğrulama iptal edildi.".into()))?;
+    if ssrf_ok.is_err() {
+        return Ok(EmbedResult { kind: "blocked".into(), url: raw.into(), blocked: true, ..Default::default() });
+    }
     if let Some(kind) = direct_media(&parsed) {
         return Ok(EmbedResult {
             kind: kind.into(),
@@ -596,5 +706,40 @@ mod tests {
         assert_eq!(direct_media(&url), Some("video"));
         let url = Url::parse("https://example.com/a.mp3").unwrap();
         assert_eq!(direct_media(&url), Some("audio"));
+    }
+
+    #[test]
+    fn validate_public_url_host_blocks_private_loopback_and_metadata() {
+        for bad in [
+            "http://127.0.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://localhost:8080/",
+            "http://api.internal/",
+            "http://[::1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "file:///etc/passwd",
+        ] {
+            let u = Url::parse(bad).unwrap();
+            assert!(
+                validate_public_url_host(&u).is_err(),
+                "expected forbidden URL `{bad}` to be blocked"
+            );
+        }
+        let ok = Url::parse("https://example.com/post/1").unwrap();
+        assert!(validate_public_url_host(&ok).is_ok());
+    }
+
+    #[test]
+    fn append_bounded_chunk_stops_at_256_kb_limit() {
+        let mut buf = Vec::new();
+        let chunk = vec![b'a'; 100 * 1024];
+        assert!(append_bounded_chunk(&mut buf, &chunk, MAX_OG_BYTES));
+        assert!(append_bounded_chunk(&mut buf, &chunk, MAX_OG_BYTES));
+        assert!(!append_bounded_chunk(&mut buf, &chunk, MAX_OG_BYTES));
+        assert_eq!(buf.len(), MAX_OG_BYTES);
     }
 }

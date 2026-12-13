@@ -154,11 +154,11 @@ pub fn verify_signature(
         return Err(VeilError::SignatureError);
     }
     
-    let key_arr: [u8; 32] = key_bytes.try_into().unwrap();
+    let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| VeilError::SignatureError)?;
     let verifying_key = VerifyingKey::from_bytes(&key_arr)
         .map_err(|_| VeilError::SignatureError)?;
     
-    let sig_arr: [u8; 64] = sig_bytes.try_into().unwrap();
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| VeilError::SignatureError)?;
     let signature = Signature::from_bytes(&sig_arr);
     
     Ok(verifying_key.verify(message, &signature).is_ok())

@@ -1121,6 +1121,9 @@
     if (ch.channelType === 'voice') {
       void handleVoiceClick(ch);
     } else {
+      // Clear the unread dot the moment the channel is opened; ChatView also
+      // persists the read marker through the backend.
+      spaceStore.markRead(ch.id);
       uiStore.navigate(ui.activeSpaceId, ch.id);
     }
   }
@@ -1816,7 +1819,10 @@
                 class:active={ui.activeDmId === dm.id}
                 class:unread={!dmMuted && dm.unreadCount > 0}
                 class:muted-channel={dmMuted}
-                onclick={() => uiStore.navigateDm(dm.id)}
+                onclick={() => {
+                  spaceStore.markRead(dm.id);
+                  uiStore.navigateDm(dm.id);
+                }}
                 oncontextmenu={(e) => openDmMenu(e, dm)}
               >
                 {#if meta.isGroup}
@@ -2483,6 +2489,7 @@
     position: relative;
     display: flex;
     align-items: center;
+    margin: 1px 8px;
   }
   .veil-dm-item-btn {
     flex: 1;
@@ -2492,10 +2499,6 @@
     padding: 4px 28px 4px 8px !important;
     border-radius: 6px;
     gap: 10px;
-  }
-  .veil-dm-item-btn.active::before,
-  .veil-dm-item-btn.unread::before {
-    display: none;
   }
   .veil-dm-item-btn .veil-channel-name {
     font-size: 15px;
@@ -2595,6 +2598,11 @@
   }
   .veil-dm-item-btn.active .veil-dm-sub-label {
     color: var(--veil-text-secondary);
+  }
+  .veil-dm-item-btn.unread:not(.active),
+  .veil-dm-item-btn.unread:not(.active) .veil-channel-name {
+    color: #ffffff;
+    font-weight: 600;
   }
   .veil-dm-close-btn {
     color: var(--veil-text-muted);

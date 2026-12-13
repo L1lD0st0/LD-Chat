@@ -10,11 +10,13 @@ import { spaceStore } from './spaces';
 import { messageStore } from './messages';
 import { friendsStore } from './friends';
 import { uiStore } from './ui';
+import { toastStore } from './notifications';
 import { draftStore } from './drafts';
 import { privacySettingsStore } from './privacySettings';
 import { clearAvatarCache } from '$lib/components/ui/Avatar.svelte';
 import { clearBannerCache } from '$lib/components/ui/BannerImage.svelte';
 import { clearAllRecentMedia } from '$lib/utils/recentMedia';
+import { resetActivityStore } from './activity';
 
 export type { IdentityInfo };
 
@@ -45,6 +47,7 @@ function resetAllStores() {
   clearAvatarCache();
   clearBannerCache();
   clearAllRecentMedia();
+  resetActivityStore();
   if (typeof localStorage !== 'undefined') {
     try {
       const toRemove: string[] = [];
@@ -55,6 +58,7 @@ function resetAllStores() {
           k.startsWith('veilanon_msg_cache_') ||
           k.startsWith('veil_last_channel_') ||
           k === 'veil_server_folders' ||
+          k === 'veil_hidden_dm_ids' ||
           k === 'veilanon_hidden_dms' ||
           k === 'veilanon_dm_privacy' ||
           k === 'veilanon-settings-tab' ||
@@ -152,6 +156,10 @@ function createAuthStore() {
           username,
           rememberSession,
         });
+        if (rememberSession) {
+          const auto = await invoke<boolean>('has_auto_unlock').catch(() => false);
+          if (!auto) toastStore.warning('Oturum otomatik açma bu cihazda etkinleştirilemedi.');
+        }
         uiStore.loadUserTheme(response.id);
         update(s => ({
           ...s,
@@ -202,7 +210,17 @@ function createAuthStore() {
           input: { username, passphrase, saveCredentialsOnDevice: savePassword }
         });
         if (rememberMe) {
-          await invoke('set_auto_unlock', { enabled: true, passphrase }).catch(() => {});
+          await invoke('set_auto_unlock', { enabled: true, passphrase }).catch(() => {
+            toastStore.warning('Oturum otomatik açma bu cihazda etkinleştirilemedi.');
+          });
+        }
+        if (savePassword) {
+          const saved = await invoke<Array<{ accountKey: string }>>('list_saved_accounts').catch(() => []);
+          if (!saved.some((row) => row.accountKey === username.trim().toLowerCase())) {
+            toastStore.warning('Şifre bu cihazda güvenli olarak saklanamadı.');
+          }
+        } else {
+          await invoke('forget_saved_account', { username }).catch(() => {});
         }
         uiStore.loadUserTheme(response.id);
         update(s => ({
@@ -221,12 +239,19 @@ function createAuthStore() {
       }
     },
 
-    async loadIdentity(passphrase: string, rememberMe = false) {
+    async loadIdentity(passphrase: string, rememberMe = false, savePassword = false) {
       update(s => ({ ...s, loading: true, error: null }));
       try {
         const response = await invoke<IdentityInfo>('load_identity', { passphrase });
         if (rememberMe) {
-          await invoke('set_auto_unlock', { enabled: true, passphrase }).catch(() => {});
+          await invoke('set_auto_unlock', { enabled: true, passphrase }).catch(() => {
+            toastStore.warning('Oturum otomatik açma bu cihazda etkinleştirilemedi.');
+          });
+        }
+        if (savePassword) {
+          await invoke('remember_current_account', { passphrase }).catch(() => {
+            toastStore.warning('Şifre bu cihazda güvenli olarak saklanamadı.');
+          });
         }
         uiStore.loadUserTheme(response.id);
         update(s => ({

@@ -51,6 +51,9 @@ interface SpaceState {
 
 const HIDDEN_DMS_STORAGE_KEY = 'veil_hidden_dm_ids';
 const pendingUnreadByChannel = new Map<string, { unreadCount: number; mentioned: boolean }>();
+let loadSpacesInFlight: Promise<void> | null = null;
+let loadDmsInFlight: Promise<void> | null = null;
+const loadChannelsInFlight = new Map<string, Promise<any[]>>();
 
 function loadHiddenDmIds(): string[] {
   if (typeof window === 'undefined') return [];
@@ -88,41 +91,61 @@ function createSpaceStore() {
 
     // ── Loading ─────────────────────────────────────────────
     async loadSpaces() {
-      update(s => ({ ...s, loading: true }));
-      try {
-        const spaces = await spaceApi.list();
-        update(s => ({
-          ...s,
-          loading: false,
-          spaces: spaces.map((sp) => ({
-            ...sp,
-            bannerHash: sp.bannerHash ?? null,
-            iconHash: sp.iconHash ?? null,
-          })),
-        }));
-      } catch {
-        update(s => ({ ...s, loading: false }));
-      }
+      if (loadSpacesInFlight) return loadSpacesInFlight;
+      loadSpacesInFlight = (async () => {
+        update(s => ({ ...s, loading: true }));
+        try {
+          const spaces = await spaceApi.list();
+          update(s => ({
+            ...s,
+            loading: false,
+            spaces: spaces.map((sp) => ({
+              ...sp,
+              bannerHash: sp.bannerHash ?? null,
+              iconHash: sp.iconHash ?? null,
+            })),
+          }));
+        } catch {
+          update(s => ({ ...s, loading: false }));
+        } finally {
+          loadSpacesInFlight = null;
+        }
+      })();
+      return loadSpacesInFlight;
     },
 
     async loadChannels(spaceId: string) {
-      try {
-        const channels = await channelApi.list(spaceId);
-        this.setChannels(spaceId, channels);
-        void mlsApi.syncSpace(spaceId).catch(() => {});
-        return channels;
-      } catch {
-        return [];
-      }
+      const existing = loadChannelsInFlight.get(spaceId);
+      if (existing) return existing;
+      const run = channelApi.list(spaceId).then(
+        (channels) => {
+          this.setChannels(spaceId, channels);
+          void mlsApi.syncSpace(spaceId).catch(() => {});
+          return channels;
+        },
+        () => [] as Channel[]
+      ).finally(() => {
+        if (loadChannelsInFlight.get(spaceId) === run) {
+          loadChannelsInFlight.delete(spaceId);
+        }
+      });
+      loadChannelsInFlight.set(spaceId, run);
+      return run;
     },
 
     async loadDms() {
-      try {
-        const dms = await dmApi.list();
-        this.setDmChannels(dms);
-      } catch {
-        // Ignore — UI keeps previous state.
-      }
+      if (loadDmsInFlight) return loadDmsInFlight;
+      loadDmsInFlight = (async () => {
+        try {
+          const dms = await dmApi.list();
+          this.setDmChannels(dms);
+        } catch {
+          // Ignore — UI keeps previous state.
+        } finally {
+          loadDmsInFlight = null;
+        }
+      })();
+      return loadDmsInFlight;
     },
 
     refreshDms() {
@@ -409,6 +432,9 @@ function createSpaceStore() {
 
     reset() {
       pendingUnreadByChannel.clear();
+      loadSpacesInFlight = null;
+      loadDmsInFlight = null;
+      loadChannelsInFlight.clear();
       set({
         spaces: [],
         channelsBySpace: {},

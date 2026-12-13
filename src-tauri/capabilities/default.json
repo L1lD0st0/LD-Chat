@@ -67,9 +67,7 @@
         { "url": "https://*" },
         { "url": "https://*/*" },
         { "url": "http://*" },
-        { "url": "http://*/*" },
-        { "url": "mailto:*" },
-        { "url": "tel:*" }
+        { "url": "http://*/*" }
       ]
     },
     {

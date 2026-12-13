@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
-  import type { Participant, Room, Track as TrackType, TrackPublication } from 'livekit-client';
+  import type { Participant, RemoteTrackPublication, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
@@ -16,6 +17,7 @@
     isSpeaking: boolean;
     priority: number;
     track: TrackType;
+    publication?: TrackPublication;
   }
 
   type Corner = 'tl' | 'tr' | 'bl' | 'br';
@@ -109,6 +111,7 @@
           // Ekran paylaşımı en yüksek öncelik (uzak > yerel)
           priority: isLocal ? 2 : 1,
           track: screenTrack,
+          publication: screenPub,
         });
       }
 
@@ -124,6 +127,7 @@
           // Konuşan kamera > diğer uzak kameralar > yerel kamera
           priority: p.isSpeaking && !isLocal ? 3 : !isLocal ? 4 : 5,
           track: camTrack,
+          publication: camPub,
         });
       }
     };
@@ -235,6 +239,24 @@
         if (stream.track.mediaStreamTrack) {
           node.srcObject = new MediaStream([stream.track.mediaStreamTrack]);
         }
+      }
+    }
+
+    if (!stream.isLocal && stream.publication) {
+      const remotePub = stream.publication as RemoteTrackPublication;
+      if (typeof remotePub.setVideoQuality === 'function') {
+        try {
+          remotePub.setVideoQuality(
+            resolveSubscriberVideoQuality({
+              focused: false,
+              compact: true,
+              isPiP: true,
+              viewerDataSaver: media.viewerDataSaver,
+              connectionQuality: media.connectionQuality,
+              isScreenShare: stream.kind === 'screen',
+            }),
+          );
+        } catch { /* best effort */ }
       }
     }
 

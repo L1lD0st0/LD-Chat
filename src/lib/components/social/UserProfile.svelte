@@ -19,8 +19,9 @@
   } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
   import LinkifiedText from '$lib/components/ui/LinkifiedText.svelte';
-  import ProfileActivityShowcase from './ProfileActivityShowcase.svelte';
-  import { peerActivitySummaries } from '$lib/stores/activity';
+  import ActivityCover from './ActivityCover.svelte';
+  import ProfileActivityShowcase, { hasActivityContent } from './ProfileActivityShowcase.svelte';
+  import { peerActivitySummaries, getCachedPeerActivitySummary, cachePeerActivitySummary } from '$lib/stores/activity';
   import type { ActivitySummary } from '$lib/api/tauri';
   import { socialApi, memberApi, roleApi, type UserProfileInfo, type MemberInfo, type RoleInfo } from '$lib/api/tauri';
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
@@ -66,7 +67,10 @@
   let full = $state<UserProfileInfo | null>(null);
   let activitySummary = $state<ActivitySummary | null>(null);
   const peerActivitySummary = $derived(profile ? ($peerActivitySummaries.get(profile.userId) ?? null) : null);
-  let profileUnlisten: (() => void) | null = null;
+  // A stale/empty live summary must never shadow the persisted Supabase history.
+  const shownActivitySummary = $derived(
+    hasActivityContent(peerActivitySummary) ? peerActivitySummary : activitySummary,
+  );
   let loading = $state(false);
 
   type ProfileTab = 'overview' | 'mutual_friends' | 'mutual_spaces';
@@ -217,42 +221,104 @@
     }
   }
 
-  onMount(async () => {
+  onMount(() => {
     friendsStore.load();
     initPeerActivityListener();
-    if (profile) {
-      loading = true;
-      try {
-        full = await socialApi.getUserProfile(profile.userId);
-      } catch {
-        // Profil önbellekte yoksa temel verilerle devam et.
-      } finally {
-        loading = false;
-      }
-      void loadServerRoles();
-      if (isSelf) {
-        void invoke<ActivitySummary>('get_activity_summary', { userId: profile.userId })
-          .then((summary) => { activitySummary = summary; })
-          .catch(() => {});
-      }
-      if (!isSelf) {
-        void loadMutuals();
-      }
-      const unlisten = await listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>(
-        'user:updated',
-        (event) => {
-          const changedId = event.payload?.id ?? event.payload?.userId ?? event.payload?.user_id;
-          if (!changedId || changedId !== profile?.userId) return;
-          // Re-fetch the remote profile so an open modal updates its gradient,
-          // banner and avatar without requiring a close/reopen.
-          void socialApi.getUserProfile(profile!.userId).then((next) => { full = next; }).catch(() => {});
-        },
-      );
-      profileUnlisten = unlisten;
-    }
   });
 
-  onDestroy(() => { profileUnlisten?.(); profileUnlisten = null; });
+  // Reactive profile loader keyed on `profile?.userId` so navigating between
+  // profiles inside the open modal (e.g. mutual friends) always reloads data.
+  $effect(() => {
+    const targetUserId = profile?.userId ?? '';
+    const myId = $authStore.identity?.id ?? '';
+    const targetIsSelf = Boolean(targetUserId && myId && targetUserId === myId);
+
+    full = null;
+    mutualFriends = [];
+    mutualSpaces = [];
+    serverRoles = [];
+    canManageRoles = false;
+    showRolePicker = false;
+    spaceSaysBot = false;
+
+    if (!targetUserId) {
+      activitySummary = null;
+      loading = false;
+      return;
+    }
+
+    let cancelled = false;
+    loading = true;
+
+    void socialApi
+      .getUserProfile(targetUserId)
+      .then((next) => {
+        if (!cancelled) full = next;
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) loading = false;
+      });
+
+    void loadServerRoles();
+
+    const cached = targetIsSelf ? null : getCachedPeerActivitySummary(targetUserId);
+    activitySummary = cached;
+    if (!cached) {
+      void invoke<ActivitySummary>('get_activity_summary', { userId: targetUserId })
+        .then((summary) => {
+          if (cancelled) return;
+          activitySummary = summary;
+          if (!targetIsSelf) cachePeerActivitySummary(targetUserId, summary);
+        })
+        .catch(() => {});
+    }
+
+    if (!targetIsSelf) {
+      void loadMutuals();
+    }
+
+    let unlistenProfile: (() => void) | null = null;
+    void listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>(
+      'user:updated',
+      (event) => {
+        const changedId = event.payload?.id ?? event.payload?.userId ?? event.payload?.user_id;
+        if (cancelled || !changedId || changedId !== targetUserId) return;
+        void socialApi
+          .getUserProfile(targetUserId)
+          .then((next) => {
+            if (!cancelled && next) full = next;
+          })
+          .catch(() => {});
+      },
+    )
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenProfile = fn;
+      })
+      .catch(() => {});
+
+    let unlistenHistory: (() => void) | null = null;
+    void listen('veilanon:activity-history-updated', () => {
+      if (cancelled || !targetIsSelf) return;
+      void invoke<ActivitySummary>('get_activity_summary', { userId: targetUserId })
+        .then((summary) => {
+          if (!cancelled) activitySummary = summary;
+        })
+        .catch(() => {});
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenHistory = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenProfile?.();
+      unlistenHistory?.();
+    };
+  });
 
   const displayName = $derived(
     isSelf
@@ -299,12 +365,10 @@
   );
 
   let resolvedActivityArt = $state<string | null>(null);
-  let activityArtFailed = $state(false);
-  const activityArtSrc = $derived(activityArtFailed ? null : (activity?.imageUrl || resolvedActivityArt));
+  const activityArtSrc = $derived(activity?.imageUrl || resolvedActivityArt);
 
   $effect(() => {
     const act = activity;
-    activityArtFailed = false;
     if (!act) {
       resolvedActivityArt = null;
       return;
@@ -610,8 +674,8 @@
 
       {#if isSelf}
         <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={activitySummary} /></div>
-      {:else if peerActivitySummary}
-        <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={peerActivitySummary} /></div>
+      {:else if shownActivitySummary}
+        <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={shownActivitySummary} /></div>
       {/if}
 
       {#if !isSelf && !isBot}
@@ -707,17 +771,11 @@
         {#if activity}
           <div class="ldp-activity-card" class:listening={activity.kind === 'listening'}>
             <div class="ldp-act-art">
-              {#if activityArtSrc}
-                <img
-                  src={activityArtSrc}
-                  alt={activity.name}
-                  onerror={() => { activityArtFailed = true; }}
-                />
-              {:else}
-                <div class="ldp-act-fallback">
-                  <Icon name={activity.kind === 'listening' ? 'music' : 'sparkles'} size={22} />
-                </div>
-              {/if}
+              <ActivityCover
+                url={activityArtSrc}
+                name={activity.name}
+                kind={activity.kind === 'listening' ? 'music' : 'game'}
+              />
             </div>
             <div class="ldp-act-body">
               <div class="ldp-act-kicker">
@@ -950,20 +1008,12 @@
     align-items: center;
     justify-content: center;
   }
-  .ldp-act-art img {
+  .ldp-act-art :global(.activity-cover) {
     width: 100%;
     height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-  .ldp-act-fallback {
-    color: #34d399;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .ldp-activity-card.listening .ldp-act-fallback {
-    color: #38bdf8;
+    aspect-ratio: 1 / 1;
+    border: 0;
+    border-radius: 10px;
   }
   .ldp-act-body {
     flex: 1;

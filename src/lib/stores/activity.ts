@@ -10,22 +10,59 @@ export interface LocalActivity {
   name: string;
   detail?: string | null;
   imageUrl?: string | null;
+  appId?: string | null;
   /** Unix seconds. */
   startedAt?: number | null;
 }
 
-/** `AppSettings` in `src/lib/api/tauri.ts` gains `showActivity` when the lead wires it. */
 type ActivityAwareSettings = AppSettings & { showActivity?: boolean };
-
-const POLL_MS = 10_000;
-const REBROADCAST_MS = 20_000;
 
 const local = writable<LocalActivity | null>(null);
 const peers = writable<Map<string, LocalActivity>>(new Map());
 const peerSummaries = writable<Map<string, ActivitySummary>>(new Map());
 const artworkCache = new Map<string, string | null>();
+const peerHistoryCache = new Map<string, { at: number; summary: ActivitySummary }>();
+const MAX_ACTIVITY_CACHE_ENTRIES = 256;
 
-/** My own activity ("Şu An Dinliyor / Oynuyor"). */
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, limit = MAX_ACTIVITY_CACHE_ENTRIES) {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(key, val);
+}
+
+export function getCachedPeerActivitySummary(userId: string): ActivitySummary | null {
+  const entry = peerHistoryCache.get(userId);
+  if (!entry) return null;
+  if (Date.now() - entry.at > 60_000) {
+    peerHistoryCache.delete(userId);
+    return null;
+  }
+  return entry.summary;
+}
+
+function summaryHasContent(summary: ActivitySummary | null | undefined): boolean {
+  return !!summary && !!(
+    summary.recentGames?.length ||
+    summary.topGames?.length ||
+    summary.recentTracks?.length ||
+    summary.topTracks?.length
+  );
+}
+
+export function cachePeerActivitySummary(userId: string, summary: ActivitySummary): void {
+  if (!userId) return;
+  if (!summaryHasContent(summary)) {
+    peerHistoryCache.delete(userId);
+    return;
+  }
+  setBoundedMap(peerHistoryCache, userId, { at: Date.now(), summary });
+}
+
+/** My own activity ("Şu An Dinliyor / Oynuyor") — mirrored directly from Rust ActivityEngine. */
 export const localActivity: Readable<LocalActivity | null> = { subscribe: local.subscribe };
 /** Peer activities keyed by user id. */
 export const peerActivity: Readable<Map<string, LocalActivity>> = { subscribe: peers.subscribe };
@@ -77,93 +114,20 @@ export async function fetchActivityArtwork(activity: LocalActivity | null | unde
       detail: activity.detail ?? null,
     });
     const clean = url && url.trim() ? url.trim() : null;
-    artworkCache.set(key, clean);
+    setBoundedMap(artworkCache, key, clean);
     return clean;
   } catch {
-    artworkCache.set(key, null);
+    setBoundedMap(artworkCache, key, null);
     return null;
   }
 }
 
-let watcher: ReturnType<typeof setInterval> | null = null;
 let enabled = true;
-let currentLocal: LocalActivity | null = null;
 let lastSignature = '';
-let session: { sig: string; kind: string; name: string; detail: string; imageUrl: string | null; seconds: number; lastAt: number; checkpointed: boolean } | null = null;
-
-function checkpointGame(): void {
-  const s = session;
-  if (!s || s.kind !== 'playing' || s.seconds < 60) return;
-  const seconds = Math.floor(s.seconds);
-  s.seconds -= seconds;
-  s.checkpointed = true;
-  invoke('record_game_activity', {
-    name: s.name,
-    seconds,
-    coverUrl: s.imageUrl,
-    appId: null,
-  }).catch(() => {});
-}
-
-function flushSession(): void {
-  if (!session) return;
-  const s = session;
-  session = null;
-  if (s.kind === 'playing' && (s.seconds >= 60 || (s.checkpointed && s.seconds >= 1))) {
-    invoke('record_game_activity', {
-      name: s.name,
-      seconds: Math.max(1, Math.round(s.seconds)),
-      coverUrl: s.imageUrl,
-      appId: null,
-    }).catch(() => {});
-  } else if (s.kind === 'listening' && (s.seconds >= 15 || (s.checkpointed && s.seconds >= 1))) {
-    invoke('record_track_activity', {
-      title: s.name,
-      artist: s.detail,
-      artUrl: s.imageUrl,
-      seconds: Math.max(1, Math.round(s.seconds)),
-    }).catch(() => {});
-  }
-}
-
-function trackActivity(activity: LocalActivity | null): void {
-  const now = Date.now();
-  const sig = signature(activity);
-  if (session && session.sig === sig) {
-    session.seconds += Math.min(30, (now - session.lastAt) / 1000);
-    session.lastAt = now;
-    if (activity?.imageUrl) session.imageUrl = activity.imageUrl;
-    checkpointGame();
-    if (session.kind === 'listening' && session.seconds >= 15) {
-      const seconds = Math.floor(session.seconds);
-      session.seconds -= seconds;
-      session.checkpointed = true;
-      invoke('record_track_activity', {
-        title: session.name,
-        artist: session.detail,
-        artUrl: session.imageUrl,
-        seconds,
-      }).catch(() => {});
-    }
-    return;
-  }
-  flushSession();
-  if (!activity || !activity.name) return;
-  session = {
-    sig,
-    kind: activity.kind,
-    name: activity.name,
-    detail: activity.detail ?? '',
-    imageUrl: activity.imageUrl ?? null,
-    seconds: 0,
-    lastAt: now,
-    checkpointed: false,
-  };
-}
-let lastBroadcastAt = 0;
-let inFlight = false;
 let settingsListening = false;
 let peerListener: Promise<UnlistenFn> | null = null;
+let localActivityUnlisten: UnlistenFn | null = null;
+let watcherGen = 0;
 
 function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -171,12 +135,29 @@ function isTauri(): boolean {
 
 function signature(activity: LocalActivity | null): string {
   if (!activity) return '';
-  // Exclude `startedAt` so 1-2s Windows SMTC timeline jitter never triggers spurious broadcasts.
   return [activity.kind, activity.name, activity.detail ?? '', activity.imageUrl ?? ''].join('|');
 }
 
-export function setPeerActivity(userId: string, activity: LocalActivity | null, summary?: ActivitySummary | null): void {
-  if (summary) peerSummaries.update((map) => new Map(map).set(userId, summary));
+export function setPeerActivity(
+  userId: string,
+  activity: LocalActivity | null,
+  summary?: ActivitySummary | null,
+): void {
+  if (summary !== undefined) {
+    if (summary && summaryHasContent(summary)) {
+      peerSummaries.update((map) => new Map(map).set(userId, summary));
+      cachePeerActivitySummary(userId, summary);
+    } else {
+      // Explicit empty/private summary: drop cached history immediately so a
+      // privacy switch cannot leave the old activity visible.
+      peerSummaries.update((map) => {
+        const next = new Map(map);
+        next.delete(userId);
+        return next;
+      });
+      peerHistoryCache.delete(userId);
+    }
+  }
   peers.update((map) => {
     const next = new Map(map);
     if (activity && activity.name) {
@@ -194,119 +175,110 @@ export function setPeerActivity(userId: string, activity: LocalActivity | null, 
             : Math.floor(Date.now() / 1000);
       next.set(userId, { ...activity, startedAt: resolvedStart });
     } else {
+      // Keep the last persisted summary when the live session ends; closing a
+      // game must not erase the user's recent history from their profile.
       next.delete(userId);
-      peerSummaries.update((map) => { const copy = new Map(map); copy.delete(userId); return copy; });
     }
     return next;
   });
 }
 
-function broadcast(activity: LocalActivity | null): void {
-  invoke('broadcast_activity', { activity }).catch(() => {});
-}
-
-async function poll(): Promise<void> {
-  if (!isTauri() || !enabled || inFlight) return;
-  inFlight = true;
-  try {
-    const activity = await invoke<LocalActivity | null>('get_local_activity');
-    const next = activity && activity.name ? activity : null;
-    trackActivity(next);
-    const sig = signature(next);
-    const changed = sig !== lastSignature;
-    if (changed) {
-      lastSignature = sig;
-      currentLocal = next;
-      local.set(next);
-    }
-    // Re-broadcast periodically so peers that joined later still see it.
-    if (changed || Date.now() - lastBroadcastAt >= REBROADCAST_MS) {
-      lastBroadcastAt = Date.now();
-      broadcast(next);
-    }
-  } catch {
-    // Best effort: keep the last known value on a failed probe.
-  } finally {
-    inFlight = false;
-  }
-}
-
-function applyEnabled(next: boolean): void {
-  if (next === enabled) return;
-  enabled = next;
-  if (!next) {
-    flushSession();
-    lastSignature = '';
-    lastBroadcastAt = 0;
-    currentLocal = null;
-    local.set(null);
-    broadcast(null);
-  } else {
-    void poll();
+function mirrorLocalActivity(activity: LocalActivity | null): void {
+  const next = enabled && activity && activity.name ? activity : null;
+  const sig = signature(next);
+  if (sig !== lastSignature) {
+    lastSignature = sig;
+    local.set(next);
   }
 }
 
 function onSettingsUpdated(): void {
   settingsApi
     .get()
-    .then((settings) => applyEnabled((settings as ActivityAwareSettings).showActivity !== false))
+    .then((settings) => {
+      enabled = (settings as ActivityAwareSettings).showActivity !== false;
+      if (!enabled) {
+        lastSignature = '';
+        local.set(null);
+      } else {
+        void invoke<LocalActivity | null>('get_local_activity')
+          .then((act) => mirrorLocalActivity(act))
+          .catch(() => {});
+      }
+    })
     .catch(() => {});
 }
 
 /** Lazy, idempotent listener for peers' activity broadcasts. */
 export function initPeerActivityListener(): void {
   if (!isTauri() || peerListener) return;
-  peerListener = listen<{ type?: string; user_id?: string; status?: string; activity?: LocalActivity | null; summary?: ActivitySummary | null }>(
-    'veilanon:broadcast',
-    (event) => {
-      const payload = event.payload;
-      if (!payload?.user_id) return;
-      if (payload.type === 'presence_activity') {
-        setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary ?? null);
-      } else if (payload.type === 'presence') {
-        if (payload.status === 'offline') {
-          setPeerActivity(payload.user_id, null);
-        } else if (enabled && currentLocal && Date.now() - lastBroadcastAt >= 3000) {
-          // Promptly share our active status when a peer comes online instead of
-          // making them wait up to 20s for the periodic rebroadcast.
-          lastBroadcastAt = Date.now();
-          broadcast(currentLocal);
-        }
-      }
+  peerListener = listen<{
+    type?: string;
+    user_id?: string;
+    status?: string;
+    activity?: LocalActivity | null;
+    summary?: ActivitySummary | null;
+  }>('veilanon:broadcast', (event) => {
+    const payload = event.payload;
+    if (!payload?.user_id) return;
+    if (payload.type === 'presence_activity') {
+      setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary);
+    } else if (payload.type === 'presence' && payload.status === 'offline') {
+      setPeerActivity(payload.user_id, null);
     }
-  );
+  });
   peerListener.catch(() => {
     peerListener = null;
   });
 }
 
+/**
+ * Subscribe to the Rust ActivityEngine's live events and peer broadcasts.
+ * Session timing, SQLite writes, Supabase sync, and rebroadcasts all run in Rust.
+ */
 export async function startActivityWatcher(): Promise<void> {
   if (!isTauri()) return;
+  const myGen = ++watcherGen;
   initPeerActivityListener();
 
   if (!settingsListening) {
     settingsListening = true;
     window.addEventListener('veilanon:settings-updated', onSettingsUpdated);
   }
-  if (watcher !== null) return;
 
   try {
     const settings = await settingsApi.get();
+    if (myGen !== watcherGen) return;
     enabled = (settings as ActivityAwareSettings).showActivity !== false;
   } catch {
     enabled = true;
   }
 
-  void poll();
-  watcher = setInterval(() => void poll(), POLL_MS);
+  if (localActivityUnlisten === null) {
+    const unlisten = await listen<LocalActivity | null>('veilanon:local-activity-tick', (event) => {
+      mirrorLocalActivity(event.payload ?? null);
+    });
+    if (myGen !== watcherGen) {
+      unlisten();
+      return;
+    }
+    localActivityUnlisten = unlisten;
+  }
+
+  // Hydrate initial state from Rust ActivityEngine immediately.
+  if (enabled) {
+    void invoke<LocalActivity | null>('get_local_activity')
+      .then((act) => {
+        if (myGen === watcherGen) mirrorLocalActivity(act);
+      })
+      .catch(() => {});
+  } else {
+    local.set(null);
+  }
 }
 
 export function stopActivityWatcher(): void {
-  flushSession();
-  if (watcher !== null) {
-    clearInterval(watcher);
-    watcher = null;
-  }
+  watcherGen++;
   if (settingsListening) {
     settingsListening = false;
     window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
@@ -316,8 +288,19 @@ export function stopActivityWatcher(): void {
     peerListener = null;
     pending.then((unlisten) => unlisten()).catch(() => {});
   }
+  if (localActivityUnlisten) {
+    localActivityUnlisten();
+    localActivityUnlisten = null;
+  }
   lastSignature = '';
-  lastBroadcastAt = 0;
-  currentLocal = null;
   local.set(null);
+}
+
+export function resetActivityStore(): void {
+  lastSignature = '';
+  local.set(null);
+  peers.set(new Map());
+  peerSummaries.set(new Map());
+  artworkCache.clear();
+  peerHistoryCache.clear();
 }

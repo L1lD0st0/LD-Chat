@@ -32,6 +32,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0019_dm_session_version", MIGRATION_0019),
     ("0020_message_plaintext_column", MIGRATION_0020),
     ("0021_user_profile_gradient", MIGRATION_0021),
+    ("0022_e2ee_file_metadata_and_tables", MIGRATION_0022),
+    ("0023_perf_indexes", MIGRATION_0023),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -84,6 +86,122 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
                             [],
                         )?;
                     }
+                }
+            } else if *name == "0022_e2ee_file_metadata_and_tables" {
+                let has_file_metadata: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_metadata')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_file_metadata {
+                    tx.execute_batch(
+                        r#"CREATE TABLE file_metadata_v2 (
+                            id                  TEXT PRIMARY KEY,
+                            channel_id          TEXT NOT NULL,
+                            storage_path        TEXT NOT NULL,
+                            size_bytes          INTEGER NOT NULL DEFAULT 0,
+                            content_key_cipher  TEXT NOT NULL,
+                            content_key_iv      TEXT NOT NULL,
+                            nonce               TEXT NOT NULL,
+                            created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+                            deleted_at          INTEGER,
+                            file_name_cipher    TEXT,
+                            file_name_iv        TEXT,
+                            mime_type_hint      TEXT
+                        )"#,
+                    )?;
+                    let col_or_null = |col: &str| -> rusqlite::Result<String> {
+                        let exists: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('file_metadata') WHERE name = ?1)",
+                            [col],
+                            |row| row.get(0),
+                        )?;
+                        Ok(if exists { col.to_string() } else { format!("NULL AS {col}") })
+                    };
+                    let fn_cipher = col_or_null("file_name_cipher")?;
+                    let fn_iv = col_or_null("file_name_iv")?;
+                    let mime_col = col_or_null("mime_type_hint")?;
+                    tx.execute(
+                        &format!(
+                            "INSERT INTO file_metadata_v2
+                             (id, channel_id, storage_path, size_bytes, content_key_cipher, content_key_iv, nonce, created_at, deleted_at, file_name_cipher, file_name_iv, mime_type_hint)
+                             SELECT id, channel_id, storage_path, size_bytes, content_key_cipher, content_key_iv, nonce, created_at, deleted_at, {fn_cipher}, {fn_iv}, {mime_col}
+                             FROM file_metadata"
+                        ),
+                        [],
+                    )?;
+                    tx.execute_batch(
+                        "DROP TABLE file_metadata;
+                         ALTER TABLE file_metadata_v2 RENAME TO file_metadata;
+                         CREATE INDEX IF NOT EXISTS idx_file_metadata_channel ON file_metadata(channel_id);
+                         CREATE INDEX IF NOT EXISTS idx_file_metadata_storage_path ON file_metadata(storage_path);",
+                    )?;
+                } else {
+                    tx.execute_batch(
+                        r#"CREATE TABLE IF NOT EXISTS file_metadata (
+                            id                  TEXT PRIMARY KEY,
+                            channel_id          TEXT NOT NULL,
+                            storage_path        TEXT NOT NULL,
+                            size_bytes          INTEGER NOT NULL DEFAULT 0,
+                            content_key_cipher  TEXT NOT NULL,
+                            content_key_iv      TEXT NOT NULL,
+                            nonce               TEXT NOT NULL,
+                            created_at          INTEGER NOT NULL DEFAULT (unixepoch()),
+                            deleted_at          INTEGER,
+                            file_name_cipher    TEXT,
+                            file_name_iv        TEXT,
+                            mime_type_hint      TEXT
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_file_metadata_channel ON file_metadata(channel_id);
+                        CREATE INDEX IF NOT EXISTS idx_file_metadata_storage_path ON file_metadata(storage_path);"#,
+                    )?;
+                }
+
+                for column in ["attachments_cipher", "attachments_nonce"] {
+                    let has_column: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_dm_messages') WHERE name = ?1)",
+                        [column],
+                        |row| row.get(0),
+                    )?;
+                    if !has_column {
+                        tx.execute(
+                            &format!("ALTER TABLE pending_dm_messages ADD COLUMN {column} TEXT"),
+                            [],
+                        )?;
+                    }
+                }
+
+                tx.execute_batch(sql)?;
+
+                let has_play_count: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('activity_tracks') WHERE name = 'play_count')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_play_count {
+                    tx.execute(
+                        "ALTER TABLE activity_tracks ADD COLUMN play_count INTEGER NOT NULL DEFAULT 1",
+                        [],
+                    )?;
+                }
+                let has_app_id: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('activity_games') WHERE name = 'app_id')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_app_id {
+                    tx.execute("ALTER TABLE activity_games ADD COLUMN app_id TEXT", [])?;
+                }
+                let has_last_req: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mls_handshake_attempts') WHERE name = 'last_request_at')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_last_req {
+                    tx.execute(
+                        "ALTER TABLE mls_handshake_attempts ADD COLUMN last_request_at INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
                 }
             } else {
                 tx.execute_batch(sql)?;
@@ -553,5 +671,68 @@ ALTER TABLE messages ADD COLUMN components TEXT;
 const MIGRATION_0021: &str = r#"
 ALTER TABLE local_identity ADD COLUMN profile_gradient TEXT;
 ALTER TABLE user_profiles ADD COLUMN profile_gradient TEXT;
+"#;
+
+// ── Migration 0022: E2EE file metadata & centralized feature tables ───────────
+const MIGRATION_0022: &str = r#"
+CREATE TABLE IF NOT EXISTS activity_games (
+    game_key        TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    total_seconds   INTEGER NOT NULL DEFAULT 0,
+    last_played_at  INTEGER NOT NULL DEFAULT 0,
+    cover_url       TEXT,
+    app_id          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS activity_tracks (
+    track_key   TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    artist      TEXT NOT NULL,
+    art_url     TEXT,
+    played_at   INTEGER NOT NULL DEFAULT 0,
+    play_count  INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS mls_local_key_packages (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,
+    kp_b64      TEXT NOT NULL,
+    secret_blob TEXT NOT NULL,
+    created_at  INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS mls_decrypted_cache (
+    message_id      TEXT PRIMARY KEY,
+    content_cipher  TEXT NOT NULL,
+    content_nonce   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS mls_pending_publish (
+    channel_id  TEXT PRIMARY KEY,
+    payload     TEXT NOT NULL,
+    created_at  INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS mls_handshake_attempts (
+    channel_id      TEXT PRIMARY KEY,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at INTEGER NOT NULL DEFAULT 0,
+    last_request_at INTEGER NOT NULL DEFAULT 0
+);
+"#;
+
+// ── Migration 0023: Query-plan performance indexes ────────────────────────────
+const MIGRATION_0023: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_messages_waiting_mls ON messages(status, crypto_meta) WHERE status = 'waiting_key';
+CREATE INDEX IF NOT EXISTS idx_messages_disappears ON messages(disappears_at) WHERE disappears_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_channels_space_pos ON channels(space_id, position);
+CREATE INDEX IF NOT EXISTS idx_roles_space_pos ON roles(space_id, position DESC);
+CREATE INDEX IF NOT EXISTS idx_offline_queue_due ON offline_queue(queued_at ASC, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_user_profiles_username ON user_profiles(username);
+CREATE INDEX IF NOT EXISTS idx_activity_games_total ON activity_games(total_seconds DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_games_recent ON activity_games(last_played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_tracks_recent ON activity_tracks(played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pending_dm_created ON pending_dm_messages(channel_id, created_at ASC);
 "#;
 

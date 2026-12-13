@@ -10,6 +10,7 @@ use tauri::State;
 use crate::commands::auth::{IdentityResponse, LoginCredentialsInput};
 use crate::db::Database;
 use crate::error::{VeilError, VeilResult};
+use crate::models::Identity;
 use crate::state::AppState;
 
 const KEYRING_SERVICE: &str = "com.lildosto.ldchat.saved_accounts";
@@ -126,6 +127,27 @@ fn delete_password(account_key: &str) {
     }
 }
 
+/// Persist an already-unlocked identity (local vault unlock path) without
+/// asking the user to type the username again.
+pub(crate) async fn remember_identity(
+    state: &AppState,
+    identity: &Identity,
+    password: &str,
+) -> VeilResult<()> {
+    let key = normalize(&identity.username);
+    save_password(&key, password)?;
+    let db = state.db.read().await;
+    write_row(
+        &db,
+        &key,
+        &identity.id.to_string(),
+        &identity.username,
+        &identity.display_name,
+        identity.avatar_hash.as_deref(),
+        identity.profile_gradient.as_deref(),
+    )
+}
+
 /// Persist the password in the OS keyring and refresh the metadata row after a
 /// successful credential login.
 pub(crate) async fn remember(
@@ -235,18 +257,27 @@ pub async fn login_with_saved_account(
 ) -> Result<IdentityResponse, VeilError> {
     let key = normalize(&username);
     let password = read_password(&key)?;
+    let password_for_auto_unlock = password.clone();
+    let state_for_login = state.clone();
     match super::auth::login_with_credentials(
         LoginCredentialsInput {
             username: key.clone(),
             passphrase: password,
             save_credentials_on_device: Some(true),
         },
-        state,
+        state_for_login,
     )
     .await
     {
         Ok(identity) => {
-            let _ = remember_session; // auto-unlock is handled by the login UI
+            // One-click login must also honor "beni hatırla"; otherwise the
+            // next app start falls back to the lock screen even though the
+            // checkbox was checked.
+            if remember_session {
+                if let Err(err) = state.keystore.save_auto_unlock(&password_for_auto_unlock) {
+                    tracing::warn!("Could not enable auto-unlock after saved-account login: {err}");
+                }
+            }
             Ok(identity)
         }
         Err(VeilError::InvalidInput(message))
@@ -258,6 +289,20 @@ pub async fn login_with_saved_account(
         }
         Err(err) => Err(err),
     }
+}
+
+#[tauri::command]
+pub async fn remember_current_account(
+    passphrase: String,
+    state: State<'_, AppState>,
+) -> Result<(), VeilError> {
+    let identity = state
+        .identity
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| VeilError::InvalidInput("No unlocked identity".into()))?;
+    remember_identity(state.inner(), &identity, &passphrase).await
 }
 
 #[tauri::command]
@@ -282,6 +327,16 @@ mod tests {
         path.push(format!("ldchat-saved-{}.db", uuid::Uuid::new_v4()));
         let db = Database::open(&path).expect("open test db");
         (db, path)
+    }
+
+    #[test]
+    fn keyring_roundtrip_and_normalization() {
+        assert_eq!(normalize("  TestUser "), "testuser");
+        let key = format!("ldchat-test-{}", uuid::Uuid::new_v4());
+        save_password(&key, "test-password").expect("save test password to OS keyring");
+        assert_eq!(read_password(&key).expect("read test password"), "test-password");
+        delete_password(&key);
+        assert!(read_password(&key).is_err(), "credential must be removed");
     }
 
     #[test]

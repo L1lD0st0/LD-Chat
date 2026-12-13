@@ -117,16 +117,19 @@ fn decode_entities(value: &str) -> String {
 }
 
 fn scrape_myinstants(html: &str) -> Vec<MyInstantsSound> {
-    static PLAY_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r#"onclick="play\('([^']+)'\s*,\s*'[^']*'\s*,\s*'([^']+)'\)"#).unwrap()
+    static PLAY_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"onclick="play\('([^']+)'\s*,\s*'[^']*'\s*,\s*'([^']+)'\)"#).ok()
     });
-    static NAME_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::Regex::new(r#"instant-link[^>]*>([^<]+)<"#).unwrap()
+    static NAME_RE: once_cell::sync::Lazy<Option<regex::Regex>> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"instant-link[^>]*>([^<]+)<"#).ok()
     });
+    let (Some(play_re), Some(name_re)) = (PLAY_RE.as_ref(), NAME_RE.as_ref()) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for chunk in html.split("<div class=\"instant\">").skip(1) {
-        let (Some(play), Some(name)) = (PLAY_RE.captures(chunk), NAME_RE.captures(chunk)) else { continue };
+        let (Some(play), Some(name)) = (play_re.captures(chunk), name_re.captures(chunk)) else { continue };
         let path = play.get(1).map(|m| m.as_str()).unwrap_or("");
         let slug = play.get(2).map(|m| m.as_str()).unwrap_or("");
         if slug.is_empty() || !seen.insert(slug.to_string()) { continue; }

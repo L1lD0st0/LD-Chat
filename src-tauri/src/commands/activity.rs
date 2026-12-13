@@ -1,21 +1,130 @@
-//! "Şu An Dinliyor / Oynuyor" rich presence — local, best-effort.
+//! "Şu An Dinliyor / Oynuyor" rich presence — Rust-owned local detection &
+//! session persistence engine.
 //!
-//! Nothing here is persisted: the activity is computed on demand, mirrored to
-//! peers only through the existing realtime broadcast channel, and dropped as
-//! soon as the media session or process disappears.
-//!
-//! Windows-only sources:
-//!   - Music: Windows SMTC (`Windows.Media.Control`) current session.
-//!   - Games: `tasklist` scan against a known executable map.
-//! Cover art comes from the public iTunes Search API (title + artist only, no
-//! account data) and is silently dropped on any failure.
+//! All game/music detection, wall-clock session tracking, SQLite checkpoints,
+//! Supabase `activity_summaries` sync, and realtime `presence_activity`
+//! broadcasts execute inside this Rust core so minimizing to tray or WebView2
+//! suspension never drops playtime or live status.
 
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager, State};
 
+use crate::config;
 use crate::error::VeilError;
 use crate::state::AppState;
 use super::activity_history;
+
+const TICK_INTERVAL_SECS: u64 = 15;
+const REBROADCAST_INTERVAL_SECS: u64 = 20;
+const GAME_CHECKPOINT_SECS: f64 = 60.0;
+const TRACK_MIN_SECS: f64 = 15.0;
+const MAX_STEP_DELTA_SECS: f64 = 120.0;
+
+static LAST_ACTIVITY_SYNC: StdMutex<Option<(String, bool, Instant)>> = StdMutex::new(None);
+static ENGINE_OP_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
+static ENGINE_STATE: Lazy<StdMutex<EngineRuntimeState>> =
+    Lazy::new(|| StdMutex::new(EngineRuntimeState::default()));
+
+const ART_CACHE_MAX_ENTRIES: usize = 256;
+
+fn insert_bounded_cache<K: Eq + std::hash::Hash + Clone, V>(
+    map: &mut std::collections::HashMap<K, (V, Instant)>,
+    key: K,
+    value: V,
+    ttl: Duration,
+) {
+    if map.len() >= ART_CACHE_MAX_ENTRIES {
+        map.retain(|_, (_, at)| at.elapsed() < ttl);
+        if map.len() >= ART_CACHE_MAX_ENTRIES {
+            let mut entries: Vec<(K, Instant)> = map.iter().map(|(k, (_, at))| (k.clone(), *at)).collect();
+            entries.sort_by_key(|(_, at)| *at);
+            let remove_count = (entries.len() / 2).max(1);
+            for (k, _) in entries.into_iter().take(remove_count) {
+                map.remove(&k);
+            }
+        }
+    }
+    map.insert(key, (value, Instant::now()));
+}
+
+pub(crate) fn clear_activity_caches() {
+    if let Ok(mut guard) = LAST_ACTIVITY_SYNC.lock() {
+        *guard = None;
+    }
+    #[cfg(target_os = "windows")]
+    windows_sources::clear_first_seen();
+}
+
+#[derive(Default)]
+struct EngineRuntimeState {
+    tracker: SessionTracker,
+    current_live: Option<LocalActivity>,
+    last_live_sig: Option<String>,
+    last_broadcast_at: Option<Instant>,
+    merged_user_id: Option<String>,
+    initialized: bool,
+}
+
+fn summary_hash(summary: &activity_history::ActivitySummary) -> String {
+    serde_json::to_string(summary).unwrap_or_default()
+}
+
+fn should_sync_summary(
+    last: Option<&(String, bool, Instant)>,
+    next_hash: &str,
+    is_public: bool,
+    _now: Instant,
+) -> bool {
+    match last {
+        None => true,
+        Some((hash, was_public, _at)) => *was_public != is_public || hash != next_hash,
+    }
+}
+
+fn summary_sync_payload(
+    user_id: &str,
+    summary: &activity_history::ActivitySummary,
+    is_public: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": user_id,
+        "summary": if is_public { serde_json::to_value(summary).unwrap_or_default() } else { serde_json::json!({}) },
+        "is_public": is_public,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+pub(crate) async fn persist_activity_summary(
+    state: &AppState,
+    user_id: &str,
+    summary: &activity_history::ActivitySummary,
+    is_public: bool,
+) {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return;
+    }
+    let next_hash = format!("{user_id}|{}", summary_hash(summary));
+    let should_write = {
+        let last = LAST_ACTIVITY_SYNC.lock().ok().and_then(|guard| guard.clone());
+        should_sync_summary(last.as_ref(), &next_hash, is_public, Instant::now())
+    };
+    if !should_write {
+        return;
+    }
+    let payload = summary_sync_payload(user_id, summary, is_public);
+    let api = state.network.read().await.api_snapshot();
+    match api.upsert("activity_summaries", &payload, "user_id").await {
+        Ok(()) => {
+            if let Ok(mut guard) = LAST_ACTIVITY_SYNC.lock() {
+                *guard = Some((next_hash, is_public, Instant::now()));
+            }
+        }
+        Err(err) => tracing::warn!("activity summary sync failed: {err}"),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,12 +134,15 @@ pub struct LocalActivity {
     pub name: String,
     pub detail: Option<String>,
     pub image_url: Option<String>,
+    /// Steam AppID when known; used to resolve a verified cover asynchronously.
+    /// String form so the IPC contract matches `activity.ts` `appId?: string | null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     /// Unix seconds — when the song/game started (best effort).
     pub started_at: Option<i64>,
 }
 
 /// Executable → (display name, optional Steam AppID). First match wins, so order is priority.
-#[cfg(target_os = "windows")]
 const GAMES: &[(&str, &str, Option<u32>)] = &[
     ("valorant-win64-shipping.exe", "VALORANT", None),
     ("valorant.exe", "VALORANT", None),
@@ -39,7 +151,7 @@ const GAMES: &[(&str, &str, Option<u32>)] = &[
     ("lor.exe", "Legends of Runeterra", None),
     ("fortniteclient-win64-shipping.exe", "Fortnite", None),
     ("robloxplayerbeta.exe", "Roblox", None),
-    ("overwatch.exe", "Overwatch 2", None),
+    ("overwatch.exe", "Overwatch 2", Some(2357570)),
     ("wow.exe", "World of Warcraft", None),
     ("wowclassic.exe", "World of Warcraft", None),
     ("cs2.exe", "Counter-Strike 2", Some(730)),
@@ -65,11 +177,30 @@ const GAMES: &[(&str, &str, Option<u32>)] = &[
 ];
 
 /// Helper/launcher processes that must never count as gameplay.
-#[cfg(target_os = "windows")]
 const NOT_GAMES: &[&str] = &[
-    "riotclientservices.exe", "riotclientux.exe", "riotclientcrashhandler.exe",
-    "vgc.exe", "vgtray.exe", "epicgameslauncher.exe", "epicwebhelper.exe",
-    "crashreportclient.exe", "unrealcefsubprocess.exe",
+    "riotclientservices.exe",
+    "riotclientux.exe",
+    "riotclientcrashhandler.exe",
+    "vgc.exe",
+    "vgtray.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "crashreportclient.exe",
+    "unrealcefsubprocess.exe",
+    "tlauncher.exe",
+    "prismlauncher.exe",
+    "multimc.exe",
+    "curseforge.exe",
+    "modrinth app.exe",
+    "minecraftlauncher.exe",
+    "lunar client.exe",
+    "badlion client.exe",
+    "feather.exe",
+    "atlauncher.exe",
+    "sklauncher.exe",
+    "legacy launcher.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
 ];
 
 pub(crate) fn builtin_cover(name: &str) -> Option<&'static str> {
@@ -78,51 +209,89 @@ pub(crate) fn builtin_cover(name: &str) -> Option<&'static str> {
         "valorant" => Some("https://media.valorant-api.com/agents/add6443a-41bd-e414-f6ad-e58d267f4e95/fullportrait.png"),
         "legends of runeterra" => Some("https://ddragon.leagueoflegends.com/cdn/14.1.1/img/profileicon/588.png"),
         "fortnite" => Some("https://cdn2.unrealengine.com/fnbr-keyart-1920x1080-6f1b8f0c0f5d.jpg"),
-        "minecraft" => Some("https://www.minecraft.net/content/dam/games/minecraft/key-art/ge-minecraft-keyart.jpg"),
-        "roblox" => Some("https://images.rbxcdn.com/3d5b2f2a4b6f4f1f5c1e0b2c9d8a7f6e.jpg"),
-        "world of warcraft" => Some("https://bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000.jpg"),
-        "overwatch 2" => Some("https://bnetcmsus-a.akamaihd.net/cms/blog_header/2g/2G4VHH4Q7M0B1600000000000.jpg"),
+        "minecraft" => Some("/game-covers/minecraft.svg"),
         _ => None,
     }
 }
 
 pub(crate) fn normalize_game_name(name: &str) -> String {
-    let cleaned: String = name.to_lowercase().chars()
+    let cleaned: String = name
+        .to_lowercase()
+        .chars()
         .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn steam_header_url(app_id: u32) -> String {
-    // Vertical library capsule keeps logos uncropped in the profile showcase.
-    format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg")
+/// Extract a Steam AppID from a `/apps/<id>/` URL segment (used to backfill
+/// games whose cover URL is the legacy guessed `library_600x900.jpg` path).
+pub(crate) fn extract_steam_appid_from_url(url: &str) -> Option<u32> {
+    let idx = url.find("/apps/")? + "/apps/".len();
+    let rest = &url[idx..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+pub(crate) fn known_steam_app_id_by_name(name: &str) -> Option<u32> {
+    let lower = normalize_game_name(name);
+    GAMES.iter().find_map(|(_, game_name, app_id)| {
+        (normalize_game_name(game_name) == lower)
+            .then_some(*app_id)
+            .flatten()
+    })
 }
 
 #[cfg(target_os = "windows")]
-fn known_steam_app_id_by_name(name: &str) -> Option<u32> {
-    let lower = name.trim().to_lowercase();
-    GAMES
-        .iter()
-        .find_map(|(_, game_name, app_id)| (game_name.to_lowercase() == lower).then_some(*app_id).flatten())
+pub(crate) async fn resolve_steam_cover(app_id: u32) -> Option<String> {
+    if let Some(url) = windows_sources::steam_vertical_capsule(app_id).await {
+        return Some(url);
+    }
+    windows_sources::steam_appdetails_cover(app_id).await
 }
 
-#[cfg(target_os = "windows")]
 fn parse_epic_manifest(json: &str) -> Option<(String, String, String)> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    if value.get("bIsIncompleteInstall").and_then(|v| v.as_bool()).unwrap_or(false) { return None; }
+    if value
+        .get("bIsIncompleteInstall")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let name = value.get("DisplayName")?.as_str()?.trim();
     let install = value.get("InstallLocation")?.as_str()?.trim();
     let exe = value.get("LaunchExecutable")?.as_str()?.trim();
-    if name.is_empty() || install.is_empty() || exe.is_empty() { return None; }
+    if name.is_empty() || install.is_empty() || exe.is_empty() {
+        return None;
+    }
     Some((name.to_string(), normalize_win_path(install), exe.to_string()))
 }
 
 fn normalize_win_path(path: &str) -> String {
-    path.replace('/', "\\").replace("\\\\", "\\")
-        .trim_end_matches('\\').to_ascii_lowercase()
+    path.replace('/', "\\")
+        .replace("\\\\", "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
 }
 
-#[cfg(target_os = "windows")]
+fn path_matches_install_dir(process_path: &str, install_path: &str) -> bool {
+    if process_path.is_empty() || install_path.is_empty() {
+        return false;
+    }
+    let norm_proc = normalize_win_path(process_path);
+    let norm_inst = normalize_win_path(install_path);
+    norm_proc == norm_inst || norm_proc.starts_with(&(norm_inst + "\\"))
+}
+
+fn steam_install_path(lib: &str, dir: &str) -> String {
+    format!(
+        "{}\\steamapps\\common\\{}",
+        normalize_win_path(lib),
+        dir.trim().trim_matches('\\')
+    )
+    .to_ascii_lowercase()
+}
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -130,30 +299,522 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// `tasklist /FO CSV /NH` output → executable names (lowercased, first CSV column).
-fn parse_tasklist_csv(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix('"')?;
-            let end = rest.find('"')?;
-            let name = rest[..end].trim().to_lowercase();
-            (!name.is_empty()).then_some(name)
-        })
-        .collect()
+/// Pure, wall-clock-accurate session tracker owning game + music accumulation
+/// independently so playing a game while listening to music counts both cleanly.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum HistoryFlushAction {
+    Game {
+        name: String,
+        seconds: u64,
+        cover_url: Option<String>,
+        app_id: Option<String>,
+    },
+    Track {
+        title: String,
+        artist: String,
+        art_url: Option<String>,
+        seconds: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ActiveGameSession {
+    sig: String,
+    name: String,
+    cover_url: Option<String>,
+    app_id: Option<String>,
+    seconds: f64,
+    last_tick: Instant,
+    checkpointed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTrackSession {
+    sig: String,
+    title: String,
+    artist: String,
+    art_url: Option<String>,
+    seconds: f64,
+    last_tick: Instant,
+    recorded_once: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionTracker {
+    game: Option<ActiveGameSession>,
+    track: Option<ActiveTrackSession>,
+}
+
+impl SessionTracker {
+    fn game_sig(act: &LocalActivity) -> String {
+        format!(
+            "game|{}|{}",
+            act.name.trim().to_lowercase(),
+            act.app_id.as_deref().unwrap_or("")
+        )
+    }
+
+    fn track_sig(act: &LocalActivity) -> String {
+        format!(
+            "track|{}|{}",
+            act.name.trim().to_lowercase(),
+            act.detail.as_deref().unwrap_or("").trim().to_lowercase()
+        )
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        game: Option<&LocalActivity>,
+        music: Option<&LocalActivity>,
+        now: Instant,
+    ) -> Vec<HistoryFlushAction> {
+        let mut actions = Vec::new();
+        self.tick_game(game, now, &mut actions);
+        self.tick_music(music, now, &mut actions);
+        actions
+    }
+
+    pub(crate) fn flush_all(&mut self, now: Instant) -> Vec<HistoryFlushAction> {
+        let mut actions = Vec::new();
+        if let Some(mut s) = self.game.take() {
+            let delta = now.saturating_duration_since(s.last_tick).as_secs_f64();
+            if delta <= MAX_STEP_DELTA_SECS {
+                s.seconds += delta;
+            }
+            if s.seconds >= GAME_CHECKPOINT_SECS || (s.checkpointed && s.seconds >= 1.0) {
+                actions.push(HistoryFlushAction::Game {
+                    name: s.name,
+                    seconds: s.seconds.round().max(1.0) as u64,
+                    cover_url: s.cover_url,
+                    app_id: s.app_id,
+                });
+            }
+        }
+        if let Some(mut s) = self.track.take() {
+            let delta = now.saturating_duration_since(s.last_tick).as_secs_f64();
+            if delta <= MAX_STEP_DELTA_SECS {
+                s.seconds += delta;
+            }
+            if !s.recorded_once && s.seconds >= TRACK_MIN_SECS {
+                actions.push(HistoryFlushAction::Track {
+                    title: s.title,
+                    artist: s.artist,
+                    art_url: s.art_url,
+                    seconds: s.seconds.round().max(1.0) as u64,
+                });
+            }
+        }
+        actions
+    }
+
+    fn tick_game(
+        &mut self,
+        game: Option<&LocalActivity>,
+        now: Instant,
+        actions: &mut Vec<HistoryFlushAction>,
+    ) {
+        let valid_game = game.filter(|a| !a.name.trim().is_empty());
+        let next_sig = valid_game.map(Self::game_sig);
+
+        if let (Some(s), Some(sig), Some(act)) = (self.game.as_mut(), next_sig.as_deref(), valid_game)
+        {
+            if s.sig == sig {
+                let delta = now.saturating_duration_since(s.last_tick).as_secs_f64();
+                s.last_tick = now;
+                if delta <= MAX_STEP_DELTA_SECS {
+                    s.seconds += delta;
+                }
+                if act.image_url.is_some() {
+                    s.cover_url = act.image_url.clone();
+                }
+                if act.app_id.is_some() {
+                    s.app_id = act.app_id.clone();
+                }
+                if s.seconds >= GAME_CHECKPOINT_SECS {
+                    let whole = s.seconds.floor() as u64;
+                    s.seconds -= whole as f64;
+                    s.checkpointed = true;
+                    actions.push(HistoryFlushAction::Game {
+                        name: s.name.clone(),
+                        seconds: whole,
+                        cover_url: s.cover_url.clone(),
+                        app_id: s.app_id.clone(),
+                    });
+                }
+                return;
+            }
+        }
+
+        // Game stopped or switched: flush previous session cleanly.
+        if let Some(mut old) = self.game.take() {
+            let delta = now.saturating_duration_since(old.last_tick).as_secs_f64();
+            if delta <= MAX_STEP_DELTA_SECS {
+                old.seconds += delta;
+            }
+            if old.seconds >= GAME_CHECKPOINT_SECS || (old.checkpointed && old.seconds >= 1.0) {
+                actions.push(HistoryFlushAction::Game {
+                    name: old.name,
+                    seconds: old.seconds.round().max(1.0) as u64,
+                    cover_url: old.cover_url,
+                    app_id: old.app_id,
+                });
+            }
+        }
+
+        if let (Some(sig), Some(act)) = (next_sig, valid_game) {
+            self.game = Some(ActiveGameSession {
+                sig,
+                name: act.name.trim().to_string(),
+                cover_url: act.image_url.clone(),
+                app_id: act.app_id.clone(),
+                seconds: 0.0,
+                last_tick: now,
+                checkpointed: false,
+            });
+        }
+    }
+
+    fn tick_music(
+        &mut self,
+        music: Option<&LocalActivity>,
+        now: Instant,
+        actions: &mut Vec<HistoryFlushAction>,
+    ) {
+        let valid_music = music.filter(|a| !a.name.trim().is_empty());
+        let next_sig = valid_music.map(Self::track_sig);
+
+        if let (Some(s), Some(sig), Some(act)) =
+            (self.track.as_mut(), next_sig.as_deref(), valid_music)
+        {
+            if s.sig == sig {
+                let delta = now.saturating_duration_since(s.last_tick).as_secs_f64();
+                s.last_tick = now;
+                if delta <= MAX_STEP_DELTA_SECS {
+                    s.seconds += delta;
+                }
+                if act.image_url.is_some() {
+                    s.art_url = act.image_url.clone();
+                }
+                if !s.recorded_once && s.seconds >= TRACK_MIN_SECS {
+                    s.recorded_once = true;
+                    actions.push(HistoryFlushAction::Track {
+                        title: s.title.clone(),
+                        artist: s.artist.clone(),
+                        art_url: s.art_url.clone(),
+                        seconds: s.seconds.round().max(1.0) as u64,
+                    });
+                }
+                return;
+            }
+        }
+
+        if let Some(mut old) = self.track.take() {
+            let delta = now.saturating_duration_since(old.last_tick).as_secs_f64();
+            if delta <= MAX_STEP_DELTA_SECS {
+                old.seconds += delta;
+            }
+            if !old.recorded_once && old.seconds >= TRACK_MIN_SECS {
+                actions.push(HistoryFlushAction::Track {
+                    title: old.title,
+                    artist: old.artist,
+                    art_url: old.art_url,
+                    seconds: old.seconds.round().max(1.0) as u64,
+                });
+            }
+        }
+
+        if let (Some(sig), Some(act)) = (next_sig, valid_music) {
+            self.track = Some(ActiveTrackSession {
+                sig,
+                title: act.name.trim().to_string(),
+                artist: act.detail.clone().unwrap_or_default(),
+                art_url: act.image_url.clone(),
+                seconds: 0.0,
+                last_tick: now,
+                recorded_once: false,
+            });
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod windows_sources {
-    use super::{parse_tasklist_csv, GAMES, LocalActivity};
+    use super::{builtin_cover, normalize_win_path, now_unix, path_matches_install_dir, steam_install_path, LocalActivity, GAMES, NOT_GAMES};
+    use once_cell::sync::Lazy;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    use once_cell::sync::Lazy;
-
-    /// exe → first time seen (unix seconds). Pruned to running processes so a
-    /// restart of the same game resets its `started_at`.
+    /// Persistent `source_key -> first time seen (unix seconds)`.
+    /// Pruned only when the matching game/process truly exits.
     static FIRST_SEEN: Lazy<Mutex<HashMap<String, i64>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+    static PROCESS_SYS: Lazy<Mutex<sysinfo::System>> =
+        Lazy::new(|| Mutex::new(sysinfo::System::new()));
+
+    pub(super) fn clear_first_seen() {
+        FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Snapshot of a running process with all visible window titles belonging to its PID.
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct ProcessInfo {
+        pub name: String,
+        pub path: String,
+        pub pid: u32,
+        pub cmd: Vec<String>,
+        pub titles: Vec<String>,
+    }
+
+    /// Collect ALL visible top-level window titles grouped by PID (never first-wins).
+    fn window_titles_by_pid() -> HashMap<u32, Vec<String>> {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowVisible,
+        };
+
+        unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let titles = &mut *(lparam.0 as *mut HashMap<u32, Vec<String>>);
+            if IsWindowVisible(hwnd).as_bool() {
+                let len = GetWindowTextLengthW(hwnd);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let copied = GetWindowTextW(hwnd, &mut buf);
+                    if copied > 0 {
+                        let title = String::from_utf16_lossy(&buf[..copied as usize])
+                            .trim()
+                            .to_string();
+                        if !title.is_empty() {
+                            let mut pid = 0u32;
+                            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                            if pid != 0 {
+                                titles.entry(pid).or_default().push(title);
+                            }
+                        }
+                    }
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut titles = HashMap::new();
+        let _ = unsafe {
+            EnumWindows(
+                Some(collect),
+                LPARAM(&mut titles as *mut HashMap<u32, Vec<String>> as isize),
+            )
+        };
+        titles
+    }
+
+    fn all_visible_titles() -> Vec<String> {
+        window_titles_by_pid().into_values().flatten().collect()
+    }
+
+    /// One in-process `sysinfo` scan paired with multi-window `EnumWindows` titles.
+    /// Reuses a persistent `sysinfo::System` instance to avoid full allocations every 15s.
+    fn process_snapshot() -> Vec<ProcessInfo> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+
+        let mut system = PROCESS_SYS.lock().unwrap_or_else(|e| e.into_inner());
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            ProcessRefreshKind::new()
+                .with_exe(UpdateKind::OnlyIfNotSet)
+                .with_cmd(UpdateKind::OnlyIfNotSet),
+        );
+        let mut titles = window_titles_by_pid();
+        system
+            .processes()
+            .values()
+            .map(|process| {
+                let path = process
+                    .exe()
+                    .map(|value| value.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
+                    .unwrap_or_default();
+                let path = path.strip_prefix("\\\\?\\").unwrap_or(&path).to_string();
+                let pid = process.pid().as_u32();
+                ProcessInfo {
+                    name: process.name().to_string_lossy().to_ascii_lowercase(),
+                    path,
+                    pid,
+                    cmd: process
+                        .cmd()
+                        .iter()
+                        .map(|value| value.to_string_lossy().to_string())
+                        .collect(),
+                    titles: titles.remove(&pid).unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
+    fn clean_minecraft_version(raw: &str) -> Option<String> {
+        let value = raw.trim().trim_matches('"').trim();
+        let lower = value.to_ascii_lowercase();
+        let value = if lower.starts_with("minecraft ") {
+            value[10..].trim()
+        } else {
+            value
+        };
+        let value = value
+            .strip_prefix('v')
+            .or_else(|| value.strip_prefix('V'))
+            .unwrap_or(value);
+        if value.is_empty()
+            || value.len() > 64
+            || !value.chars().any(|character| character.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(value.to_string())
+    }
+
+    /// Fallback version extractor from a visible window title when `cmd` is
+    /// empty (e.g. elevated process). Matches patterns like `1.21.4` or `26.4`.
+    pub(super) fn minecraft_version_from_title(title: &str) -> Option<String> {
+        for raw_token in title.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '*' | '—' | '–' | '/' | ',' | ':')) {
+            let trimmed = raw_token.trim().trim_start_matches(['v', 'V']);
+            let core = trimmed
+                .split(['-', '+'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let mut parts = core.split('.');
+            let (Some(major), Some(minor)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !major.is_empty()
+                && !minor.is_empty()
+                && major.len() <= 3
+                && minor.len() <= 3
+                && major.chars().all(|c| c.is_ascii_digit())
+                && minor.chars().all(|c| c.is_ascii_digit())
+                && parts.all(|p| !p.is_empty() && p.len() <= 3 && p.chars().all(|c| c.is_ascii_digit()))
+            {
+                return Some(core.to_string());
+            }
+        }
+        None
+    }
+
+    /// `--version` is present in vanilla, TLauncher, Fabric, Quilt, Prism, MultiMC and Forge launches.
+    pub(super) fn minecraft_version_from_cmd(cmd: &[String]) -> Option<String> {
+        let mut index = 0;
+        while index < cmd.len() {
+            let arg = &cmd[index];
+            let lower = arg.to_ascii_lowercase();
+            if lower == "--version" {
+                if let Some(version) = cmd
+                    .get(index + 1)
+                    .and_then(|value| clean_minecraft_version(value))
+                {
+                    return Some(version);
+                }
+            } else if lower.starts_with("--version=") {
+                if let Some(version) = clean_minecraft_version(&arg[10..]) {
+                    return Some(version);
+                }
+            }
+            index += 1;
+        }
+        None
+    }
+
+    const MINECRAFT_TITLE_NEEDLES: &[&str] = &[
+        "minecraft",
+        "lunar client",
+        "prism launcher",
+        "multimc",
+        "badlion client",
+        "feather client",
+        "atlauncher",
+        "modrinth",
+        "tlauncher",
+        "legacy launcher",
+        "tl legacy",
+        "sklauncher",
+        "craftrise",
+        "sonoyuncu",
+        "salwyrr",
+        "curseforge",
+        "rlcraft",
+        "all the mods",
+        "skyfactory",
+        "feed the beast",
+    ];
+
+    /// Classify a Java / Bedrock Minecraft process.
+    /// Scans ALL visible window titles (`process.titles`) so multi-window or
+    /// elevated Java processes (empty `path` / empty `cmd`) still match cleanly.
+    pub(super) fn minecraft_java_match(process: &ProcessInfo) -> Option<(u8, Option<String>)> {
+        let name = process.name.to_ascii_lowercase();
+        let base = name.strip_suffix(".exe").unwrap_or(&name);
+        if base == "minecraft.windows" {
+            let version = process
+                .titles
+                .iter()
+                .find_map(|t| minecraft_version_from_title(t));
+            return Some((2, version));
+        }
+        if base != "javaw" && base != "java" {
+            return None;
+        }
+
+        let cmdline = process.cmd.join(" ").to_ascii_lowercase();
+        let title_match = process.titles.iter().any(|raw_title| {
+            let title = raw_title.trim().to_ascii_lowercase();
+            !title.is_empty()
+                && MINECRAFT_TITLE_NEEDLES
+                    .iter()
+                    .any(|needle| title.contains(needle))
+        });
+
+        let client_signature = [
+            "net.minecraft.client.main.main",
+            "net.fabricmc.loader",
+            "knotclient",
+            "cpw.mods.bootstraplauncher",
+            "net.minecraftforge",
+            "net.neoforged",
+            "net.minecraft.launchwrapper.launch",
+            "org.prismlauncher",
+            "org.multimc",
+            "io.github.zekerzhayard",
+            "com.mojang",
+        ]
+        .iter()
+        .any(|signature| cmdline.contains(signature));
+
+        let path_hint = [
+            ".minecraft",
+            ".tlauncher",
+            "prismlauncher",
+            "multimc",
+            "modrinth",
+            "curseforge",
+            "atlauncher",
+            "sklauncher",
+        ]
+        .iter()
+        .any(|hint| cmdline.contains(hint) || process.path.contains(hint));
+
+        let version = minecraft_version_from_cmd(&process.cmd).or_else(|| {
+            process
+                .titles
+                .iter()
+                .find_map(|t| minecraft_version_from_title(t))
+        });
+
+        if client_signature || title_match {
+            return Some((2, version));
+        }
+        if path_hint {
+            return Some((1, version));
+        }
+        None
+    }
 
     /// `{artist}|{title}` → (cover url, fetched at). 10 min TTL, negatives cached too.
     static ART_CACHE: Lazy<Mutex<HashMap<String, (Option<String>, Instant)>>> =
@@ -161,26 +822,12 @@ mod windows_sources {
 
     static HTTP: Lazy<Option<reqwest::Client>> = Lazy::new(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(8))
+            .user_agent("LD Chat/1.0 (steam cover resolver)")
             .build()
             .ok()
     });
 
-    fn running_processes() -> Vec<String> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let output = std::process::Command::new("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        match output {
-            Ok(out) => parse_tasklist_csv(&String::from_utf8_lossy(&out.stdout)),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    /// SMTC current session → (title, artist, started_at). None unless playing.
     fn clean_artist(raw: &str) -> String {
         let trimmed = raw.trim();
         let bullet = trimmed.split('•').next().unwrap_or(trimmed).trim();
@@ -188,171 +835,279 @@ mod windows_sources {
         normalize_artist(dash)
     }
 
-    pub(super) fn allowed_music_source(aumid: &str) -> bool {
+    pub(super) fn allowed_dedicated_music_source(aumid: &str) -> bool {
         let id = aumid.trim().to_lowercase();
-        if id.is_empty() { return false; }
+        if id.is_empty() {
+            return false;
+        }
         const ALLOWED: &[&str] = &[
-            "youtube_music_desktop_app", "ytmdesktop", "th-ch.youtube-music", "youtube-music",
-            "spotify", "applemusic", "appleinc.applemusicwin", "itunes",
-            "tidal", "deezer", "foobar2000", "aimp", "musicbee", "soundcloud",
+            "youtube_music_desktop_app",
+            "ytmdesktop",
+            "th-ch.youtube-music",
+            "youtube-music",
+            "spotify",
+            "applemusic",
+            "appleinc.applemusicwin",
+            "itunes",
+            "tidal",
+            "deezer",
+            "foobar2000",
+            "aimp",
+            "musicbee",
+            "soundcloud",
         ];
         ALLOWED.iter().any(|needle| id.contains(needle))
+    }
+
+    fn is_browser_aumid(aumid: &str) -> bool {
+        let id = aumid.trim().to_lowercase();
+        const BROWSERS: &[&str] = &[
+            "chrome",
+            "msedge",
+            "edge",
+            "brave",
+            "opera",
+            "vivaldi",
+            "firefox",
+            "zen",
+            "waterfox",
+            "arc",
+            "308046b0af4a39cb",
+        ];
+        BROWSERS.iter().any(|b| id.contains(b))
+    }
+
+    /// Evaluate whether an SMTC session belongs to an allowed music app or
+    /// YouTube Music / Spotify Web tab (excluding plain YouTube videos & streams).
+    pub(super) fn is_allowed_smtc_session(
+        aumid: &str,
+        browser_titles: &[String],
+        is_video_playback: bool,
+        title: &str,
+        artist: &str,
+    ) -> bool {
+        if allowed_dedicated_music_source(aumid) {
+            return !is_video_playback;
+        }
+        if !is_browser_aumid(aumid) {
+            return false;
+        }
+        if is_video_playback {
+            return false;
+        }
+
+        let low_title = title.trim().to_lowercase();
+        let low_artist = artist.trim().to_lowercase();
+        let mut saw_music_web = false;
+        let mut song_is_plain_youtube_or_stream = false;
+
+        for win in browser_titles {
+            let w = win.trim().to_lowercase();
+            if w.is_empty() {
+                continue;
+            }
+            let is_ytmusic_tab = w.contains("youtube music");
+            let is_spotify_tab = w.contains("spotify") && !w.ends_with(" - youtube");
+            if is_ytmusic_tab || is_spotify_tab {
+                saw_music_web = true;
+            }
+
+            let mentions_track = (!low_title.is_empty() && w.contains(&low_title))
+                || (!low_artist.is_empty() && w.contains(&low_artist));
+            if mentions_track
+                && !is_ytmusic_tab
+                && !is_spotify_tab
+                && (w.ends_with(" - youtube")
+                    || w.contains(" - youtube - ")
+                    || w.contains("twitch")
+                    || w.contains("kick.com")
+                    || w.contains("kick "))
+            {
+                song_is_plain_youtube_or_stream = true;
+            }
+        }
+
+        saw_music_web && !song_is_plain_youtube_or_stream
     }
 
     /// Run WinRT on a dedicated MTA thread. The Tauri main thread is STA and
     /// SMTC calls there can fail with RPC_E_CHANGED_MODE.
     pub fn detect_music() -> Option<LocalActivity> {
-        match std::thread::Builder::new().name("smtc-music".into()).spawn(detect_music_inner) {
-            Ok(handle) => match handle.join() {
-                Ok(value) => value,
-                Err(_) => { eprintln!("[activity:music] SMTC worker panicked"); None }
-            },
-            Err(err) => { eprintln!("[activity:music] worker spawn failed: {err}"); None }
+        match std::thread::Builder::new()
+            .name("smtc-music".into())
+            .spawn(detect_music_inner)
+        {
+            Ok(handle) => handle.join().unwrap_or(None),
+            Err(_) => None,
         }
     }
 
-    /// Pick the first actively playing SMTC session, not just the current one.
+    /// Pick the first actively playing SMTC session from dedicated music apps or
+    /// YouTube Music / Spotify Web browser tabs.
     fn detect_music_inner() -> Option<LocalActivity> {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
         use std::future::IntoFuture;
         use windows::Media::Control::{
             GlobalSystemMediaTransportControlsSessionManager as Manager,
             GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
         };
         use windows::Media::MediaPlaybackType;
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
-        let manager = match Manager::RequestAsync().and_then(|op| tauri::async_runtime::block_on(op.into_future())) {
-            Ok(manager) => manager,
-            Err(err) => { eprintln!("[activity:music] manager failed: {err:?}"); return None; }
-        };
-        let sessions = match manager.GetSessions() {
-            Ok(sessions) => sessions,
-            Err(err) => { eprintln!("[activity:music] GetSessions failed: {err:?}"); return None; }
-        };
-        let session = sessions.into_iter().find(|session| {
-            let aumid = session.SourceAppUserModelId().map(|v| v.to_string()).unwrap_or_default();
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let browser_titles = all_visible_titles();
+
+        let manager = Manager::RequestAsync()
+            .and_then(|op| tauri::async_runtime::block_on(op.into_future()))
+            .ok()?;
+        let sessions = manager.GetSessions().ok()?;
+
+        for session in sessions {
             let playing = session
                 .GetPlaybackInfo()
                 .ok()
                 .and_then(|info| info.PlaybackStatus().ok())
                 .map(|status| status == PlaybackStatus::Playing)
                 .unwrap_or(false);
-            if playing && !allowed_music_source(&aumid) {
-                eprintln!("[activity:music] ignoring non-whitelisted source: {aumid}");
+            if !playing {
+                continue;
             }
-            playing && allowed_music_source(&aumid)
-        });
-        let Some(session) = session else {
-            eprintln!("[activity:music] no allowed playing SMTC session");
-            return None;
-        };
+            let aumid = session
+                .SourceAppUserModelId()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
 
-        let props = match session.TryGetMediaPropertiesAsync().and_then(|op| tauri::async_runtime::block_on(op.into_future())) {
-            Ok(props) => props,
-            Err(err) => { eprintln!("[activity:music] media properties failed: {err:?}"); return None; }
-        };
-        if let Ok(kind) = props.PlaybackType() {
-            if kind.Value().ok() == Some(MediaPlaybackType::Video) {
-                eprintln!("[activity:music] ignoring video playback");
-                return None;
+            let Ok(props) = session
+                .TryGetMediaPropertiesAsync()
+                .and_then(|op| tauri::async_runtime::block_on(op.into_future()))
+            else {
+                continue;
+            };
+            let is_video = props
+                .PlaybackType()
+                .ok()
+                .and_then(|kind| kind.Value().ok())
+                == Some(MediaPlaybackType::Video);
+
+            let title = props
+                .Title()
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                continue;
             }
-        }
-        let title = props
-            .Title()
-            .map(|value| value.to_string())
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if title.is_empty() {
-            return None;
-        }
-        let mut raw_artist = props
-            .Artist()
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-        if raw_artist.trim().is_empty() {
-            raw_artist = props
-                .AlbumArtist()
+            let mut raw_artist = props
+                .Artist()
                 .map(|value| value.to_string())
                 .unwrap_or_default();
-        }
-        if raw_artist.trim().is_empty() {
-            raw_artist = props
-                .Subtitle()
-                .map(|value| value.to_string())
-                .unwrap_or_default();
-        }
-        let artist = clean_artist(&raw_artist);
-        if !is_music_metadata(&title, &artist) {
-            return None;
-        }
+            if raw_artist.trim().is_empty() {
+                raw_artist = props
+                    .AlbumArtist()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
+            }
+            if raw_artist.trim().is_empty() {
+                raw_artist = props
+                    .Subtitle()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
+            }
+            let artist = clean_artist(&raw_artist);
 
-        // Timeline position -> wall-clock start (100 ns ticks).
-        let started_at = session
-            .GetTimelineProperties()
-            .ok()
-            .and_then(|timeline| timeline.Position().ok())
-            .map(|position| super::now_unix() - position.Duration / 10_000_000)
-            .filter(|started| *started > 0);
+            if !is_allowed_smtc_session(&aumid, &browser_titles, is_video, &title, &artist) {
+                continue;
+            }
+            if !is_music_metadata(&title, &artist) {
+                continue;
+            }
 
-        Some(LocalActivity {
-            kind: "listening".to_string(),
-            name: title,
-            detail: (!artist.is_empty()).then_some(artist),
-            image_url: None,
-            started_at,
-        })
+            // Timeline position -> wall-clock start (100 ns ticks).
+            let started_at = session
+                .GetTimelineProperties()
+                .ok()
+                .and_then(|timeline| timeline.Position().ok())
+                .map(|position| now_unix() - position.Duration / 10_000_000)
+                .filter(|started| *started > 0);
+
+            return Some(LocalActivity {
+                kind: "listening".to_string(),
+                name: title,
+                detail: (!artist.is_empty()).then_some(artist),
+                image_url: None,
+                app_id: None,
+                started_at,
+            });
+        }
+        None
     }
+
     /// YouTube Music reports label channels as "Artist - Topic"; strip the suffix
-/// before displaying or searching iTunes.
-pub(crate) fn normalize_artist(artist: &str) -> String {
-    let trimmed = artist.trim();
-    let lower = trimmed.to_lowercase();
-    let suffix = " - topic";
-    if lower.ends_with(suffix) {
-        trimmed[..trimmed.len() - suffix.len()].trim().to_string()
-    } else {
-        trimmed.to_string()
+    /// before displaying or searching iTunes.
+    pub(crate) fn normalize_artist(artist: &str) -> String {
+        let trimmed = artist.trim();
+        let lower = trimmed.to_lowercase();
+        let suffix = " - topic";
+        if lower.ends_with(suffix) {
+            trimmed[..trimmed.len() - suffix.len()].trim().to_string()
+        } else {
+            trimmed.to_string()
+        }
     }
-}
 
-/// Reject SMTC entries that are clearly videos, streams, podcasts or browser
-/// placeholders. Empty artists are never counted as listening history.
-pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
-    let title = title.trim().to_lowercase();
-    let artist = artist.trim().to_lowercase();
-    if title.is_empty() || artist.is_empty() {
-        return false;
-    }
-    if matches!(artist.as_str(), "youtube" | "youtube music" | "spotify" | "browser") {
-        return false;
-    }
-    const REJECT: &[&str] = &[
-        "official video", "music video", "lyrics video", "lyric video", "official audio",
-        "live at", "live performance", "concert", "full album", "podcast", "interview",
-        "trailer", "teaser", "stream", "canlı", "yayın", "radyo", "radio", "mix",
-    ];
-    !REJECT.iter().any(|needle| title.contains(needle))
-}
-
-    fn process_paths() -> Vec<(String, String)> {
-        use sysinfo::{ProcessRefreshKind, RefreshKind, System};
-        let mut system = System::new_with_specifics(RefreshKind::new().with_processes(ProcessRefreshKind::new()));
-        system.refresh_processes(sysinfo::ProcessesToUpdate::All);
-        system.processes().values().filter_map(|p| {
-            let path = p.exe()?.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-            let path = path.strip_prefix("\\\\?\\").unwrap_or(&path).to_string();
-            Some((p.name().to_string_lossy().to_ascii_lowercase(), path))
-        }).collect()
+    /// Reject SMTC entries that are clearly videos, livestreams, podcasts or
+    /// placeholders. Keeps valid tracks containing `"Remix"` or `"Mix"`.
+    pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
+        let title = title.trim().to_lowercase();
+        let artist = artist.trim().to_lowercase();
+        if title.is_empty() || artist.is_empty() {
+            return false;
+        }
+        if matches!(
+            artist.as_str(),
+            "youtube" | "youtube music" | "spotify" | "browser" | "chrome" | "microsoft edge"
+        ) {
+            return false;
+        }
+        const REJECT: &[&str] = &[
+            "official video",
+            "music video",
+            "lyrics video",
+            "lyric video",
+            "live stream",
+            "livestream",
+            "live at",
+            "live performance",
+            "concert",
+            "full album",
+            "podcast",
+            "interview",
+            "trailer",
+            "teaser",
+            "canlı yayın",
+            "canlı",
+            "yayın",
+            "radyo",
+            "radio",
+            "1 hour",
+            "10 hours",
+            "episode",
+            "bölüm",
+            "gameplay",
+            "walkthrough",
+        ];
+        !REJECT.iter().any(|needle| title.contains(needle))
     }
 
     fn epic_games() -> Vec<(String, String, String)> {
-        static CACHE: Lazy<Mutex<Option<(Instant, Vec<(String, String, String)>)>>> = Lazy::new(|| Mutex::new(None));
+        static CACHE: Lazy<Mutex<Option<(Instant, Vec<(String, String, String)>)>>> =
+            Lazy::new(|| Mutex::new(None));
         {
             let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((at, list)) = guard.as_ref() {
-                if at.elapsed() < Duration::from_secs(300) { return list.clone(); }
+                if at.elapsed() < Duration::from_secs(300) {
+                    return list.clone();
+                }
             }
         }
         let root = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
@@ -360,27 +1115,94 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
         let mut games = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
-                if entry.path().extension().and_then(|v| v.to_str()) != Some("item") { continue; }
+                if entry.path().extension().and_then(|v| v.to_str()) != Some("item") {
+                    continue;
+                }
                 if let Ok(text) = std::fs::read_to_string(entry.path()) {
-                    if let Some(pair) = super::parse_epic_manifest(&text) { games.push(pair); }
+                    if let Some(pair) = super::parse_epic_manifest(&text) {
+                        games.push(pair);
+                    }
                 }
             }
         }
         *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), games.clone()));
         games
     }
-/// First known game in `GAMES` that currently runs.
-    fn reg_value(key: &str, value: &str) -> Option<String> {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("reg").args(["query", key, "/v", value]).creation_flags(CREATE_NO_WINDOW).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().find(|l| l.contains(value))?;
-        if let Some(pos) = line.find("REG_SZ") {
-            return Some(line[pos + 6..].trim().trim_matches('"').to_string());
-        }
-        line.split_whitespace().last().map(str::to_string)
+
+    fn encode_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
+
+    /// In-process Win32 Registry read for `REG_SZ` under `HKEY_CURRENT_USER`
+    /// (zero subprocess / `reg.exe` spawn).
+    fn reg_read_string_hkcu(subkey: &str, value_name: &str) -> Option<String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+        let sk = encode_wide(subkey);
+        let vn = encode_wide(value_name);
+        let mut size: u32 = 0;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sk.as_ptr()),
+                PCWSTR(vn.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut size),
+            )
+        };
+        if status.0 != 0 || size < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize + 1) / 2];
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sk.as_ptr()),
+                PCWSTR(vn.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        if status.0 != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text = String::from_utf16_lossy(&buf[..len]).trim().trim_matches('"').to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// In-process Win32 Registry read for `REG_DWORD` (with `REG_SZ` fallback)
+    /// under `HKEY_CURRENT_USER`.
+    fn reg_read_dword_hkcu(subkey: &str, value_name: &str) -> Option<u32> {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+        let sk = encode_wide(subkey);
+        let vn = encode_wide(value_name);
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(sk.as_ptr()),
+                PCWSTR(vn.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut val as *mut u32 as *mut core::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        if status.0 == 0 {
+            return Some(val);
+        }
+        reg_read_string_hkcu(subkey, value_name).map(|s| parse_running_appid(&s))
+    }
+
     pub(super) fn parse_running_appid(raw: &str) -> u32 {
         let value = raw.trim();
         if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
@@ -389,16 +1211,20 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
             value.parse().unwrap_or(0)
         }
     }
+
     pub(super) fn parse_vdf_paths(text: &str) -> Vec<String> {
         let mut paths = Vec::new();
         for line in text.lines() {
-            if !line.to_ascii_lowercase().contains("\"path\"") { continue; }
+            if !line.to_ascii_lowercase().contains("\"path\"") {
+                continue;
+            }
             if let Some(path) = line.split('"').filter(|s| !s.trim().is_empty()).last() {
                 paths.push(path.replace("\\\\", "\\").trim_end_matches('\\').to_string());
             }
         }
         paths
     }
+
     fn acf_value(text: &str, key: &str) -> Option<String> {
         let marker = format!("\"{key}\"");
         let rest = &text[text.find(&marker)? + marker.len()..];
@@ -406,108 +1232,372 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
         let end = rest[start..].find('"')? + start;
         Some(rest[start..end].to_string())
     }
+
     pub(super) fn steam_games() -> Vec<(u32, String, String, String)> {
-        static CACHE: Lazy<Mutex<Option<(Instant, Vec<(u32, String, String, String)>)>>> = Lazy::new(|| Mutex::new(None));
+        static CACHE: Lazy<Mutex<Option<(Instant, Vec<(u32, String, String, String)>)>>> =
+            Lazy::new(|| Mutex::new(None));
         if let Some((at, list)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if at.elapsed() < Duration::from_secs(300) { return list.clone(); }
+            if at.elapsed() < Duration::from_secs(300) {
+                return list.clone();
+            }
         }
-        let root = reg_value("HKCU\\Software\\Valve\\Steam", "SteamPath").unwrap_or_else(|| "C:\\Program Files (x86)\\Steam".into());
-        let root = super::normalize_win_path(&root);
+        let root = reg_read_string_hkcu(r"Software\Valve\Steam", "SteamPath")
+            .unwrap_or_else(|| r"C:\Program Files (x86)\Steam".into());
+        let root = normalize_win_path(&root);
         let mut libs = vec![root.clone()];
-        if let Ok(text) = std::fs::read_to_string(std::path::Path::new(&root).join("steamapps/libraryfolders.vdf")) {
-            libs.extend(parse_vdf_paths(&text).into_iter().map(|p| super::normalize_win_path(&p)));
+        if let Ok(text) = std::fs::read_to_string(
+            std::path::Path::new(&root).join("steamapps/libraryfolders.vdf"),
+        ) {
+            libs.extend(
+                parse_vdf_paths(&text)
+                    .into_iter()
+                    .map(|p| normalize_win_path(&p)),
+            );
         }
-        libs.sort(); libs.dedup();
+        libs.sort();
+        libs.dedup();
         let mut games = Vec::new();
         for lib in libs {
-            let Ok(entries) = std::fs::read_dir(std::path::Path::new(&lib).join("steamapps")) else { continue };
+            let Ok(entries) =
+                std::fs::read_dir(std::path::Path::new(&lib).join("steamapps"))
+            else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let file = entry.file_name().to_string_lossy().to_string();
-                if !file.starts_with("appmanifest_") || !file.ends_with(".acf") { continue; }
-                let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-                let Some(appid) = acf_value(&text, "appid").and_then(|v| v.parse().ok()) else { continue };
-                let Some(display) = acf_value(&text, "name") else { continue };
-                let Some(dir) = acf_value(&text, "installdir") else { continue };
-                if display.eq_ignore_ascii_case("Steamworks Common Redistributables") { continue; }
-                games.push((appid, display, dir.clone(), format!("{}\\common\\{}", lib, dir).to_ascii_lowercase()));
+                if !file.starts_with("appmanifest_") || !file.ends_with(".acf") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                    continue;
+                };
+                let Some(appid) = acf_value(&text, "appid").and_then(|v| v.parse().ok()) else {
+                    continue;
+                };
+                let Some(display) = acf_value(&text, "name") else {
+                    continue;
+                };
+                let Some(dir) = acf_value(&text, "installdir") else {
+                    continue;
+                };
+                if display.eq_ignore_ascii_case("Steamworks Common Redistributables") {
+                    continue;
+                }
+                let install = steam_install_path(&lib, &dir);
+                games.push((appid, display, dir, install));
             }
         }
         *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), games.clone()));
         games
     }
-    pub fn detect_game() -> Option<LocalActivity> {
-        let running: HashSet<String> = running_processes().into_iter().collect();
-        if running.is_empty() {
+
+    pub(super) fn detect_game_from_snapshot(
+        snapshot: &[ProcessInfo],
+        games: &[(u32, String, String, String)],
+        running_appid: u32,
+        epic: &[(String, String, String)],
+        now: i64,
+        first_seen: &mut HashMap<String, i64>,
+    ) -> Option<LocalActivity> {
+        if snapshot.is_empty() && running_appid == 0 {
+            first_seen.clear();
             return None;
         }
 
-        let now = super::now_unix();
-        let mut first_seen = FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        first_seen.retain(|exe, _| running.contains(exe));
+        let running_names: HashSet<String> =
+            snapshot.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+        let running_pids: HashSet<u32> = snapshot.iter().map(|p| p.pid).collect();
+        let active_proc_paths: Vec<(String, String)> = snapshot
+            .iter()
+            .filter(|p| !NOT_GAMES.contains(&p.name.to_ascii_lowercase().as_str()))
+            .map(|p| (p.name.to_ascii_lowercase(), normalize_win_path(&p.path)))
+            .collect();
 
-        let games = steam_games();
-        let running_appid = reg_value("HKCU\\Software\\Valve\\Steam", "RunningAppID")
-            .map(|v| parse_running_appid(&v)).unwrap_or(0);
+        // Collect all currently active Steam AppIDs & Epic paths so FIRST_SEEN
+        // survives across 15s ticks without ever resetting started_at to `now`.
+        let mut active_steam_keys: HashSet<String> = HashSet::new();
         if running_appid > 0 {
-            if let Some((appid, name, _dir, _path)) = games.iter().find(|g| g.0 == running_appid) {
-                return Some(LocalActivity {
-                    kind: "playing".into(), name: name.clone(), detail: None,
-                    image_url: Some(super::steam_header_url(*appid)),
-                    started_at: Some(now),
-                });
+            active_steam_keys.insert(format!("steam:{running_appid}"));
+        }
+        for (appid, _name, _dir, install_path) in games {
+            if active_proc_paths
+                .iter()
+                .any(|(_n, p)| path_matches_install_dir(p, install_path))
+            {
+                active_steam_keys.insert(format!("steam:{appid}"));
             }
         }
-        let procs = process_paths();
-        for (_appid, name, _dir, install_path) in &games {
-            for (proc_name, path) in &procs {
-                if super::NOT_GAMES.contains(&proc_name.as_str()) { continue; }
-                if path.starts_with(&(install_path.clone() + "\\")) {
-                    return Some(LocalActivity {
-                        kind: "playing".into(), name: name.clone(), detail: None,
-                        image_url: Some(super::steam_header_url(*_appid)),
-                        started_at: Some(now),
-                    });
+
+        let active_epic_paths: HashSet<String> = active_proc_paths
+            .iter()
+            .filter(|(_n, p)| {
+                !p.is_empty()
+                    && epic
+                        .iter()
+                        .any(|(_name, install, _launch)| path_matches_install_dir(p, install))
+            })
+            .map(|(_n, p)| format!("epic:{p}"))
+            .collect();
+
+        first_seen.retain(|key, _| {
+            if let Some(pid) = key.strip_prefix("java:") {
+                return pid
+                    .parse::<u32>()
+                    .map(|id| running_pids.contains(&id))
+                    .unwrap_or(false);
+            }
+            if key.starts_with("steam:") {
+                return active_steam_keys.contains(key);
+            }
+            if key.starts_with("epic:") {
+                return active_epic_paths.contains(key);
+            }
+            if let Some(exe) = key.strip_prefix("exe:") {
+                return running_names.contains(exe);
+            }
+            running_names.contains(key)
+        });
+
+        // 1. Minecraft (Java launchers + elevated/multi-window + Bedrock)
+        let mut best: Option<(u8, &ProcessInfo, Option<String>)> = None;
+        for process in snapshot {
+            if let Some((score, version)) = minecraft_java_match(process) {
+                if best
+                    .as_ref()
+                    .map(|(best_score, _, _)| score > *best_score)
+                    .unwrap_or(true)
+                {
+                    best = Some((score, process, version));
                 }
             }
         }
-
-        if let Some((exe, name, app_id)) = GAMES
-            .iter()
-            .find(|(exe, _, _)| running.contains(*exe))
-        {
-            let started_at = *first_seen.entry((*exe).to_string()).or_insert(now);
+        if let Some((_score, process, version)) = best {
+            let key = format!("java:{}", process.pid);
+            let started_at = *first_seen.entry(key).or_insert(now);
             return Some(LocalActivity {
-                kind: "playing".to_string(),
-                name: (*name).to_string(),
-                detail: None,
-                image_url: app_id.map(super::steam_header_url),
+                kind: "playing".into(),
+                name: "Minecraft".into(),
+                detail: version.map(|value| format!("Sürüm {value}")),
+                image_url: builtin_cover("Minecraft").map(|url| url.to_string()),
+                app_id: None,
                 started_at: Some(started_at),
             });
         }
 
-        // Epic manifests: match the launch executable from installed *.item data.
-        for (name, install, _launch) in epic_games() {
-            for (proc_name, path) in process_paths() {
-                if super::NOT_GAMES.contains(&proc_name.as_str()) { continue; }
-                if path.starts_with(&(install.clone() + "\\")) {
+        // 2. Steam RunningAppID (only if matching an installed Steam manifest; Non-Steam
+        //    shortcuts won't match here and fall through to path / GAMES / Epic detection).
+        if running_appid > 0 {
+            if let Some((appid, name, _dir, _path)) = games.iter().find(|g| g.0 == running_appid) {
+                let key = format!("steam:{appid}");
+                let started_at = *first_seen.entry(key).or_insert(now);
+                return Some(LocalActivity {
+                    kind: "playing".into(),
+                    name: name.clone(),
+                    detail: None,
+                    image_url: None,
+                    app_id: Some(appid.to_string()),
+                    started_at: Some(started_at),
+                });
+            }
+        }
+
+        // 3. Steam `\steamapps\common\<installdir>` path match
+        for (appid, name, _dir, install_path) in games {
+            if active_proc_paths
+                .iter()
+                .any(|(_proc_name, path)| path_matches_install_dir(path, install_path))
+            {
+                let key = format!("steam:{appid}");
+                let started_at = *first_seen.entry(key).or_insert(now);
+                return Some(LocalActivity {
+                    kind: "playing".into(),
+                    name: name.clone(),
+                    detail: None,
+                    image_url: None,
+                    app_id: Some(appid.to_string()),
+                    started_at: Some(started_at),
+                });
+            }
+        }
+
+        // 4. Known standalone / non-Steam executable map (`GAMES`)
+        if let Some((exe, name, app_id)) = GAMES
+            .iter()
+            .find(|(exe, _, _)| running_names.contains(*exe))
+        {
+            let started_at = *first_seen
+                .entry(format!("exe:{exe}"))
+                .or_insert(now);
+            return Some(LocalActivity {
+                kind: "playing".to_string(),
+                name: (*name).to_string(),
+                detail: None,
+                image_url: None,
+                app_id: app_id.map(|v| v.to_string()),
+                started_at: Some(started_at),
+            });
+        }
+
+        // 5. Epic Games manifests
+        for (name, install, _launch) in epic {
+            for (_proc_name, path) in &active_proc_paths {
+                if path_matches_install_dir(path, install) {
                     let key = format!("epic:{path}");
                     let started_at = *first_seen.entry(key).or_insert(now);
                     return Some(LocalActivity {
-                        kind: "playing".to_string(), name,
-                        detail: Some("Epic Games".to_string()), image_url: None,
+                        kind: "playing".to_string(),
+                        name: name.clone(),
+                        detail: Some("Epic Games".to_string()),
+                        image_url: None,
+                        app_id: None,
                         started_at: Some(started_at),
                     });
                 }
             }
         }
+
         None
     }
 
-    /// Steam Store public search / known AppID cover art. Cached for 10 minutes; any failure is None.
+    pub fn detect_game() -> Option<LocalActivity> {
+        let snapshot = process_snapshot();
+        let games = steam_games();
+        let running_appid =
+            reg_read_dword_hkcu(r"Software\Valve\Steam", "RunningAppID").unwrap_or(0);
+        let epic = epic_games();
+        let now = now_unix();
+        let mut first_seen = FIRST_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        detect_game_from_snapshot(&snapshot, &games, running_appid, &epic, now, &mut first_seen)
+    }
+
+    static APPDETAILS_CACHE: Lazy<Mutex<HashMap<u32, (Option<String>, Instant)>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) fn parse_store_capsule(body: &serde_json::Value) -> Option<String> {
+        let items = body.get("response")?.get("store_items")?.as_array()?;
+        for item in items {
+            let assets = item.get("assets")?;
+            let format = assets.get("asset_url_format")?.as_str()?;
+            let capsule = assets
+                .get("library_capsule_2x")
+                .or_else(|| assets.get("library_capsule"))?
+                .as_str()?;
+            return Some(
+                format!("https://shared.fastly.steamstatic.com/store_item_assets/{format}")
+                    .replace("${FILENAME}", capsule),
+            );
+        }
+        None
+    }
+
+    static CAPSULE_CACHE: Lazy<Mutex<HashMap<u32, (Option<String>, Instant)>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) async fn steam_vertical_capsule(app_id: u32) -> Option<String> {
+        {
+            let cache = CAPSULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((value, at)) = cache.get(&app_id).cloned() {
+                let ttl = if value.is_some() {
+                    Duration::from_secs(86_400)
+                } else {
+                    Duration::from_secs(300)
+                };
+                if at.elapsed() < ttl {
+                    return value;
+                }
+            }
+        }
+        let found = if let Some(client) = HTTP.as_ref() {
+            let input = format!(
+                r#"{{"ids":[{{"appid":{app_id}}}],"context":{{"country_code":"US"}},"data_request":{{"include_assets":true}}}}"#
+            );
+            let response = client
+                .get("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/")
+                .query(&[("input_json", input)])
+                .send()
+                .await;
+            match response {
+                Ok(response) if response.status().is_success() => response
+                    .json::<serde_json::Value>()
+                    .await
+                    .ok()
+                    .and_then(|body| parse_store_capsule(&body)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut cache = CAPSULE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        super::insert_bounded_cache(&mut cache, app_id, found.clone(), Duration::from_secs(86_400));
+        found
+    }
+
+    pub(crate) fn parse_appdetails_cover(body: &serde_json::Value, app_id: u32) -> Option<String> {
+        let app = body.get(app_id.to_string())?;
+        if app.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        app.get("data")?
+            .get("header_image")?
+            .as_str()
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) async fn steam_appdetails_cover(app_id: u32) -> Option<String> {
+        {
+            let cache = APPDETAILS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((value, at)) = cache.get(&app_id).cloned() {
+                let ttl = if value.is_some() {
+                    Duration::from_secs(86_400)
+                } else {
+                    Duration::from_secs(300)
+                };
+                if at.elapsed() < ttl {
+                    return value;
+                }
+            }
+        }
+        let found = if let Some(client) = HTTP.as_ref() {
+            let response = client
+                .get("https://store.steampowered.com/api/appdetails/")
+                .query(&[("appids", app_id.to_string())])
+                .send()
+                .await;
+            match response {
+                Ok(response) if response.status().is_success() => {
+                    match response.json::<serde_json::Value>().await {
+                        Ok(body) => parse_appdetails_cover(&body, app_id),
+                        Err(err) => {
+                            tracing::warn!("steam appdetails parse failed app={app_id}: {err}");
+                            None
+                        }
+                    }
+                }
+                Ok(response) => {
+                    tracing::warn!("steam appdetails status {} app={app_id}", response.status());
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!("steam appdetails request failed app={app_id}: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut cache = APPDETAILS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        super::insert_bounded_cache(&mut cache, app_id, found.clone(), Duration::from_secs(86_400));
+        found
+    }
+
+    /// Steam Store vertical capsule / verified header cover art. Cached; any failure is None.
     pub async fn game_art(name: &str, steam_app_id: Option<u32>) -> Option<String> {
-        if let Some(url) = super::builtin_cover(name) { return Some(url.to_string()); }
+        if let Some(url) = builtin_cover(name) {
+            return Some(url.to_string());
+        }
         if let Some(id) = steam_app_id.or_else(|| super::known_steam_app_id_by_name(name)) {
-            return Some(super::steam_header_url(id));
+            return super::resolve_steam_cover(id).await;
         }
         let term = name.trim();
         if term.is_empty() {
@@ -526,6 +1616,7 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
         }
 
         let mut found: Option<String> = None;
+        let mut store_id: Option<u64> = None;
         if let Some(client) = HTTP.as_ref() {
             let response = client
                 .get("https://store.steampowered.com/api/storesearch/")
@@ -537,11 +1628,13 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
                     let wanted = super::normalize_game_name(term);
                     if let Some(items) = body.get("items").and_then(|v| v.as_array()) {
                         for item in items {
-                            let candidate = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let candidate =
+                                item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                             if super::normalize_game_name(candidate) == wanted {
-                                found = item.get("id").and_then(|v| v.as_u64())
-                                    .map(|id| super::steam_header_url(id as u32));
-                                if found.is_some() { break; }
+                                store_id = item.get("id").and_then(|v| v.as_u64());
+                                if store_id.is_some() {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -549,14 +1642,16 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
             }
         }
 
-        ART_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (found.clone(), Instant::now()));
+        if let Some(id) = store_id {
+            found = super::resolve_steam_cover(id as u32).await;
+        }
+
+        let mut cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        super::insert_bounded_cache(&mut cache, key, found.clone(), Duration::from_secs(600));
         found
     }
 
-    /// iTunes Search API cover art, 300x300. Cached for 10 minutes; any failure is None.
+    /// iTunes Search API cover art, 600x600. Cached for 10 minutes; any failure is None.
     pub async fn album_art(artist: &str, title: &str) -> Option<String> {
         let term = format!("{artist} {title}").trim().to_string();
         if term.is_empty() {
@@ -591,48 +1686,307 @@ pub(crate) fn is_music_metadata(title: &str, artist: &str) -> bool {
             }
         }
 
-        ART_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, (found.clone(), Instant::now()));
+        let mut cache = ART_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        super::insert_bounded_cache(&mut cache, key, found.clone(), Duration::from_secs(600));
         found
     }
 }
 
-/// Current local rich presence. `None` when nothing is playing or on any failure —
-/// this command never panics and never blocks the async runtime.
-#[tauri::command]
-pub async fn get_local_activity() -> Option<LocalActivity> {
+fn activity_signature(activity: Option<&LocalActivity>) -> Option<String> {
+    let act = activity?;
+    Some(format!(
+        "{}|{}|{}|{}",
+        act.kind,
+        act.name,
+        act.detail.as_deref().unwrap_or(""),
+        act.image_url.as_deref().unwrap_or(""),
+    ))
+}
+
+async fn detect_local_activities() -> (Option<LocalActivity>, Option<LocalActivity>) {
     #[cfg(target_os = "windows")]
     {
-        // Oyun etkinliği her zaman arka plan tarayıcı/müzik oturumundan önceliklidir.
-        let game = tauri::async_runtime::spawn_blocking(windows_sources::detect_game)
-            .await
-            .ok()
-            .flatten();
-        if let Some(mut activity) = game {
-            if activity.image_url.is_none() {
-                activity.image_url = windows_sources::game_art(&activity.name, None).await;
+        let (game_res, music_res) = tokio::join!(
+            tauri::async_runtime::spawn_blocking(windows_sources::detect_game),
+            tauri::async_runtime::spawn_blocking(windows_sources::detect_music),
+        );
+
+        let mut game = game_res.ok().flatten();
+        if let Some(ref mut g) = game {
+            let legacy_guess = g
+                .image_url
+                .as_deref()
+                .map(|url| url.contains("/library_600x900.jpg"))
+                .unwrap_or(false);
+            if g.image_url.is_none() || legacy_guess {
+                let app_id = g.app_id.as_deref().and_then(|v| v.parse::<u32>().ok());
+                g.image_url = windows_sources::game_art(&g.name, app_id).await;
             }
-            return Some(activity);
         }
 
-        let music = tauri::async_runtime::spawn_blocking(windows_sources::detect_music)
-            .await
-            .ok()
-            .flatten();
-        if let Some(mut activity) = music {
-            if let Some(detail) = activity.detail.clone() {
-                activity.image_url = windows_sources::album_art(&detail, &activity.name).await;
+        let mut music = music_res.ok().flatten();
+        if let Some(ref mut m) = music {
+            if let Some(detail) = m.detail.clone() {
+                m.image_url = windows_sources::album_art(&detail, &m.name).await;
             }
-            return Some(activity);
         }
-        None
+
+        (game, music)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        None
+        (None, None)
     }
+}
+
+async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>) {
+    let mut changed = false;
+    for action in actions {
+        match action {
+            HistoryFlushAction::Game {
+                name,
+                seconds,
+                cover_url,
+                app_id,
+            } => {
+                if let Ok(true) = activity_history::record_game_activity_inner(
+                    state, &name, seconds, cover_url, app_id, 1, false,
+                )
+                .await
+                {
+                    changed = true;
+                }
+            }
+            HistoryFlushAction::Track {
+                title,
+                artist,
+                art_url,
+                seconds,
+            } => {
+                if let Ok(true) = activity_history::record_track_activity_inner(
+                    state, &title, &artist, art_url, seconds, 1, false,
+                )
+                .await
+                {
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        activity_history::sync_activity_summary_inner(state).await;
+    }
+}
+
+async fn publish_activity_snapshot(
+    state: &AppState,
+    user_id: &str,
+    live: Option<LocalActivity>,
+    is_public: bool,
+) {
+    let summary = {
+        let db = state.db.read().await;
+        activity_history::summary_snapshot(&db)
+    };
+    persist_activity_summary(state, user_id, &summary, is_public).await;
+    let published_summary = if is_public {
+        summary
+    } else {
+        activity_history::ActivitySummary::default()
+    };
+    let realtime = state.network.read().await.realtime.clone();
+    realtime.broadcast(serde_json::json!({
+        "type": "presence_activity",
+        "user_id": user_id,
+        "activity": if is_public { live } else { None },
+        "summary": published_summary,
+    }));
+}
+
+async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
+    let _op_guard = ENGINE_OP_LOCK.lock().await;
+
+    let Some(identity) = state.get_or_restore_identity().await else {
+        let had_live = {
+            let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let was_live = st.current_live.is_some();
+            st.tracker = SessionTracker::default();
+            st.current_live = None;
+            st.last_live_sig = None;
+            st.last_broadcast_at = None;
+            st.merged_user_id = None;
+            st.initialized = false;
+            was_live
+        };
+        if had_live {
+            let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+        }
+        return;
+    };
+
+    let uid = identity.id.to_string();
+    let needs_login_merge = {
+        let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.merged_user_id.as_deref() != Some(uid.as_str())
+    };
+    if needs_login_merge {
+        activity_history::sync_remote_merge_on_login(state, &uid).await;
+        let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.merged_user_id = Some(uid.clone());
+    }
+
+    let is_public = state.settings.read().await.show_activity;
+    if !is_public {
+        let now = Instant::now();
+        let (flushes, changed) = {
+            let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let flushes = st.tracker.flush_all(now);
+            let changed = st.current_live.take().is_some() || force_broadcast;
+            st.last_live_sig = None;
+            st.last_broadcast_at = Some(now);
+            st.initialized = true;
+            (flushes, changed)
+        };
+        apply_flush_actions(state, flushes).await;
+        if changed {
+            let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+        }
+        publish_activity_snapshot(state, &uid, None, false).await;
+        return;
+    }
+
+    let (game, music) = detect_local_activities().await;
+    let now = Instant::now();
+    let live = game.clone().or_else(|| music.clone());
+    let next_sig = activity_signature(live.as_ref());
+
+    let (flushes, changed, should_broadcast) = {
+        let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let flushes = st.tracker.tick(game.as_ref(), music.as_ref(), now);
+        let changed = st.last_live_sig != next_sig;
+        let rebroadcast_due = st
+            .last_broadcast_at
+            .map(|at| at.elapsed() >= Duration::from_secs(REBROADCAST_INTERVAL_SECS))
+            .unwrap_or(true);
+        let should_broadcast = force_broadcast || changed || (live.is_some() && rebroadcast_due);
+        st.current_live = live.clone();
+        st.last_live_sig = next_sig;
+        st.initialized = true;
+        if should_broadcast {
+            st.last_broadcast_at = Some(now);
+        }
+        (flushes, changed, should_broadcast)
+    };
+
+    apply_flush_actions(state, flushes).await;
+
+    if changed || force_broadcast {
+        if let Ok(payload) = serde_json::to_value(&live) {
+            let _ = state.app.emit("veilanon:local-activity-tick", payload);
+        }
+    }
+    if should_broadcast {
+        publish_activity_snapshot(state, &uid, live, true).await;
+    }
+}
+
+/// Handle live `show_activity` privacy toggles immediately from `update_settings`.
+pub(crate) async fn handle_show_activity_changed(state: &AppState, show_activity: bool) {
+    if show_activity {
+        run_engine_tick(state, true).await;
+        return;
+    }
+    let _op_guard = ENGINE_OP_LOCK.lock().await;
+    let now = Instant::now();
+    let flushes = {
+        let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let f = st.tracker.flush_all(now);
+        st.current_live = None;
+        st.last_live_sig = None;
+        st.last_broadcast_at = Some(now);
+        f
+    };
+    apply_flush_actions(state, flushes).await;
+    let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+    if let Some(identity) = state.get_or_restore_identity().await {
+        publish_activity_snapshot(state, &identity.id.to_string(), None, false).await;
+    }
+}
+
+/// Immediately re-publish presence and current live activity when realtime
+/// connects or recovers from a WebSocket drop.
+pub(crate) async fn handle_realtime_reconnected(state: &AppState) {
+    let Some(identity) = state.get_or_restore_identity().await else {
+        return;
+    };
+    let status = state.current_presence.read().await.clone();
+    if status != "invisible" && status != "offline" {
+        let _ = super::social::broadcast_presence_inner(state, &status, false).await;
+    }
+    let is_public = state.settings.read().await.show_activity;
+    let live = {
+        let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if is_public { st.current_live.clone() } else { None }
+    };
+    publish_activity_snapshot(state, &identity.id.to_string(), live, is_public).await;
+}
+
+/// Deterministically flush accumulated game/music time to SQLite + Supabase
+/// on tray quit or account sign-out.
+pub(crate) async fn flush_and_shutdown(state: &AppState) {
+    let _op_guard = ENGINE_OP_LOCK.lock().await;
+    let now = Instant::now();
+    let flushes = {
+        let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let f = st.tracker.flush_all(now);
+        st.current_live = None;
+        st.last_live_sig = None;
+        st.last_broadcast_at = None;
+        st.merged_user_id = None;
+        st.initialized = false;
+        f
+    };
+
+    if let Some(identity) = state.get_or_restore_identity().await {
+        apply_flush_actions(state, flushes).await;
+        let is_public = state.settings.read().await.show_activity;
+        publish_activity_snapshot(state, &identity.id.to_string(), None, is_public).await;
+    }
+    let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+}
+
+/// Background ActivityEngine loop. Owns detection, playtime tracking, SQLite
+/// checkpoints, and Supabase / Realtime publishing completely independently of WebView2.
+pub(crate) fn spawn_activity_watcher(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(TICK_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let Some(state) = app.try_state::<AppState>() else {
+                continue;
+            };
+            run_engine_tick(state.inner(), false).await;
+        }
+    });
+}
+
+/// Current local rich presence. Reads from the Rust ActivityEngine snapshot when
+/// active (or runs one immediate scan if called before the first engine tick).
+#[tauri::command]
+pub async fn get_local_activity(state: State<'_, AppState>) -> Result<Option<LocalActivity>, VeilError> {
+    if !state.settings.read().await.show_activity {
+        return Ok(None);
+    }
+    {
+        let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.initialized {
+            return Ok(st.current_live.clone());
+        }
+    }
+    let (game, music) = detect_local_activities().await;
+    Ok(game.or(music))
 }
 
 /// Tıklanan kullanıcı/aktivite kartı için oyun kapağı veya albüm görseli çözer.
@@ -657,6 +2011,17 @@ pub async fn get_activity_artwork(
     }
 }
 
+/// One post-auth sync so an existing local history becomes visible to peers
+/// without waiting for the next game/music session to start.
+#[tauri::command]
+pub async fn sync_activity_summary(state: State<'_, AppState>) -> Result<(), String> {
+    let Some(identity) = state.get_or_restore_identity().await else {
+        return Ok(());
+    };
+    activity_history::sync_remote_merge_on_login(state.inner(), &identity.id.to_string()).await;
+    Ok(())
+}
+
 /// Mirror the local activity to peers over the existing realtime broadcast
 /// channel (`presence_activity`, same topic as typing/voice presence).
 #[tauri::command]
@@ -667,82 +2032,25 @@ pub async fn broadcast_activity(
     let Some(identity) = state.get_or_restore_identity().await else {
         return Ok(());
     };
-    let summary = {
-        let db = state.db.read().await;
-        activity_history::summary_snapshot(&db)
-    };
-    let realtime = state.network.read().await.realtime.clone();
-    realtime.broadcast(serde_json::json!({
-        "type": "presence_activity",
-        "user_id": identity.id.to_string(),
-        "activity": activity,
-        "summary": summary,
-    }));
+    let is_public = state.settings.read().await.show_activity;
+    publish_activity_snapshot(state.inner(), &identity.id.to_string(), activity, is_public).await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "windows")]
-    use super::windows_sources::{is_music_metadata, normalize_artist};
 
     #[test]
-    #[ignore]
-    fn live_detect_music_check() {
-        let value = windows_sources::detect_music();
-        println!("LIVE_MUSIC {:?}", value);
-        assert!(value.is_some(), "SMTC returned None");
-    }
-
-    #[test]
-    fn strict_music_source_whitelist() {
-        for id in [
-            "com.squirrel.youtube_music_desktop_app.youtube-music-desktop-app",
-            "Spotify.exe",
-            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
-            "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
-        ] { assert!(windows_sources::allowed_music_source(id), "{id}"); }
-        for id in [
-            "308046B0AF4A39CB", "Chrome", "MSEdge", "Zen", "OperaGX", "VLC", "", "random-unknown",
-        ] { assert!(!windows_sources::allowed_music_source(id), "{id}"); }
-    }
-
-    #[test]
-    fn parses_steam_vdf_and_running_appid() {
-        let vdf = r#""libraryfolders"
-{
-  "0"
-  {
-    "path" "C:\\Program Files (x86)\\Steam"
-  }
-  "1"
-  {
-    "path" "D:\\SteamLibrary"
-  }
-}"#;
-        let paths = windows_sources::parse_vdf_paths(vdf);
-        assert!(paths.iter().any(|p| p.eq_ignore_ascii_case("D:\\SteamLibrary")));
-        assert_eq!(windows_sources::parse_running_appid("413150"), 413150);
-    }
-
-    #[test]
-    #[ignore]
-    fn live_detect_game_check() {
-        let value = windows_sources::detect_game();
-        println!("LIVE_GAME {:?}", value);
-    }
-
-    #[test]
-    #[ignore]
-    fn live_steam_games_check() {
-        let games = windows_sources::steam_games();
-        println!("STEAM_COUNT {}", games.len());
-        for (id, name, dir, path) in &games {
-            println!("STEAM {id} | {name} | {dir} | {path}");
-        }
-        assert!(games.iter().any(|(_, n, _, _)| n == "How to Fish"));
-        assert!(games.iter().any(|(_, n, _, _)| n == "Stardew Valley"));
+    fn steam_install_path_uses_steamapps_common() {
+        assert_eq!(
+            steam_install_path(r"D:\SteamLibrary\", "How to Fish"),
+            r"d:\steamlibrary\steamapps\common\how to fish"
+        );
+        assert_eq!(
+            steam_install_path(r"C:/Program Files (x86)/Steam", "Counter-Strike Global Offensive"),
+            r"c:\program files (x86)\steam\steamapps\common\counter-strike global offensive"
+        );
     }
 
     #[test]
@@ -755,11 +2063,12 @@ mod tests {
     }
 
     #[test]
-    fn riot_launchers_are_excluded() {
-        for exe in ["riotclientservices.exe", "vgc.exe", "vgtray.exe"] {
-            assert!(NOT_GAMES.contains(&exe));
+    fn riot_and_minecraft_launchers_are_excluded() {
+        for exe in ["riotclientservices.exe", "vgc.exe", "vgtray.exe", "prismlauncher.exe", "tlauncher.exe"] {
+            assert!(NOT_GAMES.contains(&exe), "{exe} missing from NOT_GAMES");
         }
         assert!(GAMES.iter().any(|(exe, name, _)| *exe == "leagueclientux.exe" && *name == "League of Legends"));
+        assert_eq!(known_steam_app_id_by_name("Overwatch 2"), Some(2357570));
     }
 
     #[test]
@@ -767,33 +2076,12 @@ mod tests {
         let json = r#"{"DisplayName":"Fortnite","InstallLocation":"C:\\Games\\Fortnite","LaunchExecutable":"FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe"}"#;
         assert_eq!(
             parse_epic_manifest(json),
-            Some(("Fortnite".into(), "c:\\games\\fortnite".into(), "FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe".into()))
+            Some((
+                "Fortnite".into(),
+                "c:\\games\\fortnite".into(),
+                "FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe".into()
+            ))
         );
-    }
-
-    #[test]
-    fn rejects_browser_video_and_empty_artist_metadata() {
-        assert!(is_music_metadata("Song", "Artist"));
-        assert!(!is_music_metadata("Song", ""));
-        assert!(!is_music_metadata("Song (Official Video)", "Artist"));
-        assert!(!is_music_metadata("Live at Wembley", "Artist"));
-        assert!(!is_music_metadata("Song", "YouTube Music"));
-        assert_eq!(normalize_artist("Tarkan - Topic"), "Tarkan");
-    }
-
-    #[test]
-    fn parses_tasklist_csv_process_names() {
-        let sample = "\"VALORANT-Win64-Shipping.exe\",\"4242\",\"Console\",\"1\",\"1.234 K\"\r\n\
-                      \"cs2.exe\",\"12\",\"Console\",\"1\",\"900 K\"\r\n\
-                      \r\n";
-        assert_eq!(
-            parse_tasklist_csv(sample),
-            vec![
-                "valorant-win64-shipping.exe".to_string(),
-                "cs2.exe".to_string()
-            ]
-        );
-        assert!(parse_tasklist_csv("INFO: No tasks are running").is_empty());
     }
 
     #[test]
@@ -803,6 +2091,7 @@ mod tests {
             name: "Şarkı".into(),
             detail: Some("Sanatçı".into()),
             image_url: None,
+            app_id: None,
             started_at: Some(1),
         };
         let json = serde_json::to_value(&activity).unwrap();
@@ -814,10 +2103,342 @@ mod tests {
     }
 
     #[test]
-    fn steam_header_url_formats_known_appid() {
+    fn activity_sync_dedupes_and_writes_changed_summaries_immediately() {
+        let summary = activity_history::ActivitySummary::default();
+        let hash = summary_hash(&summary);
+        let now = Instant::now();
+        assert!(!should_sync_summary(
+            Some(&(hash.clone(), true, now - Duration::from_secs(20))),
+            &hash,
+            true,
+            now
+        ));
+        assert!(should_sync_summary(
+            Some(&(hash.clone(), true, now - Duration::from_secs(20))),
+            "changed",
+            true,
+            now
+        ));
+        assert!(should_sync_summary(
+            Some(&("same".into(), true, now)),
+            "same",
+            false,
+            now
+        ));
+    }
+
+    #[test]
+    fn privacy_payload_is_empty_and_private() {
+        let summary = activity_history::ActivitySummary::default();
+        let payload = summary_sync_payload("user-1", &summary, false);
+        assert_eq!(payload["is_public"], false);
+        assert_eq!(payload["summary"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn session_tracker_accumulates_checkpoints_flushes_on_end_and_tracks_music_independently() {
+        let mut tracker = SessionTracker::default();
+        let t0 = Instant::now();
+        let game = LocalActivity {
+            kind: "playing".into(),
+            name: "Minecraft".into(),
+            detail: Some("Sürüm 1.21.4".into()),
+            image_url: Some("/game-covers/minecraft.svg".into()),
+            app_id: None,
+            started_at: Some(100),
+        };
+        let track = LocalActivity {
+            kind: "listening".into(),
+            name: "Midnight Remix".into(),
+            detail: Some("Artist".into()),
+            image_url: Some("https://cdn/art.jpg".into()),
+            app_id: None,
+            started_at: Some(100),
+        };
+
+        assert!(tracker.tick(Some(&game), Some(&track), t0).is_empty());
+
+        // +15s: track meets 15s threshold (recorded once!), game not yet at 60s.
+        let t15 = t0 + Duration::from_secs(15);
+        let a15 = tracker.tick(Some(&game), Some(&track), t15);
         assert_eq!(
-            steam_header_url(413150),
-            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/413150/library_600x900.jpg"
+            a15,
+            vec![HistoryFlushAction::Track {
+                title: "Midnight Remix".into(),
+                artist: "Artist".into(),
+                art_url: Some("https://cdn/art.jpg".into()),
+                seconds: 15,
+            }]
         );
+
+        // +60s from t0: game hits 60s checkpoint; continuous same track is NOT double-counted.
+        let t60 = t0 + Duration::from_secs(60);
+        let a60 = tracker.tick(Some(&game), Some(&track), t60);
+        assert_eq!(
+            a60,
+            vec![HistoryFlushAction::Game {
+                name: "Minecraft".into(),
+                seconds: 60,
+                cover_url: Some("/game-covers/minecraft.svg".into()),
+                app_id: None,
+            }]
+        );
+
+        // +95s: app shuts down -> remaining 35s of game is flushed cleanly.
+        let t95 = t0 + Duration::from_secs(95);
+        let flush = tracker.flush_all(t95);
+        assert_eq!(
+            flush,
+            vec![HistoryFlushAction::Game {
+                name: "Minecraft".into(),
+                seconds: 35,
+                cover_url: Some("/game-covers/minecraft.svg".into()),
+                app_id: None,
+            }]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    mod win_tests {
+        use std::collections::HashMap;
+        use super::super::windows_sources::*;
+        use super::super::*;
+
+        fn java_proc(pid: u32, path: &str, cmd: &[&str], titles: &[&str]) -> ProcessInfo {
+            ProcessInfo {
+                name: "javaw.exe".into(),
+                path: path.to_ascii_lowercase(),
+                pid,
+                cmd: cmd.iter().map(|s| s.to_string()).collect(),
+                titles: titles.iter().map(|s| s.to_string()).collect(),
+            }
+        }
+
+        #[test]
+        fn music_whitelist_and_browser_smtc_allow_ytm_and_spotify_web_only() {
+            for id in [
+                "com.squirrel.youtube_music_desktop_app.youtube-music-desktop-app",
+                "Spotify.exe",
+                "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+                "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+            ] {
+                assert!(allowed_dedicated_music_source(id), "{id}");
+                assert!(is_allowed_smtc_session(id, &[], false, "Song", "Artist"), "{id}");
+            }
+
+            // Browser SMTC requires YouTube Music or Spotify Web window and no plain YouTube video tab matching song.
+            assert!(is_allowed_smtc_session(
+                "Chrome",
+                &["Nightcall (Remix) - YouTube Music - Google Chrome".into()],
+                false,
+                "Nightcall (Remix)",
+                "Kavinsky",
+            ));
+            assert!(is_allowed_smtc_session(
+                "MSEdge",
+                &["Spotify – Web Player - Microsoft Edge".into()],
+                false,
+                "Starboy",
+                "The Weeknd",
+            ));
+            // Plain YouTube video in Chrome -> rejected
+            assert!(!is_allowed_smtc_session(
+                "Chrome",
+                &["Funny Cats Compilation - YouTube - Google Chrome".into()],
+                false,
+                "Funny Cats Compilation",
+                "Channel",
+            ));
+            // Browser playing a YouTube video even when YTM is open in another Chrome window -> rejected
+            assert!(!is_allowed_smtc_session(
+                "Chrome",
+                &[
+                    "YouTube Music - Google Chrome".into(),
+                    "Gameplay Trailer - YouTube - Google Chrome".into(),
+                ],
+                false,
+                "Gameplay Trailer",
+                "IGN",
+            ));
+            // Unknown non-browser desktop player (VLC) -> rejected
+            assert!(!is_allowed_smtc_session("VLC", &["Song".into()], false, "Song", "Artist"));
+        }
+
+        #[test]
+        fn music_metadata_keeps_remix_and_rejects_videos_and_livestreams() {
+            assert!(is_music_metadata("Daft Punk Remix", "Artist"));
+            assert!(is_music_metadata("Club Mix 2026", "DJ"));
+            assert!(!is_music_metadata("Song", ""));
+            assert!(!is_music_metadata("Song (Official Video)", "Artist"));
+            assert!(!is_music_metadata("Canlı Yayın", "Streamer"));
+            assert!(!is_music_metadata("Chill Beats Livestream", "Radio"));
+            assert!(!is_music_metadata("Song", "YouTube Music"));
+            assert_eq!(normalize_artist("Tarkan - Topic"), "Tarkan");
+        }
+
+        #[test]
+        fn parses_steam_vdf_and_running_appid() {
+            let vdf = r#""libraryfolders"
+{
+  "0"
+  {
+    "path" "C:\\Program Files (x86)\\Steam"
+  }
+  "1"
+  {
+    "path" "D:\\SteamLibrary"
+  }
+}"#;
+            let paths = parse_vdf_paths(vdf);
+            assert!(paths.iter().any(|p| p.eq_ignore_ascii_case("D:\\SteamLibrary")));
+            assert_eq!(parse_running_appid("413150"), 413150);
+        }
+
+        #[test]
+        fn minecraft_detected_across_all_launchers_steam_non_steam_and_multi_window_elevated() {
+            // 1. Official / TLauncher command line
+            let tlauncher = java_proc(
+                101,
+                r"c:\program files\java\jre\bin\javaw.exe",
+                &["javaw.exe", "-cp", r"C:\Users\u\AppData\Roaming\.minecraft\client.jar", "net.minecraft.client.main.Main", "--version", "1.21.4"],
+                &[],
+            );
+            assert_eq!(minecraft_java_match(&tlauncher), Some((2, Some("1.21.4".into()))));
+
+            // 2. Prism Launcher + MultiMC + Modrinth + CurseForge + SKLauncher + Resmi title variants
+            for (title, expected_ver) in [
+                ("Minecraft* 1.21.4 - Singleplayer", Some("1.21.4")),
+                ("Prism Launcher — Minecraft 1.20.1", Some("1.20.1")),
+                ("MultiMC 5 - Minecraft 1.19.2", Some("1.19.2")),
+                ("CurseForge - All the Mods 9 (1.20.1)", Some("1.20.1")),
+                ("Modrinth App — Minecraft 1.21", Some("1.21")),
+                ("SKLauncher — Minecraft 1.20.4", Some("1.20.4")),
+                ("Lunar Client 1.21.4", Some("1.21.4")),
+                ("Badlion Client Minecraft 1.8.9", Some("1.8.9")),
+                ("Feather Client 1.20.6", Some("1.20.6")),
+            ] {
+                let p = java_proc(200, "", &[], &["GLFW Hidden Window", title]);
+                assert_eq!(
+                    minecraft_java_match(&p),
+                    Some((2, expected_ver.map(str::to_string))),
+                    "failed on title={title}"
+                );
+            }
+
+            // 3. Elevated process: sysinfo returns empty exe() path & empty cmd(),
+            // first window is generic overlay/helper, SECOND window has Minecraft title!
+            let elevated = ProcessInfo {
+                name: "javaw.exe".into(),
+                path: "".into(),
+                pid: 777,
+                cmd: vec![],
+                titles: vec!["JCEF Web Overlay".into(), "Minecraft* 26.4".into()],
+            };
+            assert_eq!(
+                minecraft_java_match(&elevated),
+                Some((2, Some("26.4".into())))
+            );
+
+            // 4. Same game across two distinct user environments: normal vs elevated + multi-window + Steam Non-Steam shortcut (unknown running_appid)
+            let normal_snap = vec![tlauncher.clone()];
+            let elevated_snap = vec![elevated.clone()];
+            let mut fs1 = HashMap::new();
+            let mut fs2 = HashMap::new();
+            // Simulate Steam Non-Steam shortcut RunningAppID = 3987654321 (not in steam .acf list)
+            let act_normal = detect_game_from_snapshot(&normal_snap, &[], 3987654321, &[], 500, &mut fs1).unwrap();
+            let act_elev = detect_game_from_snapshot(&elevated_snap, &[], 3987654321, &[], 500, &mut fs2).unwrap();
+            assert_eq!(act_normal.name, "Minecraft");
+            assert_eq!(act_elev.name, "Minecraft");
+            assert_eq!(act_elev.started_at, Some(500));
+
+            // Subsequent tick at t=530 must preserve FIRST_SEEN started_at=500 (never reset!)
+            let act_elev_next = detect_game_from_snapshot(&elevated_snap, &[], 3987654321, &[], 530, &mut fs2).unwrap();
+            assert_eq!(act_elev_next.started_at, Some(500));
+        }
+
+        #[test]
+        fn detects_steam_game_via_steamapps_common_path_and_preserves_first_seen() {
+            let steam_games = vec![(
+                4001890,
+                "How to Fish".to_string(),
+                "How to Fish".to_string(),
+                steam_install_path(r"D:\SteamLibrary", "How to Fish"),
+            )];
+            let snap = vec![ProcessInfo {
+                name: "how to fish.exe".into(),
+                path: r"D:\SteamLibrary\steamapps\common\How to Fish\HowToFish.exe".into(),
+                pid: 888,
+                cmd: vec![],
+                titles: vec!["How to Fish".into()],
+            }];
+            let mut first_seen = HashMap::new();
+            let first = detect_game_from_snapshot(&snap, &steam_games, 0, &[], 1000, &mut first_seen)
+                .expect("steam game matched via \\steamapps\\common\\");
+            assert_eq!(first.name, "How to Fish");
+            assert_eq!(first.app_id.as_deref(), Some("4001890"));
+            assert_eq!(first.started_at, Some(1000));
+
+            let second = detect_game_from_snapshot(&snap, &steam_games, 0, &[], 1045, &mut first_seen).unwrap();
+            assert_eq!(second.started_at, Some(1000));
+        }
+
+        #[test]
+        fn ignores_background_javaw_without_minecraft_signatures() {
+            let helper = java_proc(
+                911,
+                r"C:\Program Files\Java\bin\javaw.exe",
+                &[r"C:\Program Files\Java\bin\javaw.exe", "-jar", r"C:\Tools\background-helper.jar"],
+                &["Background Agent", "Tray Helper"],
+            );
+            assert_eq!(minecraft_java_match(&helper), None);
+        }
+
+        #[test]
+        fn launcher_executables_alone_are_not_games() {
+            for (exe, path, title) in [
+                ("tlauncher.exe", r"c:\users\u\appdata\roaming\.tlauncher\tlauncher.exe", "TLauncher"),
+                ("prismlauncher.exe", r"c:\prism\prismlauncher.exe", "Prism Launcher 9.0"),
+                ("multimc.exe", r"c:\multimc\multimc.exe", "MultiMC 5"),
+            ] {
+                let proc_info = ProcessInfo {
+                    name: exe.into(),
+                    path: path.into(),
+                    pid: 9001,
+                    cmd: vec![path.into()],
+                    titles: vec![title.into()],
+                };
+                assert_eq!(minecraft_java_match(&proc_info), None, "{exe} matched java");
+                let mut fs = HashMap::new();
+                assert_eq!(
+                    detect_game_from_snapshot(&[proc_info], &[], 0, &[], 1000, &mut fs),
+                    None,
+                    "{exe} should not count as gameplay"
+                );
+            }
+        }
+
+        #[test]
+        fn parse_store_capsule_and_appdetails_cover_work() {
+            let body = serde_json::json!({
+                "response": { "store_items": [ { "assets": {
+                    "asset_url_format": "steam/apps/4001890/${FILENAME}?t=1792508550",
+                    "library_capsule_2x": "280684ffc5/library_capsule_2x.jpg"
+                } } ] }
+            });
+            assert_eq!(
+                parse_store_capsule(&body),
+                Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/280684ffc5/library_capsule_2x.jpg?t=1792508550".to_string())
+            );
+            let details = serde_json::json!({
+                "4001890": {
+                    "success": true,
+                    "data": { "header_image": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/header_hashed.jpg" }
+                }
+            });
+            assert_eq!(
+                parse_appdetails_cover(&details, 4001890),
+                Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/header_hashed.jpg".to_string())
+            );
+        }
     }
 }

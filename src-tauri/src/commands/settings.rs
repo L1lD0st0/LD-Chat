@@ -48,11 +48,12 @@ pub async fn update_settings(
     let data_dir = state.app.path().app_data_dir()
         .map_err(|_| VeilError::FileError(std::io::Error::new(std::io::ErrorKind::NotFound, "app data dir")))?;
 
-    let saved = {
+    let (old_show_activity, saved) = {
         let mut settings = state.settings.write().await;
+        let prev_show = settings.show_activity;
         let mut current_val = serde_json::to_value(&*settings)
             .map_err(|_| VeilError::SerializationError)?;
-        
+
         if let (serde_json::Value::Object(ref mut cur_map), serde_json::Value::Object(new_map)) = (&mut current_val, new_settings) {
             for (k, v) in new_map {
                 if !v.is_null() {
@@ -60,12 +61,12 @@ pub async fn update_settings(
                 }
             }
         }
-        
+
         let merged: AppSettings = serde_json::from_value(current_val)
             .map_err(|_| VeilError::SerializationError)?;
         *settings = merged;
         settings.save(&data_dir)?;
-        settings.clone()
+        (prev_show, settings.clone())
     };
 
     let proxy_url = saved.network_privacy.get_effective_proxy_url();
@@ -74,6 +75,10 @@ pub async fn update_settings(
         if let Err(e) = network.api.apply_proxy(proxy_url.as_deref()) {
             tracing::warn!("Failed to apply network proxy dynamically: {}", e);
         }
+    }
+
+    if old_show_activity != saved.show_activity {
+        super::activity::handle_show_activity_changed(state.inner(), saved.show_activity).await;
     }
 
     info!("Settings updated");

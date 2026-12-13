@@ -89,7 +89,7 @@ impl MlsGroupSession {
         let group_id = GroupId::from_slice(group_id);
         let create_config = MlsGroupCreateConfig::builder()
             .use_ratchet_tree_extension(true)
-            .max_past_epochs(10)
+            .max_past_epochs(64)
             .build();
         let group = MlsGroup::new_with_group_id(
             &provider,
@@ -256,7 +256,7 @@ impl MlsGroupSession {
         };
         let join_config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(true)
-            .max_past_epochs(10)
+            .max_past_epochs(64)
             .build();
         let staged = StagedWelcome::new_from_welcome(&provider, &join_config, welcome, None)
             .map_err(|_| VeilError::DecryptionError)?;
@@ -348,6 +348,13 @@ impl MlsGroupSession {
         message
             .tls_serialize_detached()
             .map_err(|_| VeilError::SerializationError)
+    }
+
+    /// Inspect the MLS epoch header carried by a serialized application message.
+    pub fn message_epoch(message: &[u8]) -> Option<u64> {
+        let msg_in = MlsMessageIn::tls_deserialize(&mut &message[..]).ok()?;
+        let protocol_message = msg_in.try_into_protocol_message().ok()?;
+        Some(protocol_message.epoch().as_u64())
     }
 
     /// Decrypt an incoming group message (serialized MLS message → plaintext)
@@ -643,5 +650,32 @@ mod tests {
         let msg_c = charlie.encrypt_message(b"Hello from Charlie!").expect("charlie enc");
         assert_eq!(alice.decrypt_message(&msg_c).expect("alice dec"), b"Hello from Charlie!");
         assert_eq!(bob.decrypt_message(&msg_c).expect("bob dec"), b"Hello from Charlie!");
+    }
+
+    #[test]
+    fn mls_decrypts_messages_across_past_epochs_and_reads_epoch() {
+        let mut alice = MlsGroupSession::create(TEST_CIPHERSUITE, "alice").expect("alice");
+        let (bob_kp, bob_signer, bob_storage) =
+            MlsGroupSession::create_key_package(TEST_CIPHERSUITE, "bob").expect("bob kp");
+        let welcome = alice.add_key_package(&bob_kp).expect("welcome");
+        let mut bob =
+            MlsGroupSession::join_from_welcome(&welcome, &bob_signer, &bob_storage, "bob")
+                .expect("bob join");
+
+        let early_msg = alice.encrypt_message(b"epoch-1-photo-key").expect("early enc");
+        assert_eq!(MlsGroupSession::message_epoch(&early_msg), Some(1));
+
+        // Advance past the old max_past_epochs(10) boundary (15 commits) before Bob reads.
+        for _ in 0..15 {
+            let (kp, _, _) =
+                MlsGroupSession::create_key_package(TEST_CIPHERSUITE, "member").expect("kp");
+            let (commit, _, _) = alice.add_key_package_with_commit(&kp).expect("commit");
+            bob.process_commit(&commit).expect("bob commit");
+        }
+        assert_eq!(bob.epoch(), 16);
+        assert_eq!(
+            bob.decrypt_message(&early_msg).expect("past epoch 1 decrypts at epoch 16"),
+            b"epoch-1-photo-key"
+        );
     }
 }

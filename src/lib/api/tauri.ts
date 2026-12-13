@@ -475,12 +475,19 @@ export const voiceApi = {
 // ── Files ────────────────────────────────────────────────────────
 
 export const fileApi = {
-  upload(input: { path: string; channelId: string }) {
+  upload(input: { path: string; channelId: string; fileName?: string | null; mimeTypeHint?: string | null }) {
     return invoke<FileInfo>('upload_file', { input });
   },
-  uploadBytes(input: { bytes: number[] | Uint8Array; channelId: string }) {
+  uploadBytes(input: { bytes: number[] | Uint8Array; channelId: string; fileName?: string | null; mimeTypeHint?: string | null }) {
     const bytesArray = input.bytes instanceof Uint8Array ? Array.from(input.bytes) : input.bytes;
-    return invoke<FileInfo>('upload_bytes', { input: { bytes: bytesArray, channelId: input.channelId } });
+    return invoke<FileInfo>('upload_bytes', {
+      input: {
+        bytes: bytesArray,
+        channelId: input.channelId,
+        fileName: input.fileName ?? null,
+        mimeTypeHint: input.mimeTypeHint ?? null,
+      },
+    });
   },
   download(input: { fileId: string; destinationPath: string }) {
     return invoke<string>('download_file', { input });
@@ -957,6 +964,7 @@ export interface GameActivityStat {
   totalMinutes: number;
   lastPlayedAt: number;
   coverUrl?: string | null;
+  appId?: string | null;
 }
 
 export interface TrackActivityStat {

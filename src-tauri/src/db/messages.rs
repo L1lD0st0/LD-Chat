@@ -793,19 +793,19 @@ impl Database {
     ) -> VeilResult<()> {
         let attachments_json = serde_json::to_string(attachments)
             .map_err(|_| VeilError::SerializationError)?;
-        let (store_content, cipher, nonce) = if let Some(k) = db_key {
-            let (ct, n) = cipher::encrypt(k, content.as_bytes())?;
-            (String::new(), Some(ct), Some(n))
-        } else {
-            (content.to_string(), None, None)
-        };
-        let c_cipher: Option<String> = cipher;
-        let c_nonce: Option<String> = nonce;
+        let (store_content, cipher, nonce, store_attachments, att_cipher, att_nonce) =
+            if let Some(k) = db_key {
+                let (ct, n) = cipher::encrypt(k, content.as_bytes())?;
+                let (act, an) = cipher::encrypt(k, attachments_json.as_bytes())?;
+                (String::new(), Some(ct), Some(n), "[]".to_string(), Some(act), Some(an))
+            } else {
+                (content.to_string(), None, None, attachments_json, None, None)
+            };
         self.execute(
             r#"INSERT INTO pending_dm_messages
                (id, channel_id, peer_id, content, content_cipher, content_nonce, message_type, reply_to_id,
-                attachments, disappears_at, created_at)
-               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                attachments, attachments_cipher, attachments_nonce, disappears_at, created_at)
+               VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
                ON CONFLICT(id) DO UPDATE SET
                    channel_id = excluded.channel_id,
                    peer_id = excluded.peer_id,
@@ -815,17 +815,21 @@ impl Database {
                    message_type = excluded.message_type,
                    reply_to_id = excluded.reply_to_id,
                    attachments = excluded.attachments,
+                   attachments_cipher = excluded.attachments_cipher,
+                   attachments_nonce = excluded.attachments_nonce,
                    disappears_at = excluded.disappears_at"#,
             params![
                 id.to_string(),
                 channel_id.to_string(),
                 peer_id.to_string(),
                 store_content,
-                c_cipher,
-                c_nonce,
+                cipher,
+                nonce,
                 message_type,
                 reply_to_id.map(|id| id.to_string()),
-                attachments_json,
+                store_attachments,
+                att_cipher,
+                att_nonce,
                 disappears_at,
                 chrono::Utc::now().timestamp(),
             ],
@@ -843,25 +847,59 @@ impl Database {
         peer_id: &Uuid,
         db_key: Option<&[u8; 32]>,
     ) -> VeilResult<Vec<(Uuid, Uuid, String, String, Option<String>, Vec<AttachmentRef>, Option<i64>)>> {
-        let rows: Vec<(String, String, String, Option<String>, Option<String>, String, Option<String>, String, Option<i64>)> = self.query_map(
-            "SELECT id, channel_id, content, content_cipher, content_nonce, message_type, reply_to_id, attachments, disappears_at FROM pending_dm_messages WHERE peer_id = ?1 ORDER BY created_at ASC",
+        type PendingRow = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        );
+        let rows: Vec<PendingRow> = self.query_map(
+            "SELECT id, channel_id, content, content_cipher, content_nonce, message_type, reply_to_id, attachments, attachments_cipher, attachments_nonce, disappears_at FROM pending_dm_messages WHERE peer_id = ?1 ORDER BY created_at ASC",
             params![peer_id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
+            |row| Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+            )),
         )?;
         let mut out = Vec::with_capacity(rows.len());
-        for (id_s, ch_s, content_plain, c_cipher, c_nonce, mtype, reply, att_json, dis) in rows {
+        for (id_s, ch_s, content_plain, c_cipher, c_nonce, mtype, reply, att_json, a_cipher, a_nonce, dis) in rows {
             let is_encrypted = c_cipher.is_some();
-            let content = if let (Some(ct), Some(nc)) = (c_cipher, c_nonce) {
-                if let Some(k) = db_key {
-                    cipher::decrypt(k, &ct, &nc).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
-                } else {
-                    String::new()
-                }
+            let decrypted_content = if let (Some(ct), Some(nc)) = (c_cipher, c_nonce) {
+                db_key.and_then(|k| {
+                    cipher::decrypt(k, &ct, &nc)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                })
             } else {
-                content_plain
+                Some(content_plain)
             };
-            if content.is_empty() && is_encrypted { continue; }
-            let attachments: Vec<AttachmentRef> = serde_json::from_str(&att_json).unwrap_or_default();
+            let Some(content) = decrypted_content else {
+                if is_encrypted { continue; } else { continue; }
+            };
+            let decrypted_att_json = match (a_cipher, a_nonce, db_key) {
+                (Some(ct), Some(nc), Some(k)) => cipher::decrypt(k, &ct, &nc)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_else(|| att_json.clone()),
+                _ => att_json,
+            };
+            let attachments: Vec<AttachmentRef> = serde_json::from_str(&decrypted_att_json).unwrap_or_default();
             out.push((
                 Uuid::parse_str(&id_s).unwrap_or_default(),
                 Uuid::parse_str(&ch_s).unwrap_or_default(),
@@ -1346,5 +1384,55 @@ mod tests {
         let pending = db.get_pending_dms_by_peer_decrypted(&peer, Some(&DB_KEY)).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].2, "merhaba");
+    }
+
+    #[test]
+    fn pending_dm_encrypted_attachments_and_empty_text_roundtrip() {
+        let db = test_db();
+        let id = Uuid::new_v4();
+        let channel = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let file_id = Uuid::new_v4();
+        seed_channel(&db, &channel);
+
+        let att = AttachmentRef {
+            file_id,
+            r2_key: format!("files/{channel}/{file_id}.bin"),
+            size_bytes: 2048,
+            content_key_ciphertext: None,
+            mime_type_hint: Some("image/png".to_string()),
+            file_name: Some("gizli.png".to_string()),
+        };
+
+        db.insert_pending_dm_encrypted(
+            &id,
+            &channel,
+            &peer,
+            "",
+            "image",
+            None,
+            &[att],
+            None,
+            Some(&DB_KEY),
+        )
+        .unwrap();
+
+        let (raw_att, att_cipher): (String, Option<String>) = db
+            .query_row(
+                "SELECT attachments, attachments_cipher FROM pending_dm_messages WHERE id = ?1",
+                params![id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(raw_att, "[]");
+        assert!(att_cipher.is_some());
+
+        let pending = db.get_pending_dms_by_peer_decrypted(&peer, Some(&DB_KEY)).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].2, "");
+        assert_eq!(pending[0].3, "image");
+        assert_eq!(pending[0].5.len(), 1);
+        assert_eq!(pending[0].5[0].file_id, file_id);
+        assert_eq!(pending[0].5[0].file_name.as_deref(), Some("gizli.png"));
     }
 }

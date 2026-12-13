@@ -205,18 +205,22 @@ fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str, max_height: Option<u32>)
             })
             .max_by_key(|f| f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64);
 
-        if let Some(f) = best_combined {
-            url_of(f).unwrap()
-        } else if let Some(v) = best_video {
+        let combined_hit = best_combined.and_then(url_of);
+        let video_hit = best_video.and_then(url_of);
+        if let Some(u) = combined_hit {
+            u
+        } else if let Some(u) = video_hit {
             audio_url = best_audio.and_then(url_of);
-            url_of(v).unwrap()
+            u
         } else {
             // Fallback to default best stream when requested cap matches no format height.
-            let combined = formats.iter().find(|f| {
-                f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
-                    && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
-                    && url_of(f).is_some()
-            });
+            let combined_url = formats
+                .iter()
+                .filter(|f| {
+                    f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                        && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                })
+                .find_map(url_of);
             let manifest = json
                 .get("manifest_url")
                 .and_then(|v| v.as_str())
@@ -227,8 +231,8 @@ fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str, max_height: Option<u32>)
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
             {
                 u.to_string()
-            } else if let Some(f) = combined {
-                url_of(f).unwrap()
+            } else if let Some(u) = combined_url {
+                u
             } else if let Some(m) = manifest {
                 m.to_string()
             } else {
@@ -236,11 +240,13 @@ fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str, max_height: Option<u32>)
             }
         }
     } else {
-        let combined = formats.iter().find(|f| {
-            f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
-                && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
-                && url_of(f).is_some()
-        });
+        let combined_url = formats
+            .iter()
+            .filter(|f| {
+                f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+                    && f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none") != "none"
+            })
+            .find_map(url_of);
         let manifest = json
             .get("manifest_url")
             .and_then(|v| v.as_str())
@@ -251,8 +257,8 @@ fn parse_ytdlp_output(stdout: &[u8], webpage_url: &str, max_height: Option<u32>)
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         {
             u.to_string()
-        } else if let Some(f) = combined {
-            url_of(f).unwrap()
+        } else if let Some(u) = combined_url {
+            u
         } else if let Some(m) = manifest {
             m.to_string()
         } else {
@@ -361,7 +367,7 @@ pub async fn resolve_watch_media(url: String, max_height: Option<u32>) -> Result
 
     // Deduplicate concurrent resolves for the same URL + quality cap.
     let already_inflight = {
-        let mut inflight = INFLIGHT.lock().unwrap();
+        let mut inflight = INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
         !inflight.insert(cache_key.clone())
     };
     if already_inflight {
@@ -379,7 +385,7 @@ pub async fn resolve_watch_media(url: String, max_height: Option<u32>) -> Result
                 break;
             }
         }
-        if !INFLIGHT.lock().unwrap().insert(cache_key.clone()) {
+        if !INFLIGHT.lock().unwrap_or_else(|e| e.into_inner()).insert(cache_key.clone()) {
             return Err(VeilError::Network("Video şu anda başka bir istek tarafından çözümleniyor.".into()));
         }
     }

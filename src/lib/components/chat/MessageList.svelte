@@ -11,8 +11,8 @@
 </script>
 
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
-  import { messageStore } from '$lib/stores/messages';
+  import { onMount, tick, untrack } from 'svelte';
+  import { messageStore, chatAtBottom } from '$lib/stores/messages';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
   import MessageItem from './MessageItem.svelte';
@@ -38,6 +38,9 @@
   let messagesInnerEl = $state<HTMLDivElement | null>(null);
   let isAtBottom = $state(true);
   let isPinnedToBottom = $state(true);
+  $effect(() => {
+    chatAtBottom.set(isAtBottom);
+  });
   let lastScrollTop = 0;
   let loadingOlder = false;
   let lastScrolledChannelId: string | null = null;
@@ -152,8 +155,13 @@
       lastScrollTop = 0;
       unreadWhileAway = 0;
       loadingOlder = false;
-      const allChannels = [...$spaceStore.dmChannels, ...Object.values($spaceStore.channelsBySpace).flat()];
-      const activeChInfo = allChannels.find(c => c.id === ch);
+      const activeChInfo = untrack(() => {
+        const sp = $spaceStore;
+        return (
+          sp.dmChannels.find(c => c.id === ch) ??
+          Object.values(sp.channelsBySpace).flat().find(c => c.id === ch)
+        );
+      });
       firstUnreadMessageId = findUnreadAnchor(messages, activeChInfo?.unreadCount ?? 0);
       tick().then(() => requestAnimationFrame(() => pinToBottom()));
       return;

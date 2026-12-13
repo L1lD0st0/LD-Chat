@@ -424,7 +424,7 @@ impl RealtimeManager {
                 continue;
             }
             self.connected.store(false, Ordering::Relaxed);
-            *self.outbound.lock().unwrap() = None;
+            *self.outbound.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let _ = app.emit("veilanon:realtime-status", serde_json::json!({ "connected": false }));
             if self.immediate_reconnect.swap(false, Ordering::SeqCst) {
                 backoff = RECONNECT_BASE;
@@ -444,7 +444,7 @@ impl RealtimeManager {
     }
 
     async fn run_once(&self, app: &AppHandle) -> anyhow::Result<()> {
-        let token = self.access_token.lock().unwrap().clone();
+        let token = self.access_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let url = format!(
             "{}?apikey={}&vsn=1.0.0",
             self.ws_url, self.apikey
@@ -525,7 +525,16 @@ impl RealtimeManager {
         // can be polled concurrently without fighting over the socket.
         let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
-        *self.outbound.lock().unwrap() = Some(tx);
+        *self.outbound.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+
+        // Now that `outbound` is wired, re-publish presence & live activity so
+        // peers immediately see status + current activity after a reconnect.
+        let activity_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(state) = activity_app.try_state::<AppState>() {
+                crate::commands::activity::handle_realtime_reconnected(&state).await;
+            }
+        });
 
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

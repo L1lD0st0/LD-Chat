@@ -103,6 +103,7 @@
   ];
 
   let overlayEl = $state<HTMLDivElement | null>(null);
+  let overlayMouseDown = false;
   let cleanupTrap: (() => void) | null = null;
   let cleanupEsc: (() => void) | null = null;
 
@@ -127,8 +128,13 @@
     };
   });
 
+  function onOverlayMouseDown(e: MouseEvent) {
+    overlayMouseDown = e.target === overlayEl;
+  }
+
   function onOverlayClick(e: MouseEvent) {
-    if (e.target === overlayEl) uiStore.closeModal();
+    if (e.target === overlayEl && overlayMouseDown) uiStore.closeModal();
+    overlayMouseDown = false;
   }
 
   async function scrollToSection(sectionId: string) {
@@ -162,6 +168,7 @@
   class="veil-overlay"
   bind:this={overlayEl}
   role="presentation"
+  onmousedown={onOverlayMouseDown}
   onclick={onOverlayClick}
 >
   <div

@@ -1409,10 +1409,8 @@ async fn apply_pending_commits_inner(
         channel_id, cur_epoch
     );
     let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_commits", &filter, Some("epoch.asc"), Some(200))
+        let api = state.network.read().await.api_snapshot();
+        api.select::<serde_json::Value>("mls_commits", &filter, Some("epoch.asc"), Some(200))
             .await
             .unwrap_or_default()
     };
@@ -2721,8 +2719,47 @@ pub(crate) async fn encrypt_channel_message(
     Ok(ct)
 }
 
+fn decrypt_uncached_with_session(
+    db: &Database,
+    db_key: &[u8; 32],
+    session: &mut MlsGroupSession,
+    uncached: &mut Vec<&Message>,
+    results: &mut HashMap<Uuid, String>,
+) -> bool {
+    let mut session_dirty = false;
+    let mut remaining: Vec<&Message> = Vec::new();
+    for msg in uncached.drain(..) {
+        if msg.crypto_meta.as_deref() == Some("mls") || msg.iv.is_empty() {
+            if let Ok(ct) = B64.decode(&msg.ciphertext) {
+                if let Ok(plain_bytes) = session.decrypt_message(&ct) {
+                    session_dirty = true;
+                    if let Ok(plain_str) = String::from_utf8(plain_bytes) {
+                        cache_decrypted_mls_message(db, db_key, &msg.id, &plain_str);
+                        results.insert(msg.id, plain_str);
+                        continue;
+                    }
+                }
+            }
+        } else if let (Ok(ct), Ok(nonce)) = (B64.decode(&msg.ciphertext), B64.decode(&msg.iv)) {
+            if let Ok(chan_key) = crate::crypto::derive_channel_message_key(&msg.channel_id, &msg.id) {
+                if let Ok(plain) = crate::crypto::decrypt_aes_gcm(&chan_key, &ct, &nonce) {
+                    if let Ok(plain_str) = String::from_utf8(plain) {
+                        cache_decrypted_mls_message(db, db_key, &msg.id, &plain_str);
+                        results.insert(msg.id, plain_str);
+                        continue;
+                    }
+                }
+            }
+        }
+        remaining.push(msg);
+    }
+    *uncached = remaining;
+    session_dirty
+}
+
 /// Decrypt a batch of channel messages using OpenMLS (with local `db_key`-encrypted
-/// cache for own messages and previously decrypted messages, plus graceful pending handling).
+/// cache for own messages and previously decrypted messages, plus epoch-ordered
+/// commit replay so offline recipients never miss messages from past epochs).
 pub(crate) async fn decrypt_channel_messages(
     state: &AppState,
     channel_id: &Uuid,
@@ -2750,12 +2787,106 @@ pub(crate) async fn decrypt_channel_messages(
         return Ok(results);
     }
 
-    // 2. Sync Welcome/Commits BEFORE attempting decryption so epoch matches incoming messages.
+    // 2. Decrypt any messages belonging to the CURRENT or recent epochs BEFORE
+    // fast-forwarding through newer commits, and replay pending commits one
+    // epoch at a time so long offline gaps can decrypt every intermediate epoch.
+    let mut need_epoch_pull_from: Option<u64> = None;
+    {
+        let lock = channel_lock(*channel_id);
+        let _guard = lock.lock().await;
+        if let Some(mut session) = load_session_optional(state, channel_id).await? {
+            let dirty = {
+                let db = state.db.read().await;
+                decrypt_uncached_with_session(&db, &db_key, &mut session, &mut uncached, &mut results)
+            };
+            if dirty {
+                save_session(state, channel_id, &session).await?;
+            }
+            if !uncached.is_empty() && config::configured("VEILANON_SUPABASE_URL") {
+                let cur = session.epoch();
+                let has_newer = uncached.iter().any(|m| {
+                    (m.crypto_meta.as_deref() == Some("mls") || m.iv.is_empty())
+                        && B64
+                            .decode(&m.ciphertext)
+                            .ok()
+                            .and_then(|ct| MlsGroupSession::message_epoch(&ct))
+                            .is_some_and(|e| e > cur)
+                });
+                if has_newer {
+                    need_epoch_pull_from = Some(cur);
+                }
+            }
+        }
+    }
+
+    if let Some(start_epoch) = need_epoch_pull_from {
+        let filter = format!(
+            "channel_id=eq.{}&epoch=gt.{}&select=epoch,sender_id,commit_data",
+            channel_id, start_epoch
+        );
+        let rows = {
+            let api = state.network.read().await.api_snapshot();
+            api.select::<serde_json::Value>("mls_commits", &filter, Some("epoch.asc"), Some(200))
+                .await
+                .unwrap_or_default()
+        };
+        if !rows.is_empty() {
+            let lock = channel_lock(*channel_id);
+            let _guard = lock.lock().await;
+            if let Some(mut session) = load_session_optional(state, channel_id).await? {
+                let mut dirty = false;
+                for row in rows {
+                    if uncached.is_empty() {
+                        break;
+                    }
+                    let Some(target_epoch) = row.get("epoch").and_then(|v| v.as_u64()) else {
+                        continue;
+                    };
+                    if target_epoch <= session.epoch() {
+                        continue;
+                    }
+                    let Some(commit_b64) = row.get("commit_data").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Ok(commit_bytes) = B64.decode(commit_b64) else {
+                        continue;
+                    };
+                    match session.process_commit(&commit_bytes) {
+                        Ok(_) => {
+                            dirty = true;
+                            let db = state.db.read().await;
+                            decrypt_uncached_with_session(
+                                &db,
+                                &db_key,
+                                &mut session,
+                                &mut uncached,
+                                &mut results,
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Epoch-ordered MLS Commit (target epoch {}) failed for channel {}: {}",
+                                target_epoch, channel_id, e
+                            );
+                            break;
+                        }
+                    }
+                }
+                if dirty {
+                    save_session(state, channel_id, &session).await?;
+                }
+            }
+        }
+    }
+
+    if uncached.is_empty() {
+        return Ok(results);
+    }
+
+    // 3. Sync Welcome/Commits for remaining messages (e.g. brand-new member joining).
     let status = match sync_channel_with_timeout(state, channel_id).await {
         Ok(status) => status,
         Err(e) => {
-            // A sync timeout is a "not ready yet" for the read path: keep whatever
-            // we already decrypted instead of failing the whole channel load.
             warn!(
                 "MLS read sync did not finish for channel {}: {} (showing cached/locked)",
                 channel_id, e
@@ -2764,7 +2895,6 @@ pub(crate) async fn decrypt_channel_messages(
         }
     };
     if !status.ready {
-        // Graceful waiting UX — do not fail load_messages/sync_messages with a raw error.
         return Ok(results);
     }
 
@@ -2775,34 +2905,10 @@ pub(crate) async fn decrypt_channel_messages(
         return Ok(results);
     };
 
-    let mut session_dirty = false;
-    let db = state.db.read().await;
-    for msg in uncached {
-        if msg.crypto_meta.as_deref() == Some("mls") || msg.iv.is_empty() {
-            if let Ok(ct) = B64.decode(&msg.ciphertext) {
-                if let Ok(plain_bytes) = session.decrypt_message(&ct) {
-                    session_dirty = true;
-                    if let Ok(plain_str) = String::from_utf8(plain_bytes) {
-                        cache_decrypted_mls_message(&db, &db_key, &msg.id, &plain_str);
-                        results.insert(msg.id, plain_str);
-                    }
-                }
-            }
-        } else {
-            // Backwards compatibility for pre-MLS historical channel messages.
-            if let (Ok(ct), Ok(nonce)) = (B64.decode(&msg.ciphertext), B64.decode(&msg.iv)) {
-                if let Ok(chan_key) = crate::crypto::derive_channel_message_key(&msg.channel_id, &msg.id) {
-                    if let Ok(plain) = crate::crypto::decrypt_aes_gcm(&chan_key, &ct, &nonce) {
-                        if let Ok(plain_str) = String::from_utf8(plain) {
-                            cache_decrypted_mls_message(&db, &db_key, &msg.id, &plain_str);
-                            results.insert(msg.id, plain_str);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    drop(db);
+    let session_dirty = {
+        let db = state.db.read().await;
+        decrypt_uncached_with_session(&db, &db_key, &mut session, &mut uncached, &mut results)
+    };
 
     if session_dirty {
         save_session(state, channel_id, &session).await?;

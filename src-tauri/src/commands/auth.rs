@@ -331,7 +331,7 @@ pub async fn create_identity(
     // Store identity in local DB
     {
         let db = state.db.read().await;
-        let _ = db.execute(
+        if let Err(e) = db.execute(
             r#"INSERT INTO local_identity
                (id, username, display_name, dh_public_key, signing_public_key, device_id)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -346,8 +346,10 @@ pub async fn create_identity(
                 identity.signing_key_public,
                 identity.device_id.to_string(),
             ],
-        );
-        let _ = db.execute(
+        ) {
+            warn!("Failed to persist local_identity on create: {}", e);
+        }
+        if let Err(e) = db.execute(
             r#"INSERT INTO user_profiles (id, username, display_name, dh_public_key, signing_public_key, updated_at)
                VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
                ON CONFLICT(id) DO UPDATE SET
@@ -361,7 +363,9 @@ pub async fn create_identity(
                 identity.identity_key_public,
                 identity.signing_key_public,
             ],
-        );
+        ) {
+            warn!("Failed to persist user_profiles on create: {}", e);
+        }
     }
 
     // Store identity in app state
@@ -369,15 +373,17 @@ pub async fn create_identity(
 
     if let Some(token) = state.supabase_refresh_token.read().await.clone() {
         let db = state.db.read().await;
-        let _ = db.save_supabase_refresh_token(&identity.id, &token);
+        if let Err(e) = db.save_supabase_refresh_token(&identity.id, &token) {
+            warn!("Failed to persist supabase refresh token on create: {}", e);
+        }
     }
 
     // Immediate Supabase `users` upsert — guarantees new registration is visible
     // instantly to search/friends (uses resilient upsert that tolerates older schemas).
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let _ = upsert_remote_user_resilient(
-            &network.api,
+            &api,
             &identity.id,
             &identity.username,
             &identity.display_name,
@@ -387,8 +393,7 @@ pub async fn create_identity(
             None,
         )
         .await;
-        let _ = network
-            .api
+        let _ = api
             .upsert(
                 "devices",
                 &serde_json::json!({
@@ -2365,6 +2370,7 @@ pub async fn reset_identity(state: State<'_, AppState>) -> Result<(), VeilError>
     }
     *state.supabase_refresh_token.write().await = None;
     SESSION_REFRESH.forget_access_token();
+    super::files::clear_attachment_caches();
     state.clear_db_key().await;
     state.keystore.clear_cached_secrets();
     let _ = state.keystore.clear_auto_unlock();
@@ -2386,6 +2392,11 @@ pub async fn reset_identity(state: State<'_, AppState>) -> Result<(), VeilError>
 /// Sign out (clear in-memory state, keep local DB)
 #[tauri::command]
 pub async fn sign_out(state: State<'_, AppState>) -> Result<(), VeilError> {
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::activity::flush_and_shutdown(state.inner()),
+    )
+    .await;
     reset_attempts(&state);
     *state.identity.write().await = None;
     *state.device_identity.write().await = None;
@@ -2397,6 +2408,7 @@ pub async fn sign_out(state: State<'_, AppState>) -> Result<(), VeilError> {
     }
     *state.supabase_refresh_token.write().await = None;
     SESSION_REFRESH.forget_access_token();
+    super::files::clear_attachment_caches();
     state.keystore.clear_cached_secrets();
     state.clear_db_key().await;
     info!("User signed out");
@@ -2784,6 +2796,25 @@ fn resolve_image_bytes(path_or_data: &str) -> Result<(Vec<u8>, String), VeilErro
         B64.decode(b64)
             .map_err(|_| VeilError::InvalidInput("Geçersiz base64 görsel verisi".into()))?
     } else {
+        if path_or_data.contains("..") || path_or_data.contains('\0') {
+            return Err(VeilError::InvalidInput("Geçersiz görsel dosya yolu.".into()));
+        }
+        let ext = std::path::Path::new(path_or_data)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+            return Err(VeilError::InvalidInput(
+                "Desteklenmeyen dosya uzantısı (PNG, JPG, GIF veya WEBP olmalıdır).".into(),
+            ));
+        }
+        let meta = std::fs::metadata(path_or_data).map_err(VeilError::FileError)?;
+        if meta.len() == 0 || meta.len() > MAX_PROFILE_IMAGE_BYTES as u64 {
+            return Err(VeilError::InvalidInput(
+                "Görsel boyutu 1 byte ile 10 MB arasında olmalıdır.".into(),
+            ));
+        }
         std::fs::read(path_or_data).map_err(VeilError::FileError)?
     };
     if bytes.is_empty() || bytes.len() > MAX_PROFILE_IMAGE_BYTES {

@@ -24,6 +24,7 @@
   } = $props();
 
   let overlayEl = $state<HTMLDivElement | null>(null);
+  let overlayMouseDown = false;
   let cleanupTrap: (() => void) | null = null;
   let cleanupEsc: (() => void) | null = null;
 
@@ -45,8 +46,14 @@
     };
   });
 
+  function onOverlayMouseDown(e: MouseEvent) {
+    // Only start a backdrop dismissal when the press itself started outside.
+    overlayMouseDown = e.target === overlayEl;
+  }
+
   function onOverlayClick(e: MouseEvent) {
-    if (e.target === overlayEl) onClose();
+    if (e.target === overlayEl && overlayMouseDown) onClose();
+    overlayMouseDown = false;
   }
 </script>
 
@@ -55,6 +62,7 @@
     class="veil-overlay"
     bind:this={overlayEl}
     role="presentation"
+    onmousedown={onOverlayMouseDown}
     onclick={onOverlayClick}
   >
     <div

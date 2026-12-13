@@ -3,10 +3,18 @@
   // synchronous, dependency-free render path beside the IPC/local cache.
   const PUBLIC_BANNER_BASE = 'https://api.80-253-246-50.sslip.io/storage/v1/object/public/banners';
   const bannerMemoryCache = new Map<string, string>();
+  const MAX_BANNER_CACHE = 128;
 
   export function cacheBanner(hash: string, dataUrl: string) {
     if (hash && dataUrl) {
-      bannerMemoryCache.set(hash.trim(), dataUrl);
+      const key = hash.trim();
+      if (bannerMemoryCache.has(key)) bannerMemoryCache.delete(key);
+      while (bannerMemoryCache.size >= MAX_BANNER_CACHE) {
+        const oldest = bannerMemoryCache.keys().next().value;
+        if (oldest === undefined) break;
+        bannerMemoryCache.delete(oldest);
+      }
+      bannerMemoryCache.set(key, dataUrl);
     }
   }
 
@@ -85,7 +93,7 @@
       bannerMemoryCache.delete(hash);
       identityApi.getAvatar(hash, true).then((dataUrl) => {
         if (!dataUrl) return;
-        bannerMemoryCache.set(hash, dataUrl);
+        cacheBanner(hash, dataUrl);
         resolvedSrc = dataUrl;
         imgBroken = false;
       }).catch(() => { if (hash) tryPublicBanner(hash, (ok) => { if (!ok) imgBroken = true; }); });
@@ -132,7 +140,7 @@
     const load = (attempt: number) => {
       identityApi.getAvatar(cleanHash, attempt > 0).then((dataUrl) => {
         if (cancelled || !dataUrl) return;
-        bannerMemoryCache.set(cleanHash, dataUrl);
+        cacheBanner(cleanHash, dataUrl);
         resolvedSrc = dataUrl;
         imgBroken = false;
       }).catch((error) => {

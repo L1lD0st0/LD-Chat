@@ -1912,15 +1912,20 @@ pub async fn group_dm_create(
 
 // ── Presence / typing ───────────────────────────────────────────────────────
 
-#[tauri::command]
-pub async fn presence_update(status: String, state: State<'_, AppState>) -> Result<(), VeilError> {
+pub(crate) async fn broadcast_presence_inner(
+    state: &AppState,
+    status: &str,
+    emit_event: bool,
+) -> Result<(), VeilError> {
     let identity = state.get_or_restore_identity().await;
     let identity = identity.as_ref().ok_or(VeilError::Unauthenticated)?;
 
-    let normalized = match status.as_str() {
-        "online" | "away" | "dnd" | "offline" | "invisible" => status,
+    let normalized = match status {
+        "online" | "away" | "dnd" | "offline" | "invisible" => status.to_string(),
         _ => return Err(VeilError::InvalidInput("Invalid presence status".into())),
     };
+
+    *state.current_presence.write().await = normalized.clone();
 
     let visibility = state.settings.read().await.presence_visibility.clone();
     let remote_status = match visibility {
@@ -1928,30 +1933,19 @@ pub async fn presence_update(status: String, state: State<'_, AppState>) -> Resu
         _ => normalized.clone(),
     };
 
-    // IMPORTANT: presence must never write profile columns.
-    //
-    // This used to call `upsert_profile` and mirror the whole row into
-    // `public.users` on every heartbeat. Each of those writes produced a
-    // realtime `users` change on every client -> `user:updated` ->
-    // `refresh_profile` -> `user:updated` ... i.e. a permanent storm. The
-    // users mirror could also clobber a non-null remote `banner_hash` with
-    // null (the profile row had no banner yet on this device).
-    //
-    // Liveness is carried by (a) the realtime presence channel, (b) the
-    // dedicated `presence` row below and (c) this single `online_status`
-    // column update. Profile fields are owned exclusively by the profile
-    // commands (`set_avatar`/`set_banner`/`update_profile`, `refresh_profile`).
-    let db = state.db.read().await;
-    db.update_presence(&identity.id, &normalized)?;
-    // Read back for the custom-status payload; only the presence column above
-    // was written, so avatar/banner/display_name are untouched.
-    let profile_full = db.get_profile_full_by_id(&identity.id).ok().flatten();
-    let custom_status_str = profile_full.as_ref().and_then(|p| p.6.as_deref());
-    drop(db);
+    let custom_status_owned: Option<String> = {
+        let db = state.db.read().await;
+        db.update_presence(&identity.id, &normalized)?;
+        db.get_profile_full_by_id(&identity.id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.6)
+    };
+    let custom_status_str = custom_status_owned.as_deref();
 
     // Best-effort: mirror presence (never the profile) to the control plane.
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let mut pres_payload = serde_json::json!({
             "user_id": identity.id.to_string(),
             "status": remote_status,
@@ -1961,7 +1955,7 @@ pub async fn presence_update(status: String, state: State<'_, AppState>) -> Resu
         if let Some(cs) = custom_status_str {
             pres_payload["custom_status"] = serde_json::json!(cs);
         }
-        let _ = network.api.upsert("presence", &pres_payload, "user_id").await;
+        let _ = api.upsert("presence", &pres_payload, "user_id").await;
     }
 
     // Ephemeral signal over realtime for immediate presence sync
@@ -1976,13 +1970,20 @@ pub async fn presence_update(status: String, state: State<'_, AppState>) -> Resu
     }
     realtime.broadcast(broadcast_payload);
 
-    let _ = state.app.emit("presence:changed", serde_json::json!({
-        "userId": identity.id.to_string(),
-        "status": normalized,
-        "customStatus": custom_status_str,
-    }));
+    if emit_event {
+        let _ = state.app.emit("presence:changed", serde_json::json!({
+            "userId": identity.id.to_string(),
+            "status": normalized,
+            "customStatus": custom_status_str,
+        }));
+    }
 
     Ok(())
+}
+
+#[tauri::command]
+pub async fn presence_update(status: String, state: State<'_, AppState>) -> Result<(), VeilError> {
+    broadcast_presence_inner(state.inner(), &status, true).await
 }
 
 #[tauri::command]

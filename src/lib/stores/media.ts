@@ -34,12 +34,26 @@ import { toastStore } from '$lib/stores/notifications';
 import { spaceStore } from '$lib/stores/spaces';
 import {
   effectiveContentHint,
+  effectiveDegradationPreference,
   loadScreenShareQuality,
   resolutionToCapture,
   saveScreenShareQuality,
   screenShareMaxBitrate,
   type ScreenShareQuality as ScreenSharePreset,
 } from '$lib/utils/screenShareQuality';
+import {
+  applySimulcastTierToEncodings,
+  buildCameraPublishOptions,
+  buildScreenSharePublishOptions,
+  createAdaptationCounters,
+  extractSenderStatsSample,
+  mapConnectionQuality,
+  screenShareAudioBitrateForTier,
+  stepUplinkTier,
+  type AdaptationCounters,
+  type LiveConnectionQuality,
+  type UplinkTier,
+} from '$lib/utils/mediaAdaptation';
 import {
   AiNoiseSuppressionProcessor,
   buildMicrophoneCaptureOptions,
@@ -52,7 +66,7 @@ import {
 import type { SoundEvent } from '$lib/utils/soundEngine';
 
 export type CameraQualityPreset = 'auto' | 'low' | 'balanced' | 'high';
-export type CameraQualityTier = 'low' | 'balanced' | 'high';
+export type CameraQualityTier = UplinkTier;
 
 export const CAMERA_QUALITY_OPTIONS: Array<{
   value: CameraQualityPreset;
@@ -62,35 +76,27 @@ export const CAMERA_QUALITY_OPTIONS: Array<{
   {
     value: 'auto',
     label: 'Otomatik (Hatta Uyumlu — Önerilen)',
-    desc: '720p dengeli başlar; hat temizse 2.0 Mbps netliğe çıkar, sıkışırsa kopmadan 360p tasarrufa geçer.',
+    desc: 'Simulcast (180p/360p/720p) ile başlar; hat zayıflarsa kopmadan alt katmanlara geçer.',
   },
   {
     value: 'high',
-    label: 'Yüksek Netlik (720p · 2.0 Mbps)',
-    desc: 'Güçlü bağlantılar için en keskin 1280×720 / 30 FPS kamera yayını.',
+    label: 'Yüksek Netlik (720p · 1.8 Mbps)',
+    desc: 'Güçlü bağlantılar için tam 1280×720 / 30 FPS simulcast yayını.',
   },
   {
     value: 'balanced',
-    label: 'Dengeli HD (720p · 1.4 Mbps)',
-    desc: 'Çoğu bağlantı için kararlı 1280×720 / 30 FPS standardı.',
+    label: 'Dengeli HD (720p · 1.25 Mbps)',
+    desc: 'Çoğu bağlantı için akıcı 1280×720 / 30 FPS standardı.',
   },
   {
     value: 'low',
-    label: 'Zayıf Hat / Tasarruf (360p · 550 kbps)',
+    label: 'Zayıf Hat / Tasarruf (360p · 500 kbps)',
     desc: 'Düşük upload hızlarında takılma ve kare kaybını önleyen 640×360 / 24 FPS modu.',
   },
 ];
 
-const CAMERA_TIERS: Record<
-  CameraQualityTier,
-  { width: number; height: number; frameRate: number; maxBitrate: number; scaleDownBy: number }
-> = {
-  low: { width: 640, height: 360, frameRate: 24, maxBitrate: 550_000, scaleDownBy: 2 },
-  balanced: { width: 1280, height: 720, frameRate: 30, maxBitrate: 1_400_000, scaleDownBy: 1 },
-  high: { width: 1280, height: 720, frameRate: 30, maxBitrate: 2_000_000, scaleDownBy: 1 },
-};
-
 const CAMERA_QUALITY_STORAGE_KEY = 'ldchat_camera_quality';
+const VIEWER_DATA_SAVER_KEY = 'ldchat_viewer_data_saver';
 
 function loadCameraQualityPref(): CameraQualityPreset {
   try {
@@ -108,6 +114,23 @@ function saveCameraQualityPref(preset: CameraQualityPreset): void {
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(CAMERA_QUALITY_STORAGE_KEY, preset);
+    }
+  } catch { /* ignore */ }
+}
+
+function loadViewerDataSaverPref(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem(VIEWER_DATA_SAVER_KEY) === 'true';
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
+function saveViewerDataSaverPref(enabled: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(VIEWER_DATA_SAVER_KEY, enabled ? 'true' : 'false');
     }
   } catch { /* ignore */ }
 }
@@ -153,6 +176,9 @@ export interface VoiceState {
   cameraQuality: CameraQualityPreset;
   activeCameraTier: CameraQualityTier;
   isScreenSharing: boolean;
+  activeScreenShareTier: UplinkTier;
+  connectionQuality: LiveConnectionQuality;
+  viewerDataSaver: boolean;
   isE2ee: boolean;
   e2eeScope: string;
   /** Round-trip time to the LiveKit SFU in milliseconds (null while unknown). */
@@ -230,8 +256,8 @@ const SCREEN_SHARE_AUDIO_PUBLISH_OPTS: TrackPublishOptions = {
   forceStereo: true,
 };
 
-/** Force Opus music parameters (stereo, 160 kbps, no DTX) on the screen-share audio sender. */
-async function forceScreenAudioSenderParams(activeRoom: Room): Promise<void> {
+/** Set Opus music maxBitrate (64–160 kbps) on the active screen-share audio sender. */
+async function setScreenAudioSenderBitrate(activeRoom: Room, maxBitrate: number): Promise<void> {
   try {
     const pub = activeRoom.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
     const track = pub?.track as { sender?: RTCRtpSender } | undefined;
@@ -242,7 +268,7 @@ async function forceScreenAudioSenderParams(activeRoom: Room): Promise<void> {
       params.encodings = [{} as RTCRtpEncodingParameters];
     }
     for (const encoding of params.encodings) {
-      encoding.maxBitrate = 160_000;
+      encoding.maxBitrate = maxBitrate;
     }
     await sender.setParameters(params);
   } catch {
@@ -323,6 +349,7 @@ class MlsE2eeKeyProvider extends ExternalE2EEKeyProvider {
 function createMediaStore() {
   const initialCameraQuality = loadCameraQualityPref();
   const initialCameraTier = initialTierForPreset(initialCameraQuality);
+  const initialViewerDataSaver = loadViewerDataSaverPref();
 
   const { subscribe, update, set } = writable<VoiceState>({
     isInCall: false,
@@ -339,6 +366,9 @@ function createMediaStore() {
     cameraQuality: initialCameraQuality,
     activeCameraTier: initialCameraTier,
     isScreenSharing: false,
+    activeScreenShareTier: 'high',
+    connectionQuality: 'unknown',
+    viewerDataSaver: initialViewerDataSaver,
     isE2ee: false,
     e2eeScope: '',
     latencyMs: null,
@@ -1091,9 +1121,8 @@ function createMediaStore() {
 
   const CAMERA_RESOLUTION = VideoPresets.h720.resolution;
   const CAMERA_LOW_RESOLUTION = { width: 640, height: 360, frameRate: 24 };
-  let camCongestedTicks = 0;
-  let camHealthyTicks = 0;
-  let lastCamAdaptAt = 0;
+  let camCounters: AdaptationCounters = createAdaptationCounters();
+  let screenCounters: AdaptationCounters = createAdaptationCounters();
 
   function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
     return new Promise<T>((resolve, reject) => {
@@ -1105,22 +1134,9 @@ function createMediaStore() {
     });
   }
 
-  function resetAdaptiveCameraCounters() {
-    camCongestedTicks = 0;
-    camHealthyTicks = 0;
-    lastCamAdaptAt = 0;
-  }
-
-  function cameraPublishOptionsFor(tier: CameraQualityTier): TrackPublishOptions {
-    const cfg = CAMERA_TIERS[tier];
-    return {
-      simulcast: false,
-      videoEncoding: {
-        maxBitrate: cfg.maxBitrate,
-        maxFramerate: cfg.frameRate,
-      },
-      degradationPreference: 'maintain-resolution',
-    };
+  function resetAdaptiveCounters() {
+    camCounters = createAdaptationCounters();
+    screenCounters = createAdaptationCounters();
   }
 
   function cameraCaptureOptions(deviceId: string | null, preset = get({ subscribe }).cameraQuality): VideoCaptureOptions {
@@ -1147,19 +1163,43 @@ function createMediaStore() {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) return false;
 
-      const cfg = CAMERA_TIERS[tier];
-      const captureHeight = (pub.track.mediaStreamTrack?.getSettings?.() as MediaTrackSettings | undefined)?.height;
-      // Don't double-downscale if camera already captures at <=400p
-      const scaleDown = captureHeight && captureHeight <= 400 ? 1 : cfg.scaleDownBy;
-      params.encodings[0].maxBitrate = cfg.maxBitrate;
-      params.encodings[0].maxFramerate = cfg.frameRate;
-      params.encodings[0].scaleResolutionDownBy = scaleDown;
-      params.degradationPreference = 'maintain-resolution';
+      applySimulcastTierToEncodings(params.encodings, 'camera', tier, 1_800_000, 30);
+      params.degradationPreference = 'maintain-framerate';
       await sender.setParameters(params);
-      console.info('[camera] adapted tier ->', tier, `${cfg.maxBitrate}bps/${cfg.frameRate}fps scale=${scaleDown}`);
+      console.info('[camera] adapted simulcast tier ->', tier, `layers=${params.encodings.length}`);
       return true;
     } catch (err) {
       console.warn('[camera] sender setParameters skipped, keeping active profile:', err);
+      return false;
+    }
+  }
+
+  async function applyScreenShareTierToActiveSender(
+    targetRoom: Room,
+    tier: UplinkTier,
+    quality: ScreenSharePreset,
+  ): Promise<boolean> {
+    try {
+      const pub = targetRoom.localParticipant.getTrackPublication(Track.Source.ScreenShare);
+      if (!pub?.track || pub.isMuted) return false;
+      const sender = (pub.track as { sender?: RTCRtpSender } | undefined)?.sender;
+      if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+        return false;
+      }
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) return false;
+
+      const maxBitrate = screenShareMaxBitrate(quality.resolution, quality.fps);
+      applySimulcastTierToEncodings(params.encodings, 'screen', tier, maxBitrate, quality.fps);
+      params.degradationPreference = effectiveDegradationPreference(quality);
+      await sender.setParameters(params);
+      if (quality.audio) {
+        await setScreenAudioSenderBitrate(targetRoom, screenShareAudioBitrateForTier(tier));
+      }
+      console.info('[screen] adapted simulcast tier ->', tier, `layers=${params.encodings.length} max=${maxBitrate}`);
+      return true;
+    } catch (err) {
+      console.warn('[screen] sender setParameters skipped:', err);
       return false;
     }
   }
@@ -1200,17 +1240,30 @@ function createMediaStore() {
     const publish = async (id: string | null): Promise<LocalTrackPublication> => {
       const preset = get({ subscribe }).cameraQuality;
       const tier = initialTierForPreset(preset);
-      resetAdaptiveCameraCounters();
+      const lowCap = preset === 'low';
+      camCounters = createAdaptationCounters();
       update(s => ({ ...s, activeCameraTier: tier }));
-      const pub =
-        (await lp.setCameraEnabled(true, cameraCaptureOptions(id, preset), cameraPublishOptionsFor(tier))) ??
-        lp.getTrackPublication(Track.Source.Camera);
+      const capOpts = cameraCaptureOptions(id, preset);
+      let pub: LocalTrackPublication | undefined;
+      try {
+        pub = await lp.setCameraEnabled(true, capOpts, buildCameraPublishOptions(tier, 'h264', lowCap));
+      } catch (h264Err) {
+        // Only fall back to VP8 if H.264 publish rejected on an active device;
+        // missing/busy hardware errors should trigger the device fallback outside.
+        const errName = (h264Err as { name?: string } | null)?.name;
+        if (errName === 'OverconstrainedError' || errName === 'NotFoundError' || errName === 'NotReadableError' || errName === 'NotAllowedError') {
+          throw h264Err;
+        }
+        await dropCameraPublication();
+        pub = await lp.setCameraEnabled(true, capOpts, buildCameraPublishOptions(tier, 'vp8', lowCap));
+      }
+      pub = pub ?? lp.getTrackPublication(Track.Source.Camera);
       const msTrack = pub?.track?.mediaStreamTrack;
       if (!pub?.track || msTrack?.readyState !== 'live') {
         throw new Error('Kamera yayını oluştu ama canlı video track yok');
       }
       const activeId = (msTrack.getSettings?.() as MediaTrackSettings | undefined)?.deviceId;
-      console.info('[camera] published local', pub.trackSid, pub.source, `tier=${tier}`, activeId ?? id ?? 'default');
+      console.info('[camera] published local simulcast', pub.trackSid, pub.source, `tier=${tier}`, activeId ?? id ?? 'default');
       return pub;
     };
 
@@ -1237,7 +1290,7 @@ function createMediaStore() {
 
   function startLatencyProbe() {
     stopLatencyProbe();
-    resetAdaptiveCameraCounters();
+    resetAdaptiveCounters();
     latencyTimer = setInterval(async () => {
       if (latencyProbeInFlight) return;
       const r = room;
@@ -1249,9 +1302,7 @@ function createMediaStore() {
         if (!pub) return;
         const stats = await pub.getStats();
         let rttMs: number | null = null;
-        let bandwidthLimited = false;
-        let hasNoneLimitation = false;
-        let maxVideoFractionLost = 0;
+        let availableOutgoingBitrate: number | null = null;
 
         stats.forEach((rawReport) => {
           const report = rawReport as unknown as Record<string, unknown>;
@@ -1261,21 +1312,8 @@ function createMediaStore() {
             typeof report.currentRoundTripTime === 'number'
           ) {
             rttMs = Math.round(report.currentRoundTripTime * 1000);
-          }
-          if (report.type === 'outbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
-            if (report.qualityLimitationReason === 'bandwidth') {
-              bandwidthLimited = true;
-            } else if (report.qualityLimitationReason === 'none') {
-              hasNoneLimitation = true;
-            }
-          }
-          if (
-            report.type === 'remote-inbound-rtp' &&
-            (report.kind === 'video' || report.mediaType === 'video') &&
-            typeof report.fractionLost === 'number'
-          ) {
-            if (report.fractionLost > maxVideoFractionLost) {
-              maxVideoFractionLost = report.fractionLost;
+            if (typeof report.availableOutgoingBitrate === 'number' && Number.isFinite(report.availableOutgoingBitrate)) {
+              availableOutgoingBitrate = report.availableOutgoingBitrate;
             }
           }
         });
@@ -1285,60 +1323,35 @@ function createMediaStore() {
           update(s => ({ ...s, latencyMs: 25 }));
         }
 
-        // Safe adaptive bitrate/resolution guard when preset is 'auto'
         const stNow = get({ subscribe });
-        const camPub = r.localParticipant?.getTrackPublication(Track.Source.Camera);
-        if (stNow.cameraQuality === 'auto' && stNow.isCameraOn && camPub?.track && !camPub.isMuted) {
-          const isCongested =
-            bandwidthLimited ||
-            (rttMs !== null && rttMs >= 260) ||
-            maxVideoFractionLost >= 0.06;
-          const isHealthy =
-            !bandwidthLimited &&
-            (hasNoneLimitation || rttMs !== null) &&
-            (rttMs === null || rttMs < 140) &&
-            maxVideoFractionLost < 0.015;
+        const now = Date.now();
 
-          const now = Date.now();
-          if (isCongested) {
-            camCongestedTicks++;
-            camHealthyTicks = 0;
-            if (camCongestedTicks >= 3 && now - lastCamAdaptAt >= 8000) {
-              const nextTier: CameraQualityTier | null =
-                stNow.activeCameraTier === 'high'
-                  ? 'balanced'
-                  : stNow.activeCameraTier === 'balanced'
-                    ? 'low'
-                    : null;
-              if (nextTier) {
-                camCongestedTicks = 0;
-                lastCamAdaptAt = now;
-                if (await applyCameraTierToActiveSender(r, nextTier)) {
-                  update(s => ({ ...s, activeCameraTier: nextTier }));
-                }
-              }
+        // 1. Sender-isolated Camera adaptation (`cameraQuality === 'auto'`)
+        const camPub = r.localParticipant?.getTrackPublication(Track.Source.Camera);
+        const camSender = (camPub?.track as { sender?: RTCRtpSender } | undefined)?.sender;
+        if (stNow.cameraQuality === 'auto' && stNow.isCameraOn && camPub?.track && !camPub.isMuted && camSender) {
+          const camStats = await camSender.getStats().catch(() => stats);
+          const sample = extractSenderStatsSample(camStats, rttMs, availableOutgoingBitrate);
+          const step = stepUplinkTier(stNow.activeCameraTier, camCounters, sample, now, 'high');
+          camCounters = step.counters;
+          if (step.changed && (await applyCameraTierToActiveSender(r, step.nextTier))) {
+            update(s => ({ ...s, activeCameraTier: step.nextTier }));
+          }
+        }
+
+        // 2. Sender-isolated ScreenShare + Audio adaptation (`adaptive !== false`)
+        const screenPub = r.localParticipant?.getTrackPublication(Track.Source.ScreenShare);
+        const screenSender = (screenPub?.track as { sender?: RTCRtpSender } | undefined)?.sender;
+        if (stNow.isScreenSharing && screenPub?.track && !screenPub.isMuted && screenSender) {
+          const screenPreset = loadScreenShareQuality();
+          if (screenPreset.adaptive !== false) {
+            const screenStats = await screenSender.getStats().catch(() => stats);
+            const sample = extractSenderStatsSample(screenStats, rttMs, availableOutgoingBitrate);
+            const step = stepUplinkTier(stNow.activeScreenShareTier, screenCounters, sample, now, 'high');
+            screenCounters = step.counters;
+            if (step.changed && (await applyScreenShareTierToActiveSender(r, step.nextTier, screenPreset))) {
+              update(s => ({ ...s, activeScreenShareTier: step.nextTier }));
             }
-          } else if (isHealthy) {
-            camHealthyTicks++;
-            camCongestedTicks = 0;
-            if (camHealthyTicks >= 5 && now - lastCamAdaptAt >= 8000) {
-              const nextTier: CameraQualityTier | null =
-                stNow.activeCameraTier === 'low'
-                  ? 'balanced'
-                  : stNow.activeCameraTier === 'balanced'
-                    ? 'high'
-                    : null;
-              if (nextTier) {
-                camHealthyTicks = 0;
-                lastCamAdaptAt = now;
-                if (await applyCameraTierToActiveSender(r, nextTier)) {
-                  update(s => ({ ...s, activeCameraTier: nextTier }));
-                }
-              }
-            }
-          } else {
-            camCongestedTicks = 0;
-            camHealthyTicks = 0;
           }
         }
       } catch {
@@ -1351,7 +1364,7 @@ function createMediaStore() {
 
   function stopLatencyProbe() {
     latencyProbeInFlight = false;
-    resetAdaptiveCameraCounters();
+    resetAdaptiveCounters();
     if (latencyTimer) {
       clearInterval(latencyTimer);
       latencyTimer = null;
@@ -1531,6 +1544,9 @@ function createMediaStore() {
       cameraQuality: previous.cameraQuality,
       activeCameraTier: initialTierForPreset(previous.cameraQuality),
       isScreenSharing: false,
+      activeScreenShareTier: 'high',
+      connectionQuality: 'unknown',
+      viewerDataSaver: previous.viewerDataSaver,
       isE2ee: false,
       e2eeScope: '',
       latencyMs: null,
@@ -1710,8 +1726,12 @@ function createMediaStore() {
           : tokenResp.e2eeScope;
         e2eeScopeLabel = effectiveE2eeKey ? effectiveE2eeScope : '';
 
+        const savedScreen = loadScreenShareQuality();
         const roomOpts = {
-          adaptiveStream: true,
+          adaptiveStream: {
+            pixelDensity: 'screen' as const,
+            pauseVideoInBackground: false,
+          },
           dynacast: true,
           disconnectOnPageLeave: false,
           stopLocalTrackOnUnpublish: true,
@@ -1723,7 +1743,15 @@ function createMediaStore() {
           publishDefaults: {
             dtx: true,
             red: true,
-            ...cameraPublishOptionsFor(get({ subscribe }).activeCameraTier),
+            ...buildCameraPublishOptions(
+              get({ subscribe }).activeCameraTier,
+              'h264',
+              get({ subscribe }).cameraQuality === 'low',
+            ),
+            screenShareEncoding: {
+              maxBitrate: screenShareMaxBitrate(savedScreen.resolution, savedScreen.fps),
+              maxFramerate: savedScreen.fps,
+            },
           },
           videoCaptureDefaults: {
             resolution:
@@ -2085,6 +2113,12 @@ function createMediaStore() {
           if (room !== r) return;
           refresh();
         });
+        r.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
+          if (room !== r) return;
+          if (!participant || participant.identity === r.localParticipant?.identity) {
+            update((s) => ({ ...s, connectionQuality: mapConnectionQuality(quality) }));
+          }
+        });
         r.on(RoomEvent.ParticipantMetadataChanged, () => {
           if (room !== r) return;
           updateParticipants();
@@ -2185,6 +2219,14 @@ function createMediaStore() {
               }));
               refresh();
               syncLocalState();
+              resetAdaptiveCounters();
+              const latestSt = get({ subscribe });
+              if (latestSt.isCameraOn) {
+                void applyCameraTierToActiveSender(r, latestSt.activeCameraTier);
+              }
+              if (latestSt.isScreenSharing) {
+                void applyScreenShareTierToActiveSender(r, latestSt.activeScreenShareTier, loadScreenShareQuality());
+              }
               startLatencyProbe();
               void syncMicrophoneNoiseProcessor(r, currentMicSettings);
             })();
@@ -2839,11 +2881,16 @@ function createMediaStore() {
       return getParticipantVolumeInternal(participantSid);
     },
 
+    setViewerDataSaver(enabled: boolean) {
+      saveViewerDataSaverPref(enabled);
+      update((s) => ({ ...s, viewerDataSaver: enabled }));
+    },
+
     async setCameraQuality(preset: CameraQualityPreset) {
       const prev = get({ subscribe });
       const nextTier = initialTierForPreset(preset);
       saveCameraQualityPref(preset);
-      resetAdaptiveCameraCounters();
+      camCounters = createAdaptationCounters();
       update(s => ({ ...s, cameraQuality: preset, activeCameraTier: nextTier }));
 
       const r = room;
@@ -2938,11 +2985,18 @@ function createMediaStore() {
         const preset = savedQuality.resolution;
         const explicitResolution = options?.resolution;
         const captureResolution = explicitResolution ?? resolutionToCapture(preset);
-        const frameRate = options?.frameRate ?? savedQuality.fps;
+        const frameRate = (options?.frameRate ?? savedQuality.fps) as ScreenSharePreset['fps'];
         const includeAudio = options?.audio ?? savedQuality.audio;
-        const contentHint = effectiveContentHint(savedQuality);
-
-        const maxBitrate = screenShareMaxBitrate(preset, frameRate >= 60 ? 60 : 30);
+        const effectiveQuality: ScreenSharePreset = {
+          resolution: preset,
+          fps: frameRate === 15 || frameRate === 30 || frameRate === 60 ? frameRate : savedQuality.fps,
+          contentHint: effectiveContentHint({ fps: frameRate }),
+          audio: includeAudio,
+          adaptive: savedQuality.adaptive,
+        };
+        const contentHint = effectiveQuality.contentHint;
+        screenCounters = createAdaptationCounters();
+        update((s) => ({ ...s, activeScreenShareTier: 'high' }));
 
         const captureOpts: ScreenShareCaptureOptions = {
           audio: includeAudio ? SCREEN_SHARE_AUDIO_CAPTURE_OPTS : false,
@@ -2983,15 +3037,7 @@ function createMediaStore() {
 
         const videoPublishOpts: TrackPublishOptions = {
           source: Track.Source.ScreenShare,
-          // Hardware-accelerated H.264 is steadier than VP8 in WebView2; we retry
-          // with VP8 below when the WebView rejects it.
-          videoCodec: 'h264',
-          videoEncoding: {
-            maxBitrate,
-            maxFramerate: frameRate,
-          },
-          simulcast: false,
-          degradationPreference: 'maintain-framerate',
+          ...buildScreenSharePublishOptions(effectiveQuality, 'h264'),
         };
 
         const publishPromises: Promise<unknown>[] = [];
@@ -3033,7 +3079,10 @@ function createMediaStore() {
             publishPromises.push(
               lp.publishTrack(localTrack, videoPublishOpts).catch((codecErr) => {
                 // Fallback to VP8 when the platform cannot publish H.264.
-                return lp.publishTrack(localTrack, { ...videoPublishOpts, videoCodec: 'vp8' }).catch(() => {
+                return lp.publishTrack(localTrack, {
+                  source: Track.Source.ScreenShare,
+                  ...buildScreenSharePublishOptions(effectiveQuality, 'vp8'),
+                }).catch(() => {
                   throw codecErr;
                 });
               })
@@ -3043,7 +3092,7 @@ function createMediaStore() {
 
         await Promise.all(publishPromises);
         if (includeAudio) {
-          await forceScreenAudioSenderParams(room);
+          await setScreenAudioSenderBitrate(room, screenShareAudioBitrateForTier('high'));
         }
         syncLocalState();
         playSfx('streamStart');
@@ -3059,6 +3108,8 @@ function createMediaStore() {
     /** Live-apply a new quality preset while sharing (no reconnect, no publisher rebuild). */
     async applyScreenShareQuality(quality: ScreenSharePreset) {
       saveScreenShareQuality(quality);
+      screenCounters = createAdaptationCounters();
+      update((s) => ({ ...s, activeScreenShareTier: 'high' }));
       if (!room) return;
       const pub = room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
       const ms = pub?.videoTrack?.mediaStreamTrack;
@@ -3075,23 +3126,11 @@ function createMediaStore() {
             ms.contentHint = effectiveContentHint(quality);
           } catch { /* unsupported */ }
         }
-        const sender = (pub?.videoTrack as { sender?: RTCRtpSender } | undefined)?.sender;
-        if (sender && typeof sender.getParameters === 'function') {
-          try {
-            const params = sender.getParameters();
-            if (!params.encodings || params.encodings.length === 0) {
-              params.encodings = [{} as RTCRtpEncodingParameters];
-            }
-            for (const encoding of params.encodings) {
-              encoding.maxBitrate = screenShareMaxBitrate(quality.resolution, quality.fps);
-            }
-            await sender.setParameters(params);
-          } catch { /* best effort */ }
-        }
+        await applyScreenShareTierToActiveSender(room, 'high', quality);
         syncLocalState();
       }
       if (quality.audio) {
-        await forceScreenAudioSenderParams(room);
+        await setScreenAudioSenderBitrate(room, screenShareAudioBitrateForTier('high'));
       }
     },
 

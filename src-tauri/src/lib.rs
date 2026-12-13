@@ -82,6 +82,7 @@ pub fn run() {
         .setup(|app| {
             let app_state = AppState::new(app.handle().clone())?;
             app.manage(app_state);
+            crate::commands::activity::spawn_activity_watcher(app.handle().clone());
             info!("LD Chat setup complete");
 
             // `register_all` Windows registry + Linux xdg-mime üzerinde
@@ -229,18 +230,12 @@ pub fn run() {
                         continue;
                     };
                     // Snapshot the API client and drop the network read guard before
-                    // the HTTP loop: holding it would block token refresh
-                    // (`network.write()`) for the whole flush.
-                    let (db, api) = {
-                        let network = state.network.read().await;
-                        let api = network.api_snapshot();
-                        (state.db.read().await, api)
-                    };
-                    let _ = crate::network::NetworkManager::flush_offline_queue_with(
-                        api, &db, device_id, sender_id,
+                    // the HTTP loop; never hold `state.db` across HTTP awaits either.
+                    let api = state.network.read().await.api_snapshot();
+                    let _ = crate::network::NetworkManager::flush_offline_queue_locked(
+                        api, &state.db, device_id, sender_id,
                     )
                     .await;
-                    drop(db);
                     messages::flush_pending_dm_messages(&state).await;
                     messages::flush_pending_mls_messages(&state).await;
                 }
@@ -277,29 +272,24 @@ pub fn run() {
                 }
             });
 
-            // ── Presence Heartbeat — sends "online" presence every 30s ────────
-            // Without a heartbeat, if the Supabase realtime connection drops
-            // and reconnects, other clients won't see our presence again until
-            // the next message. This ensures presence is always fresh.
+            // ── Presence Heartbeat — Rust-owned 30s presence keepalive ────
+            // Runs inside Rust regardless of window visibility / WebView2
+            // throttling so tray-minimized users stay online and synced.
             let presence_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                // Give the app a moment to authenticate before starting heartbeat
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     interval.tick().await;
                     let Some(state) = presence_handle.try_state::<AppState>() else { continue };
-                    let identity = state.get_or_restore_identity().await;
-                    let Some(identity) = identity else { continue };
-
-                    // Broadcast heartbeat via Supabase realtime presence channel
-                    // Frontend handles the actual Supabase presence track() call via emit
-                    let _ = presence_handle.emit("presence:heartbeat", serde_json::json!({
-                        "userId": identity.id.to_string(),
-                        "username": identity.username,
-                        "status": "online",
-                        "timestamp": chrono::Utc::now().to_rfc3339()
-                    }));
+                    if state.get_or_restore_identity().await.is_none() {
+                        continue;
+                    }
+                    let status = state.current_presence.read().await.clone();
+                    if status != "invisible" && status != "offline" {
+                        let _ = crate::commands::social::broadcast_presence_inner(&state, &status, false).await;
+                    }
                 }
             });
 
@@ -350,7 +340,10 @@ pub fn run() {
                 });
             }
 
-            let app_icon = app.default_window_icon().cloned().unwrap();
+            let app_icon = app
+                .default_window_icon()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing default window icon"))?;
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(app_icon)
                 .menu(&tray_menu)
@@ -398,7 +391,22 @@ pub fn run() {
                             let _ = app.emit("tray:leave-voice", ());
                             let app_handle = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                if let Some(state) = app_handle.try_state::<AppState>() {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(3),
+                                        async {
+                                            crate::commands::activity::flush_and_shutdown(&state).await;
+                                            let _ = crate::commands::social::broadcast_presence_inner(
+                                                &state,
+                                                "offline",
+                                                false,
+                                            )
+                                            .await;
+                                        },
+                                    )
+                                    .await;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                                 app_handle.exit(0);
                             });
                         }
@@ -524,6 +532,7 @@ pub fn run() {
             auth::banner_public_url,
             saved_accounts::list_saved_accounts,
             saved_accounts::login_with_saved_account,
+            saved_accounts::remember_current_account,
             saved_accounts::forget_saved_account,
             spaces::channels_update_overrides,
             spaces::channels_get_overrides,
@@ -561,6 +570,7 @@ pub fn run() {
             activity_history::get_activity_summary,
             activity::get_activity_artwork,
             activity::broadcast_activity,
+            activity::sync_activity_summary,
             social::get_user_profile,
             social::refresh_profile,
             social::resolve_username,

@@ -11,6 +11,18 @@ import { spaceStore } from './spaces';
 import { uiStore } from './ui';
 import { authStore } from './auth';
 import { isMentionForMe } from '$lib/utils/mentions';
+
+/** Whether a newly arrived message should raise unread/notification state. */
+export function shouldSurfaceIncomingMessage(
+  isActiveChannel: boolean,
+  windowFocused: boolean,
+  atBottom: boolean,
+): boolean {
+  return !(isActiveChannel && windowFocused && atBottom);
+}
+
+/** Bottom-of-scroll state of the active message list, used by notification gating. */
+export const chatAtBottom = writable(true);
 import { mlsApi } from '$lib/api/tauri';
 import {
   BotApiError,
@@ -93,12 +105,82 @@ interface RealtimeMessageDeletePayload {
 const CACHE_KEY_PREFIX = 'veilanon_msg_cache_';
 const MAX_CACHED_MESSAGES_PER_CHANNEL = 100;
 
-function saveChannelCache(channelId: string, msgs: Message[]) {
+function stripAttachmentKeys(attachments: unknown): unknown[] {
+  if (!Array.isArray(attachments)) return [];
+  return attachments.map((att) => {
+    if (!att || typeof att !== 'object') return att;
+    const { contentKeyCiphertext: _dropped, ...rest } = att as Record<string, unknown>;
+    return rest;
+  });
+}
+
+function sanitizeCachedMessages(msgs: Message[]): Message[] {
+  return msgs.map((m) =>
+    Array.isArray(m.attachments) && m.attachments.length > 0
+      ? { ...m, attachments: stripAttachmentKeys(m.attachments) }
+      : m
+  );
+}
+
+/** Purge any plaintext file keys left behind in localStorage by older builds. */
+export function scrubLegacyAttachmentKeysFromStorage(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(CACHE_KEY_PREFIX)) continue;
+      const raw = localStorage.getItem(key);
+      if (!raw || !raw.includes('contentKeyCiphertext')) continue;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const sanitized = sanitizeCachedMessages(parsed as Message[]);
+      localStorage.setItem(key, JSON.stringify(sanitized));
+    }
+  } catch { /* ignore storage restrictions */ }
+}
+
+const CACHE_SAVE_DEBOUNCE_MS = 500;
+const pendingCachePayloads = new Map<string, Message[]>();
+const cacheSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+export function saveChannelCache(channelId: string, msgs: Message[]) {
   if (typeof window === 'undefined' || !channelId) return;
   try {
-    const toSave = msgs.slice(-MAX_CACHED_MESSAGES_PER_CHANNEL);
+    const toSave = sanitizeCachedMessages(msgs.slice(-MAX_CACHED_MESSAGES_PER_CHANNEL));
     localStorage.setItem(`${CACHE_KEY_PREFIX}${channelId}`, JSON.stringify(toSave));
   } catch { /* quota full or private mode */ }
+}
+
+function scheduleChannelCacheSave(channelId: string, msgs: Message[]) {
+  if (typeof window === 'undefined' || !channelId) return;
+  pendingCachePayloads.set(channelId, msgs);
+  if (cacheSaveTimers.has(channelId)) return;
+  const timer = setTimeout(() => {
+    cacheSaveTimers.delete(channelId);
+    const payload = pendingCachePayloads.get(channelId);
+    pendingCachePayloads.delete(channelId);
+    if (payload) saveChannelCache(channelId, payload);
+  }, CACHE_SAVE_DEBOUNCE_MS);
+  cacheSaveTimers.set(channelId, timer);
+}
+
+function flushAllChannelCaches() {
+  for (const timer of cacheSaveTimers.values()) clearTimeout(timer);
+  cacheSaveTimers.clear();
+  for (const [cid, msgs] of pendingCachePayloads.entries()) {
+    saveChannelCache(cid, msgs);
+  }
+  pendingCachePayloads.clear();
+}
+
+function clearPendingCacheSaves() {
+  for (const timer of cacheSaveTimers.values()) clearTimeout(timer);
+  cacheSaveTimers.clear();
+  pendingCachePayloads.clear();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', flushAllChannelCaches);
 }
 
 /** One-line, length-capped reason from a send failure for the retry tooltip. */
@@ -394,8 +476,12 @@ function createMessageStore() {
   let keyWaitingUnlisten: (() => void) | null = null;
   let messageFailedUnlisten: (() => void) | null = null;
   let messageStatusUnlisten: (() => void) | null = null;
+  let realtimeStatusUnlisten: (() => void) | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let dmSyncTimer: ReturnType<typeof setInterval> | null = null;
+  let realtimeConnected = false;
+  let lastPollSyncAt = 0;
+  let lastDmSyncAt = 0;
   const typingTimers: Record<string, ReturnType<typeof setTimeout>> = {};
   const mlsSyncInFlight = new Map<string, Promise<void>>();
   /** One in-flight `syncChannel` per channel (poll + realtime + loadMessages). */
@@ -565,15 +651,13 @@ function createMessageStore() {
     /** Wire the Supabase realtime bridge + polling fallback (Tauri only).
      *  `activeChannel` returns the currently open channel (if any). */
     async initRealtime(activeChannel: () => string | null) {
+      scrubLegacyAttachmentKeysFromStorage();
       if (!('__TAURI_INTERNALS__' in window)) return;
       // Every listener is installed independently: a partial/failed first init
       // (or a socket that connected late) must not permanently leave the
       // delete/update listeners unbound, because those are the only fast path
       // that removes a `/clear`-ed bubble.
-      // App start / login: create the MLS group for E2EE channels we own and
-      // consume any Welcome waiting for us, so sending never starts from
-      // "handshake pending" when the group could exist already.
-      void mlsApi.syncAll().catch(() => { /* offline: channel open syncs again */ });
+      // AppLayout schedules `mlsAllSyncer` on mount; avoid firing a duplicate unconditional syncAll() here.
       if (!realtimeUnlisten) {
         try {
           realtimeUnlisten = await listen<{ channel_id?: string; id?: string }>(
@@ -750,9 +834,24 @@ function createMessageStore() {
           );
         } catch { /* ignored */ }
       }
+      if (!realtimeStatusUnlisten) {
+        try {
+          realtimeStatusUnlisten = await listen<{ connected?: boolean }>(
+            'veilanon:realtime-status',
+            (event) => {
+              realtimeConnected = Boolean(event.payload?.connected);
+            }
+          );
+        } catch { /* ignored */ }
+      }
       if (!pollTimer) {
         pollTimer = setInterval(() => {
           try {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            const now = Date.now();
+            const minGap = realtimeConnected ? 30_000 : 5_000;
+            if (now - lastPollSyncAt < minGap - 250) return;
+            lastPollSyncAt = now;
             const channelId = activeChannel();
             if (channelId) void this.syncChannel(channelId);
           } catch {
@@ -763,6 +862,11 @@ function createMessageStore() {
       if (!dmSyncTimer) {
         dmSyncTimer = setInterval(() => {
           try {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            const now = Date.now();
+            const minGap = realtimeConnected ? 45_000 : 8_000;
+            if (now - lastDmSyncAt < minGap - 250) return;
+            lastDmSyncAt = now;
             spaceStore.refreshDms();
           } catch {
             // DM refresh failed — next tick retries.
@@ -865,7 +969,7 @@ function createMessageStore() {
           });
         if (!changed) return;
 
-        saveChannelCache(channelId, merged);
+        scheduleChannelCacheSave(channelId, merged);
 
         update(s => ({
           ...s,
@@ -881,8 +985,18 @@ function createMessageStore() {
 
         const ui = get(uiStore);
         const isCurrentActiveChannel = (ui.activeChannelId === channelId || ui.activeDmId === channelId);
-        const windowFocused = typeof document === 'undefined' ? true : document.hasFocus();
-        const suppressDesktop = isCurrentActiveChannel && windowFocused;
+        const windowFocused = typeof document === 'undefined'
+          ? true
+          : document.visibilityState === 'visible' && document.hasFocus();
+        const atBottom = get(chatAtBottom);
+        const viewingLiveConversation = !shouldSurfaceIncomingMessage(
+          isCurrentActiveChannel,
+          windowFocused,
+          atBottom,
+        );
+        // Suppress desktop alerts only when the focused conversation is
+        // actually scrolled to the bottom. Scrolling up must keep them alive.
+        const suppressDesktop = isCurrentActiveChannel && windowFocused && atBottom;
         const isLocallyOnline = ui.presence === 'online';
 
         const spaces = get(spaceStore);
@@ -922,8 +1036,14 @@ function createMessageStore() {
           });
 
           // Never gate unread/mention badges behind toast cooldowns!
-          if (!isCurrentActiveChannel || !windowFocused) {
+          if (!viewingLiveConversation) {
             spaceStore.incrementUnread(channelId, isMention);
+          } else {
+            // User is looking at this exact conversation, the window is focused
+            // and the list is at the bottom: acknowledge silently.
+            spaceStore.markRead(channelId);
+            markNotified(msg.id);
+            continue;
           }
 
           if (!canNotifyMessage(msg, channelId)) continue;
@@ -960,20 +1080,36 @@ function createMessageStore() {
     handleRealtimeResync(activeChannel?: () => string | null, reason?: string) {
       syncInFlight.clear();
       loadInFlight.clear();
-      const channels = new Set<string>();
+      let activeId: string | null = null;
       try {
-        const active = activeChannel?.();
-        if (active) channels.add(active);
+        activeId = activeChannel?.() ?? null;
       } catch { /* activeChannel() may throw during teardown */ }
+
+      const others: string[] = [];
       for (const channelId of Object.keys(get({ subscribe }).byChannel)) {
-        if (channels.size >= 20) break;
-        if (channelId) channels.add(channelId);
+        if (!channelId || channelId === activeId) continue;
+        if (others.length >= 9) break;
+        others.push(channelId);
       }
-      for (const channelId of channels) {
-        void this.syncChannel(channelId);
+
+      if (activeId) {
+        void this.syncChannel(activeId);
+      }
+      if (others.length > 0) {
+        // Stagger remaining cached channels with max 3 concurrent syncs to prevent HTTP/IPC burst.
+        const queue = [...others];
+        const workerCount = Math.min(3, queue.length);
+        for (let i = 0; i < workerCount; i++) {
+          void (async () => {
+            while (queue.length > 0) {
+              const cid = queue.shift();
+              if (cid) await this.syncChannel(cid);
+            }
+          })();
+        }
       }
       // Membership/list changes (new DM, removed channel, space rename) are
-      // not replayed either; refresh them from the backend.
+      // not replayed either; refresh them from the backend (all coalesced in spaces.ts).
       try { spaceStore.refreshDms(); } catch { /* ignored */ }
       try { void spaceStore.loadSpaces(); } catch { /* ignored */ }
       try {
@@ -981,13 +1117,11 @@ function createMessageStore() {
           void spaceStore.loadChannels(spaceId);
         }
       } catch { /* ignored */ }
-      // MLS Welcomes/Commits emitted while the socket was down are gone too:
-      // re-run the group sync so a pending handshake can complete.
-      void mlsApi.syncAll().catch(() => { /* offline: channel open retries */ });
+      // `AppLayout` schedules `mlsAllSyncer` on `veilanon:realtime-status` connect.
       console.info(
         '[messages] realtime resync',
         reason ?? 'connected',
-        `(${channels.size} channel(s))`
+        `(${(activeId ? 1 : 0) + others.length} channel(s))`
       );
     },
 
@@ -1048,7 +1182,7 @@ function createMessageStore() {
           return patched;
         });
         if (!changed) return s;
-        saveChannelCache(channelId, nextList);
+        scheduleChannelCacheSave(channelId, nextList);
         return {
           ...s,
           byChannel: { ...s.byChannel, [channelId]: nextList },
@@ -1073,7 +1207,7 @@ function createMessageStore() {
           return { ...m, deletedAt };
         });
         if (!changed) return s;
-        saveChannelCache(channelId, nextList);
+        scheduleChannelCacheSave(channelId, nextList);
         return {
           ...s,
           byChannel: { ...s.byChannel, [channelId]: nextList },
@@ -1207,7 +1341,7 @@ function createMessageStore() {
       update(s => {
         const list = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== tempId);
         const nextList = [...list, tempMsg].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-        saveChannelCache(channelId, nextList);
+        scheduleChannelCacheSave(channelId, nextList);
         return {
           ...s,
           byChannel: {
@@ -1287,7 +1421,7 @@ function createMessageStore() {
           }
           const byId = new Map<string, Message>(nextList.map((m) => [m.id, m]));
           nextList = [...byId.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-          saveChannelCache(channelId, nextList);
+          scheduleChannelCacheSave(channelId, nextList);
           return {
             ...s,
             byChannel: {
@@ -1322,7 +1456,7 @@ function createMessageStore() {
               sendError,
             };
           });
-          saveChannelCache(channelId, nextList);
+          scheduleChannelCacheSave(channelId, nextList);
           return {
             ...s,
             byChannel: {
@@ -1384,13 +1518,9 @@ function createMessageStore() {
       update(s => ({ ...s, loading: { ...s.loading, [channelId]: true } }));
       try {
         if (!beforeId) {
-          // Best-effort key readiness, bounded: a hung MLS sync must never keep
-          // the message list (or the send path) waiting. The poll retries it.
-          await withTimeout(
-            ensureChannelMlsSynced(channelId),
-            10_000,
-            'MLS sync timeout'
-          ).catch(() => { /* proceed with local rows */ });
+          // Run MLS handshake in background so opening a channel immediately loads
+          // encrypted/decrypted local SQLite messages without blocking on network RTT.
+          void ensureChannelMlsSynced(channelId);
         }
         const messages = await invoke<Message[]>('load_messages', {
           channelId,
@@ -1414,7 +1544,7 @@ function createMessageStore() {
           });
 
           if (finalMessages.length > 0) {
-            saveChannelCache(channelId, finalMessages);
+            scheduleChannelCacheSave(channelId, finalMessages);
           }
 
           return {
@@ -1440,7 +1570,7 @@ function createMessageStore() {
     appendMessage(channelId: string, message: Message) {
       update(s => {
         const nextList = [...(s.byChannel[channelId] ?? []), message];
-        saveChannelCache(channelId, nextList);
+        scheduleChannelCacheSave(channelId, nextList);
         return {
           ...s,
           byChannel: {
@@ -1475,7 +1605,7 @@ function createMessageStore() {
           const nextList = count === 0
             ? []
             : current.filter((m: Message) => !removed.has(m.id));
-          saveChannelCache(channelId, nextList);
+          scheduleChannelCacheSave(channelId, nextList);
           return { ...s, byChannel: { ...s.byChannel, [channelId]: nextList } };
         });
         spaceStore.markRead(channelId);
@@ -1494,7 +1624,7 @@ function createMessageStore() {
       await invoke('delete_message', { messageId });
       update(s => {
         const nextList = (s.byChannel[channelId] ?? []).filter((m: Message) => m.id !== messageId);
-        saveChannelCache(channelId, nextList);
+        scheduleChannelCacheSave(channelId, nextList);
         return {
           ...s,
           byChannel: {
@@ -1507,7 +1637,7 @@ function createMessageStore() {
 
     async clearChannel(channelId: string) {
       await invoke('clear_channel_messages', { channelId });
-      saveChannelCache(channelId, []);
+      scheduleChannelCacheSave(channelId, []);
       update(s => ({
         ...s,
         byChannel: {
@@ -1523,7 +1653,7 @@ function createMessageStore() {
         const nextList = (s.byChannel[channelId] ?? []).map((m: Message) =>
           m.id === messageId ? { ...m, ...patch } : m
         );
-        saveChannelCache(channelId, nextList);
+        scheduleChannelCacheSave(channelId, nextList);
         return {
           ...s,
           byChannel: {
@@ -1558,7 +1688,7 @@ function createMessageStore() {
           }
           return { ...m, reactions };
         });
-        saveChannelCache(channelId, nextList);
+        scheduleChannelCacheSave(channelId, nextList);
         return {
           ...s,
           byChannel: {
@@ -1621,13 +1751,16 @@ function createMessageStore() {
         try { mlsPendingUnlisten(); } catch { /* ignore */ }
         mlsPendingUnlisten = null;
       }
-      for (const unlisten of [dmKeyReadyUnlisten, keyWaitingUnlisten, messageFailedUnlisten, messageStatusUnlisten]) {
+      for (const unlisten of [dmKeyReadyUnlisten, keyWaitingUnlisten, messageFailedUnlisten, messageStatusUnlisten, realtimeStatusUnlisten]) {
         try { unlisten?.(); } catch { /* ignore */ }
       }
       dmKeyReadyUnlisten = null;
       keyWaitingUnlisten = null;
       messageFailedUnlisten = null;
       messageStatusUnlisten = null;
+      realtimeStatusUnlisten = null;
+      realtimeConnected = false;
+      clearPendingCacheSaves();
       // Drop every in-flight marker so a stale promise cannot merge into the
       // next identity's state, and clear pending typing timers.
       for (const key of Object.keys(typingTimers)) {

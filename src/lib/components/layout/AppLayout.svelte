@@ -17,24 +17,35 @@
   import MemberList from './MemberList.svelte';
   import DmProfileSidebar from '../social/DmProfileSidebar.svelte';
   import ChatView from '../chat/ChatView.svelte';
-  import SettingsModal from '../settings/SettingsModal.svelte';
-
   const HomePromise = import('./Home.svelte');
-  import CreateSpace from '../spaces/CreateSpace.svelte';
-  import CreateChannelModal from '../spaces/CreateChannelModal.svelte';
-  import CreateGroupDmModal from '../social/CreateGroupDmModal.svelte';
-  import InviteModal from '../spaces/InviteModal.svelte';
-  import SpaceSettings from '../spaces/SpaceSettings.svelte';
-  import ChannelSettingsModal from '../spaces/ChannelSettingsModal.svelte';
-  import RoleEditor from '../spaces/RoleEditor.svelte';
-  import UserProfile from '../social/UserProfile.svelte';
-  import VideoCall from '../media/VideoCall.svelte';
+
+  let settingsModalPromise: Promise<typeof import('../settings/SettingsModal.svelte')> | null = null;
+  let createSpacePromise: Promise<typeof import('../spaces/CreateSpace.svelte')> | null = null;
+  let createChannelPromise: Promise<typeof import('../spaces/CreateChannelModal.svelte')> | null = null;
+  let createGroupDmPromise: Promise<typeof import('../social/CreateGroupDmModal.svelte')> | null = null;
+  let inviteModalPromise: Promise<typeof import('../spaces/InviteModal.svelte')> | null = null;
+  let spaceSettingsPromise: Promise<typeof import('../spaces/SpaceSettings.svelte')> | null = null;
+  let channelSettingsPromise: Promise<typeof import('../spaces/ChannelSettingsModal.svelte')> | null = null;
+  let roleEditorPromise: Promise<typeof import('../spaces/RoleEditor.svelte')> | null = null;
+  let userProfilePromise: Promise<typeof import('../social/UserProfile.svelte')> | null = null;
+  let quickSwitcherPromise: Promise<typeof import('../ui/QuickSwitcher.svelte')> | null = null;
+
+  const loadSettingsModal = () => (settingsModalPromise ??= import('../settings/SettingsModal.svelte'));
+  const loadCreateSpace = () => (createSpacePromise ??= import('../spaces/CreateSpace.svelte'));
+  const loadCreateChannel = () => (createChannelPromise ??= import('../spaces/CreateChannelModal.svelte'));
+  const loadCreateGroupDm = () => (createGroupDmPromise ??= import('../social/CreateGroupDmModal.svelte'));
+  const loadInviteModal = () => (inviteModalPromise ??= import('../spaces/InviteModal.svelte'));
+  const loadSpaceSettings = () => (spaceSettingsPromise ??= import('../spaces/SpaceSettings.svelte'));
+  const loadChannelSettings = () => (channelSettingsPromise ??= import('../spaces/ChannelSettingsModal.svelte'));
+  const loadRoleEditor = () => (roleEditorPromise ??= import('../spaces/RoleEditor.svelte'));
+  const loadUserProfile = () => (userProfilePromise ??= import('../social/UserProfile.svelte'));
+  const loadQuickSwitcher = () => (quickSwitcherPromise ??= import('../ui/QuickSwitcher.svelte'));
+
   import FloatingVideoPiP from '../media/FloatingVideoPiP.svelte';
   import BottomUserBar from './BottomUserBar.svelte';
   import Modal from '../ui/Modal.svelte';
   import ConfirmDialog from '../ui/ConfirmDialog.svelte';
   import InputDialog from '../ui/InputDialog.svelte';
-  import QuickSwitcher from '../ui/QuickSwitcher.svelte';
 
   const ui = $derived($uiStore);
   const media = $derived($mediaStore);
@@ -636,51 +647,75 @@
 
 <!-- Modals -->
 {#if ui.openModal === 'settings'}
-  <SettingsModal />
+  {#await loadSettingsModal() then { default: SettingsModal }}
+    <SettingsModal />
+  {/await}
 {:else if ui.openModal === 'create-space'}
   <Modal open title="Topluluk Oluştur" onClose={closeModal}>
-    <CreateSpace />
+    {#await loadCreateSpace() then { default: CreateSpace }}
+      <CreateSpace />
+    {/await}
   </Modal>
 {:else if ui.openModal === 'create-channel'}
   <Modal open title="Kanal Oluştur" onClose={closeModal}>
-    <CreateChannelModal />
+    {#await loadCreateChannel() then { default: CreateChannelModal }}
+      <CreateChannelModal />
+    {/await}
   </Modal>
 {:else if ui.openModal === 'create-group-dm'}
   <Modal open title="Yeni Grup Sohbeti" onClose={closeModal}>
-    <CreateGroupDmModal />
+    {#await loadCreateGroupDm() then { default: CreateGroupDmModal }}
+      <CreateGroupDmModal />
+    {/await}
   </Modal>
 {:else if ui.openModal === 'invite'}
   <Modal open title="Davet" onClose={closeModal}>
-    <InviteModal />
+    {#await loadInviteModal() then { default: InviteModal }}
+      <InviteModal />
+    {/await}
   </Modal>
 {:else if ui.openModal === 'user-profile'}
   <Modal open hideHeader onClose={closeModal}>
     {#key modalData?.userId ?? 'self'}
-      <UserProfile />
+      {#await loadUserProfile() then { default: UserProfile }}
+        <UserProfile />
+      {/await}
     {/key}
   </Modal>
 {:else if ui.openModal === 'channel-edit'}
   <Modal open title="Kanal Ayarları & İzinler" size="xl" onClose={closeModal}>
-    <ChannelSettingsModal />
+    {#await loadChannelSettings() then { default: ChannelSettingsModal }}
+      <ChannelSettingsModal />
+    {/await}
   </Modal>
 {:else if ui.openModal === 'channel-settings' || ui.openModal === 'space-settings'}
   {#if modalData?.channelId}
     <Modal open title="Kanal Ayarları & İzinler" size="xl" onClose={closeModal}>
-      <ChannelSettingsModal />
+      {#await loadChannelSettings() then { default: ChannelSettingsModal }}
+        <ChannelSettingsModal />
+      {/await}
     </Modal>
   {:else}
     <Modal open title={spaceModalTitle ?? 'Topluluk Ayarları'} size="xl" onClose={closeModal}>
-      <SpaceSettings />
+      {#await loadSpaceSettings() then { default: SpaceSettings }}
+        <SpaceSettings />
+      {/await}
     </Modal>
   {/if}
 {:else if ui.openModal === 'role-editor'}
   <Modal open title="Rol" onClose={closeModal}>
-    <RoleEditor />
+    {#await loadRoleEditor() then { default: RoleEditor }}
+      <RoleEditor />
+    {/await}
   </Modal>
 {/if}
 
 <!-- Global Quick Switcher (Ctrl+K / Cmd+K) -->
-<QuickSwitcher open={ui.quickSwitcherOpen} onClose={() => uiStore.closeQuickSwitcher()} />
+{#if ui.quickSwitcherOpen}
+  {#await loadQuickSwitcher() then { default: QuickSwitcher }}
+    <QuickSwitcher open={ui.quickSwitcherOpen} onClose={() => uiStore.closeQuickSwitcher()} />
+  {/await}
+{/if}
 
 <!-- Custom confirmation dialog — replaces browser/webview confirm() -->
 <ConfirmDialog />

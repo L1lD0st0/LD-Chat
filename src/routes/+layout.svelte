@@ -187,6 +187,10 @@
 
     uiStore.initTheme();
 
+    // Start auth unlock (Argon2 / keychain) concurrently with settings hydration
+    // so neither stalls the other on cold start.
+    const authInitPromise = withTimeout(authStore.initialize(), 6000).catch(() => null);
+
     try {
       const { settingsApi } = await getTauriApi();
       const s = await withTimeout(settingsApi.get(), 4000);
@@ -465,29 +469,9 @@
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
 
-    // Periodic presence heartbeat: keeps the session inside the 90 s presence
-    // TTL and cleans up stale presence. `presence_update` now writes ONLY the
-    // presence table / online_status column (never profile columns) and no
-    // longer emits `user:updated`, so this tick can no longer feed the
-    // `user:updated` -> `refresh_profile` loop. The in-flight guard keeps slow
-    // IPC/network calls from stacking up heartbeats.
-    let presenceHeartbeatBusy = false;
-    const presenceHeartbeat = setInterval(async () => {
-      if (presenceHeartbeatBusy || isOffline || !$authStore.isAuthenticated) return;
-      presenceHeartbeatBusy = true;
-      try {
-        const { presenceApi } = await getTauriApi();
-        const curr = $uiStore.presence;
-        if (curr !== 'invisible' && curr !== 'offline') {
-          await presenceApi.update(curr);
-        }
-      } catch { /* best effort */ } finally {
-        presenceHeartbeatBusy = false;
-      }
-    }, 30000);
-
-    // "Şu An Dinliyor / Oynuyor": 10 sn'de bir yerel aktivite (SMTC + oyun taraması),
-    // değiştiğinde realtime `presence_activity` yayını ile eşlere iletilir.
+    // Rust (`ActivityEngine` + 30s presence heartbeat) owns background
+    // activity scanning, playtime persistence, and presence tracking;
+    // WebView2 only subscribes as a thin reactive mirror.
     if ('__TAURI_INTERNALS__' in window) {
       void startActivityWatcher();
       void callStore.init();
@@ -502,11 +486,9 @@
     };
     window.addEventListener('beforeunload', onBeforeUnload);
 
-    // Auth unlock (Argon2 / keychain) must never hold the splash hostage.
-    // Race it: on timeout the shell mounts and the store flips reactively
-    // once initialize() eventually settles in the background.
+    // Ensure concurrent auth initialization settles (or hits its 6 s splash cap).
     try {
-      await withTimeout(authStore.initialize(), 6000);
+      await authInitPromise;
     } catch { /* initialize keeps running; auth state updates reactively */ }
     if (splashTimeout) clearTimeout(splashTimeout);
     mounted = true;
@@ -540,7 +522,6 @@
     }
 
     cleanupNetwork = () => {
-      clearInterval(presenceHeartbeat);
       stopActivityWatcher();
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('online', handleOnline);

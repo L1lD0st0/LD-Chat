@@ -18,11 +18,12 @@
   let { open, quality, anchor = null, onchange }: Props = $props();
 
   const RESOLUTIONS: Array<{ value: ScreenShareResolution; label: string }> = [
+    { value: '480p', label: '480p' },
     { value: '720p', label: '720p' },
     { value: '1080p', label: '1080p' },
     { value: 'source', label: 'Kaynak' },
   ];
-  const FPS: ScreenShareFps[] = [30, 60];
+  const FPS: ScreenShareFps[] = [15, 30, 60];
 
   let popEl = $state<HTMLDivElement | null>(null);
   let popStyle = $state('');
@@ -82,7 +83,7 @@
     </div>
 
     <div class="ssq-label">Kare Hızı</div>
-    <div class="ssq-seg two">
+    <div class="ssq-seg three">
       {#each FPS as fps (fps)}
         <button
           type="button"
@@ -95,6 +96,20 @@
         </button>
       {/each}
     </div>
+
+    <button
+      type="button"
+      class="ssq-audio"
+      role="switch"
+      aria-checked={quality.adaptive !== false}
+      onclick={() => patch({ adaptive: !(quality.adaptive !== false) })}
+    >
+      <span class="ssq-audio-text">
+        <span class="ssq-audio-label">Hatta Uyumlu (Otomatik)</span>
+        <span class="ssq-audio-hint">Düşük hızda donmayı önler</span>
+      </span>
+      <span class="ssq-switch" class:on={quality.adaptive !== false}><span class="ssq-knob"></span></span>
+    </button>
 
     <button
       type="button"
@@ -115,7 +130,7 @@
 <style>
   .ssq-pop {
     position: fixed;
-    width: 260px;
+    width: 280px;
     padding: 14px;
     background: #14181f;
     border: 1px solid #252b36;
@@ -148,7 +163,7 @@
   }
   .ssq-seg {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px;
     padding: 4px;
     background: #0e1116;
@@ -157,8 +172,8 @@
     box-sizing: border-box;
     overflow: hidden;
   }
-  .ssq-seg.two {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .ssq-seg.three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .ssq-seg-btn {
     height: 2rem;

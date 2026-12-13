@@ -83,8 +83,10 @@ pub struct AttachmentRef {
     pub file_id: Uuid,
     pub r2_key: String,
     pub size_bytes: u64,
-    /// Encrypted content key (base64) — required to decrypt the file
-    pub content_key_ciphertext: String,
+    /// Legacy encrypted content key (base64). New E2EE messages carry the key
+    /// inside the encrypted payload instead, so this may be absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_key_ciphertext: Option<String>,
     pub mime_type_hint: Option<String>,
     /// Original plaintext filename, preserved end-to-end for download UX
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,10 +102,19 @@ mod tests {
             file_id: Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap(),
             r2_key: "files/genel/abc.bin".to_string(),
             size_bytes: 1024,
-            content_key_ciphertext: "a2V5Om5vbmNl".to_string(),
+            content_key_ciphertext: Some("a2V5Om5vbmNl".to_string()),
             mime_type_hint: Some("image/png".to_string()),
             file_name: None,
         }
+    }
+
+    #[test]
+    fn remote_attachment_accepts_null_key_and_name() {
+        let raw = r#"[{"fileId":"123e4567-e89b-12d3-a456-426614174000","r2Key":"files/x/1.bin","sizeBytes":123,"contentKeyCiphertext":null,"mimeTypeHint":"image/png","fileName":null,"encryptedKeyInPayload":true}]"#;
+        let attachments: Vec<AttachmentRef> = serde_json::from_str(raw).unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert!(attachments[0].content_key_ciphertext.is_none());
+        assert!(attachments[0].file_name.is_none());
     }
 
     #[test]

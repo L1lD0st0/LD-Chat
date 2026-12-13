@@ -453,7 +453,6 @@
   }
 
   function qualityToKey(res: ScreenShareResolution, fps: ScreenShareFps): string {
-    if (res === 'source') return 'source60';
     return `${res}${fps}`;
   }
 
@@ -467,35 +466,27 @@
   function onDefaultQualityChange(val: string) {
     defaultQualityKey = val;
     const prev = loadScreenShareQuality();
-    let resolution: ScreenShareResolution = '1080p';
-    let fps: ScreenShareFps = 60;
-    let label = '1080p 60 FPS';
-    if (val === 'source60') {
-      resolution = 'source';
-      fps = 60;
-      label = 'Kaynak 60 FPS';
-    } else if (val === '1080p30') {
-      resolution = '1080p';
-      fps = 30;
-      label = '1080p 30 FPS';
-    } else if (val === '720p60') {
-      resolution = '720p';
-      fps = 60;
-      label = '720p 60 FPS';
-    } else if (val === '720p30') {
-      resolution = '720p';
-      fps = 30;
-      label = '720p 30 FPS';
-    }
+    const map: Record<string, { resolution: ScreenShareResolution; fps: ScreenShareFps; label: string }> = {
+      source60: { resolution: 'source', fps: 60, label: 'Kaynak 60 FPS' },
+      source30: { resolution: 'source', fps: 30, label: 'Kaynak 30 FPS' },
+      '1080p60': { resolution: '1080p', fps: 60, label: '1080p 60 FPS' },
+      '1080p30': { resolution: '1080p', fps: 30, label: '1080p 30 FPS' },
+      '720p60': { resolution: '720p', fps: 60, label: '720p 60 FPS' },
+      '720p30': { resolution: '720p', fps: 30, label: '720p 30 FPS' },
+      '720p15': { resolution: '720p', fps: 15, label: '720p 15 FPS' },
+      '480p30': { resolution: '480p', fps: 30, label: '480p 30 FPS' },
+      '480p15': { resolution: '480p', fps: 15, label: '480p 15 FPS' },
+    };
+    const picked = map[val] ?? { resolution: '1080p' as ScreenShareResolution, fps: 30 as ScreenShareFps, label: '1080p 30 FPS' };
     const next = {
       ...prev,
-      resolution,
-      fps,
-      contentHint: effectiveContentHint({ fps }),
+      resolution: picked.resolution,
+      fps: picked.fps,
+      contentHint: effectiveContentHint({ fps: picked.fps }),
     };
     saveScreenShareQuality(next);
     void mediaStore.applyScreenShareQuality(next);
-    toastStore.success(`Varsayılan yayın kalitesi ${label} olarak ayarlandı.`);
+    toastStore.success(`Varsayılan yayın kalitesi ${picked.label} olarak ayarlandı.`);
   }
 
   async function resetAllAudioVideo() {
@@ -910,19 +901,34 @@
       <div class="veil-settings-row">
         <div class="veil-settings-row-info">
           <div class="veil-settings-row-label">Varsayılan Yayın Kalitesi</div>
-          <div class="veil-settings-row-desc">Ekran paylaşımı başlatıldığında varsayılan profil (1080p 60fps akıcı önerilir).</div>
+          <div class="veil-settings-row-desc">Ekran paylaşımı açılış profili (simulcast ile zayıf bağlantılara uyum sağlar).</div>
         </div>
         <VeilSelect
           options={[
-            { value: 'source60', label: 'Kaynak · 60 FPS (En İyi Kalite)' },
-            { value: '1080p60', label: '1080p · 60 FPS (Yüksek Kalite / Akıcı)' },
-            { value: '1080p30', label: '1080p · 30 FPS (Full HD Standart)' },
+            { value: 'source60', label: 'Kaynak · 60 FPS (En Yüksek)' },
+            { value: 'source30', label: 'Kaynak · 30 FPS (Net Masaüstü)' },
+            { value: '1080p60', label: '1080p · 60 FPS (Akıcı Oyun)' },
+            { value: '1080p30', label: '1080p · 30 FPS (Dengeli — Önerilen)' },
             { value: '720p60', label: '720p · 60 FPS (Akıcı HD)' },
-            { value: '720p30', label: '720p · 30 FPS (Dengeli)' },
+            { value: '720p30', label: '720p · 30 FPS (Orta Hat)' },
+            { value: '720p15', label: '720p · 15 FPS (Sunum / Kod)' },
+            { value: '480p30', label: '480p · 30 FPS (Düşük Bant)' },
+            { value: '480p15', label: '480p · 15 FPS (Tasarruf)' },
           ]}
           value={defaultQualityKey}
           label="Yayın Kalitesi"
           onChange={onDefaultQualityChange}
+        />
+      </div>
+      <div class="veil-settings-row">
+        <div class="veil-settings-row-info">
+          <div class="veil-settings-row-label">Düşük Bant İzleme (Veri Tasarrufu)</div>
+          <div class="veil-settings-row-desc">Diğer kullanıcıların kamera ve ekran paylaşımlarını daha düşük katmanda izleyerek donmayı azaltır.</div>
+        </div>
+        <Toggle
+          checked={$mediaStore.viewerDataSaver}
+          onChange={(v) => mediaStore.setViewerDataSaver(v)}
+          label="Düşük Bant İzleme"
         />
       </div>
     </div>

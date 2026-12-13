@@ -269,10 +269,8 @@ fn migrate_from_dotenv(map: &mut BTreeMap<String, String>) -> usize {
                 continue;
             }
             let mut value = v.trim().to_string();
-            if value.len() >= 2 {
-                let first = value.chars().next().unwrap();
-                let last = value.chars().last().unwrap();
-                if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            if let (Some(first), Some(last)) = (value.chars().next(), value.chars().last()) {
+                if value.len() >= 2 && ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
                     value = value[1..value.len() - 1].to_string();
                 }
             }
@@ -334,10 +332,8 @@ mod tests {
                 continue;
             }
             let mut value = v.trim().to_string();
-            if value.len() >= 2 {
-                let first = value.chars().next().unwrap();
-                let last = value.chars().last().unwrap();
-                if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            if let (Some(first), Some(last)) = (value.chars().next(), value.chars().last()) {
+                if value.len() >= 2 && ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
                     value = value[1..value.len() - 1].to_string();
                 }
             }

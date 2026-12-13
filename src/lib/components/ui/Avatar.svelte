@@ -1,9 +1,17 @@
 <script lang="ts" module>
   const avatarMemoryCache = new Map<string, string>();
+  const MAX_AVATAR_CACHE = 256;
 
   export function cacheAvatar(hash: string, dataUrl: string) {
     if (hash && dataUrl) {
-      avatarMemoryCache.set(hash.trim(), dataUrl);
+      const key = hash.trim();
+      if (avatarMemoryCache.has(key)) avatarMemoryCache.delete(key);
+      while (avatarMemoryCache.size >= MAX_AVATAR_CACHE) {
+        const oldest = avatarMemoryCache.keys().next().value;
+        if (oldest === undefined) break;
+        avatarMemoryCache.delete(oldest);
+      }
+      avatarMemoryCache.set(key, dataUrl);
     }
   }
 
@@ -102,7 +110,7 @@
     let cancelled = false;
     identityApi.getAvatar(cleanHash).then((dataUrl) => {
       if (!cancelled && dataUrl) {
-        avatarMemoryCache.set(cleanHash, dataUrl);
+        cacheAvatar(cleanHash, dataUrl);
         resolvedSrc = dataUrl;
         resolveFailed = false;
         publicFallbackStage = 0;

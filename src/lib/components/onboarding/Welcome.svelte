@@ -14,6 +14,7 @@
   import { prefersReducedMotion } from 'svelte/motion';
   import { fly } from 'svelte/transition';
   import { authStore } from '$lib/stores/auth';
+  import { invoke } from '@tauri-apps/api/core';
   import Icon from '$lib/components/ui/Icon.svelte';
   import AppLogo from '$lib/components/ui/AppLogo.svelte';
   import { toastStore } from '$lib/stores/notifications';
@@ -35,6 +36,22 @@
   // Identity exists → only the unlock path is offered; creating a second
   // identity on this device is intentionally blocked by the backend too.
   const hasIdentity = $derived(!!$authStore.identityHint?.hasIdentity);
+
+  // If a keyring-backed account exists, never hide it behind the generic
+  // welcome screen. After sign-out this is the first thing the user sees.
+  let savedLoginChecked = $state(false);
+  $effect(() => {
+    if (savedLoginChecked || step !== 'welcome' || $authStore.isAuthenticated) return;
+    savedLoginChecked = true;
+    void invoke<Array<{ hasSavedPassword: boolean }>>('list_saved_accounts')
+      .then((rows) => {
+        if (rows.some((row) => row.hasSavedPassword)) {
+          unlockMode = 'pass';
+          step = 'unlock';
+        }
+      })
+      .catch(() => {});
+  });
 
   const stepTransition = $derived(
     prefersReducedMotion.current ? { duration: 0, y: 0 } : { duration: 150, y: 8 }

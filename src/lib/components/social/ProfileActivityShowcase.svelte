@@ -1,5 +1,19 @@
-<script lang="ts">
+<script module lang="ts">
   import type { ActivitySummary } from '$lib/api/tauri';
+
+  /** History is independent from a live presence session. */
+  export function hasActivityContent(value: ActivitySummary | null): boolean {
+    return Boolean(
+      value &&
+        (value.recentGames?.length ||
+          value.topGames?.length ||
+          value.recentTracks?.length ||
+          value.topTracks?.length),
+    );
+  }
+</script>
+
+<script lang="ts">
   import ActivityCover from './ActivityCover.svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
 
@@ -33,7 +47,7 @@
   const effectiveFilter = $derived(filter === 'top' && !topAvailable ? 'recent' : filter);
 </script>
 
-{#if hasGames || hasMusic}
+{#if hasActivityContent(summary)}
   <section class="activity-showcase" aria-label="Oyun ve müzik aktivitesi">
     <div class="activity-tabs" role="tablist" aria-label="Aktivite türü">
       <button type="button" class="activity-tab" class:active={activeTab === 'games'} disabled={!hasGames} onclick={() => (selectedTab = 'games')}>

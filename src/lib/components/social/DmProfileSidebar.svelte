@@ -1,15 +1,31 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { onMount } from 'svelte';
   import { uiStore } from '$lib/stores/ui';
   import { friendsStore } from '$lib/stores/friends';
-  import { socialApi, type UserProfileInfo } from '$lib/api/tauri';
+  import { authStore } from '$lib/stores/auth';
+  import { socialApi, type UserProfileInfo, type ActivitySummary } from '$lib/api/tauri';
   import { getProfileGradient } from '$lib/constants/profileGradients';
+  import {
+    localActivity,
+    peerActivity,
+    peerActivitySummaries,
+    initPeerActivityListener,
+    getCachedPeerActivitySummary,
+    cachePeerActivitySummary,
+    fetchActivityArtwork,
+    formatActivityElapsedLong,
+    type LocalActivity,
+  } from '$lib/stores/activity';
+  import { clockSeconds } from '$lib/stores/clock';
   import type { Channel } from '$lib/stores/spaces';
   import Avatar from '../ui/Avatar.svelte';
   import BannerImage from '../ui/BannerImage.svelte';
   import Icon from '../ui/Icon.svelte';
   import LinkifiedText from '../ui/LinkifiedText.svelte';
+  import ActivityCover from './ActivityCover.svelte';
+  import ProfileActivityShowcase, { hasActivityContent } from './ProfileActivityShowcase.svelte';
 
   let { dmChannel }: { dmChannel: Channel } = $props();
 
@@ -36,16 +52,59 @@
   const targetUserId = $derived(dmChannel.peerId || peerFriend?.userId || '');
 
   let fullProfile = $state<UserProfileInfo | null>(null);
+  let activitySummary = $state<ActivitySummary | null>(null);
   let mutualSpacesCount = $state(0);
   let mutualFriendsCount = $state(0);
   let loading = $state(false);
 
+  const isSelf = $derived(Boolean(targetUserId && targetUserId === $authStore.identity?.id));
+  const peerLiveSummary = $derived(targetUserId ? ($peerActivitySummaries.get(targetUserId) ?? null) : null);
+  const shownActivitySummary = $derived(
+    hasActivityContent(peerLiveSummary) ? peerLiveSummary : activitySummary,
+  );
+  const liveActivity = $derived<LocalActivity | null>(
+    isSelf
+      ? ($localActivity ?? $peerActivity.get(targetUserId) ?? null)
+      : (targetUserId ? ($peerActivity.get(targetUserId) ?? null) : null),
+  );
+
+  let resolvedLiveArt = $state<string | null>(null);
+  const liveActivityArt = $derived(liveActivity?.imageUrl || resolvedLiveArt);
+
+  onMount(() => {
+    initPeerActivityListener();
+  });
+
+  $effect(() => {
+    const act = liveActivity;
+    if (!act) {
+      resolvedLiveArt = null;
+      return;
+    }
+    if (act.imageUrl) {
+      resolvedLiveArt = act.imageUrl;
+      return;
+    }
+    let cancelled = false;
+    resolvedLiveArt = null;
+    void fetchActivityArtwork(act).then((url) => {
+      if (!cancelled) resolvedLiveArt = url;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
   $effect(() => {
     const uid = targetUserId;
+    const self = isSelf;
     fullProfile = null;
     mutualSpacesCount = 0;
     mutualFriendsCount = 0;
-    if (!uid) return;
+    if (!uid) {
+      activitySummary = null;
+      return;
+    }
 
     let cancelled = false;
     loading = true;
@@ -67,6 +126,18 @@
     };
     refreshPeer();
 
+    const cachedSummary = self ? null : getCachedPeerActivitySummary(uid);
+    activitySummary = cachedSummary;
+    if (!cachedSummary) {
+      void invoke<ActivitySummary>('get_activity_summary', { userId: uid })
+        .then((summary) => {
+          if (cancelled) return;
+          activitySummary = summary;
+          if (!self) cachePeerActivitySummary(uid, summary);
+        })
+        .catch(() => {});
+    }
+
     let unlistenUser: (() => void) | null = null;
     void listen<{ id?: string; userId?: string; user_id?: string }>('user:updated', (e) => {
       const evId = e.payload?.id ?? e.payload?.userId ?? e.payload?.user_id;
@@ -80,9 +151,23 @@
       else unlistenUser = fn;
     }).catch(() => {});
 
+    let unlistenHist: (() => void) | null = null;
+    void listen('veilanon:activity-history-updated', () => {
+      if (cancelled || !self) return;
+      void invoke<ActivitySummary>('get_activity_summary', { userId: uid })
+        .then((summary) => {
+          if (!cancelled) activitySummary = summary;
+        })
+        .catch(() => {});
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenHist = fn;
+    }).catch(() => {});
+
     return () => {
       cancelled = true;
       unlistenUser?.();
+      unlistenHist?.();
     };
   });
 
@@ -225,6 +310,38 @@
         </button>
       </div>
     </div>
+
+    {#if liveActivity}
+      <div class="veil-dmp-activity-card" class:listening={liveActivity.kind === 'listening'}>
+        <div class="veil-dmp-act-art">
+          <ActivityCover
+            url={liveActivityArt}
+            name={liveActivity.name}
+            kind={liveActivity.kind === 'listening' ? 'music' : 'game'}
+          />
+        </div>
+        <div class="veil-dmp-act-body">
+          <div class="veil-dmp-act-kicker">
+            <span class="veil-dmp-act-dot"></span>
+            {liveActivity.kind === 'listening' ? 'ŞU AN DİNLİYOR' : 'OYNUYOR'}
+          </div>
+          <div class="veil-dmp-act-name" title={liveActivity.name}>{liveActivity.name}</div>
+          {#if liveActivity.detail}
+            <div class="veil-dmp-act-detail" title={liveActivity.detail}>{liveActivity.detail}</div>
+          {/if}
+          <div class="veil-dmp-act-elapsed">
+            <Icon name="clock" size={11} />
+            <span>{formatActivityElapsedLong(liveActivity.startedAt, liveActivity.kind, $clockSeconds)}</span>
+          </div>
+        </div>
+      </div>
+    {/if}
+
+    {#if hasActivityContent(shownActivitySummary)}
+      <div class="veil-dmp-showcase-wrap">
+        <ProfileActivityShowcase summary={shownActivitySummary} />
+      </div>
+    {/if}
   </div>
 
   <!-- Footer CTA -->
@@ -424,6 +541,137 @@
   .veil-dmp-full-btn:hover:not(:disabled) {
     background: var(--veil-bg-overlay);
     color: var(--veil-text-primary);
+  }
+
+  .veil-dmp-activity-card {
+    margin: 12px 16px 0;
+    padding: 10px 12px;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .veil-dmp-act-art {
+    width: 50px;
+    height: 50px;
+    flex-shrink: 0;
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  .veil-dmp-act-art :global(.activity-cover) {
+    width: 100%;
+    height: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 8px;
+  }
+
+  .veil-dmp-act-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .veil-dmp-act-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 9.5px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: #10b981;
+  }
+
+  .veil-dmp-activity-card.listening .veil-dmp-act-kicker {
+    color: #0ea5e9;
+  }
+
+  .veil-dmp-act-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: currentColor;
+  }
+
+  .veil-dmp-act-name {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--veil-text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .veil-dmp-act-detail,
+  .veil-dmp-act-elapsed {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--veil-text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .veil-dmp-showcase-wrap {
+    margin: 12px 16px 0;
+    padding: 10px 12px;
+    background: var(--veil-bg-surface);
+    border: 1px solid var(--veil-border);
+    border-radius: 10px;
+    color: var(--veil-text-primary);
+  }
+
+  .veil-dmp-showcase-wrap :global(.activity-showcase) {
+    margin-top: 0;
+  }
+
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-activity-card,
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-showcase-wrap {
+    background: rgba(12, 16, 24, 0.56);
+    border-color: rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(10px);
+    color: #e4e4e7;
+  }
+
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-act-name {
+    color: #f8fafc;
+  }
+
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-act-detail,
+  .veil-dm-profile-sidebar.has-gradient .veil-dmp-act-elapsed {
+    color: rgba(241, 245, 249, 0.82);
+  }
+
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-activity-card,
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-showcase-wrap {
+    background: rgba(255, 255, 255, 0.62);
+    border-color: rgba(17, 24, 39, 0.14);
+    color: #111827;
+  }
+
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-act-name {
+    color: #111827;
+  }
+
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-act-detail,
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-act-elapsed {
+    color: #374151;
+  }
+
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-act-kicker {
+    color: #047857;
+  }
+
+  .veil-dm-profile-sidebar.tone-light .veil-dmp-activity-card.listening .veil-dmp-act-kicker {
+    color: #0369a1;
   }
 
   .veil-dmp-full-btn:disabled {

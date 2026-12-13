@@ -45,6 +45,8 @@ impl Database {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "cache_size", -32000i32)?; // 32MB cache
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64); // 128MB mmap (best-effort)
 
         info!("Database opened at {:?}", path);
         Ok(Self { conn: Mutex::new(conn) })
@@ -764,8 +766,47 @@ mod tests {
             assert_eq!(count, 0, "table {table} still holds rows after reset");
         }
 
-        // The guard keeps a lazy table absent instead of failing the wipe.
+        // The guard keeps a lazy/absent table absent instead of failing the wipe.
+        assert!(!db.table_exists("message_sync_state").unwrap());
+        db.execute("DROP TABLE mls_local_key_packages", []).unwrap();
         assert!(!db.table_exists("mls_local_key_packages").unwrap());
         assert_eq!(db.wipe_user_tables().unwrap(), 0);
+    }
+
+    #[test]
+    fn migration_0023_indexes_avoid_full_table_scans() {
+        let dir = std::env::temp_dir().join(format!("ldchat_idx_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let db = Database::open(&path).unwrap();
+        db.run_migrations().unwrap();
+
+        let queries = [
+            "EXPLAIN QUERY PLAN SELECT DISTINCT channel_id FROM messages WHERE status = 'waiting_key' AND crypto_meta = 'mls_pending'",
+            "EXPLAIN QUERY PLAN SELECT id FROM channels WHERE space_id = 's1' ORDER BY position ASC",
+            "EXPLAIN QUERY PLAN SELECT id FROM roles WHERE space_id = 's1' ORDER BY position DESC",
+            "EXPLAIN QUERY PLAN SELECT id FROM user_profiles WHERE username = 'alice'",
+            "EXPLAIN QUERY PLAN SELECT name FROM activity_games ORDER BY total_seconds DESC LIMIT 10",
+            "EXPLAIN QUERY PLAN SELECT name FROM activity_games ORDER BY last_played_at DESC LIMIT 10",
+            "EXPLAIN QUERY PLAN SELECT id FROM offline_queue WHERE next_retry_at IS NULL OR next_retry_at <= 1000 ORDER BY queued_at ASC LIMIT 25",
+        ];
+
+        for q in queries {
+            let details: Vec<String> = db
+                .query_map(q, [], |r| r.get::<_, String>(3))
+                .unwrap();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("USING INDEX") || joined.contains("USING COVERING INDEX"),
+                "Expected index usage for `{q}`, got: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "Unexpected TEMP B-TREE sort for `{q}`: {joined}"
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

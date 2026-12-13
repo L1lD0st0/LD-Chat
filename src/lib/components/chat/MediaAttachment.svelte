@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
   import { fileApi } from '$lib/api/tauri';
   import { save } from '@tauri-apps/plugin-dialog';
   import { toastStore } from '$lib/stores/notifications';
@@ -24,9 +25,12 @@
   let error = $state(false);
   let manualLoadRequested = $state(false);
   let loadStarted = false;
+  let pendingKeyRetry = false;
+  let lastLoadedFileId = '';
   let unmounted = false;
   let lightboxOpen = $state(false);
   let downloading = $state(false);
+  const ATTACHMENT_FETCH_TIMEOUT_MS = 35_000;
 
   // ── Audio player state ───────────────────────────────────────────────────
   let audioEl = $state<HTMLAudioElement | null>(null);
@@ -217,14 +221,45 @@
     }
   }
 
+  function revokeBlobUrl() {
+    if (blobUrl) {
+      URL.revokeObjectURL(blobUrl);
+      blobUrl = null;
+    }
+  }
+
+  function retryPreview() {
+    revokeBlobUrl();
+    loadStarted = false;
+    pendingKeyRetry = false;
+    error = false;
+    dataUrl = null;
+    startLoadAttachment();
+  }
+
+  function fetchWithTimeout(fileId: string): Promise<string> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      fileApi.getDataUrl(fileId),
+      new Promise<string>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('attachment_timeout')), ATTACHMENT_FETCH_TIMEOUT_MS);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
   function startLoadAttachment() {
-    if (loadStarted || unmounted || !attachment.fileId) return;
+    const fileId = attachment.fileId;
+    if (loadStarted || unmounted || !fileId) return;
     loadStarted = true;
     loading = true;
     error = false;
-    fileApi.getDataUrl(attachment.fileId)
+    fetchWithTimeout(fileId)
       .then((url) => {
-        if (!unmounted && url) {
+        if (unmounted || attachment.fileId !== fileId) return;
+        if (url) {
+          revokeBlobUrl();
           dataUrl = url;
           loading = false;
           const blob = createBlobFromDataUrl(url);
@@ -234,32 +269,61 @@
           if (mime === 'audio' || url.startsWith('data:audio/') || attachment.mimeTypeHint?.startsWith('audio/')) {
             void decodeAudioDurationAndPeaks(url);
           }
-        } else if (!unmounted) {
+        } else {
           loading = false;
         }
       })
       .catch(() => {
-        if (!unmounted) {
-          error = true;
-          loading = false;
+        if (unmounted || attachment.fileId !== fileId) return;
+        if (pendingKeyRetry) {
+          pendingKeyRetry = false;
+          loadStarted = false;
+          startLoadAttachment();
+          return;
         }
+        error = true;
+        loading = false;
       });
   }
 
   $effect(() => {
+    const fid = attachment.fileId;
+    if (fid !== lastLoadedFileId) {
+      lastLoadedFileId = fid;
+      revokeBlobUrl();
+      loadStarted = false;
+      pendingKeyRetry = false;
+      dataUrl = null;
+      error = false;
+      loading = false;
+    }
     const shouldAuto = $privacySettingsStore.loaded && $privacySettingsStore.autoDownloadMedia;
-    if ((shouldAuto || manualLoadRequested) && !loadStarted) {
+    if ((shouldAuto || manualLoadRequested) && !loadStarted && fid) {
       startLoadAttachment();
     }
   });
 
   onMount(() => {
+    let unlisten: (() => void) | undefined;
+    listen<{ fileIds?: string[] }>('veilanon:attachment-keys-updated', (event) => {
+      if (unmounted) return;
+      const ids = event.payload?.fileIds ?? [];
+      if (!ids.includes(attachment.fileId)) return;
+      if (loading) {
+        pendingKeyRetry = true;
+      } else if (error || !dataUrl) {
+        retryPreview();
+      }
+    })
+      .then((fn) => {
+        if (unmounted) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
     return () => {
       unmounted = true;
-      if (blobUrl) {
-        URL.revokeObjectURL(blobUrl);
-        blobUrl = null;
-      }
+      unlisten?.();
+      revokeBlobUrl();
     };
   });
 
@@ -462,7 +526,7 @@
   {#if loading || (!$privacySettingsStore.loaded && !manualLoadRequested)}
     <div class="veil-media-skeleton">
       <div class="veil-spinner veil-spinner-sm"></div>
-      <span>Dosya şifresi çözülüyor…</span>
+      <span>{$privacySettingsStore.loaded ? 'Dosya şifresi çözülüyor…' : 'Yükleniyor…'}</span>
     </div>
   {:else if !dataUrl && !error && !manualLoadRequested && $privacySettingsStore.loaded && !$privacySettingsStore.autoDownloadMedia}
     <div class="veil-file-card">
@@ -491,12 +555,17 @@
       </div>
       <div class="veil-file-info">
         <span class="veil-file-name">{displayFileName}</span>
-        <span class="veil-file-size">{formatBytes(attachment.sizeBytes)}</span>
+        <span class="veil-file-size">Önizleme yüklenemedi.</span>
       </div>
-      <button class="btn btn-secondary btn-sm" onclick={handleDownload} disabled={downloading}>
-        <Icon name="download" size={14} />
-        {downloading ? 'İndiriliyor…' : 'İndir'}
-      </button>
+      <div style="display:flex;gap:6px;flex-shrink:0;">
+        <button class="btn btn-primary btn-sm" type="button" onclick={retryPreview}>
+          Önizlemeyi tekrar dene
+        </button>
+        <button class="btn btn-secondary btn-sm" onclick={handleDownload} disabled={downloading}>
+          <Icon name="download" size={14} />
+          {downloading ? 'İndiriliyor…' : 'İndir'}
+        </button>
+      </div>
     </div>
   {:else if mime === 'image'}
     <!-- ── Image ────────────────────────────────────────────────────────── -->

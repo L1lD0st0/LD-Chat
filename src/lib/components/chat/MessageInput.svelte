@@ -42,7 +42,7 @@
   let pickerOpen = $state(false);
   let gifPickerOpen = $state(false);
   let uploadMenuOpen = $state(false);
-  let pendingFiles = $state<Array<{ name: string; fileId: string; r2Key: string; sizeBytes: number; mimeTypeHint: string | null; contentKeyCiphertext?: string | null }>>([]);
+  let pendingFiles = $state<Array<{ name: string; fileId: string; r2Key: string; sizeBytes: number; mimeTypeHint: string | null }>>([]);
   let uploading = $state(false);
 
   // ── Eğik çizgi komut menüsü ──────────────────────────────────────────────
@@ -454,7 +454,7 @@
         fileId: f.fileId,
         r2Key: f.r2Key,
         sizeBytes: f.sizeBytes,
-        contentKeyCiphertext: f.contentKeyCiphertext ?? null,
+        contentKeyCiphertext: null,
         mimeTypeHint: f.mimeTypeHint,
         fileName: f.name,
       }));
@@ -636,7 +636,8 @@
         const arrayBuf = await imgFile.arrayBuffer();
         const bytes = new Uint8Array(arrayBuf);
         const fileName = imgFile.name || `clipboard-${Date.now()}.png`;
-        const info = await fileApi.uploadBytes({ bytes, channelId });
+        const mimeTypeHint = inferMime(fileName) || imgFile.type || 'image/png';
+        const info = await fileApi.uploadBytes({ bytes, channelId, fileName, mimeTypeHint });
         pendingFiles = [
           ...pendingFiles,
           {
@@ -644,8 +645,7 @@
             fileId: info.fileId,
             r2Key: info.r2Key ?? '',
             sizeBytes: info.sizeBytes,
-            mimeTypeHint: inferMime(fileName) || imgFile.type || 'image/png',
-            contentKeyCiphertext: info.contentKeyCiphertext ?? null,
+            mimeTypeHint,
           },
         ];
         syncDraft();
@@ -709,7 +709,8 @@
       for (const path of paths) {
         const fileName = path.split(/[\\/]/).pop() ?? 'dosya';
         try {
-          const info = await fileApi.upload({ path, channelId });
+          const mimeTypeHint = inferMime(fileName);
+          const info = await fileApi.upload({ path, channelId, fileName, mimeTypeHint });
           pendingFiles = [
             ...pendingFiles,
             {
@@ -717,8 +718,7 @@
               fileId: info.fileId,
               r2Key: info.r2Key ?? '',
               sizeBytes: info.sizeBytes,
-              mimeTypeHint: inferMime(fileName),
-              contentKeyCiphertext: info.contentKeyCiphertext ?? null,
+              mimeTypeHint,
             },
           ];
           uploadedCount++;
@@ -759,8 +759,9 @@
         try {
           const p = (f as File & { path?: string }).path;
           if (p && typeof p === 'string' && p.length > 0) {
-            const info = await fileApi.upload({ path: p, channelId });
             const fileName = p.split(/[\\/]/).pop() ?? f.name ?? 'dosya';
+            const mimeTypeHint = inferMime(fileName) || f.type || null;
+            const info = await fileApi.upload({ path: p, channelId, fileName, mimeTypeHint });
             pendingFiles = [
               ...pendingFiles,
               {
@@ -768,15 +769,15 @@
                 fileId: info.fileId,
                 r2Key: info.r2Key ?? '',
                 sizeBytes: info.sizeBytes,
-                mimeTypeHint: inferMime(fileName) || f.type || null,
-                contentKeyCiphertext: info.contentKeyCiphertext ?? null,
+                mimeTypeHint,
               },
             ];
           } else {
             const arrayBuf = await f.arrayBuffer();
             const bytes = new Uint8Array(arrayBuf);
             const fileName = f.name || `dosya-${Date.now()}`;
-            const info = await fileApi.uploadBytes({ bytes, channelId });
+            const mimeTypeHint = inferMime(fileName) || f.type || null;
+            const info = await fileApi.uploadBytes({ bytes, channelId, fileName, mimeTypeHint });
             pendingFiles = [
               ...pendingFiles,
               {
@@ -784,8 +785,7 @@
                 fileId: info.fileId,
                 r2Key: info.r2Key ?? '',
                 sizeBytes: info.sizeBytes,
-                mimeTypeHint: inferMime(fileName) || f.type || null,
-                contentKeyCiphertext: info.contentKeyCiphertext ?? null,
+                mimeTypeHint,
               },
             ];
           }
@@ -839,7 +839,7 @@
           const bytes = new Uint8Array(arrayBuf);
           const ext = mimeType.includes('webm') ? 'webm' : mimeType.includes('mp4') ? 'mp4' : 'ogg';
           const fileName = `ses-kaydi-${Date.now()}.${ext}`;
-          const info = await fileApi.uploadBytes({ bytes, channelId });
+          const info = await fileApi.uploadBytes({ bytes, channelId, fileName, mimeTypeHint: mimeType });
           pendingFiles = [
             ...pendingFiles,
             {
@@ -848,7 +848,6 @@
               r2Key: info.r2Key ?? '',
               sizeBytes: info.sizeBytes,
               mimeTypeHint: mimeType,
-              contentKeyCiphertext: info.contentKeyCiphertext ?? null,
             },
           ];
           syncDraft();

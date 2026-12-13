@@ -174,10 +174,8 @@ fn read_dotenv_runtime(aliases: &[String]) -> Option<String> {
                                 v = val_part.trim().to_string();
                             }
                         }
-                        if v.len() >= 2 {
-                            let first = v.chars().next().unwrap();
-                            let last = v.chars().last().unwrap();
-                            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                        if let (Some(first), Some(last)) = (v.chars().next(), v.chars().last()) {
+                            if v.len() >= 2 && ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
                                 v = v[1..v.len() - 1].to_string();
                             }
                         }

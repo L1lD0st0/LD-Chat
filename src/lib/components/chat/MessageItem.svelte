@@ -182,6 +182,7 @@
   import { COMMON_EMOJI, isEmoji } from '$lib/utils/emoji';
   import { handleEscape } from '$lib/utils/accessibility';
   import { copyText } from '$lib/utils/clipboard';
+  import { openExternalUrl } from '$lib/utils/openExternal';
   import { isMentionForMe } from '$lib/utils/mentions';
   import { memberApi } from '$lib/api/tauri';
   import { isDevMode } from '$lib/utils/devMode';
@@ -1068,6 +1069,10 @@
                   href={botEmbed.authorUrl}
                   target="_blank"
                   rel="noreferrer noopener"
+                  onclick={(e) => {
+                    e.preventDefault();
+                    if (botEmbed.authorUrl) void openExternalUrl(botEmbed.authorUrl);
+                  }}
                 >{botEmbed.authorName}</a>
               {:else}
                 <span class="veil-embed-author-name">{botEmbed.authorName}</span>
@@ -1232,11 +1237,18 @@
 
     <!-- Attachments (Images, Videos, Audio, Files) -->
     {#if !isDeleted && (message.attachments as Attachment[] | undefined)?.length}
-      <div class="veil-message-attachments" role="group" aria-label="Ekler">
-        {#each (message.attachments as Attachment[]) as att (att.fileId)}
-          <MediaAttachment attachment={att} />
-        {/each}
-      </div>
+      {#if (message.status === 'locked' || message.status === 'waiting_key') && !isBotAuthor}
+        <div class="veil-message-locked-att" role="status">
+          <Icon name="lock" size={14} />
+          <span>Şifreli ek — anahtar bekleniyor…</span>
+        </div>
+      {:else}
+        <div class="veil-message-attachments" role="group" aria-label="Ekler">
+          {#each (message.attachments as Attachment[]) as att (att.fileId)}
+            <MediaAttachment attachment={att} />
+          {/each}
+        </div>
+      {/if}
     {/if}
 
     <!-- Reactions -->
@@ -1380,6 +1392,18 @@
     color: var(--veil-text-muted);
     font-style: italic;
     font-size: 13px;
+  }
+  .veil-message-locked-att {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    border: 1px dashed var(--veil-border-default);
+    background: var(--veil-bg-overlay);
+    color: var(--veil-text-muted);
+    font-size: 12px;
   }
   .veil-message-delivery {
     display: inline-flex;

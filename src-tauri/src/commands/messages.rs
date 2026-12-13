@@ -30,6 +30,7 @@ pub(crate) const MLS_IV_PLACEHOLDER: &str = "mls";
 /// Local-only marker: the row holds plaintext encrypted with the deterministic
 /// channel key and is waiting for its MLS group before the real send.
 const MLS_PENDING_META: &str = "mls_pending";
+const ATTACH_ENVELOPE_V1: &str = "ldchat-attach-v1";
 
 /// Hard cap for the remote delivery stage (including channel/membership repair
 /// requests). The HTTP client itself is already capped at 10 s per request; this
@@ -652,6 +653,20 @@ fn dm_failure_needs_rebuild(
     behind.is_none() && (same_chain || peer_restart)
 }
 
+fn populate_attachment_names(
+    db: &crate::db::Database,
+    db_key: Option<&[u8; 32]>,
+    attachments: &mut [AttachmentRef],
+) {
+    for attachment in attachments {
+        attachment.content_key_ciphertext = None;
+        if attachment.file_name.is_none() {
+            attachment.file_name =
+                super::files::stored_attachment_name(db, db_key, &attachment.file_id.to_string());
+        }
+    }
+}
+
 fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> MessageResponse {    MessageResponse {
         id: msg.id.to_string(),
         channel_id: msg.channel_id.to_string(),
@@ -668,7 +683,15 @@ fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> 
         reply_to_id: msg.reply_to_id.map(|id| id.to_string()),
         pinned: msg.pinned,
         reactions: msg.reactions.clone(),
-        attachments: msg.attachments.clone(),
+        attachments: {
+            let mut attachments = sanitize_local_attachments(&msg.attachments);
+            for attachment in &mut attachments {
+                if attachment.file_name.is_none() {
+                    attachment.file_name = super::files::cached_attachment_name(&attachment.file_id.to_string());
+                }
+            }
+            attachments
+        },
         edited_at: msg.edited_at.map(|dt| dt.timestamp()),
         created_at: msg.created_at.timestamp(),
         deleted_at: msg.deleted_at.map(|dt| dt.timestamp()),
@@ -1066,12 +1089,47 @@ async fn decrypt_batch(
     }
 
     let mut responses = Vec::with_capacity(messages.len());
+    let mut pending_persist: Vec<(
+        String,
+        String,
+        String,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        Option<String>,
+        Option<String>,
+    )> = Vec::new();
     let db_guard = state.db.read().await;
     let mut sender_cache: std::collections::HashMap<Uuid, SenderInfo> = std::collections::HashMap::new();
     for (i, msg) in messages.iter().enumerate() {
-        let content_str = decrypted[i].take();
+        let content_str = decrypted[i].take().map(|raw| {
+            match unpack_envelope(&raw) {
+                Some((text, keys)) => {
+                    for (file_id, key, nonce, file_name) in keys {
+                        super::files::cache_attachment_key(&file_id.to_string(), key.clone(), nonce.clone());
+                        if let Some(ref name) = file_name {
+                            super::files::cache_attachment_name(&file_id.to_string(), name);
+                        }
+                        if let Some(att) = msg.attachments.iter().find(|a| a.file_id == file_id) {
+                            pending_persist.push((
+                                file_id.to_string(),
+                                msg.channel_id.to_string(),
+                                att.r2_key.clone(),
+                                att.size_bytes as i64,
+                                key,
+                                nonce,
+                                file_name,
+                                att.mime_type_hint.clone(),
+                            ));
+                        }
+                    }
+                    text
+                }
+                None => raw,
+            }
+        });
         let is_plaintext = plaintext_rows.get(i).copied().unwrap_or(false);
-        let locked = !is_plaintext && content_str.is_none() && msg.attachments.is_empty();
+        let locked = !is_plaintext && content_str.is_none();
         // Local-only rows must never be rewritten as `locked` placeholders: a
         // failed send stays failed (retryable) and queued/waiting rows keep
         // their state. Only server-confirmed rows may become locked.
@@ -1116,6 +1174,7 @@ async fn decrypt_batch(
             .clone();
         let sender_is_bot = sender.is_bot;
         let mut response = response_from_message(msg, content_str.clone().unwrap_or_default(), sender);
+        populate_attachment_names(&db_guard, Some(&db_key), &mut response.attachments);
         if is_plaintext {
             // Only verified bot accounts may display the BOT badge or rich bot
             // embeds/interactive components; unverified plaintext rows never get
@@ -1145,6 +1204,29 @@ async fn decrypt_batch(
         responses.push(response);
     }
     drop(db_guard);
+
+    if !pending_persist.is_empty() {
+        let mut file_ids: Vec<String> = Vec::with_capacity(pending_persist.len());
+        for (file_id, ch_id, r2_key, size, key, nonce, file_name, mime_hint) in pending_persist {
+            file_ids.push(file_id.clone());
+            super::files::persist_attachment_metadata(
+                state,
+                &file_id,
+                &ch_id,
+                &r2_key,
+                size,
+                &key,
+                &nonce,
+                file_name.as_deref(),
+                mime_hint.as_deref(),
+            )
+            .await;
+        }
+        let _ = state.app.emit(
+            "veilanon:attachment-keys-updated",
+            serde_json::json!({ "fileIds": file_ids }),
+        );
+    }
 
     // A rebuilt session is authoritative: saving the pre-reset state over it
     // would re-poison the conversation. A reset whose rebuild failed must not
@@ -1264,6 +1346,119 @@ fn http_status_of(e: &VeilError) -> u16 {
 /// Wire payload for the `messages` table. `ciphertext`/`iv`/`crypto_meta` are
 /// parameters so the waiting-key flush can send the re-encrypted values without
 /// mutating the in-memory row.
+/// Attachment keys travel inside the E2EE-encrypted plaintext envelope; the
+/// server row only carries non-sensitive references.
+pub(crate) fn sanitize_attachments(attachments: &[AttachmentRef]) -> serde_json::Value {
+    serde_json::Value::Array(
+        attachments
+            .iter()
+            .map(|a| {
+                serde_json::json!({
+                    "fileId": a.file_id.to_string(),
+                    "r2Key": a.r2_key,
+                    "sizeBytes": a.size_bytes,
+                    "contentKeyCiphertext": null,
+                    "mimeTypeHint": a.mime_type_hint,
+                    "fileName": null,
+                    "encryptedKeyInPayload": true,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn sanitize_local_attachments(attachments: &[AttachmentRef]) -> Vec<AttachmentRef> {
+    attachments
+        .iter()
+        .map(|a| AttachmentRef {
+            file_id: a.file_id,
+            r2_key: a.r2_key.clone(),
+            size_bytes: a.size_bytes,
+            content_key_ciphertext: None,
+            mime_type_hint: a.mime_type_hint.clone(),
+            file_name: a.file_name.clone(),
+        })
+        .collect()
+}
+
+fn envelope_plaintext_with_db(
+    db: Option<&crate::db::Database>,
+    db_key: Option<&[u8; 32]>,
+    content: &str,
+    attachments: &[AttachmentRef],
+) -> Vec<u8> {
+    if attachments.is_empty() {
+        return content.as_bytes().to_vec();
+    }
+    let atts: Vec<serde_json::Value> = attachments
+        .iter()
+        .map(|a| {
+            let fid = a.file_id.to_string();
+            let (inline_k, inline_n) = a
+                .content_key_ciphertext
+                .as_deref()
+                .and_then(|s| s.split_once(':'))
+                .map(|(k, n)| (k.to_string(), n.to_string()))
+                .unwrap_or_default();
+            let (key_b64, nonce_b64, stored_name) = if !inline_k.is_empty() && !inline_n.is_empty() {
+                (inline_k, inline_n, a.file_name.clone())
+            } else if let (Some(database), Some(k)) = (db, db_key) {
+                match super::files::load_attachment_secret(database, k, &fid) {
+                    Some((key, nonce, found_name, _)) => (
+                        B64.encode(&key),
+                        B64.encode(&nonce),
+                        a.file_name.clone().or(found_name),
+                    ),
+                    None => (String::new(), String::new(), a.file_name.clone()),
+                }
+            } else {
+                (String::new(), String::new(), a.file_name.clone())
+            };
+            serde_json::json!({
+                "fileId": fid,
+                "key": key_b64,
+                "nonce": nonce_b64,
+                "fileName": stored_name,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({ "v": ATTACH_ENVELOPE_V1, "text": content, "att": atts }))
+        .unwrap_or_else(|_| content.as_bytes().to_vec())
+}
+
+#[cfg(test)]
+fn envelope_plaintext(content: &str, attachments: &[AttachmentRef]) -> Vec<u8> {
+    envelope_plaintext_with_db(None, None, content, attachments)
+}
+
+#[cfg(test)]
+fn outbound_plaintext(input: &SendMessageInput) -> Vec<u8> {
+    envelope_plaintext(&input.content, &input.attachments)
+}
+
+fn unpack_envelope(content: &str) -> Option<(String, Vec<(Uuid, Vec<u8>, Vec<u8>, Option<String>)>)> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    if value.get("v").and_then(|v| v.as_str()) != Some(ATTACH_ENVELOPE_V1) {
+        return None;
+    }
+    let text = value
+        .get("text")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mut keys = Vec::new();
+    if let Some(arr) = value.get("att").and_then(|a| a.as_array()) {
+        for item in arr {
+            let file_id = item.get("fileId").and_then(|s| s.as_str()).and_then(|s| Uuid::parse_str(s).ok())?;
+            let key = item.get("key").and_then(|s| s.as_str()).and_then(|s| B64.decode(s).ok())?;
+            let nonce = item.get("nonce").and_then(|s| s.as_str()).and_then(|s| B64.decode(s).ok())?;
+            let file_name = item.get("fileName").and_then(|s| s.as_str()).map(str::to_string);
+            keys.push((file_id, key, nonce, file_name));
+        }
+    }
+    Some((text, keys))
+}
+
 fn message_payload(
     message: &Message,
     ciphertext: &str,
@@ -1289,7 +1484,7 @@ fn message_payload(
         },
         "reply_to_id": message.reply_to_id.map(|r| r.to_string()),
         "pinned": message.pinned,
-        "attachments": message.attachments,
+        "attachments": sanitize_attachments(&message.attachments),
         "schema_version": 1,
         "client_created_at": message.created_at.to_rfc3339(),
         "disappears_at": message.disappears_at.map(|dt| dt.to_rfc3339()),
@@ -1552,6 +1747,16 @@ enum WaitingReason {
 /// this helper are bounded: the MLS sync in `encrypt_channel_message` uses the
 /// 8 s wrapper, and the DM ratchet path only performs cached-key lookups plus a
 /// bounded Supabase refresh.
+fn encrypt_mls_pending_local(
+    db_key: &[u8; 32],
+    message_id: &Uuid,
+    payload: &[u8],
+) -> VeilResult<(String, String)> {
+    let msg_key = derive_message_key(db_key, message_id)?;
+    let (ct, nonce) = encrypt_aes_gcm(&msg_key, payload)?;
+    Ok((B64.encode(&ct), B64.encode(&nonce)))
+}
+
 async fn encrypt_outbound(
     state: &AppState,
     channel_id: &Uuid,
@@ -1560,8 +1765,13 @@ async fn encrypt_outbound(
     is_dm: bool,
     is_e2ee: bool,
 ) -> VeilResult<OutboundEncryption> {
+    let db_key = state.get_db_key().await;
+    let payload_bytes = {
+        let db = state.db.read().await;
+        envelope_plaintext_with_db(Some(&db), db_key.as_ref(), &input.content, &input.attachments)
+    };
     if is_dm {
-        match ratchet_encrypt(state, channel_id, message_id, input.content.as_bytes()).await {
+        match ratchet_encrypt(state, channel_id, message_id, &payload_bytes).await {
             Ok((ct, nonce, meta)) => Ok(OutboundEncryption::Ready {
                 ciphertext: ct,
                 iv: nonce,
@@ -1582,25 +1792,25 @@ async fn encrypt_outbound(
             Err(e) => Err(e),
         }
     } else if is_e2ee {
-        match super::mls::encrypt_channel_message(state, channel_id, message_id, &input.content).await
+        match super::mls::encrypt_channel_message(state, channel_id, message_id, &String::from_utf8_lossy(&payload_bytes)).await
         {
             Ok(ct) => Ok(OutboundEncryption::Ready {
                 ciphertext: B64.encode(&ct),
                 iv: MLS_IV_PLACEHOLDER.to_string(),
                 crypto_meta: Some("mls".to_string()),
             }),
-            // No MLS group yet: keep the message locally (channel-key ciphertext,
-            // flushable) and report `waiting_key` instead of a hard failure.
+            // No MLS group yet: keep the message locally encrypted with user's private
+            // `db_key` (flushable once handshake completes) and report `waiting_key`.
             Err(e) if is_mls_pending(&e) => {
                 warn!(
                     "MLS_PENDING_SEND channel={} message={} action=queued_local",
                     channel_id, message_id
                 );
-                let msg_key = derive_channel_message_key(channel_id, message_id)?;
-                let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
+                let dk = db_key.ok_or(VeilError::Unauthenticated)?;
+                let (ciphertext, iv) = encrypt_mls_pending_local(&dk, message_id, &payload_bytes)?;
                 Ok(OutboundEncryption::MlsWaiting {
-                    ciphertext: B64.encode(&ct),
-                    iv: B64.encode(&nonce),
+                    ciphertext,
+                    iv,
                     crypto_meta: Some(MLS_PENDING_META.to_string()),
                 })
             }
@@ -1614,12 +1824,24 @@ async fn encrypt_outbound(
         }
     } else {
         let msg_key = derive_channel_message_key(channel_id, message_id)?;
-        let (ct, nonce) = encrypt_aes_gcm(&msg_key, input.content.as_bytes())?;
+        let (ct, nonce) = encrypt_aes_gcm(&msg_key, &payload_bytes)?;
         Ok(OutboundEncryption::Ready {
             ciphertext: B64.encode(&ct),
             iv: B64.encode(&nonce),
             crypto_meta: None,
         })
+    }
+}
+
+fn msg_type_wire_str(t: &MessageType) -> &'static str {
+    match t {
+        MessageType::File => "file",
+        MessageType::Image => "image",
+        MessageType::Video => "video",
+        MessageType::Audio => "audio",
+        MessageType::System => "system",
+        MessageType::Call => "call",
+        MessageType::Text => "text",
     }
 }
 
@@ -1629,14 +1851,19 @@ async fn build_send_response(
     identity: &crate::models::user::Identity,
     input: &SendMessageInput,
     message_id: &Uuid,
+    msg_type: &MessageType,
     status: &str,
     created_at: i64,
     disappears_at: Option<i64>,
 ) -> MessageResponse {
     let channel_uuid = Uuid::parse_str(&input.channel_id).unwrap_or_default();
-    let sender = {
+    let db_key = state.get_db_key().await;
+    let (sender, attachments) = {
         let db = state.db.read().await;
-        resolve_sender_info(&db, &channel_uuid, &identity.id, Some(identity))
+        let sender = resolve_sender_info(&db, &channel_uuid, &identity.id, Some(identity));
+        let mut atts = sanitize_local_attachments(&input.attachments);
+        populate_attachment_names(&db, db_key.as_ref(), &mut atts);
+        (sender, atts)
     };
     MessageResponse {
         id: message_id.to_string(),
@@ -1649,12 +1876,12 @@ async fn build_send_response(
         content: Some(input.content.clone()),
         embed: None,
         components: None,
-        message_type: "text".into(),
+        message_type: msg_type_wire_str(msg_type).into(),
         status: status.into(),
         reply_to_id: input.reply_to_id.clone(),
         pinned: false,
         reactions: Vec::new(),
-        attachments: input.attachments.clone(),
+        attachments,
         edited_at: None,
         created_at,
         deleted_at: None,
@@ -1789,6 +2016,21 @@ pub async fn send_message(
         }
     }
 
+    let sanitized_attachments = sanitize_local_attachments(&input.attachments);
+    if !sanitized_attachments.is_empty() {
+        let db_key = state.get_db_key().await;
+        let db = state.db.read().await;
+        for att in &sanitized_attachments {
+            super::files::update_attachment_display_meta(
+                &db,
+                db_key.as_ref(),
+                &att.file_id.to_string(),
+                att.file_name.as_deref(),
+                att.mime_type_hint.as_deref(),
+            );
+        }
+    }
+
     let mut message = Message {
         id: message_id,
         channel_id,
@@ -1798,12 +2040,12 @@ pub async fn send_message(
         ciphertext: reuse_existing_dm_cipher.as_ref().map(|c| c.0.clone()).unwrap_or_default(),
         iv: reuse_existing_dm_cipher.as_ref().map(|c| c.1.clone()).unwrap_or_default(),
         crypto_meta: reuse_existing_dm_cipher.as_ref().and_then(|c| c.2.clone()),
-        message_type: msg_type,
+        message_type: msg_type.clone(),
         status: MessageStatus::Sending,
         reply_to_id,
         pinned: false,
         reactions: Vec::new(),
-        attachments: input.attachments.clone(),
+        attachments: sanitized_attachments.clone(),
         edited_at: None,
         created_at,
         deleted_at: None,
@@ -1899,9 +2141,9 @@ pub async fn send_message(
                     &channel_id,
                     &peer_id,
                     &input.content,
-                    "text",
+                    msg_type_wire_str(&msg_type),
                     reply_uuid.as_ref(),
-                    &input.attachments,
+                    &sanitized_attachments,
                     disappears_ts,
                     db_key.as_ref(),
                 ) {
@@ -1986,6 +2228,7 @@ pub async fn send_message(
             &identity,
             &input,
             &message_id,
+            &msg_type,
             "waiting_key",
             created_at.timestamp(),
             disappears_at.map(|dt| dt.timestamp()),
@@ -2131,6 +2374,7 @@ pub async fn send_message(
         &identity,
         &input,
         &message_id,
+        &msg_type,
         status,
         created_at.timestamp(),
         disappears_at.map(|dt| dt.timestamp()),
@@ -2272,7 +2516,26 @@ pub async fn load_messages(
 fn decrypt_message_content(db_key: &[u8; 32], msg: &Message) -> Option<String> {
     let ciphertext = B64.decode(&msg.ciphertext).ok()?;
     let nonce = B64.decode(&msg.iv).ok()?;
-    // 1. Try space channel key: derived from channel_id + msg.id (shared by all participants)
+    if msg.crypto_meta.as_deref() == Some(MLS_PENDING_META) {
+        // 1. Primary path: local pending MLS queue rows are protected with user's `db_key`.
+        if let Ok(key) = derive_message_key(db_key, &msg.id) {
+            if let Ok(plaintext) = decrypt_aes_gcm(&key, &ciphertext, &nonce) {
+                if let Ok(str_val) = String::from_utf8(plaintext) {
+                    return Some(str_val);
+                }
+            }
+        }
+        // 2. Legacy fallback for pre-upgrade `mls_pending` rows encrypted with channel UUID key.
+        if let Ok(chan_key) = derive_channel_message_key(&msg.channel_id, &msg.id) {
+            if let Ok(plaintext) = decrypt_aes_gcm(&chan_key, &ciphertext, &nonce) {
+                if let Ok(str_val) = String::from_utf8(plaintext) {
+                    return Some(str_val);
+                }
+            }
+        }
+        return None;
+    }
+    // Non-E2EE channel rows: try shared channel key first, then local db_key.
     if let Ok(chan_key) = derive_channel_message_key(&msg.channel_id, &msg.id) {
         if let Ok(plaintext) = decrypt_aes_gcm(&chan_key, &ciphertext, &nonce) {
             if let Ok(str_val) = String::from_utf8(plaintext) {
@@ -2280,7 +2543,6 @@ fn decrypt_message_content(db_key: &[u8; 32], msg: &Message) -> Option<String> {
             }
         }
     }
-    // 2. Fallback to local db_key (legacy local messages)
     if let Ok(key) = derive_message_key(db_key, &msg.id) {
         if let Ok(plaintext) = decrypt_aes_gcm(&key, &ciphertext, &nonce) {
             if let Ok(str_val) = String::from_utf8(plaintext) {
@@ -2301,7 +2563,7 @@ pub async fn edit_message(
     let msg_uuid = Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
 
-    let _db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
+    let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
 
     let msg = {
         let db = state.db.read().await;
@@ -2320,26 +2582,29 @@ pub async fn edit_message(
 
     // DM channels re-encrypt through the ratchet (chain advances); E2EE group
     // channels re-encrypt through MLS; others use channel message key.
-    let db = state.db.read().await;
-    let is_dm = channel_is_dm(&db, &msg.channel_id)?;
-    let is_e2ee = !is_dm && channel_is_e2ee(&db, &msg.channel_id)?;
-    drop(db);
-    // Drop the stale cached message key BEFORE re-encrypting: ratchet_encrypt
-    // caches the new send-chain key under this id, and deleting afterwards would
-    // throw that fresh key away.
-    {
+    let (is_dm, is_e2ee, payload_bytes) = {
         let db = state.db.read().await;
+        let is_dm = channel_is_dm(&db, &msg.channel_id)?;
+        let is_e2ee = !is_dm && channel_is_e2ee(&db, &msg.channel_id)?;
+        // Preserve the E2EE attachment-key envelope when editing an attachment caption.
+        let payload_bytes =
+            envelope_plaintext_with_db(Some(&db), Some(&db_key), &new_content, &msg.attachments);
+        // Drop the stale cached message key BEFORE re-encrypting: ratchet_encrypt
+        // caches the new send-chain key under this id, and deleting afterwards would
+        // throw that fresh key away.
         let _ = db.delete_message_key(&msg_uuid);
-    }
+        (is_dm, is_e2ee, payload_bytes)
+    };
     let (ciphertext_b64, iv_b64, crypto_meta) = if is_dm {
-        let (ct, nonce, meta) = ratchet_encrypt(&state, &msg.channel_id, &msg_uuid, new_content.as_bytes()).await?;
+        let (ct, nonce, meta) = ratchet_encrypt(&state, &msg.channel_id, &msg_uuid, &payload_bytes).await?;
         (ct, nonce, Some(meta))
     } else if is_e2ee {
-        let ct = super::mls::encrypt_channel_message(&state, &msg.channel_id, &msg_uuid, &new_content).await?;
+        let payload_str = String::from_utf8_lossy(&payload_bytes);
+        let ct = super::mls::encrypt_channel_message(&state, &msg.channel_id, &msg_uuid, &payload_str).await?;
         (B64.encode(&ct), MLS_IV_PLACEHOLDER.to_string(), Some("mls".to_string()))
     } else {
         let msg_key = derive_channel_message_key(&msg.channel_id, &msg_uuid)?;
-        let (ct, nonce) = encrypt_aes_gcm(&msg_key, new_content.as_bytes())?;
+        let (ct, nonce) = encrypt_aes_gcm(&msg_key, &payload_bytes)?;
         (B64.encode(&ct), B64.encode(&nonce), None)
     };
     let now = Utc::now();
@@ -2356,7 +2621,7 @@ pub async fn edit_message(
     }
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let mut payload = serde_json::json!({
             "ciphertext": ciphertext_b64,
             "iv": iv_b64,
@@ -2365,8 +2630,7 @@ pub async fn edit_message(
         if let Some(ref meta) = crypto_meta {
             payload["crypto_meta"] = serde_json::json!(meta);
         }
-        let _ = network
-            .api
+        let _ = api
             .update(
                 "messages",
                 &format!("id=eq.{}", message_id),
@@ -2375,9 +2639,12 @@ pub async fn edit_message(
             .await;
     }
 
-    let sender = {
+    let (sender, attachments) = {
         let db = state.db.read().await;
-        resolve_sender_info(&db, &msg.channel_id, &msg.sender_id, None)
+        let sender = resolve_sender_info(&db, &msg.channel_id, &msg.sender_id, None);
+        let mut attachments = sanitize_local_attachments(&msg.attachments);
+        populate_attachment_names(&db, Some(&db_key), &mut attachments);
+        (sender, attachments)
     };
 
     Ok(MessageResponse {
@@ -2396,7 +2663,7 @@ pub async fn edit_message(
         reply_to_id: msg.reply_to_id.map(|id| id.to_string()),
         pinned: msg.pinned,
         reactions: msg.reactions.clone(),
-        attachments: msg.attachments.clone(),
+        attachments,
         edited_at: Some(now.timestamp()),
         created_at: msg.created_at.timestamp(),
         deleted_at: None,
@@ -4114,9 +4381,20 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                     );
                     Ok((ciphertext, iv, meta, created_at))
                 }
-                None => ratchet_encrypt(state, &channel_id, &msg_id, content.as_bytes())
-                    .await
-                    .map(|(ciphertext, iv, meta)| (ciphertext, iv, meta, created_at)),
+                None => {
+                    let payload_bytes = {
+                        let db = state.db.read().await;
+                        envelope_plaintext_with_db(
+                            Some(&db),
+                            db_key.as_ref(),
+                            &content,
+                            &attachments,
+                        )
+                    };
+                    ratchet_encrypt(state, &channel_id, &msg_id, &payload_bytes)
+                        .await
+                        .map(|(ciphertext, iv, meta)| (ciphertext, iv, meta, created_at))
+                }
             };
 
             match encrypted {
@@ -4147,7 +4425,7 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                         reply_to_id: reply_uuid,
                         pinned: false,
                         reactions: Vec::new(),
-                        attachments: attachments.clone(),
+                        attachments: sanitize_local_attachments(&attachments),
                         edited_at: None,
                         created_at,
                         deleted_at: None,
@@ -4189,7 +4467,7 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                             MessageType::Text => "text",
                         },
                         "reply_to_id": reply_uuid.map(|r| r.to_string()),
-                        "attachments": attachments,
+                        "attachments": sanitize_attachments(&attachments),
                         "schema_version": 1,
                         "client_created_at": created_at.to_rfc3339(),
                         "disappears_at": disappears_dt.map(|dt| dt.to_rfc3339()),
@@ -4278,6 +4556,22 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
     }
 }
 
+/// Ensure a decrypted `mls_pending` message with attachments always carries
+/// an `ldchat-attach-v1` key/filename envelope (retrieving keys from
+/// `file_metadata`) without double-wrapping messages already enveloped on send.
+fn ensure_mls_pending_envelope(
+    db: &crate::db::Database,
+    db_key: &[u8; 32],
+    plain: &str,
+    attachments: &[AttachmentRef],
+) -> String {
+    if attachments.is_empty() || unpack_envelope(plain).is_some() {
+        return plain.to_string();
+    }
+    let bytes = envelope_plaintext_with_db(Some(db), Some(db_key), plain, attachments);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Send messages that were queued because their MLS group was not ready yet.
 /// The local row carries `mls_pending` plus a channel-key ciphertext, so it can
 /// be re-encrypted for MLS and delivered as soon as the handshake completes.
@@ -4334,7 +4628,7 @@ pub(crate) async fn flush_pending_mls_messages(state: &AppState) {
         };
 
         for msg in pending {
-            let Some(plain) = decrypt_message_content(&db_key, &msg) else {
+            let Some(raw_plain) = decrypt_message_content(&db_key, &msg) else {
                 warn!(
                     "Queued MLS message {} in channel {} cannot be re-read locally; marking failed",
                     msg.id, channel_id
@@ -4352,6 +4646,12 @@ pub(crate) async fn flush_pending_mls_messages(state: &AppState) {
                     }),
                 );
                 continue;
+            };
+            let plain = if msg.attachments.is_empty() || unpack_envelope(&raw_plain).is_some() {
+                raw_plain
+            } else {
+                let db = state.db.read().await;
+                ensure_mls_pending_envelope(&db, &db_key, &raw_plain, &msg.attachments)
             };
 
             let ct =
@@ -5010,6 +5310,205 @@ mod dm_crypto_tests {
             crate::db::Database::DM_SESSION_VERSION,
             1,
             "rows written before migration 0019 must be reset on load"
+        );
+    }
+
+    #[test]
+    fn attachment_envelope_round_trips_and_sanitizes() {
+        let input = SendMessageInput {
+            channel_id: "123e4567-e89b-12d3-a456-426614174000".into(),
+            content: "foto".into(),
+            message_id: None,
+            message_type: Some("image".into()),
+            reply_to_id: None,
+            disappear_seconds: None,
+            attachments: vec![AttachmentRef {
+                file_id: Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap(),
+                r2_key: "files/x/1.bin".into(),
+                size_bytes: 123,
+                content_key_ciphertext: Some("a2V5:bm9uY2U=".into()),
+                mime_type_hint: Some("image/png".into()),
+                file_name: Some("foto.png".into()),
+            }],
+        };
+        let bytes = outbound_plaintext(&input);
+        let raw_env = String::from_utf8(bytes).unwrap();
+        let (text, keys) = unpack_envelope(&raw_env).unwrap_or_else(|| panic!("envelope parse failed: {raw_env}"));
+        assert_eq!(text, "foto");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0.to_string(), "123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(B64.encode(&keys[0].1), "a2V5");
+        assert_eq!(B64.encode(&keys[0].2), "bm9uY2U=");
+
+        let sanitized = sanitize_attachments(&input.attachments);
+        assert!(sanitized[0]["contentKeyCiphertext"].is_null());
+        assert!(sanitized[0]["fileName"].is_null());
+        assert_eq!(sanitized[0]["encryptedKeyInPayload"], true);
+        assert_eq!(sanitized[0]["fileId"], "123e4567-e89b-12d3-a456-426614174000");
+
+        // Legacy v1 plaintext must never be mistaken for an E2EE envelope.
+        assert!(unpack_envelope("a2V5:bm9uY2U=").is_none());
+    }
+
+    #[test]
+    fn sanitize_attachments_strips_key_and_filename_for_server_and_queue() {
+        let att = AttachmentRef {
+            file_id: Uuid::parse_str("123e4567-e89b-12d3-a456-426614174000").unwrap(),
+            r2_key: "files/x/1.bin".into(),
+            size_bytes: 555,
+            content_key_ciphertext: Some("secret_key:secret_nonce".into()),
+            mime_type_hint: Some("image/webp".into()),
+            file_name: Some("gizli-ekran-goruntusu.webp".into()),
+        };
+        let sanitized = sanitize_attachments(&[att.clone()]);
+        assert!(sanitized[0]["contentKeyCiphertext"].is_null());
+        assert!(sanitized[0]["fileName"].is_null());
+        assert_eq!(sanitized[0]["encryptedKeyInPayload"], true);
+        assert_eq!(sanitized[0]["mimeTypeHint"], "image/webp");
+
+        let local = sanitize_local_attachments(&[att]);
+        assert!(local[0].content_key_ciphertext.is_none());
+        assert_eq!(local[0].file_name.as_deref(), Some("gizli-ekran-goruntusu.webp"));
+    }
+
+    #[test]
+    fn envelope_resolves_key_from_file_metadata_without_inline_key() {
+        let db = crate::db::Database::open(&std::path::PathBuf::from(":memory:")).unwrap();
+        db.run_migrations().unwrap();
+        let db_key = [0x11u8; 32];
+        let file_id = Uuid::new_v4();
+        let raw_key = vec![0x22u8; 32];
+        let raw_nonce = vec![0x33u8; 12];
+        {
+            let conn = db.conn().unwrap();
+            let (kc, ki) = encrypt_aes_gcm(&db_key, &raw_key).unwrap();
+            let (nc, ni) = encrypt_aes_gcm(&db_key, b"edited-photo.png").unwrap();
+            conn.execute(
+                "INSERT INTO file_metadata (id, channel_id, storage_path, size_bytes, content_key_cipher, content_key_iv, nonce, file_name_cipher, file_name_iv, mime_type_hint)
+                 VALUES (?1, 'chan', 'files/chan/1.bin', 999, ?2, ?3, ?4, ?5, ?6, 'image/png')",
+                rusqlite::params![
+                    file_id.to_string(),
+                    B64.encode(&kc),
+                    B64.encode(&ki),
+                    B64.encode(&raw_nonce),
+                    B64.encode(&nc),
+                    B64.encode(&ni),
+                ],
+            )
+            .unwrap();
+        }
+
+        // Simulate send_message & edit_message where AttachmentRef carries NO inline key.
+        let att = AttachmentRef {
+            file_id,
+            r2_key: "files/chan/1.bin".into(),
+            size_bytes: 999,
+            content_key_ciphertext: None,
+            mime_type_hint: Some("image/png".into()),
+            file_name: None,
+        };
+        let bytes = envelope_plaintext_with_db(Some(&db), Some(&db_key), "yeni başlık", &[att]);
+        let env_str = String::from_utf8(bytes).unwrap();
+        let (text, keys) = unpack_envelope(&env_str).expect("envelope unpack");
+        assert_eq!(text, "yeni başlık");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, file_id);
+        assert_eq!(keys[0].1, raw_key);
+        assert_eq!(keys[0].2, raw_nonce);
+        assert_eq!(keys[0].3.as_deref(), Some("edited-photo.png"));
+    }
+
+    #[test]
+    fn mls_pending_flush_envelopes_legacy_attachments_without_double_wrapping() {
+        let db = crate::db::Database::open(&std::path::PathBuf::from(":memory:")).unwrap();
+        db.run_migrations().unwrap();
+        let db_key = [0x44u8; 32];
+        let file_id = Uuid::new_v4();
+        let raw_key = vec![0x55u8; 32];
+        let raw_nonce = vec![0x66u8; 12];
+        {
+            let conn = db.conn().unwrap();
+            let (kc, ki) = encrypt_aes_gcm(&db_key, &raw_key).unwrap();
+            let (nc, ni) = encrypt_aes_gcm(&db_key, b"mls-pending.png").unwrap();
+            conn.execute(
+                "INSERT INTO file_metadata (id, channel_id, storage_path, size_bytes, content_key_cipher, content_key_iv, nonce, file_name_cipher, file_name_iv, mime_type_hint)
+                 VALUES (?1, 'chan', 'files/chan/2.bin', 456, ?2, ?3, ?4, ?5, ?6, 'image/png')",
+                rusqlite::params![
+                    file_id.to_string(),
+                    B64.encode(&kc),
+                    B64.encode(&ki),
+                    B64.encode(&raw_nonce),
+                    B64.encode(&nc),
+                    B64.encode(&ni),
+                ],
+            )
+            .unwrap();
+        }
+        let att = AttachmentRef {
+            file_id,
+            r2_key: "files/chan/2.bin".into(),
+            size_bytes: 456,
+            content_key_ciphertext: None,
+            mime_type_hint: Some("image/png".into()),
+            file_name: None,
+        };
+        let legacy = ensure_mls_pending_envelope(&db, &db_key, "bekleyen foto", std::slice::from_ref(&att));
+        let (text, keys) = unpack_envelope(&legacy).expect("legacy mls pending should be enveloped");
+        assert_eq!(text, "bekleyen foto");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].0, file_id);
+        assert_eq!(keys[0].1, raw_key);
+        assert_eq!(keys[0].2, raw_nonce);
+        assert_eq!(keys[0].3.as_deref(), Some("mls-pending.png"));
+
+        // Calling again on an already-enveloped message must not double-wrap.
+        let untouched = ensure_mls_pending_envelope(&db, &db_key, &legacy, &[att]);
+        assert_eq!(untouched, legacy);
+    }
+
+    #[test]
+    fn mls_pending_uses_db_key_roundtrip_and_supports_legacy_fallback() {
+        let db_key = [0x9Au8; 32];
+        let wrong_key = [0x11u8; 32];
+        let ch_id = Uuid::new_v4();
+        let msg_id = Uuid::new_v4();
+
+        let (ct, iv) = encrypt_mls_pending_local(&db_key, &msg_id, b"gizli bekleyen mesaj").unwrap();
+        let msg = Message {
+            id: msg_id,
+            channel_id: ch_id,
+            sender_id: Uuid::new_v4(),
+            sender_device_id: Uuid::new_v4(),
+            ciphertext: ct,
+            iv,
+            message_type: MessageType::Text,
+            status: MessageStatus::WaitingKey,
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: chrono::Utc::now(),
+            deleted_at: None,
+            disappears_at: None,
+            schema_version: 1,
+            crypto_meta: Some(MLS_PENDING_META.to_string()),
+            content: None,
+        };
+        assert_eq!(decrypt_message_content(&db_key, &msg).as_deref(), Some("gizli bekleyen mesaj"));
+        assert!(decrypt_message_content(&wrong_key, &msg).is_none());
+
+        // Legacy fallback: queued before v1.2.0 using `derive_channel_message_key`
+        let chan_key = derive_channel_message_key(&ch_id, &msg_id).unwrap();
+        let (leg_ct, leg_iv) = encrypt_aes_gcm(&chan_key, b"eski kuyruk mesaji").unwrap();
+        let legacy_msg = Message {
+            ciphertext: B64.encode(&leg_ct),
+            iv: B64.encode(&leg_iv),
+            ..msg
+        };
+        assert_eq!(
+            decrypt_message_content(&db_key, &legacy_msg).as_deref(),
+            Some("eski kuyruk mesaji")
         );
     }
 }
