@@ -10,13 +10,14 @@ import { spaceStore } from './spaces';
 import { messageStore } from './messages';
 import { friendsStore } from './friends';
 import { uiStore } from './ui';
-import { toastStore } from './notifications';
+import { toastStore, resetNotificationStore } from './notifications';
 import { draftStore } from './drafts';
 import { privacySettingsStore } from './privacySettings';
 import { clearAvatarCache } from '$lib/components/ui/Avatar.svelte';
 import { clearBannerCache } from '$lib/components/ui/BannerImage.svelte';
 import { clearAllRecentMedia } from '$lib/utils/recentMedia';
 import { resetActivityStore } from './activity';
+import { clearMediaBlobCache } from './mediaBlobCache';
 
 export type { IdentityInfo };
 
@@ -39,15 +40,6 @@ const initialState: AuthState = {
 };
 
 function resetAllStores() {
-  spaceStore.reset();
-  messageStore.reset();
-  friendsStore.reset();
-  draftStore.clearAll();
-  privacySettingsStore.reset();
-  clearAvatarCache();
-  clearBannerCache();
-  clearAllRecentMedia();
-  resetActivityStore();
   if (typeof localStorage !== 'undefined') {
     try {
       const toRemove: string[] = [];
@@ -61,6 +53,9 @@ function resetAllStores() {
           k === 'veil_hidden_dm_ids' ||
           k === 'veilanon_hidden_dms' ||
           k === 'veilanon_dm_privacy' ||
+          k === 'veilanon_notifications_history_v1' ||
+          k === 'ldchat_muted_channels' ||
+          k === 'ldchat_muted_spaces' ||
           k === 'veilanon-settings-tab' ||
           k === 'veilanon-pending-deeplink' ||
           k.startsWith('veil_voice_vol_') ||
@@ -74,6 +69,17 @@ function resetAllStores() {
       }
     } catch { /* ignored */ }
   }
+  resetNotificationStore();
+  spaceStore.reset();
+  messageStore.reset();
+  friendsStore.reset();
+  draftStore.clearAll();
+  privacySettingsStore.reset();
+  clearAvatarCache();
+  clearBannerCache();
+  clearAllRecentMedia();
+  resetActivityStore();
+  clearMediaBlobCache();
   uiStore.navigate(null, null);
   uiStore.closeModal();
   uiStore.resetThemeToDefault();

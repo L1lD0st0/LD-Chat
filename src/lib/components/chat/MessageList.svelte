@@ -15,6 +15,8 @@
   import { messageStore, chatAtBottom } from '$lib/stores/messages';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
+  import { notificationStore } from '$lib/stores/notifications';
+  import { messageApi } from '$lib/api/tauri';
   import MessageItem from './MessageItem.svelte';
   import type { Message } from '$lib/stores/messages';
 
@@ -47,25 +49,58 @@
   let lastTailMessageId: string | null = null;
   let lastMessageCount = 0;
   let firstUnreadMessageId = $state<string | null>(null);
+  let capturedAnchorChannel: string | null = null;
+  let capturedUnreadCount = 0;
+  let capturedLastReadId: string | null = null;
+  let resolvedAnchorChannel: string | null = null;
+  let lastMarkedKey = '';
   // Unread arrivals while the user is scrolled up. Drives the "Yeni mesajlar"
   // label; 0 means the jump control is a neutral "En alta in".
   let unreadWhileAway = $state(0);
   const BOTTOM_TOLERANCE_PX = 100;
 
-  function findUnreadAnchor(msgs: Message[], unreadCount: number): string | null {
-    if (!unreadCount || msgs.length === 0) return null;
+  function isWindowActive(): boolean {
+    if (typeof document === 'undefined') return true;
+    return document.hasFocus() && document.visibilityState === 'visible';
+  }
+
+  function findUnreadAnchor(msgs: Message[], unreadCount: number, lastReadMessageId?: string | null): string | null {
+    if (msgs.length === 0) return null;
     const selfId = auth.identity?.id ?? null;
+    const isOwnMsg = (m: Message) => Boolean(m.isOwn || m.senderId === 'self' || (selfId && m.senderId === selfId));
+    if (lastReadMessageId) {
+      const idx = msgs.findIndex(m => m.id === lastReadMessageId);
+      if (idx >= 0) {
+        for (let i = idx + 1; i < msgs.length; i++) {
+          if (!isOwnMsg(msgs[i])) return msgs[i].id;
+        }
+        return null;
+      }
+    }
+    if (!unreadCount) return null;
     let remaining = unreadCount;
     let anchor: string | null = null;
     for (let i = msgs.length - 1; i >= 0 && remaining > 0; i--) {
-      const m = msgs[i];
-      const own = Boolean(m.isOwn || m.senderId === 'self' || (selfId && m.senderId === selfId));
-      if (!own) {
-        anchor = m.id;
+      if (!isOwnMsg(msgs[i])) {
+        anchor = msgs[i].id;
         remaining -= 1;
       }
     }
     return anchor;
+  }
+
+  function markChannelReadIfActive() {
+    if (!isWindowActive() || !isAtBottom) return;
+    if (resolvedAnchorChannel !== channelId && (capturedUnreadCount > 0 || capturedLastReadId)) {
+      return;
+    }
+    const tailId = messages.length > 0 ? messages[messages.length - 1].id : null;
+    const key = `${channelId}:${tailId ?? 'none'}`;
+    if (key === lastMarkedKey) return;
+    lastMarkedKey = key;
+    spaceStore.markRead(channelId, tailId);
+    notificationStore.markChannelRead(channelId);
+    void messageApi.markAsRead(channelId, tailId).catch(() => {});
   }
 
   function loadMoreOlder() {
@@ -100,7 +135,7 @@
     isPinnedToBottom = isAtBottom;
     if (isAtBottom) {
       unreadWhileAway = 0;
-      spaceStore.markRead(channelId);
+      markChannelReadIfActive();
     }
   }
 
@@ -111,7 +146,7 @@
     isAtBottom = true;
     isPinnedToBottom = true;
     unreadWhileAway = 0;
-    spaceStore.markRead(channelId);
+    markChannelReadIfActive();
   }
 
   onMount(() => {
@@ -155,16 +190,32 @@
       lastScrollTop = 0;
       unreadWhileAway = 0;
       loadingOlder = false;
-      const activeChInfo = untrack(() => {
-        const sp = $spaceStore;
-        return (
-          sp.dmChannels.find(c => c.id === ch) ??
-          Object.values(sp.channelsBySpace).flat().find(c => c.id === ch)
-        );
-      });
-      firstUnreadMessageId = findUnreadAnchor(messages, activeChInfo?.unreadCount ?? 0);
+      lastMarkedKey = '';
+      if (ch !== capturedAnchorChannel) {
+        capturedAnchorChannel = ch;
+        resolvedAnchorChannel = null;
+        firstUnreadMessageId = null;
+        const activeChInfo = untrack(() => {
+          const sp = $spaceStore;
+          return (
+            sp.dmChannels.find(c => c.id === ch) ??
+            Object.values(sp.channelsBySpace).flat().find(c => c.id === ch)
+          );
+        });
+        capturedUnreadCount = activeChInfo?.unreadCount ?? 0;
+        capturedLastReadId = activeChInfo?.lastReadMessageId ?? null;
+      }
+      if (count > 0 && resolvedAnchorChannel !== ch) {
+        resolvedAnchorChannel = ch;
+        firstUnreadMessageId = findUnreadAnchor(messages, capturedUnreadCount, capturedLastReadId);
+      }
       tick().then(() => requestAnimationFrame(() => pinToBottom()));
       return;
+    }
+
+    if (count > 0 && resolvedAnchorChannel !== ch) {
+      resolvedAnchorChannel = ch;
+      firstUnreadMessageId = findUnreadAnchor(messages, capturedUnreadCount, capturedLastReadId);
     }
 
     const shrank = count < lastMessageCount;
@@ -209,7 +260,7 @@
     isAtBottom = measureBottom();
     if (isAtBottom) {
       unreadWhileAway = 0;
-      spaceStore.markRead(channelId);
+      markChannelReadIfActive();
     }
 
     // Load more when scrolled to top (guarded to prevent overlapping IPC bursts)

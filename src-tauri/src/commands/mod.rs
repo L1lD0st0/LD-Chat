@@ -13,6 +13,7 @@ pub mod logging;
 pub mod media;
 pub mod messages;
 pub mod mls;
+pub mod notifications;
 pub mod privacy_tools;
 pub mod embeds;
 pub mod link_cache;

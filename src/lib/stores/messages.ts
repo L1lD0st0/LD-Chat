@@ -5,12 +5,11 @@ import { writable, derived } from 'svelte/store';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { get } from 'svelte/store';
-import { toastStore } from './notifications';
+import { toastStore, syncNotificationUiStateToRust } from './notifications';
 import { humanizeError } from '$lib/utils/humanizeError';
 import { spaceStore } from './spaces';
 import { uiStore } from './ui';
 import { authStore } from './auth';
-import { isMentionForMe } from '$lib/utils/mentions';
 
 /** Whether a newly arrived message should raise unread/notification state. */
 export function shouldSurfaceIncomingMessage(
@@ -23,6 +22,9 @@ export function shouldSurfaceIncomingMessage(
 
 /** Bottom-of-scroll state of the active message list, used by notification gating. */
 export const chatAtBottom = writable(true);
+chatAtBottom.subscribe((atBottom) => {
+  void syncNotificationUiStateToRust({ chatAtBottom: atBottom });
+});
 import { mlsApi } from '$lib/api/tauri';
 import {
   BotApiError,
@@ -477,6 +479,9 @@ function createMessageStore() {
   let messageFailedUnlisten: (() => void) | null = null;
   let messageStatusUnlisten: (() => void) | null = null;
   let realtimeStatusUnlisten: (() => void) | null = null;
+  let messagesSyncedUnlisten: (() => void) | null = null;
+  let unreadUpdatedUnlisten: (() => void) | null = null;
+  let channelRefreshUnlisten: (() => void) | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let dmSyncTimer: ReturnType<typeof setInterval> | null = null;
   let realtimeConnected = false;
@@ -504,44 +509,6 @@ function createMessageStore() {
     return { count: Math.max(1, Math.min(1_000_000, Number(arg))) };
   }
 
-  // ── Notification hygiene ────────────────────────────────────────────────
-  // Only genuine realtime arrivals may notify. Sync/backfill/reconcile passes
-  // are silent, each message id notifies at most once, and bursts are damped.
-  const notifiedMessageIds = new Set<string>();
-  const NOTIFIED_ID_LIMIT = 2000;
-  const CHANNEL_NOTIFY_COOLDOWN_MS = 2000;
-  const GLOBAL_NOTIFY_COOLDOWN_MS = 1500;
-  const NOTIFY_MAX_AGE_SECONDS = 30;
-  const lastNotifyByChannel = new Map<string, number>();
-  let lastGlobalNotifyAt = 0;
-
-  function markNotified(id: string) {
-    if (!id) return;
-    notifiedMessageIds.add(id);
-    if (notifiedMessageIds.size > NOTIFIED_ID_LIMIT) {
-      const first = notifiedMessageIds.values().next().value as string | undefined;
-      if (first) notifiedMessageIds.delete(first);
-    }
-  }
-
-  function canNotifyMessage(message: Message, channelId: string): boolean {
-    if (!message.id || notifiedMessageIds.has(message.id)) return false;
-    const createdSec = Number(message.createdAt || 0);
-    const nowSec = Date.now() / 1000;
-    if (!createdSec || nowSec - createdSec > NOTIFY_MAX_AGE_SECONDS) return false;
-    const now = Date.now();
-    if (now - lastGlobalNotifyAt < GLOBAL_NOTIFY_COOLDOWN_MS) return false;
-    const lastChannel = lastNotifyByChannel.get(channelId) ?? 0;
-    if (now - lastChannel < CHANNEL_NOTIFY_COOLDOWN_MS) return false;
-    return true;
-  }
-
-  function recordNotify(channelId: string) {
-    const now = Date.now();
-    lastGlobalNotifyAt = now;
-    lastNotifyByChannel.set(channelId, now);
-  }
-
   function isGroupMlsChannel(channelId: string): boolean {
     try {
       const spaces = get(spaceStore);
@@ -553,6 +520,65 @@ function createMessageStore() {
       }
     } catch { /* ignore */ }
     return true;
+  }
+
+  function applySyncedRowsToChannel(channelId: string, fresh: Message[]) {
+    if (!fresh.length) return;
+    const state = get({ subscribe });
+    const existing = state.byChannel[channelId] ?? [];
+
+    let currentUserId: string | null = null;
+    try {
+      currentUserId = get(authStore).identity?.id ?? null;
+    } catch { /* ignored */ }
+
+    const merged = mergeMessages(existing, fresh, {
+      keepAllLocal: true,
+      currentUserId,
+    });
+
+    for (const row of fresh) {
+      if (!row.deletedAt) continue;
+      const idx = merged.findIndex((m) => m.id === row.id);
+      if (idx >= 0) {
+        merged[idx] = {
+          ...merged[idx],
+          deletedAt: row.deletedAt,
+          authorIsBot: merged[idx].authorIsBot ?? row.authorIsBot,
+        };
+      } else {
+        merged.push({ ...row, status: 'sent' });
+      }
+    }
+
+    const changed =
+      merged.length !== existing.length ||
+      merged.some((m, i) => {
+        const prev = existing[i];
+        return (
+          !prev ||
+          prev.id !== m.id ||
+          prev.status !== m.status ||
+          prev.content !== m.content ||
+          prev.pinned !== m.pinned ||
+          prev.editedAt !== m.editedAt ||
+          prev.deletedAt !== m.deletedAt ||
+          JSON.stringify(prev.reactions ?? []) !== JSON.stringify(m.reactions ?? []) ||
+          JSON.stringify(prev.attachments ?? []) !== JSON.stringify(m.attachments ?? []) ||
+          JSON.stringify(prev.embed ?? null) !== JSON.stringify(m.embed ?? null) ||
+          JSON.stringify(prev.components ?? null) !== JSON.stringify(m.components ?? null)
+        );
+      });
+    if (!changed) return;
+
+    scheduleChannelCacheSave(channelId, merged);
+    update(s => ({
+      ...s,
+      byChannel: {
+        ...s.byChannel,
+        [channelId]: merged,
+      },
+    }));
   }
 
   function setMlsPendingState(channelId: string, message: string | null) {
@@ -844,10 +870,56 @@ function createMessageStore() {
           );
         } catch { /* ignored */ }
       }
+      if (!messagesSyncedUnlisten) {
+        try {
+          messagesSyncedUnlisten = await listen<{ channelId?: string; messages?: Message[] }>(
+            'veilanon:messages-synced',
+            (event) => {
+              const cid = event.payload?.channelId;
+              const synced = event.payload?.messages;
+              if (cid && Array.isArray(synced)) {
+                applySyncedRowsToChannel(cid, synced);
+              }
+            }
+          );
+        } catch { /* ignored */ }
+      }
+      if (!unreadUpdatedUnlisten) {
+        try {
+          unreadUpdatedUnlisten = await listen<{
+            channelId?: string;
+            unreadCount?: number;
+            mentionCount?: number;
+            mentioned?: boolean;
+            lastMessageId?: string | null;
+          }>('veilanon:channel-unread-updated', (event) => {
+            const p = event.payload;
+            if (!p?.channelId) return;
+            spaceStore.applyChannelUnreadSnapshot(
+              p.channelId,
+              p.unreadCount ?? 0,
+              p.mentionCount ?? 0,
+              p.mentioned,
+              p.lastMessageId
+            );
+          });
+        } catch { /* ignored */ }
+      }
+      if (!channelRefreshUnlisten) {
+        try {
+          channelRefreshUnlisten = await listen<{ channel_id?: string }>(
+            'veilanon:realtime-channel-refresh',
+            (event) => {
+              const cid = event.payload?.channel_id;
+              if (cid) void this.syncChannel(cid);
+            }
+          );
+        } catch { /* ignored */ }
+      }
       if (!pollTimer) {
         pollTimer = setInterval(() => {
           try {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && realtimeConnected) return;
             const now = Date.now();
             const minGap = realtimeConnected ? 30_000 : 5_000;
             if (now - lastPollSyncAt < minGap - 250) return;
@@ -862,7 +934,7 @@ function createMessageStore() {
       if (!dmSyncTimer) {
         dmSyncTimer = setInterval(() => {
           try {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && realtimeConnected) return;
             const now = Date.now();
             const minGap = realtimeConnected ? 45_000 : 8_000;
             if (now - lastDmSyncAt < minGap - 250) return;
@@ -899,169 +971,11 @@ function createMessageStore() {
       return run;
     },
 
-    async syncChannelOnce(channelId: string, allowNotify = false) {
+    async syncChannelOnce(channelId: string, _allowNotify = false) {
       try {
         const fresh = await invoke<Message[]>('sync_messages', { channelId });
         if (!fresh.length) return;
-        const state = get({ subscribe });
-        const existing = state.byChannel[channelId] ?? [];
-        const known = new Map<string, Message>(existing.map((m: Message) => [m.id, m]));
-
-        let currentUserId: string | null = null;
-        let currentUsername: string | null = null;
-        try {
-          const auth = get(authStore);
-          currentUserId = auth.identity?.id ?? null;
-          currentUsername = auth.identity?.username?.toLowerCase() ?? null;
-        } catch { /* ignored */ }
-
-        // Never notify for own rows (including optimistic ones reconciled by id
-        // or by the content heuristic).
-        const incomingForNotify = fresh.filter((m) => {
-          if (known.has(m.id)) return false;
-          if (m.senderId === 'self' || (!!currentUserId && m.senderId === currentUserId)) return false;
-          const reconcilesLocal = existing.some(
-            (x) =>
-              LOCAL_UNCONFIRMED_STATUSES.has(x.status) &&
-              (x.isOwn === true || x.senderId === 'self' || x.senderId === currentUserId) &&
-              (x.content ?? '') === (m.content ?? '') &&
-              Math.abs((x.createdAt || 0) - (m.createdAt || 0)) <= 60
-          );
-          return !reconcilesLocal;
-        });
-
-        const merged = mergeMessages(existing, fresh, {
-          keepAllLocal: true,
-          currentUserId,
-        });
-
-        // `sync_messages` returns tombstones as rows with `deletedAt`; apply
-        // them explicitly as well as through the merge so a bubble is removed
-        // even if a future merge tweak drops the field. MessageList filters
-        // anything with `deletedAt`.
-        for (const row of fresh) {
-          if (!row.deletedAt) continue;
-          const idx = merged.findIndex((m) => m.id === row.id);
-          if (idx >= 0) {
-            merged[idx] = { ...merged[idx], deletedAt: row.deletedAt, authorIsBot: merged[idx].authorIsBot ?? row.authorIsBot };
-          } else {
-            merged.push({ ...row, status: 'sent' });
-          }
-        }
-
-        const changed =
-          merged.length !== existing.length ||
-          merged.some((m, i) => {
-            const prev = existing[i];
-            return (
-              !prev ||
-              prev.id !== m.id ||
-              prev.status !== m.status ||
-              prev.content !== m.content ||
-              prev.pinned !== m.pinned ||
-              prev.editedAt !== m.editedAt ||
-              prev.deletedAt !== m.deletedAt ||
-              JSON.stringify(prev.reactions ?? []) !== JSON.stringify(m.reactions ?? []) ||
-              JSON.stringify(prev.attachments ?? []) !== JSON.stringify(m.attachments ?? []) ||
-              JSON.stringify(prev.embed ?? null) !== JSON.stringify(m.embed ?? null) ||
-              JSON.stringify(prev.components ?? null) !== JSON.stringify(m.components ?? null)
-            );
-          });
-        if (!changed) return;
-
-        scheduleChannelCacheSave(channelId, merged);
-
-        update(s => ({
-          ...s,
-          byChannel: {
-            ...s.byChannel,
-            [channelId]: merged,
-          },
-        }));
-
-        // Notification and unread badge dispatch. Silent sync/backfill/reconcile
-        // passes (`allowNotify === false`) never reach the toast/OS/SFX layer.
-        if (!allowNotify) return;
-
-        const ui = get(uiStore);
-        const isCurrentActiveChannel = (ui.activeChannelId === channelId || ui.activeDmId === channelId);
-        const windowFocused = typeof document === 'undefined'
-          ? true
-          : document.visibilityState === 'visible' && document.hasFocus();
-        const atBottom = get(chatAtBottom);
-        const viewingLiveConversation = !shouldSurfaceIncomingMessage(
-          isCurrentActiveChannel,
-          windowFocused,
-          atBottom,
-        );
-        // Suppress desktop alerts only when the focused conversation is
-        // actually scrolled to the bottom. Scrolling up must keep them alive.
-        const suppressDesktop = isCurrentActiveChannel && windowFocused && atBottom;
-        const isLocallyOnline = ui.presence === 'online';
-
-        const spaces = get(spaceStore);
-        let channelName = '';
-        let isDm = false;
-        let matchedSpaceId: string | undefined = undefined;
-        const foundDm = spaces.dmChannels.find(d => d.id === channelId);
-        if (foundDm) {
-          isDm = true;
-          channelName = foundDm.name;
-        } else {
-          for (const spaceId in spaces.channelsBySpace) {
-            const ch = spaces.channelsBySpace[spaceId].find(c => c.id === channelId);
-            if (ch) {
-              channelName = ch.name;
-              matchedSpaceId = spaceId;
-              break;
-            }
-          }
-        }
-        if (!channelName) {
-          void spaceStore.refreshDms();
-        }
-
-        const permsMod = await import('./permissions').catch(() => null);
-        for (const msg of incomingForNotify) {
-          const text = msg.content ?? '';
-          const canMentionEveryone = isDm
-            ? true
-            : permsMod
-            ? await permsMod.permissionsStore.canUserInSpaceAsync(matchedSpaceId, msg.senderId, 'mention_everyone')
-            : false;
-          const isMention = isMentionForMe(text, {
-            username: currentUsername,
-            online: isLocallyOnline,
-            canMentionEveryone,
-          });
-
-          // Never gate unread/mention badges behind toast cooldowns!
-          if (!viewingLiveConversation) {
-            spaceStore.incrementUnread(channelId, isMention);
-          } else {
-            // User is looking at this exact conversation, the window is focused
-            // and the list is at the bottom: acknowledge silently.
-            spaceStore.markRead(channelId);
-            markNotified(msg.id);
-            continue;
-          }
-
-          if (!canNotifyMessage(msg, channelId)) continue;
-
-          markNotified(msg.id);
-          recordNotify(channelId);
-          void toastStore.notifyMessage({
-            messageId: msg.id,
-            senderName: msg.senderName || 'Kullanıcı',
-            content: text,
-            channelName,
-            isMention,
-            isDm,
-            channelId,
-            spaceId: matchedSpaceId,
-            suppressDesktop,
-          });
-        }
+        applySyncedRowsToChannel(channelId, fresh);
       } catch (err) {
         // Sync failed (offline, key not ready, server error). Never silent: the
         // poll retries, but the failure must be visible in devtools/logs.
@@ -1134,6 +1048,11 @@ function createMessageStore() {
      */
     applyRealtimeMessageRow(channelId: string, messageId: string, row: Partial<Message>): boolean {
       let found = false;
+      const pendingReactionNotifs: Array<{ emoji: string; reactorName: string; isOwnMessage: boolean }> = [];
+      let selfId: string | null = null;
+      try {
+        selfId = get(authStore).identity?.id ?? null;
+      } catch { /* ignored */ }
       update(s => {
         const list = s.byChannel[channelId];
         if (!list || list.length === 0) return s;
@@ -1146,11 +1065,27 @@ function createMessageStore() {
             m.isBot === true ||
             row.authorIsBot === true ||
             row.isBot === true;
-          // Bot rows are plaintext: never let the send-pipeline protection
-          // freeze them at `waiting_key`/`failed`, and never replace their
-          // content with null.
           const isLocalOnly = !botRow && LOCAL_UNCONFIRMED_STATUSES.has(m.status);
           const contentIncluded = row.content !== null && row.content !== undefined;
+          if (Array.isArray(row.reactions)) {
+            const isOwnMessage = Boolean(
+              m.isOwn || m.senderId === 'self' || (selfId && m.senderId === selfId)
+            );
+            for (const nextReaction of row.reactions) {
+              const prevReaction = m.reactions.find(r => r.emoji === nextReaction.emoji);
+              const prevUsers = new Set(prevReaction?.userIds ?? []);
+              const newReactors = (nextReaction.userIds ?? []).filter(
+                uid => uid && uid !== selfId && uid !== 'self' && !prevUsers.has(uid)
+              );
+              if (newReactors.length > 0) {
+                pendingReactionNotifs.push({
+                  emoji: nextReaction.emoji,
+                  reactorName: row.senderName || m.senderName || 'Bir kullanıcı',
+                  isOwnMessage,
+                });
+              }
+            }
+          }
           const patched: Message = {
             ...m,
             pinned: typeof row.pinned === 'boolean' ? row.pinned : m.pinned,
@@ -1159,8 +1094,6 @@ function createMessageStore() {
             deletedAt: row.deletedAt ?? m.deletedAt,
             authorIsBot: botRow,
           };
-          // A local-only row (sending/failed/queued/waiting_key) belongs to the
-          // send pipeline: never let a server echo replace its text.
           if (contentIncluded && !isLocalOnly) {
             patched.content = row.content ?? null;
           }
@@ -1169,10 +1102,6 @@ function createMessageStore() {
           }
           if (row.embed !== undefined) patched.embed = row.embed;
           if (row.components !== undefined) patched.components = row.components;
-          // The only server-driven status transition here is unlocking a
-          // previously undecryptable row once a content-carrying update
-          // arrives — never downgrade sent/read receipts. Bot rows always end
-          // up `sent`: they have no local send pipeline to protect.
           if (botRow) {
             patched.status = 'sent';
           } else if (contentIncluded && m.status === 'locked' && row.status) {
@@ -1188,6 +1117,35 @@ function createMessageStore() {
           byChannel: { ...s.byChannel, [channelId]: nextList },
         };
       });
+      if (pendingReactionNotifs.length > 0) {
+        const spState = get(spaceStore);
+        let channelName = '';
+        let spaceId: string | null = null;
+        const foundDm = spState.dmChannels.find(d => d.id === channelId);
+        if (foundDm) {
+          channelName = foundDm.name;
+        } else {
+          for (const sid of Object.keys(spState.channelsBySpace)) {
+            const ch = spState.channelsBySpace[sid]?.find(c => c.id === channelId);
+            if (ch) {
+              channelName = ch.name;
+              spaceId = sid;
+              break;
+            }
+          }
+        }
+        for (const item of pendingReactionNotifs) {
+          void toastStore.notifyReaction({
+            channelId,
+            spaceId,
+            channelName,
+            messageId,
+            emoji: item.emoji,
+            reactorName: item.reactorName,
+            isOwnMessage: item.isOwnMessage,
+          });
+        }
+      }
       return found;
     },
 
@@ -1751,7 +1709,16 @@ function createMessageStore() {
         try { mlsPendingUnlisten(); } catch { /* ignore */ }
         mlsPendingUnlisten = null;
       }
-      for (const unlisten of [dmKeyReadyUnlisten, keyWaitingUnlisten, messageFailedUnlisten, messageStatusUnlisten, realtimeStatusUnlisten]) {
+      for (const unlisten of [
+        dmKeyReadyUnlisten,
+        keyWaitingUnlisten,
+        messageFailedUnlisten,
+        messageStatusUnlisten,
+        realtimeStatusUnlisten,
+        messagesSyncedUnlisten,
+        unreadUpdatedUnlisten,
+        channelRefreshUnlisten,
+      ]) {
         try { unlisten?.(); } catch { /* ignore */ }
       }
       dmKeyReadyUnlisten = null;
@@ -1759,6 +1726,9 @@ function createMessageStore() {
       messageFailedUnlisten = null;
       messageStatusUnlisten = null;
       realtimeStatusUnlisten = null;
+      messagesSyncedUnlisten = null;
+      unreadUpdatedUnlisten = null;
+      channelRefreshUnlisten = null;
       realtimeConnected = false;
       clearPendingCacheSaves();
       // Drop every in-flight marker so a stale promise cannot merge into the

@@ -1,16 +1,16 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
-  import { toastStore, mutedChannelsStore } from '$lib/stores/notifications';
+  import { toastStore, mutedChannelsStore, mutedSpacesStore, toggleSpaceMute, notificationStore } from '$lib/stores/notifications';
+  import { settingsPrefs } from '$lib/stores/settingsPrefs';
   import { humanizeError } from '$lib/utils/humanizeError';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
-  import { spaceApi, type SpaceInfo } from '$lib/api/tauri';
+  import { spaceApi, messageApi, type SpaceInfo } from '$lib/api/tauri';
   import { friendsStore } from '$lib/stores/friends';
 
   interface ServerFolder {
@@ -88,18 +88,33 @@
     spaces.filter(s => !spaceFolderMap.has(s.id))
   );
 
+  const dmUnreadCount = $derived.by(() => {
+    if (!$settingsPrefs.unreadBadgeEnabled) return 0;
+    const mutedCh = $mutedChannelsStore;
+    let total = 0;
+    for (const dm of $spaceStore.dmChannels) {
+      if (mutedCh.has(dm.id)) continue;
+      total += dm.unreadCount || 0;
+    }
+    return total;
+  });
+
   const spaceBadges = $derived.by(() => {
-    const muted = $mutedChannelsStore;
-    const bySpace = $spaceStore.channelsBySpace;
     const map = new Map<string, { hasUnread: boolean; mentions: number }>();
+    if (!$settingsPrefs.unreadBadgeEnabled) return map;
+    const mutedCh = $mutedChannelsStore;
+    const mutedSp = $mutedSpacesStore;
+    const bySpace = $spaceStore.channelsBySpace;
     for (const sp of spaces) {
       const chs = bySpace[sp.id] ?? [];
+      const spaceMuted = mutedSp.has(sp.id);
       let hasUnread = false;
       let mentions = 0;
       for (const ch of chs) {
-        if (muted.has(ch.id)) continue;
-        if (ch.unreadCount > 0) hasUnread = true;
-        if (ch.mentioned) mentions += Math.max(1, ch.unreadCount || 1);
+        const chMuted = spaceMuted || mutedCh.has(ch.id);
+        if (!chMuted && ch.unreadCount > 0) hasUnread = true;
+        const mCount = ch.mentionCount ?? (ch.mentioned ? Math.max(1, ch.unreadCount || 1) : 0);
+        if (mCount > 0) mentions += mCount;
       }
       if (hasUnread || mentions > 0) {
         map.set(sp.id, { hasUnread, mentions });
@@ -110,10 +125,11 @@
 
   async function markSpaceAsRead(sp: SpaceInfo) {
     const chs = $spaceStore.channelsBySpace[sp.id] ?? [];
-    const targets = chs.filter(c => c.unreadCount > 0 || c.mentioned);
+    const targets = chs.filter(c => c.unreadCount > 0 || (c.mentionCount ?? 0) > 0 || c.mentioned);
     for (const ch of targets) {
       spaceStore.markRead(ch.id);
-      void invoke('mark_as_read', { channelId: ch.id }).catch(() => {});
+      notificationStore.markChannelRead(ch.id);
+      void messageApi.markAsRead(ch.id).catch(() => {});
     }
     toastStore.success(`"${sp.name}" okundu olarak işaretlendi.`);
   }
@@ -251,11 +267,20 @@
       );
     }
 
+    const isMuted = $mutedSpacesStore.has(sp.id);
     items.push(
       {
         label: 'Okundu Olarak İşaretle',
         icon: 'check',
         onClick: () => void markSpaceAsRead(sp),
+      },
+      {
+        label: isMuted ? 'Sunucu Bildirimlerini Aç' : 'Sunucuyu Sustur',
+        icon: isMuted ? 'bell' : 'volume-x',
+        onClick: () => {
+          const nowMuted = toggleSpaceMute(sp.id);
+          toastStore.success(nowMuted ? `"${sp.name}" susturuldu.` : `"${sp.name}" bildirimleri açıldı.`);
+        },
       },
       {
         label: 'Davet Kopyala',
@@ -401,6 +426,11 @@
     >
       <Icon name="home" size={21} strokeWidth={1.9} />
     </button>
+    {#if dmUnreadCount > 0}
+      <span class="veil-space-mention-badge" aria-label="{dmUnreadCount} okunmamış DM">
+        {dmUnreadCount > 99 ? '99+' : dmUnreadCount}
+      </span>
+    {/if}
   </div>
 
   {#if pendingCount > 0}

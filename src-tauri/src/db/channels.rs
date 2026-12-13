@@ -13,7 +13,7 @@ type ProfileRow = (Uuid, String, String, Option<String>);
 
 /// Column list shared by every `ChannelRow` query (order matters: `row_to_channel_row`).
 const CHANNEL_ROW_COLS: &str =
-    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id, c.topic_ciphertext, c.slow_mode_seconds, c.permission_overrides";
+    "c.id, c.space_id, c.name, c.channel_type, c.position, c.is_nsfw, c.is_e2ee, c.unread_count, c.mentioned, c.last_message_id, c.topic_ciphertext, c.slow_mode_seconds, c.permission_overrides, c.mention_count, c.last_read_message_id, c.last_read_at";
 
 /// A locally stored 1:1 DM: outside any space, strictly `dm` (never `group_dm`).
 const DM_CHANNEL_FILTER: &str = "c.space_id IS NULL AND c.channel_type IN ('dm', 'direct_message')";
@@ -56,6 +56,9 @@ pub struct ChannelRow {
     pub topic_ciphertext: Option<String>,
     pub slow_mode_seconds: u32,
     pub permission_overrides: Vec<crate::models::channel::PermissionOverride>,
+    pub mention_count: u32,
+    pub last_read_message_id: Option<Uuid>,
+    pub last_read_at: i64,
 }
 
 pub struct RoleRow {
@@ -489,7 +492,8 @@ impl Database {
     pub fn get_channels_for_space(&self, space_id: &Uuid) -> VeilResult<Vec<ChannelRow>> {
         self.query_map(
             r#"SELECT id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
-                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds, permission_overrides
+                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds, permission_overrides,
+                      mention_count, last_read_message_id, last_read_at
                FROM channels WHERE space_id = ?1 ORDER BY position ASC"#,
             params![space_id.to_string()],
             row_to_channel_row,
@@ -499,11 +503,29 @@ impl Database {
     pub fn list_dm_channels(&self) -> VeilResult<Vec<ChannelRow>> {
         self.query_map(
             r#"SELECT id, space_id, name, channel_type, position, is_nsfw, is_e2ee,
-                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds, permission_overrides
+                      unread_count, mentioned, last_message_id, topic_ciphertext, slow_mode_seconds, permission_overrides,
+                      mention_count, last_read_message_id, last_read_at
                FROM channels WHERE space_id IS NULL ORDER BY position ASC"#,
             [],
             row_to_channel_row,
         )
+    }
+
+    pub fn list_all_channels(&self) -> VeilResult<Vec<ChannelRow>> {
+        self.query_map(
+            &format!("SELECT {CHANNEL_ROW_COLS} FROM channels c ORDER BY c.position ASC"),
+            [],
+            row_to_channel_row,
+        )
+    }
+
+    pub fn get_channel_row(&self, channel_id: &Uuid) -> VeilResult<Option<ChannelRow>> {
+        self.query_map(
+            &format!("SELECT {CHANNEL_ROW_COLS} FROM channels c WHERE c.id = ?1 LIMIT 1"),
+            params![channel_id.to_string()],
+            row_to_channel_row,
+        )
+        .map(|mut rows| rows.pop())
     }
 
     pub fn delete_channel(&self, id: &Uuid) -> VeilResult<()> {
@@ -530,21 +552,114 @@ impl Database {
         Ok(pos as i32)
     }
 
+    #[allow(dead_code)] // Legacy helper delegating to mark_channel_read_at
     pub fn mark_channel_read(&self, channel_id: &Uuid) -> VeilResult<()> {
+        self.mark_channel_read_at(channel_id, None, Utc::now().timestamp())
+    }
+
+    pub fn mark_channel_read_at(
+        &self,
+        channel_id: &Uuid,
+        last_read_message_id: Option<&Uuid>,
+        read_at: i64,
+    ) -> VeilResult<()> {
         self.execute(
-            "UPDATE channels SET unread_count = 0, mentioned = 0 WHERE id = ?1",
-            params![channel_id.to_string()],
+            "UPDATE channels
+             SET unread_count = 0,
+                 mention_count = 0,
+                 mentioned = 0,
+                 last_read_message_id = COALESCE(?1, last_message_id, last_read_message_id),
+                 last_read_at = MAX(last_read_at, ?2)
+             WHERE id = ?3",
+            params![
+                last_read_message_id.map(|id| id.to_string()),
+                read_at.max(0),
+                channel_id.to_string(),
+            ],
         )?;
         Ok(())
     }
 
-    #[allow(dead_code)] // realtime ingest hook
-    pub fn increment_unread(&self, channel_id: &Uuid, mentioned: bool) -> VeilResult<()> {
+    /// Increment unread counters atomically and return `(unread_count, mention_count)`.
+    pub fn increment_unread(&self, channel_id: &Uuid, mentioned: bool) -> VeilResult<(u32, u32)> {
+        let mention_inc: i64 = if mentioned { 1 } else { 0 };
         self.execute(
-            "UPDATE channels SET unread_count = unread_count + 1, mentioned = MAX(mentioned, ?1) WHERE id = ?2",
-            params![mentioned as i32, channel_id.to_string()],
+            "UPDATE channels
+             SET unread_count = unread_count + 1,
+                 mention_count = mention_count + ?1,
+                 mentioned = MAX(mentioned, ?2)
+             WHERE id = ?3",
+            params![mention_inc, mentioned as i32, channel_id.to_string()],
         )?;
-        Ok(())
+        let counts: Option<(i64, i64)> = self
+            .query_map(
+                "SELECT unread_count, mention_count FROM channels WHERE id = ?1",
+                params![channel_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map(|mut rows| rows.pop())?;
+        let (unread, mentions) = counts.unwrap_or((0, 0));
+        Ok((unread.max(0) as u32, mentions.max(0) as u32))
+    }
+
+    /// Apply a newer remote `channel_read_states` watermark locally (monotonic by `read_at`).
+    pub fn reconcile_channel_read_state(
+        &self,
+        channel_id: &Uuid,
+        remote_last_read_msg: Option<&Uuid>,
+        remote_read_at: i64,
+    ) -> VeilResult<bool> {
+        let current: Option<i64> = self
+            .query_map(
+                "SELECT last_read_at FROM channels WHERE id = ?1",
+                params![channel_id.to_string()],
+                |row| row.get(0),
+            )
+            .map(|mut rows| rows.pop())?;
+        let Some(local_read_at) = current else {
+            return Ok(false);
+        };
+        if remote_read_at <= local_read_at {
+            return Ok(false);
+        }
+        let changed = self.execute(
+            "UPDATE channels
+             SET unread_count = 0,
+                 mention_count = 0,
+                 mentioned = 0,
+                 last_read_message_id = COALESCE(?1, last_read_message_id),
+                 last_read_at = ?2
+             WHERE id = ?3 AND last_read_at < ?2",
+            params![
+                remote_last_read_msg.map(|id| id.to_string()),
+                remote_read_at,
+                channel_id.to_string(),
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn total_unread_summary(
+        &self,
+        muted_channels: &std::collections::HashSet<String>,
+        muted_spaces: &std::collections::HashSet<String>,
+    ) -> VeilResult<(u32, u32)> {
+        let rows: Vec<(String, Option<String>, i64, i64)> = self.query_map(
+            "SELECT id, space_id, unread_count, mention_count FROM channels WHERE unread_count > 0 OR mention_count > 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let mut total_unread: u32 = 0;
+        let mut total_mentions: u32 = 0;
+        for (cid, sid, unread, mentions) in rows {
+            total_mentions = total_mentions.saturating_add(mentions.max(0) as u32);
+            let is_muted = muted_channels.contains(&cid)
+                || sid.as_deref().map(|s| muted_spaces.contains(s)).unwrap_or(false);
+            if !is_muted {
+                total_unread = total_unread.saturating_add(unread.max(0) as u32);
+            }
+        }
+        Ok((total_unread, total_mentions))
     }
 
     // ── Spaces ──────────────────────────────────────────────────────────────
@@ -1615,6 +1730,9 @@ impl Database {
                 topic_ciphertext: None,
                 slow_mode_seconds: 0,
                 permission_overrides: Vec::new(),
+                mention_count: 0,
+                last_read_message_id: None,
+                last_read_at: 0,
             })
         })
     }
@@ -1644,6 +1762,9 @@ impl Database {
             topic_ciphertext: None,
             slow_mode_seconds: 0,
             permission_overrides: Vec::new(),
+            mention_count: 0,
+            last_read_message_id: None,
+            last_read_at: 0,
         };
         self.transaction(|tx| {
             tx.execute(
@@ -1954,6 +2075,14 @@ fn row_to_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelRow> {
             .flatten()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default(),
+        mention_count: row.get::<_, Option<i64>>(13).ok().flatten().unwrap_or(0).max(0) as u32,
+        last_read_message_id: row
+            .get::<_, Option<String>>(14)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok()),
+        last_read_at: row.get::<_, Option<i64>>(15).ok().flatten().unwrap_or(0).max(0),
     })
 }
 
@@ -2506,5 +2635,62 @@ mod tests {
         assert_eq!(db.get_profile_full_by_id(&u).unwrap().unwrap().7, None);
     }
 
+    #[test]
+    fn read_state_increment_mark_reconcile_and_mutes() {
+        let db = test_db();
+        let space_id = Uuid::new_v4();
+        let muted_space_id = Uuid::new_v4();
+        db.insert_space_full(&space_id, "Main", None, &me(), None, None, None, true).unwrap();
+        db.insert_space_full(&muted_space_id, "Muted", None, &me(), None, None, None, true).unwrap();
 
+        let ch_normal = Uuid::new_v4();
+        let ch_muted = Uuid::new_v4();
+        let ch_muted_space = Uuid::new_v4();
+        let make_ch = |id: Uuid, sp: Uuid, name: &str| Channel {
+            id,
+            space_id: Some(sp),
+            name: name.to_string(),
+            channel_type: ChannelType::Text,
+            position: 0,
+            topic: None,
+            is_nsfw: false,
+            is_e2ee: true,
+            slow_mode_seconds: 0,
+            permission_overrides: Vec::new(),
+            created_at: Utc::now(),
+            last_message_id: None,
+            unread_count: 0,
+            mentioned: false,
+        };
+        db.upsert_channel(&make_ch(ch_normal, space_id, "general"), None).unwrap();
+        db.upsert_channel(&make_ch(ch_muted, space_id, "spam"), None).unwrap();
+        db.upsert_channel(&make_ch(ch_muted_space, muted_space_id, "offtopic"), None).unwrap();
+
+        assert_eq!(db.increment_unread(&ch_normal, true).unwrap(), (1, 1));
+        assert_eq!(db.increment_unread(&ch_normal, false).unwrap(), (2, 1));
+        assert_eq!(db.increment_unread(&ch_muted, true).unwrap(), (1, 1));
+        assert_eq!(db.increment_unread(&ch_muted_space, false).unwrap(), (1, 0));
+
+        let muted_ch = std::collections::HashSet::from([ch_muted.to_string()]);
+        let muted_sp = std::collections::HashSet::from([muted_space_id.to_string()]);
+        let (total_unread, total_mentions) = db.total_unread_summary(&muted_ch, &muted_sp).unwrap();
+        assert_eq!(total_unread, 2, "muted channel and muted space excluded from unread total");
+        assert_eq!(total_mentions, 2, "mentions still counted across muted channels");
+
+        let msg_id = Uuid::new_v4();
+        db.mark_channel_read_at(&ch_normal, Some(&msg_id), 200).unwrap();
+        let row = db.get_channel_row(&ch_normal).unwrap().unwrap();
+        assert_eq!(row.unread_count, 0);
+        assert_eq!(row.mention_count, 0);
+        assert_eq!(row.last_read_message_id, Some(msg_id));
+        assert_eq!(row.last_read_at, 200);
+
+        assert!(!db.reconcile_channel_read_state(&ch_normal, Some(&Uuid::new_v4()), 150).unwrap());
+        let msg2 = Uuid::new_v4();
+        assert!(db.reconcile_channel_read_state(&ch_muted, Some(&msg2), 300).unwrap());
+        let muted_row = db.get_channel_row(&ch_muted).unwrap().unwrap();
+        assert_eq!(muted_row.unread_count, 0);
+        assert_eq!(muted_row.mention_count, 0);
+        assert_eq!(muted_row.last_read_message_id, Some(msg2));
+    }
 }

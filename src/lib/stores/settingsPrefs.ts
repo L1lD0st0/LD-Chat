@@ -4,7 +4,7 @@ import { applyAppTheme } from '$lib/constants/appThemes';
 export type ContentFilterLevel = 'show' | 'blur' | 'block';
 export type SpamFilterMode = 'all' | 'non_friends' | 'none';
 export type ProfileDiscoverability = 'everyone' | 'friends' | 'nobody';
-export type ReactionNotifyMode = 'all' | 'dm_only' | 'never';
+export type ReactionNotifyMode = 'all' | 'own_messages' | 'off';
 export type InGameDmFilter = 'all' | 'same_game' | 'none';
 export type InputProfile = 'voice_isolation' | 'studio' | 'custom';
 export type AvSubsystem = 'standard' | 'legacy' | 'experimental';
@@ -50,8 +50,6 @@ export interface SettingsPrefsState {
 
   // Notifications additions
   taskbarFlash: boolean;
-  notifyStreamStart: boolean;
-  notifyFriendsOnline: boolean;
   notifyUpcomingEvents: boolean;
   notifyFriendProfileUpdate: boolean;
   reactionNotifyMode: ReactionNotifyMode;
@@ -110,11 +108,9 @@ export const DEFAULT_SETTINGS_PREFS: SettingsPrefsState = {
 
   // Notifications additions
   taskbarFlash: true,
-  notifyStreamStart: true,
-  notifyFriendsOnline: false,
   notifyUpcomingEvents: true,
   notifyFriendProfileUpdate: false,
-  reactionNotifyMode: 'all',
+  reactionNotifyMode: 'own_messages',
   soundCurrentChannelMessage: true,
   soundIncomingRing: true,
   unreadBadgeEnabled: true,
@@ -154,6 +150,12 @@ function isStr(val: unknown, fallback: string): string {
 
 function isNum(val: unknown, min: number, max: number, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? Math.min(max, Math.max(min, val)) : fallback;
+}
+
+function migrateReactionNotifyMode(raw: unknown, fallback: ReactionNotifyMode): ReactionNotifyMode {
+  if (raw === 'dm_only') return 'own_messages';
+  if (raw === 'never') return 'off';
+  return isEnum(raw, ['all', 'own_messages', 'off'] as const, fallback);
 }
 
 function loadPrefs(): SettingsPrefsState {
@@ -210,11 +212,9 @@ function loadPrefs(): SettingsPrefsState {
       ignoredUsers,
 
       taskbarFlash: isBool(p.taskbarFlash, d.taskbarFlash),
-      notifyStreamStart: isBool(p.notifyStreamStart, d.notifyStreamStart),
-      notifyFriendsOnline: isBool(p.notifyFriendsOnline, d.notifyFriendsOnline),
       notifyUpcomingEvents: isBool(p.notifyUpcomingEvents, d.notifyUpcomingEvents),
       notifyFriendProfileUpdate: isBool(p.notifyFriendProfileUpdate, d.notifyFriendProfileUpdate),
-      reactionNotifyMode: isEnum(p.reactionNotifyMode, ['all', 'dm_only', 'never'] as const, d.reactionNotifyMode),
+      reactionNotifyMode: migrateReactionNotifyMode(p.reactionNotifyMode, d.reactionNotifyMode),
       soundCurrentChannelMessage: isBool(p.soundCurrentChannelMessage, d.soundCurrentChannelMessage),
       soundIncomingRing: isBool(p.soundIncomingRing, d.soundIncomingRing),
       unreadBadgeEnabled: isBool(p.unreadBadgeEnabled, d.unreadBadgeEnabled),

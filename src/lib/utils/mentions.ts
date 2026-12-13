@@ -31,9 +31,11 @@ export interface MentionContext {
   username: string | null | undefined;
   online: boolean;
   canMentionEveryone: boolean;
+  replyToOwnMessage?: boolean;
 }
 
 export function isMentionForMe(text: string, ctx: MentionContext): boolean {
+  if (ctx.replyToOwnMessage) return true;
   const info = parseMentions(text);
   if (ctx.username && info.users.includes(ctx.username.toLowerCase())) return true;
   if (info.everyone && ctx.canMentionEveryone) return true;

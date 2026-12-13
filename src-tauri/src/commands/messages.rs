@@ -785,8 +785,18 @@ fn resolve_sender_info(
 async fn decrypt_batch(
     state: &AppState,
     channel_id: &uuid::Uuid,
-    mut messages: Vec<Message>,
+    messages: Vec<Message>,
 ) -> VeilResult<Vec<MessageResponse>> {
+    decrypt_batch_tracked(state, channel_id, messages)
+        .await
+        .map(|(responses, _)| responses)
+}
+
+async fn decrypt_batch_tracked(
+    state: &AppState,
+    channel_id: &uuid::Uuid,
+    mut messages: Vec<Message>,
+) -> VeilResult<(Vec<MessageResponse>, Vec<String>)> {
     // Sequential ratchet chains must be fed oldest-first. `created_at` only has
     // second granularity locally, so same-second rows of one DH chain are
     // ordered by their ratchet counter instead of by random uuid.
@@ -1089,6 +1099,7 @@ async fn decrypt_batch(
     }
 
     let mut responses = Vec::with_capacity(messages.len());
+    let mut newly_unlocked_ids: Vec<String> = Vec::new();
     let mut pending_persist: Vec<(
         String,
         String,
@@ -1165,6 +1176,7 @@ async fn decrypt_batch(
             }
         } else if msg.status == MessageStatus::Locked {
             let _ = db_guard.update_message_status(&msg.id, &MessageStatus::Sent);
+            newly_unlocked_ids.push(msg.id.to_string());
         }
         let sender = sender_cache
             .entry(msg.sender_id)
@@ -1249,7 +1261,7 @@ async fn decrypt_batch(
             }
         }
     }
-    Ok(responses)
+    Ok((responses, newly_unlocked_ids))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3106,32 +3118,146 @@ pub async fn unpin_message(
     Ok(())
 }
 
-/// Mark channel messages as read
+/// Mark channel messages as read (local SQLite + tray badge + Supabase `channel_read_states`)
 #[tauri::command]
 pub async fn mark_as_read(
     channel_id: String,
+    last_read_message_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
     let channel_uuid = Uuid::parse_str(&channel_id)
         .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
-    {
+    let explicit_msg_uuid = last_read_message_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let now_ts = Utc::now().timestamp();
+    let effective_last_msg = {
         let db = state.db.read().await;
-        db.mark_channel_read(&channel_uuid)?;
-    }
+        db.mark_channel_read_at(&channel_uuid, explicit_msg_uuid.as_ref(), now_ts)?;
+        db.get_channel_row(&channel_uuid)
+            .ok()
+            .flatten()
+            .and_then(|r| r.last_read_message_id)
+    };
 
-    // Only emit an ephemeral read-receipt signal when the user opted in.
-    if state.settings.read().await.show_read_receipts {
-        if let Some(identity) = state.get_or_restore_identity().await {
+    super::notifications::refresh_tray_badge_inner(&state).await;
+
+    let identity = state.get_or_restore_identity().await;
+    if let Some(identity) = identity.as_ref() {
+        if config::configured("VEILANON_SUPABASE_URL") {
+            let api = state.network.read().await.api_snapshot();
+            let user_id_str = identity.id.to_string();
+            let cid_str = channel_uuid.to_string();
+            let msg_str = effective_last_msg.map(|id| id.to_string());
+            let now_iso = Utc::now().to_rfc3339();
+            tokio::spawn(async move {
+                let payload = serde_json::json!({
+                    "user_id": user_id_str,
+                    "channel_id": cid_str,
+                    "last_read_message_id": msg_str,
+                    "last_read_at": now_iso,
+                    "updated_at": now_iso,
+                });
+                let _ = api
+                    .upsert("channel_read_states", &payload, "user_id,channel_id")
+                    .await;
+            });
+        }
+
+        // Only emit an ephemeral read-receipt signal when the user opted in.
+        if state.settings.read().await.show_read_receipts {
             let realtime = state.network.read().await.realtime.clone();
             realtime.broadcast(serde_json::json!({
                 "type": "read_receipt",
                 "channel_id": channel_uuid.to_string(),
                 "user_id": identity.id.to_string(),
-                "read_at": chrono::Utc::now().timestamp(),
+                "read_at": now_ts,
             }));
         }
     }
     Ok(())
+}
+
+/// Pull cross-device `channel_read_states` from Supabase and reconcile monotonic
+/// read watermarks into local SQLite. Falls back gracefully (returns `0`) if the
+/// table is absent or offline.
+#[tauri::command]
+pub async fn sync_read_states(state: State<'_, AppState>) -> Result<u32, VeilError> {
+    let Some(identity) = state.get_or_restore_identity().await else {
+        return Ok(0);
+    };
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return Ok(0);
+    }
+    super::auth::ensure_supabase_session(&state).await;
+    let api = state.network.read().await.api_snapshot();
+    let filter = format!(
+        "user_id=eq.{}&select=channel_id,last_read_message_id,last_read_at",
+        identity.id
+    );
+    let rows = match api
+        .select::<serde_json::Value>("channel_read_states", &filter, None, Some(500))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            debug!("Skipping remote read-state sync (graceful fallback): {}", e);
+            return Ok(0);
+        }
+    };
+
+    let mut updated_channels: Vec<(String, Option<String>)> = Vec::new();
+    {
+        let db = state.db.read().await;
+        for row in rows {
+            let Some(ch_id) = row
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let msg_uuid = row
+                .get("last_read_message_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok());
+            let read_at = row
+                .get("last_read_at")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(parse_rfc3339).map(|dt| dt.timestamp()))
+                })
+                .unwrap_or(0);
+            if read_at <= 0 {
+                continue;
+            }
+            if db
+                .reconcile_channel_read_state(&ch_id, msg_uuid.as_ref(), read_at)
+                .unwrap_or(false)
+            {
+                updated_channels.push((ch_id.to_string(), msg_uuid.map(|u| u.to_string())));
+            }
+        }
+    }
+
+    let count = updated_channels.len() as u32;
+    for (cid, last_id) in updated_channels {
+        let _ = state.app.emit(
+            "veilanon:channel-unread-updated",
+            super::notifications::ChannelUnreadSnapshotEvent {
+                channel_id: cid,
+                unread_count: 0,
+                mention_count: 0,
+                mentioned: false,
+                last_message_id: last_id,
+            },
+        );
+    }
+    if count > 0 {
+        super::notifications::refresh_tray_badge_inner(&state).await;
+    }
+    Ok(count)
 }
 
 /// Get pinned messages for a channel
@@ -3723,6 +3849,7 @@ async fn merge_remote_row(
     owners_loaded: &mut bool,
     seen: &mut std::collections::HashSet<Uuid>,
     merged: &mut Vec<Message>,
+    fresh_ids: &mut std::collections::HashSet<String>,
 ) -> Option<String> {
     let (mut msg, server_ts) = remote_row_to_message(row, channel_uuid)?;
     if msg.sender_id.is_nil() {
@@ -3793,6 +3920,9 @@ async fn merge_remote_row(
             // reconcile rows must not cost one query each.
             ensure_sender_profile(state, &msg.sender_id).await;
         }
+        if outcome.local_status.is_none() {
+            fresh_ids.insert(msg.id.to_string());
+        }
         merged.push(msg);
     }
     server_ts
@@ -3813,6 +3943,24 @@ async fn fetch_remote_rows(
         .await
 }
 
+pub(crate) struct SyncMessagesOutcome {
+    pub messages: Vec<MessageResponse>,
+    pub fresh_ids: std::collections::HashSet<String>,
+    pub newly_unlocked_ids: Vec<String>,
+}
+
+static SYNC_CHANNEL_LOCKS: OnceLock<StdMutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn sync_channel_lock(channel_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    let map = SYNC_CHANNEL_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(channel_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Pull remote ciphertext rows for a channel and merge them into the local
 /// store (idempotent by message id). Returns the freshly inserted rows,
 /// decrypted, so the UI can render them without a full reload.
@@ -3821,16 +3969,41 @@ pub async fn sync_messages(
     channel_id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<MessageResponse>, VeilError> {
-    let channel_uuid = Uuid::parse_str(&channel_id)
+    let outcome = sync_messages_inner(&state, &channel_id).await?;
+    super::notifications::process_incoming_messages(
+        &state,
+        &channel_id,
+        &outcome.messages,
+        &outcome.fresh_ids,
+        &outcome.newly_unlocked_ids,
+        false,
+    )
+    .await;
+    Ok(outcome.messages)
+}
+
+pub(crate) async fn sync_messages_inner(
+    state: &AppState,
+    channel_id: &str,
+) -> Result<SyncMessagesOutcome, VeilError> {
+    let channel_uuid = Uuid::parse_str(channel_id)
         .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))?;
 
     let url_set = config::configured("VEILANON_SUPABASE_URL");
     if !url_set {
-        return Ok(Vec::new());
+        return Ok(SyncMessagesOutcome {
+            messages: Vec::new(),
+            fresh_ids: std::collections::HashSet::new(),
+            newly_unlocked_ids: Vec::new(),
+        });
     }
-    // `State<T>` derefs to `&T`; the sync helpers take the plain reference so
-    // they stay testable and free of Tauri types.
-    let app: &AppState = &state;
+    // Serialize per channel so concurrent realtime & poll syncs cannot interleave
+    // DM ratchet consumption or miss `fresh_ids`.
+    let ch_lock = sync_channel_lock(channel_uuid);
+    let _ch_guard = ch_lock.lock().await;
+
+    // `AppState` reference so helpers stay free of Tauri State wrappers.
+    let app: &AppState = state;
 
     // Ensure channel and its members exist locally in SQLite
     {
@@ -3935,6 +4108,7 @@ pub async fn sync_messages(
         && last_reconcile.map_or(true, |last| now_ts - last >= SYNC_RECONCILE_INTERVAL_SECS);
 
     let mut merged: Vec<Message> = Vec::new();
+    let mut fresh_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     // `seen` keeps one decrypt attempt per row even when a page boundary or the
     // reconcile window re-reads the same id.
     let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
@@ -3984,6 +4158,7 @@ pub async fn sync_messages(
                     &mut owners_loaded,
                     &mut seen,
                     &mut merged,
+                    &mut fresh_ids,
                 )
                 .await
                 {
@@ -4070,6 +4245,7 @@ pub async fn sync_messages(
                     &mut owners_loaded,
                     &mut seen,
                     &mut merged,
+                    &mut fresh_ids,
                 )
                 .await
                 {
@@ -4120,6 +4296,7 @@ pub async fn sync_messages(
                         &mut owners_loaded,
                         &mut seen,
                         &mut merged,
+                        &mut fresh_ids,
                     )
                     .await;
                 }
@@ -4151,6 +4328,7 @@ pub async fn sync_messages(
                     &mut owners_loaded,
                     &mut seen,
                     &mut merged,
+                    &mut fresh_ids,
                 )
                 .await;
             }
@@ -4232,7 +4410,8 @@ pub async fn sync_messages(
     let mut to_decrypt = merged;
     to_decrypt.append(&mut retry_rows);
 
-    let mut responses = decrypt_batch(&state, &channel_uuid, to_decrypt).await?;
+    let (mut responses, newly_unlocked_ids) =
+        decrypt_batch_tracked(state, &channel_uuid, to_decrypt).await?;
 
     // Tombstones travel back to the UI so the bubble disappears without a
     // reload (MessageList drops anything with `deletedAt`), even when the local
@@ -4300,7 +4479,11 @@ pub async fn sync_messages(
         new_cursor != cursor,
         page_capped
     );
-    Ok(responses)
+    Ok(SyncMessagesOutcome {
+        messages: responses,
+        fresh_ids,
+        newly_unlocked_ids,
+    })
 }
 
 async fn peer_id_from_dm_channel(state: &AppState, channel_id: &Uuid) -> VeilResult<Uuid> {

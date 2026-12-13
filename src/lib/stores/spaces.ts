@@ -28,7 +28,10 @@ export interface Channel {
   isE2ee: boolean;
   unreadCount: number;
   mentioned: boolean;
+  mentionCount?: number;
   lastMessageId: string | null;
+  lastReadMessageId?: string | null;
+  lastReadAt?: number;
   topic?: string | null;
   slowModeSeconds?: number;
   avatarHash?: string | null;
@@ -50,7 +53,7 @@ interface SpaceState {
 }
 
 const HIDDEN_DMS_STORAGE_KEY = 'veil_hidden_dm_ids';
-const pendingUnreadByChannel = new Map<string, { unreadCount: number; mentioned: boolean }>();
+const pendingUnreadByChannel = new Map<string, { unreadCount: number; mentionCount: number; mentioned: boolean }>();
 let loadSpacesInFlight: Promise<void> | null = null;
 let loadDmsInFlight: Promise<void> | null = null;
 const loadChannelsInFlight = new Map<string, Promise<any[]>>();
@@ -131,6 +134,35 @@ function createSpaceStore() {
       });
       loadChannelsInFlight.set(spaceId, run);
       return run;
+    },
+
+    async loadAllLocalChannels() {
+      try {
+        const all = await channelApi.listAllLocal();
+        const bySpace: Record<string, Channel[]> = {};
+        for (const ch of all) {
+          if (!ch.spaceId) continue;
+          (bySpace[ch.spaceId] ??= []).push(ch);
+        }
+        update(s => {
+          const nextBySpace = { ...s.channelsBySpace };
+          for (const [sid, list] of Object.entries(bySpace)) {
+            nextBySpace[sid] = list.map(ch => {
+              const pending = pendingUnreadByChannel.get(ch.id);
+              if (!pending) return ch;
+              return {
+                ...ch,
+                unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+                mentionCount: Math.max(ch.mentionCount || 0, pending.mentionCount),
+                mentioned: Boolean(ch.mentioned || pending.mentioned),
+              };
+            });
+          }
+          return { ...s, channelsBySpace: nextBySpace };
+        });
+      } catch {
+        // Best-effort local hydration
+      }
     },
 
     async loadDms() {
@@ -334,6 +366,7 @@ function createSpaceStore() {
             return {
               ...ch,
               unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+              mentionCount: Math.max(ch.mentionCount || 0, pending.mentionCount),
               mentioned: Boolean(ch.mentioned || pending.mentioned),
             };
           }),
@@ -370,6 +403,7 @@ function createSpaceStore() {
             return {
               ...ch,
               unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+              mentionCount: Math.max(ch.mentionCount || 0, pending.mentionCount),
               mentioned: Boolean(ch.mentioned || pending.mentioned),
             };
           });
@@ -377,19 +411,93 @@ function createSpaceStore() {
       });
     },
 
-    markRead(channelId: string) {
+    markRead(channelId: string, lastReadMessageId?: string | null) {
       pendingUnreadByChannel.delete(channelId);
+      const readAt = Math.floor(Date.now() / 1000);
       update(s => {
-        const updated = { ...s };
-        for (const spaceId in updated.channelsBySpace) {
-          updated.channelsBySpace[spaceId] = updated.channelsBySpace[spaceId].map(ch =>
-            ch.id === channelId ? { ...ch, unreadCount: 0, mentioned: false } : ch
+        const nextBySpace: Record<string, Channel[]> = {};
+        for (const spaceId in s.channelsBySpace) {
+          nextBySpace[spaceId] = s.channelsBySpace[spaceId].map(ch =>
+            ch.id === channelId
+              ? {
+                  ...ch,
+                  unreadCount: 0,
+                  mentionCount: 0,
+                  mentioned: false,
+                  lastReadMessageId: lastReadMessageId ?? ch.lastMessageId ?? ch.lastReadMessageId ?? null,
+                  lastReadAt: Math.max(ch.lastReadAt ?? 0, readAt),
+                }
+              : ch
           );
         }
-        updated.dmChannels = updated.dmChannels.map(ch =>
-          ch.id === channelId ? { ...ch, unreadCount: 0, mentioned: false } : ch
+        const dmChannels = s.dmChannels.map(ch =>
+          ch.id === channelId
+            ? {
+                ...ch,
+                unreadCount: 0,
+                mentionCount: 0,
+                mentioned: false,
+                lastReadMessageId: lastReadMessageId ?? ch.lastMessageId ?? ch.lastReadMessageId ?? null,
+                lastReadAt: Math.max(ch.lastReadAt ?? 0, readAt),
+              }
+            : ch
         );
-        return updated;
+        return { ...s, channelsBySpace: nextBySpace, dmChannels };
+      });
+    },
+
+    applyChannelUnreadSnapshot(
+      channelId: string,
+      unreadCount: number,
+      mentionCount: number,
+      mentioned?: boolean,
+      lastMessageId?: string | null
+    ) {
+      const normalizedUnread = Math.max(0, unreadCount);
+      const normalizedMentions = Math.max(0, mentionCount);
+      const isMentioned = Boolean(mentioned || normalizedMentions > 0);
+      if (normalizedUnread > 0 || normalizedMentions > 0) {
+        pendingUnreadByChannel.set(channelId, {
+          unreadCount: normalizedUnread,
+          mentionCount: normalizedMentions,
+          mentioned: isMentioned,
+        });
+      } else {
+        pendingUnreadByChannel.delete(channelId);
+      }
+      update(s => {
+        const nextBySpace: Record<string, Channel[]> = {};
+        for (const spaceId in s.channelsBySpace) {
+          nextBySpace[spaceId] = s.channelsBySpace[spaceId].map(ch =>
+            ch.id === channelId
+              ? {
+                  ...ch,
+                  unreadCount: normalizedUnread,
+                  mentionCount: normalizedMentions,
+                  mentioned: isMentioned,
+                  lastMessageId: lastMessageId ?? ch.lastMessageId,
+                }
+              : ch
+          );
+        }
+        const dmMatch = s.dmChannels.some(ch => ch.id === channelId);
+        const dmChannels = s.dmChannels.map(ch =>
+          ch.id === channelId
+            ? {
+                ...ch,
+                unreadCount: normalizedUnread,
+                mentionCount: normalizedMentions,
+                mentioned: isMentioned,
+                lastMessageId: lastMessageId ?? ch.lastMessageId,
+              }
+            : ch
+        );
+        let hiddenDmIds = s.hiddenDmIds;
+        if (dmMatch && (normalizedUnread > 0 || normalizedMentions > 0) && hiddenDmIds.includes(channelId)) {
+          hiddenDmIds = hiddenDmIds.filter(id => id !== channelId);
+          saveHiddenDmIds(hiddenDmIds);
+        }
+        return { ...s, channelsBySpace: nextBySpace, dmChannels, hiddenDmIds };
       });
     },
 
@@ -397,36 +505,40 @@ function createSpaceStore() {
       const prev = pendingUnreadByChannel.get(channelId);
       pendingUnreadByChannel.set(channelId, {
         unreadCount: (prev?.unreadCount ?? 0) + 1,
+        mentionCount: (prev?.mentionCount ?? 0) + (isMention ? 1 : 0),
         mentioned: Boolean(prev?.mentioned || isMention),
       });
       update(s => {
-        const updated = { ...s };
-        for (const spaceId in updated.channelsBySpace) {
-          updated.channelsBySpace[spaceId] = updated.channelsBySpace[spaceId].map(ch =>
+        const nextBySpace: Record<string, Channel[]> = {};
+        for (const spaceId in s.channelsBySpace) {
+          nextBySpace[spaceId] = s.channelsBySpace[spaceId].map(ch =>
             ch.id === channelId
               ? {
                   ...ch,
                   unreadCount: Math.max((ch.unreadCount || 0) + 1, pendingUnreadByChannel.get(channelId)?.unreadCount ?? 1),
+                  mentionCount: Math.max((ch.mentionCount || 0) + (isMention ? 1 : 0), pendingUnreadByChannel.get(channelId)?.mentionCount ?? (isMention ? 1 : 0)),
                   mentioned: ch.mentioned || isMention,
                 }
               : ch
           );
         }
-        const dmMatch = updated.dmChannels.some(ch => ch.id === channelId);
-        updated.dmChannels = updated.dmChannels.map(ch =>
+        const dmMatch = s.dmChannels.some(ch => ch.id === channelId);
+        const dmChannels = s.dmChannels.map(ch =>
           ch.id === channelId
             ? {
                 ...ch,
                 unreadCount: Math.max((ch.unreadCount || 0) + 1, pendingUnreadByChannel.get(channelId)?.unreadCount ?? 1),
+                mentionCount: Math.max((ch.mentionCount || 0) + (isMention ? 1 : 0), pendingUnreadByChannel.get(channelId)?.mentionCount ?? (isMention ? 1 : 0)),
                 mentioned: ch.mentioned || isMention,
               }
             : ch
         );
-        if (dmMatch && updated.hiddenDmIds.includes(channelId)) {
-          updated.hiddenDmIds = updated.hiddenDmIds.filter(id => id !== channelId);
-          saveHiddenDmIds(updated.hiddenDmIds);
+        let hiddenDmIds = s.hiddenDmIds;
+        if (dmMatch && hiddenDmIds.includes(channelId)) {
+          hiddenDmIds = hiddenDmIds.filter(id => id !== channelId);
+          saveHiddenDmIds(hiddenDmIds);
         }
-        return updated;
+        return { ...s, channelsBySpace: nextBySpace, dmChannels, hiddenDmIds };
       });
     },
 

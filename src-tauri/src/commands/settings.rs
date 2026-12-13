@@ -80,6 +80,7 @@ pub async fn update_settings(
     if old_show_activity != saved.show_activity {
         super::activity::handle_show_activity_changed(state.inner(), saved.show_activity).await;
     }
+    super::notifications::refresh_tray_badge_inner(state.inner()).await;
 
     info!("Settings updated");
     Ok(saved)

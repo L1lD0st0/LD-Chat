@@ -7,10 +7,11 @@
   import { authStore } from '$lib/stores/auth';
   import { mediaStore } from '$lib/stores/media';
   import { friendsStore } from '$lib/stores/friends';
-  import { toastStore, mutedChannelsStore, toggleChannelMute } from '$lib/stores/notifications';
+  import { toastStore, mutedChannelsStore, toggleChannelMute, notificationStore } from '$lib/stores/notifications';
+  import { settingsPrefs } from '$lib/stores/settingsPrefs';
   import { humanizeError } from '$lib/utils/humanizeError';
   import { channelNameFor } from '$lib/utils/channel';
-  import { channelApi, spaceApi, memberApi, voiceApi } from '$lib/api/tauri';
+  import { channelApi, spaceApi, memberApi, voiceApi, messageApi } from '$lib/api/tauri';
   import { permissionsStore, resolveChannelPermissionsFromState } from '$lib/stores/permissions';
   import { isChannelPrivate, type EffectivePermissions } from '$lib/utils/permissions';
   import { playSound } from '$lib/utils/soundEngine';
@@ -592,7 +593,8 @@
         icon: 'check',
         onClick: () => {
           spaceStore.markRead(ch.id);
-          void invoke('mark_as_read', { channelId: ch.id }).catch(() => {});
+          notificationStore.markChannelRead(ch.id);
+          void messageApi.markAsRead(ch.id).catch(() => {});
           toastStore.success(`#${ch.name} okundu olarak işaretlendi.`);
         },
       });
@@ -691,7 +693,8 @@
         icon: 'check',
         onClick: () => {
           spaceStore.markRead(dm.id);
-          void invoke('mark_as_read', { channelId: dm.id }).catch(() => {});
+          notificationStore.markChannelRead(dm.id);
+          void messageApi.markAsRead(dm.id).catch(() => {});
           toastStore.success(`${meta.name} okundu olarak işaretlendi.`);
         },
       },
@@ -1121,9 +1124,6 @@
     if (ch.channelType === 'voice') {
       void handleVoiceClick(ch);
     } else {
-      // Clear the unread dot the moment the channel is opened; ChatView also
-      // persists the read marker through the backend.
-      spaceStore.markRead(ch.id);
       uiStore.navigate(ui.activeSpaceId, ch.id);
     }
   }
@@ -1419,17 +1419,18 @@
           {@const isActiveCh = ui.activeChannelId === ch.id}
           {@const canEditCh = $permissionsStore.isOwner || $permissionsStore.has('manage_channels')}
           {@const chPrivate = isChannelPrivate(ch, $permCache.roles)}
-          <div
+            {@const hasMentions = Boolean(ch.mentioned || (ch.mentionCount ?? 0) > 0)}
+            <div
             class="veil-channel-row-wrap"
             class:active={isActiveCh}
-            class:unread={!chMuted && ch.unreadCount > 0}
-            class:mentioned={!chMuted && ch.mentioned}
+            class:unread={$settingsPrefs.unreadBadgeEnabled && !chMuted && ch.unreadCount > 0}
+            class:mentioned={$settingsPrefs.unreadBadgeEnabled && hasMentions}
           >
             <button
               class="veil-channel-item"
               class:active={isActiveCh}
-              class:unread={!chMuted && ch.unreadCount > 0}
-              class:mentioned={!chMuted && ch.mentioned}
+              class:unread={$settingsPrefs.unreadBadgeEnabled && !chMuted && ch.unreadCount > 0}
+              class:mentioned={$settingsPrefs.unreadBadgeEnabled && hasMentions}
               class:muted-channel={chMuted}
               class:dragging={dragChannelId === ch.id && dragActive}
               class:drag-before={dragOverId === ch.id && !dragOverAfter}
@@ -1468,9 +1469,12 @@
                   <span class="veil-channel-muted-icon" title="Kanal susturuldu" aria-label="Susturuldu">
                     <Icon name="volume-x" size={12} />
                   </span>
-                {:else if ch.mentioned}
-                  <span class="veil-badge" aria-label="Mention">@</span>
-                {:else if ch.unreadCount > 0}
+                {/if}
+                {#if $settingsPrefs.unreadBadgeEnabled && hasMentions}
+                  <span class="veil-badge" aria-label="Mention">
+                    {(ch.mentionCount ?? 0) > 1 ? ch.mentionCount : '@'}
+                  </span>
+                {:else if $settingsPrefs.unreadBadgeEnabled && !chMuted && ch.unreadCount > 0}
                   <span class="veil-badge" aria-label="{ch.unreadCount} unread">
                     {ch.unreadCount > 99 ? '99+' : ch.unreadCount}
                   </span>
@@ -1810,17 +1814,16 @@
             <div
               class="veil-dm-row-wrap"
               class:active={ui.activeDmId === dm.id}
-              class:unread={!dmMuted && dm.unreadCount > 0}
+              class:unread={$settingsPrefs.unreadBadgeEnabled && !dmMuted && dm.unreadCount > 0}
               role="listitem"
             >
               <button
                 type="button"
                 class="veil-channel-item veil-dm-item-btn"
                 class:active={ui.activeDmId === dm.id}
-                class:unread={!dmMuted && dm.unreadCount > 0}
+                class:unread={$settingsPrefs.unreadBadgeEnabled && !dmMuted && dm.unreadCount > 0}
                 class:muted-channel={dmMuted}
                 onclick={() => {
-                  spaceStore.markRead(dm.id);
                   uiStore.navigateDm(dm.id);
                 }}
                 oncontextmenu={(e) => openDmMenu(e, dm)}
@@ -1856,7 +1859,7 @@
                   <span class="veil-channel-muted-icon" title="Sohbet susturuldu" aria-label="Susturuldu">
                     <Icon name="volume-x" size={12} />
                   </span>
-                {:else if dm.unreadCount > 0}
+                {:else if $settingsPrefs.unreadBadgeEnabled && dm.unreadCount > 0}
                   <span class="veil-badge">{dm.unreadCount > 99 ? '99+' : dm.unreadCount}</span>
                 {/if}
               </button>

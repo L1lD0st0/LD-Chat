@@ -42,7 +42,10 @@ export interface ChannelInfo {
   isE2ee: boolean;
   unreadCount: number;
   mentioned: boolean;
+  mentionCount?: number;
   lastMessageId: string | null;
+  lastReadMessageId?: string | null;
+  lastReadAt?: number;
   topic?: string | null;
   slowModeSeconds?: number;
   avatarHash?: string | null;
@@ -438,6 +441,15 @@ export const messageApi = {
   unpin(messageId: string) {
     return invoke<void>('unpin_message', { messageId });
   },
+  markAsRead(channelId: string, lastReadMessageId?: string | null) {
+    return invoke<void>('mark_as_read', {
+      channelId,
+      lastReadMessageId: lastReadMessageId ?? null,
+    });
+  },
+  syncReadStates() {
+    return invoke<number>('sync_read_states');
+  },
 };
 
 // ── Voice / video (LiveKit) ──────────────────────────────────────
@@ -637,6 +649,9 @@ export const spaceApi = {
 export const channelApi = {
   list(spaceId: string) {
     return invoke<ChannelInfo[]>('channels_list', { spaceId });
+  },
+  listAllLocal() {
+    return invoke<ChannelInfo[]>('channels_list_all_local');
   },
   create(input: { spaceId: string; name: string; channelType: ChannelType; position?: number; e2ee?: boolean }) {
     return invoke<ChannelInfo>('channels_create', { input });
@@ -1025,6 +1040,34 @@ export const privacyToolsApi = {
   },
   probeLocalPort(host: string, port: number) {
     return invoke<boolean>('probe_local_port', { host, port });
+  },
+};
+
+export interface NotificationTarget {
+  spaceId: string | null;
+  channelId: string;
+}
+
+export const notificationApi = {
+  setUiState(input: {
+    activeChannelId: string | null;
+    chatAtBottom?: boolean;
+    mutedChannels?: string[];
+    mutedSpaces?: string[];
+    taskbarFlash?: boolean;
+    unreadBadgeEnabled?: boolean;
+    soundCurrentChannelMessage?: boolean;
+  }) {
+    return invoke<void>('set_notification_ui_state', { input });
+  },
+  refreshTrayBadge() {
+    return invoke<void>('refresh_tray_badge');
+  },
+  consumeLastTarget() {
+    return invoke<NotificationTarget | null>('consume_last_notification_target');
+  },
+  sendTest() {
+    return invoke<void>('send_test_notification');
   },
 };
 

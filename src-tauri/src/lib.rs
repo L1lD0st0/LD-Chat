@@ -17,7 +17,7 @@ mod network;
 mod secrets;
 mod state;
 
-use commands::{activity, activity_history, auth, bots, embeds, link_security, youtube, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, privacy_tools, settings, social, spaces, translate};
+use commands::{activity, activity_history, auth, bots, embeds, link_security, youtube, saved_accounts, soundboard, watch, crypto as crypto_cmd, files, gifs, logging, media, media_cards, messages, mls, notifications, privacy_tools, settings, social, spaces, translate};
 use state::AppState;
 use tauri::{Emitter, Manager};
 use tracing::info;
@@ -65,11 +65,21 @@ pub fn run() {
         // Tek örnek: ikinci bir başlatmada (örn. `ldchat://` deep link) yeni
         // pencere açılmaz; pencere öne getirilir ve URL mevcut örneğe iletilir.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            crate::commands::notifications::set_window_visible(true);
+            crate::commands::notifications::set_window_focused(app, true);
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(target) =
+                    crate::commands::notifications::take_last_notification_target().await
+                {
+                    let _ = app_clone.emit("veilanon:navigate-notification", target);
+                }
+            });
             for arg in argv {
                 if arg.starts_with("ldchat://") || arg.starts_with("veilanon://") || arg.contains("veilanon.com") {
                     let _ = app.emit("deep-link://new-url", vec![arg.clone()]);
@@ -82,6 +92,7 @@ pub fn run() {
         .setup(|app| {
             let app_state = AppState::new(app.handle().clone())?;
             app.manage(app_state);
+            crate::commands::notifications::setup_notification_handlers(app);
             crate::commands::activity::spawn_activity_watcher(app.handle().clone());
             info!("LD Chat setup complete");
 
@@ -332,10 +343,20 @@ pub fn run() {
             if let Some(main_window) = app.get_webview_window("main") {
                 let window_for_close = main_window.clone();
                 main_window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = window_for_close.hide();
-                        let _ = window_for_close.app_handle().emit("window:hidden-to-tray", ());
+                    match event {
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
+                            api.prevent_close();
+                            crate::commands::notifications::set_window_visible(false);
+                            let _ = window_for_close.hide();
+                            let _ = window_for_close.app_handle().emit("window:hidden-to-tray", ());
+                        }
+                        tauri::WindowEvent::Focused(focused) => {
+                            crate::commands::notifications::set_window_focused(
+                                window_for_close.app_handle(),
+                                *focused,
+                            );
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -352,11 +373,19 @@ pub fn run() {
                 .on_menu_event(|app, event| {
                     match event.id().as_ref() {
                         "show" => {
+                            crate::commands::notifications::set_window_visible(true);
+                            crate::commands::notifications::set_window_focused(app, true);
                             if let Some(window) = app.get_webview_window("main") {
                                 let _ = window.show();
                                 let _ = window.unminimize();
                                 let _ = window.set_focus();
                             }
+                            let app_clone = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                if let Some(target) = crate::commands::notifications::take_last_notification_target().await {
+                                    let _ = app_clone.emit("veilanon:navigate-notification", target);
+                                }
+                            });
                         }
                         "status_online" => {
                             let _ = app.emit("tray:set-presence", "online");
@@ -421,6 +450,8 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
+                        crate::commands::notifications::set_window_visible(true);
+                        crate::commands::notifications::set_window_focused(app, true);
                         if let Some(window) = app.get_webview_window("main") {
                             let is_visible = window.is_visible().unwrap_or(false);
                             let is_minimized = window.is_minimized().unwrap_or(false);
@@ -432,6 +463,15 @@ pub fn run() {
                                 let _ = window.set_focus();
                             }
                         }
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(target) =
+                                crate::commands::notifications::take_last_notification_target()
+                                    .await
+                            {
+                                let _ = app_clone.emit("veilanon:navigate-notification", target);
+                            }
+                        });
                     }
                 })
                 .build(app)?;
@@ -476,8 +516,14 @@ pub fn run() {
             messages::pin_message,
             messages::unpin_message,
             messages::mark_as_read,
+            messages::sync_read_states,
             messages::get_pinned_messages,
             messages::search_messages,
+            // Notifications
+            notifications::set_notification_ui_state,
+            notifications::refresh_tray_badge,
+            notifications::consume_last_notification_target,
+            notifications::send_test_notification,
             // Media
             media::join_voice_channel,
             media::leave_voice_channel,
@@ -515,6 +561,7 @@ pub fn run() {
             spaces::spaces_delete,
             spaces::spaces_leave,
             spaces::channels_list,
+            spaces::channels_list_all_local,
             spaces::channels_create,
             spaces::channels_update,
             spaces::channels_reorder,

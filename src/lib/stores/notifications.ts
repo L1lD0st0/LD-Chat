@@ -5,11 +5,14 @@
  * and soft Web Audio cues with strict respect to user privacy & DND settings.
  */
 import { writable, derived, get } from 'svelte/store';
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isPermissionGranted, requestPermission, sendNotification } from '@tauri-apps/plugin-notification';
 import { settingsApi, type NotificationPreview, type AppSettings } from '$lib/api/tauri';
 import { uiStore } from '$lib/stores/ui';
 import { streamerMode } from '$lib/stores/streamerMode';
-import { playSound } from '$lib/utils/soundEngine';
+import { settingsPrefs } from '$lib/stores/settingsPrefs';
+import { playSound, setSoundEnabled, setSoundVolume } from '$lib/utils/soundEngine';
 import { sanitizeTechnicalMessage } from '$lib/utils/humanizeError';
 
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
@@ -80,6 +83,34 @@ export interface SpaceInviteNotificationParams {
   inviterName?: string;
 }
 
+export interface ReactionNotificationParams {
+  channelId: string;
+  spaceId?: string | null;
+  channelName?: string;
+  messageId: string;
+  emoji: string;
+  reactorName: string;
+  isOwnMessage: boolean;
+}
+
+interface IncomingNotificationPayload {
+  id: string;
+  kind: 'message' | 'mention' | 'dm';
+  channelId: string;
+  spaceId: string | null;
+  channelName: string;
+  senderId: string;
+  senderName: string;
+  senderAvatarHash: string | null;
+  body: string;
+  isMention: boolean;
+  isDm: boolean;
+  playWebAudio: boolean;
+  osNotified: boolean;
+  isMuted: boolean;
+  timestamp: number;
+}
+
 const TOASTS_STORE = writable<Toast[]>([]);
 const NOTIFICATIONS_KEY = 'veilanon_notifications_history_v1';
 
@@ -98,7 +129,11 @@ function loadStoredNotifications(): NotificationItem[] {
 function saveStoredNotifications(items: NotificationItem[]) {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(NOTIFICATIONS_KEY, JSON.stringify(items.slice(0, 100)));
+    if (items.length === 0) {
+      localStorage.removeItem(NOTIFICATIONS_KEY);
+    } else {
+      localStorage.setItem(NOTIFICATIONS_KEY, JSON.stringify(items.slice(0, 100)));
+    }
   } catch {
     // LocalStorage error fallback
   }
@@ -122,6 +157,7 @@ async function getOrFetchSettings(): Promise<AppSettings | null> {
   if (cachedSettings) return cachedSettings;
   try {
     cachedSettings = await settingsApi.get();
+    syncSoundEngineFromSettings(cachedSettings);
     if (settingsFetchTimer) clearTimeout(settingsFetchTimer);
     settingsFetchTimer = setTimeout(() => {
       cachedSettings = null;
@@ -130,6 +166,22 @@ async function getOrFetchSettings(): Promise<AppSettings | null> {
   } catch {
     return null;
   }
+}
+
+export function invalidateNotificationSettingsCache(): void {
+  cachedSettings = null;
+  if (settingsFetchTimer) {
+    clearTimeout(settingsFetchTimer);
+    settingsFetchTimer = null;
+  }
+  void getOrFetchSettings();
+}
+
+function syncSoundEngineFromSettings(settings: AppSettings | null): void {
+  if (!settings) return;
+  setSoundEnabled(settings.notificationSound ?? true);
+  const pct = Math.max(0, Math.min(100, settings.notificationVolume ?? 80));
+  setSoundVolume((pct / 100) * 0.45);
 }
 
 const recentToastMessages = new Map<string, number>();
@@ -208,11 +260,12 @@ async function checkDesktopPermission(): Promise<boolean> {
 }
 
 const MUTED_CHANNELS_KEY = 'ldchat_muted_channels';
+const MUTED_SPACES_KEY = 'ldchat_muted_spaces';
 
-function loadMutedChannels(): Set<string> {
+function loadStringSet(storageKey: string): Set<string> {
   if (typeof window === 'undefined') return new Set();
   try {
-    const raw = localStorage.getItem(MUTED_CHANNELS_KEY);
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return new Set();
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? new Set(parsed.filter((x): x is string => typeof x === 'string')) : new Set();
@@ -221,11 +274,17 @@ function loadMutedChannels(): Set<string> {
   }
 }
 
-export const mutedChannelsStore = writable<Set<string>>(loadMutedChannels());
+export const mutedChannelsStore = writable<Set<string>>(loadStringSet(MUTED_CHANNELS_KEY));
+export const mutedSpacesStore = writable<Set<string>>(loadStringSet(MUTED_SPACES_KEY));
 
 export function isChannelMuted(channelId: string | null | undefined): boolean {
   if (!channelId) return false;
   return get(mutedChannelsStore).has(channelId);
+}
+
+export function isSpaceMuted(spaceId: string | null | undefined): boolean {
+  if (!spaceId) return false;
+  return get(mutedSpacesStore).has(spaceId);
 }
 
 export function toggleChannelMute(channelId: string): boolean {
@@ -246,7 +305,60 @@ export function toggleChannelMute(channelId: string): boolean {
     } catch { /* quota */ }
     return next;
   });
+  void syncNotificationUiStateToRust();
   return muted;
+}
+
+export function toggleSpaceMute(spaceId: string): boolean {
+  let muted = false;
+  mutedSpacesStore.update((set) => {
+    const next = new Set(set);
+    if (next.has(spaceId)) {
+      next.delete(spaceId);
+      muted = false;
+    } else {
+      next.add(spaceId);
+      muted = true;
+    }
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(MUTED_SPACES_KEY, JSON.stringify(Array.from(next)));
+      }
+    } catch { /* quota */ }
+    return next;
+  });
+  void syncNotificationUiStateToRust();
+  return muted;
+}
+
+let lastRustActiveChannelId: string | null = null;
+let lastRustChatAtBottom = true;
+
+export function syncNotificationUiStateToRust(partial?: {
+  activeChannelId?: string | null;
+  chatAtBottom?: boolean;
+}): Promise<void> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return Promise.resolve();
+  }
+  if (partial && 'activeChannelId' in partial) {
+    lastRustActiveChannelId = partial.activeChannelId ?? null;
+  }
+  if (partial && typeof partial.chatAtBottom === 'boolean') {
+    lastRustChatAtBottom = partial.chatAtBottom;
+  }
+  const prefs = get(settingsPrefs);
+  return invoke<void>('set_notification_ui_state', {
+    input: {
+      activeChannelId: lastRustActiveChannelId,
+      chatAtBottom: lastRustChatAtBottom,
+      mutedChannels: Array.from(get(mutedChannelsStore)),
+      mutedSpaces: Array.from(get(mutedSpacesStore)),
+      taskbarFlash: prefs.taskbarFlash,
+      unreadBadgeEnabled: prefs.unreadBadgeEnabled,
+      soundCurrentChannelMessage: prefs.soundCurrentChannelMessage,
+    },
+  }).catch(() => {});
 }
 
 async function isDeafenedActive(): Promise<boolean> {
@@ -268,9 +380,32 @@ function isStreamerPopupSuppressed(): boolean {
 }
 
 function computeVolume(settings: AppSettings | null, baseVolume: number): number {
-  const userVolPercent = settings?.notificationVolume ?? 80;
-  const multiplier = Math.max(0, Math.min(100, userVolPercent)) / 100;
-  return baseVolume * multiplier;
+  syncSoundEngineFromSettings(settings);
+  return baseVolume;
+}
+
+export function resetNotificationStore(): void {
+  cachedSettings = null;
+  if (settingsFetchTimer) {
+    clearTimeout(settingsFetchTimer);
+    settingsFetchTimer = null;
+  }
+  notifiedMessageIds.clear();
+  recentToastMessages.clear();
+  lastMessageNotificationAt = 0;
+  lastRustActiveChannelId = null;
+  lastRustChatAtBottom = true;
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.removeItem(NOTIFICATIONS_KEY);
+      localStorage.removeItem(MUTED_CHANNELS_KEY);
+      localStorage.removeItem(MUTED_SPACES_KEY);
+    } catch { /* ignored */ }
+  }
+  NOTIFICATIONS_STORE.set([]);
+  mutedChannelsStore.set(new Set());
+  mutedSpacesStore.set(new Set());
+  TOASTS_STORE.set([]);
 }
 
 function isDndActive(settings: AppSettings | null): boolean {
@@ -382,7 +517,7 @@ export const toastStore = {
     const preview: NotificationPreview = settings?.notificationPreview ?? 'full';
     const isDnd = isDndActive(settings);
     const isDeafened = await isDeafenedActive();
-    const mutedChannel = isChannelMuted(params.channelId);
+    const mutedChannel = isChannelMuted(params.channelId) || isSpaceMuted(params.spaceId);
 
     const isMention = !!params.isMention;
     const isDm = !!params.isDm;
@@ -469,7 +604,7 @@ export const toastStore = {
     const isDeafened = await isDeafenedActive();
     const suppressAlerts = isDnd || isStreamerPopupSuppressed();
 
-    if (!suppressAlerts && !isDeafened) {
+    if (!suppressAlerts && !isDeafened && (settings?.soundFriends ?? true)) {
       playSound('streamStart', { volume: computeVolume(settings, 1) });
     }
 
@@ -507,11 +642,12 @@ export const toastStore = {
    */
   async notifySpaceInvite(params: SpaceInviteNotificationParams) {
     const settings = await getOrFetchSettings();
+    const desktopEnabled = settings?.desktopNotifications ?? true;
     const isDnd = isDndActive(settings);
     const isDeafened = await isDeafenedActive();
     const suppressAlerts = isDnd || isStreamerPopupSuppressed();
 
-    if (!suppressAlerts && !isDeafened) {
+    if (!suppressAlerts && !isDeafened && (settings?.notificationSound ?? true)) {
       playSound('message', { volume: computeVolume(settings, 1) });
     }
 
@@ -530,6 +666,47 @@ export const toastStore = {
       spaceId: params.spaceId,
       actionLabel: 'Katıl',
       data: { inviteCode: params.inviteCode },
+    });
+
+    if (desktopEnabled && !suppressAlerts) {
+      const hasPerm = await checkDesktopPermission();
+      if (hasPerm) {
+        try {
+          sendNotification({
+            title,
+            body: `"${params.spaceName}" topluluğuna davet edildin.`,
+          });
+        } catch {
+          // best-effort
+        }
+      }
+    }
+  },
+
+  async notifyReaction(params: ReactionNotificationParams) {
+    const mode = get(settingsPrefs).reactionNotifyMode;
+    if (mode === 'off') return;
+    if (mode === 'own_messages' && !params.isOwnMessage) return;
+    if (isChannelMuted(params.channelId) || isSpaceMuted(params.spaceId)) return;
+
+    const settings = await getOrFetchSettings();
+    if (isDndActive(settings) || isStreamerPopupSuppressed()) return;
+    const isDeafened = await isDeafenedActive();
+
+    const dedupKey = `react:${params.messageId}:${params.emoji}:${params.reactorName}`;
+    if (notifiedMessageIds.has(dedupKey)) return;
+    markMessageNotified(dedupKey);
+
+    if ((settings?.notificationSound ?? true) && !isDeafened && (settings?.soundMessages ?? true)) {
+      playSound('message', { volume: computeVolume(settings, 0.85) });
+    }
+
+    notificationStore.add({
+      type: 'message',
+      title: `${params.reactorName} tepki bıraktı (${params.emoji})`,
+      body: params.channelName ? `#${params.channelName} kanalında mesajına tepki verildi.` : 'Mesajına tepki verildi.',
+      channelId: params.channelId,
+      spaceId: params.spaceId ?? null,
     });
   },
 
@@ -556,3 +733,73 @@ export const toastStore = {
     });
   },
 };
+
+export function initNotificationListeners(): UnlistenFn {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return () => {};
+  }
+  const cleanups: UnlistenFn[] = [];
+  let disposed = false;
+
+  void getOrFetchSettings();
+  void syncNotificationUiStateToRust();
+
+  const unsubPrefs = settingsPrefs.subscribe(() => {
+    void syncNotificationUiStateToRust();
+  });
+  cleanups.push(unsubPrefs);
+
+  listen<IncomingNotificationPayload>('veilanon:incoming-notification', async (event) => {
+    const p = event.payload;
+    if (!p?.id || notifiedMessageIds.has(p.id)) return;
+    markMessageNotified(p.id);
+
+    const settings = await getOrFetchSettings();
+    const suppressAlerts = isDndActive(settings) || isStreamerPopupSuppressed();
+    const isMuted = p.isMuted || isChannelMuted(p.channelId) || isSpaceMuted(p.spaceId);
+
+    if (p.playWebAudio && !suppressAlerts && (!isMuted || p.isMention)) {
+      const isDeafened = await isDeafenedActive();
+      const catEnabled =
+        p.isMention || p.isDm
+          ? (settings?.soundMentions ?? true)
+          : (settings?.soundMessages ?? true);
+      if (!isDeafened && catEnabled) {
+        playSound('message', { volume: computeVolume(settings, p.isMention || p.isDm ? 1.15 : 1) });
+      }
+    }
+
+    if (!suppressAlerts && (!isMuted || p.isMention)) {
+      const historyTitle = p.isMention
+        ? `📢 @${p.senderName} senden bahsetti`
+        : p.isDm
+          ? `💬 ${p.senderName}`
+          : `#${p.channelName || 'kanal'} · ${p.senderName}`;
+      notificationStore.add({
+        type: p.isMention ? 'mention' : 'message',
+        title: historyTitle,
+        body: p.body || 'Yeni mesaj',
+        avatarHash: p.senderAvatarHash,
+        username: p.senderName,
+        channelId: p.channelId,
+        spaceId: p.spaceId,
+      });
+    }
+  })
+    .then((u) => {
+      if (disposed) u();
+      else cleanups.push(u);
+    })
+    .catch(() => {});
+
+  return () => {
+    disposed = true;
+    for (const u of cleanups) {
+      try {
+        u();
+      } catch {
+        /* ignored */
+      }
+    }
+  };
+}

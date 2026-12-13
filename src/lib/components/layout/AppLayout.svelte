@@ -7,10 +7,11 @@
   import { mediaStore } from '$lib/stores/media';
   import { messageStore } from '$lib/stores/messages';
   import { friendsStore } from '$lib/stores/friends';
-  import { mlsApi } from '$lib/api/tauri';
+  import { mlsApi, messageApi, notificationApi } from '$lib/api/tauri';
   import { permissionsStore } from '$lib/stores/permissions';
   import { handleDeepLink } from '$lib/utils/deeplink';
   import { streamerMode } from '$lib/stores/streamerMode';
+  import { initNotificationListeners, syncNotificationUiStateToRust } from '$lib/stores/notifications';
   import Sidebar from './Sidebar.svelte';
   import StreamerBanner from './StreamerBanner.svelte';
   import ChannelList from './ChannelList.svelte';
@@ -369,14 +370,43 @@
       .catch(() => {});
   }
 
+  $effect(() => {
+    void syncNotificationUiStateToRust({
+      activeChannelId: ui.activeChannelId ?? ui.activeDmId ?? null,
+    });
+  });
+
+  function navigateNotificationTarget(target: { spaceId?: string | null; channelId?: string | null } | null) {
+    if (!target?.channelId) return;
+    if (target.spaceId) {
+      void uiStore.navigateSpace(target.spaceId).then(() => {
+        uiStore.navigate(target.spaceId!, target.channelId!);
+      });
+    } else {
+      uiStore.navigateDm(target.channelId);
+    }
+  }
+
   onMount(() => {
+    void spaceStore.loadAllLocalChannels();
     void spaceStore.loadSpaces().then(() => {
+      void spaceStore.loadAllLocalChannels();
+      void messageApi.syncReadStates().catch(() => {});
       mlsAllSyncer.schedule(80);
     });
     spaceStore.loadDms();
     void friendsStore.load();
     unlistens.push(friendsStore.initRealtime(() => $authStore.identity?.id ?? null));
+    unlistens.push(initNotificationListeners());
     void messageStore.initRealtime(() => ui.activeChannelId ?? ui.activeDmId);
+
+    void notificationApi.consumeLastTarget().then((target) => {
+      if (target) navigateNotificationTarget(target);
+    }).catch(() => {});
+
+    addRealtimeListener<{ spaceId?: string | null; channelId?: string }>('veilanon:navigate-notification', (e) => {
+      navigateNotificationTarget(e.payload);
+    });
 
     // Publish OpenMLS KeyPackages immediately on login / session restore.
     void mlsApi.publishKeyPackages().catch(() => {});

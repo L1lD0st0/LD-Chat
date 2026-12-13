@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
+  import { get } from 'svelte/store';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
-  import { messageStore } from '$lib/stores/messages';
+  import { messageStore, chatAtBottom } from '$lib/stores/messages';
   import { permissionsStore } from '$lib/stores/permissions';
   import { spaceStore } from '$lib/stores/spaces';
   import { uiStore } from '$lib/stores/ui';
@@ -17,7 +18,7 @@
   import { mediaStore } from '$lib/stores/media';
   import { callStore } from '$lib/stores/call';
   import { friendsStore } from '$lib/stores/friends';
-  import { socialApi, type UserProfileInfo } from '$lib/api/tauri';
+  import { socialApi, messageApi, type UserProfileInfo } from '$lib/api/tauri';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import VideoCall from '../media/VideoCall.svelte';
@@ -195,12 +196,33 @@
     return `${dd}.${mm}.${yyyy} ${hh}:${min}`;
   }
 
+  function isWindowActive(): boolean {
+    if (typeof document === 'undefined') return true;
+    return document.hasFocus() && document.visibilityState === 'visible';
+  }
+
+  function markChannelReadIfActive(cid: string) {
+    if (!cid || isVoiceChannel || !isWindowActive() || !get(chatAtBottom)) return;
+    const msgs = $messageStore.byChannel[cid] ?? [];
+    const lastId = msgs.length > 0 ? msgs[msgs.length - 1]?.id ?? null : null;
+    if (cid === channelId) {
+      unreadBannerCount = 0;
+      unreadBannerSinceTs = null;
+    }
+    spaceStore.markRead(cid, lastId);
+    notificationStore.markChannelRead(cid);
+    void messageApi.markAsRead(cid, lastId).catch(() => {});
+  }
+
   function dismissUnreadBanner() {
     unreadBannerCount = 0;
     unreadBannerSinceTs = null;
     if (channelId) {
-      spaceStore.markRead(channelId);
-      void invoke('mark_as_read', { channelId }).catch(() => {});
+      const msgs = $messageStore.byChannel[channelId] ?? [];
+      const lastId = msgs.length > 0 ? msgs[msgs.length - 1]?.id ?? null : null;
+      spaceStore.markRead(channelId, lastId);
+      notificationStore.markChannelRead(channelId);
+      void messageApi.markAsRead(channelId, lastId).catch(() => {});
     }
   }
 
@@ -220,6 +242,22 @@
       unreadBannerChannelId = ch;
       const initialUnread = !isVoiceChannel ? (currentChannel?.unreadCount ?? 0) : 0;
       unreadBannerCount = initialUnread;
+      unreadBannerSinceTs = null;
+    }
+  });
+
+  $effect(() => {
+    if (!channelId || isVoiceChannel || !auth.isAuthenticated) {
+      unreadBannerCount = 0;
+      unreadBannerSinceTs = null;
+      return;
+    }
+    if (
+      unreadBannerChannelId === channelId &&
+      unreadBannerCount > 0 &&
+      (currentChannel?.unreadCount ?? 0) === 0
+    ) {
+      unreadBannerCount = 0;
       unreadBannerSinceTs = null;
     }
   });
@@ -279,12 +317,15 @@
   }
 
   $effect(() => {
-    if (channelId && !isVoiceChannel) {
-      void messageStore.loadMessages(channelId);
-      void invoke('mark_as_read', { channelId }).catch(() => {});
-      spaceStore.markRead(channelId);
+    const ch = channelId;
+    if (ch && !isVoiceChannel) {
+      void messageStore.loadMessages(ch).then(() => {
+        if (channelId === ch) {
+          queueMicrotask(() => markChannelReadIfActive(ch));
+        }
+      });
     }
-    if (channelId && !currentChannel) {
+    if (ch && !currentChannel) {
       if (!isDm && ui.activeSpaceId) {
         void spaceStore.loadChannels(ui.activeSpaceId);
       } else if (isDm) {
@@ -296,8 +337,7 @@
   $effect(() => {
     const onWindowFocus = () => {
       if (channelId && !isVoiceChannel) {
-        void invoke('mark_as_read', { channelId }).catch(() => {});
-        spaceStore.markRead(channelId);
+        markChannelReadIfActive(channelId);
       }
     };
     window.addEventListener('focus', onWindowFocus);
@@ -307,10 +347,10 @@
   });
 
   onMount(async () => {
+    const initialCh = channelId;
     if (!isVoiceChannel) {
-      await messageStore.loadMessages(channelId);
-      await invoke('mark_as_read', { channelId }).catch(() => {});
-      spaceStore.markRead(channelId);
+      await messageStore.loadMessages(initialCh);
+      markChannelReadIfActive(initialCh);
     }
     if (!currentChannel) {
       if (!isDm && ui.activeSpaceId) {

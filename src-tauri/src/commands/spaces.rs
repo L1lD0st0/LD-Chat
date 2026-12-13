@@ -51,7 +51,10 @@ pub struct ChannelInfo {
     pub is_e2ee: bool,
     pub unread_count: u32,
     pub mentioned: bool,
+    pub mention_count: u32,
     pub last_message_id: Option<String>,
+    pub last_read_message_id: Option<String>,
+    pub last_read_at: i64,
     pub topic: Option<String>,
     pub slow_mode_seconds: u32,
     pub avatar_hash: Option<String>,
@@ -294,7 +297,10 @@ pub(crate) fn to_channel_info_with_key(row: &ChannelRow, db_key: Option<&[u8; 32
         is_e2ee: row.is_e2ee,
         unread_count: row.unread_count,
         mentioned: row.mentioned,
+        mention_count: row.mention_count,
         last_message_id: row.last_message_id.map(|s| s.to_string()),
+        last_read_message_id: row.last_read_message_id.map(|s| s.to_string()),
+        last_read_at: row.last_read_at,
         topic,
         slow_mode_seconds: row.slow_mode_seconds,
         avatar_hash: None,
@@ -1685,6 +1691,18 @@ pub async fn channels_list(
 }
 
 #[tauri::command]
+pub async fn channels_list_all_local(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, VeilError> {
+    state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let db_key = state.get_db_key().await;
+    let db = state.db.read().await;
+    let rows = db.list_all_channels()?;
+    Ok(rows
+        .iter()
+        .map(|row| to_channel_info_with_key(row, db_key.as_ref()))
+        .collect())
+}
+
+#[tauri::command]
 pub async fn channels_create(
     input: ChannelCreateInput,
     state: State<'_, AppState>,
@@ -1734,7 +1752,10 @@ pub async fn channels_create(
         is_e2ee: want_e2ee,
         unread_count: 0,
         mentioned: false,
+        mention_count: 0,
         last_message_id: None,
+        last_read_message_id: None,
+        last_read_at: 0,
         topic: None,
         slow_mode_seconds: 0,
         avatar_hash: None,

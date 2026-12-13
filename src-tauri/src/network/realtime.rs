@@ -698,12 +698,26 @@ impl RealtimeManager {
                             // No record: only a payload big enough to name the
                             // row and its channel, so ask the store to re-read it.
                             (None, Some(old)) => {
-                                let _ = app.emit("veilanon:realtime-message", old);
+                                let _ = app.emit("veilanon:realtime-channel-refresh", old);
                             }
                             (None, None) => {}
                         }
                     } else if let Some(rec) = record {
-                        let _ = app.emit("veilanon:realtime-message", rec);
+                        if let Some(cid) = rec
+                            .get("channel_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                        {
+                            let app_handle = app.clone();
+                            tokio::spawn(async move {
+                                if let Some(state) = app_handle.try_state::<AppState>() {
+                                    crate::commands::notifications::handle_realtime_message_insert(
+                                        &state, &cid,
+                                    )
+                                    .await;
+                                }
+                            });
+                        }
                         debug!("Realtime message row received");
                     }
                 }
@@ -761,11 +775,7 @@ impl RealtimeManager {
                     let _ = app.emit("mls:key-package", rec);
                     info!("Realtime MLS key package {} received", change_type);
                 }
-                _ => {
-                    if let Some(rec) = record {
-                        let _ = app.emit("veilanon:realtime-message", rec);
-                    }
-                }
+                _ => {}
             }
             return;
         }

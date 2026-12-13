@@ -436,6 +436,21 @@ pub async fn encrypt_and_store_bytes(
     })
 }
 
+pub(crate) async fn read_local_cached_blob(
+    local_path: &std::path::Path,
+    expected_min_bytes: i64,
+) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(local_path).await.ok()?;
+    if (meta.len() as i64) < expected_min_bytes.max(0) {
+        return None;
+    }
+    let bytes = tokio::fs::read(local_path).await.ok()?;
+    if (bytes.len() as i64) < expected_min_bytes.max(0) {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Helper function to resolve file ciphertext, content key, nonce, and mime type
 /// whether uploaded locally or received as an attachment in a message.
 async fn resolve_file_metadata_and_ciphertext(
@@ -549,8 +564,13 @@ async fn resolve_file_metadata_and_ciphertext(
         }
     };
 
-    let ciphertext = if let Some(local_path) = local_blob_path.as_ref().filter(|p| p.exists()) {
-        std::fs::read(local_path).map_err(VeilError::FileError)?
+    let cached_ciphertext = match local_blob_path.as_ref() {
+        Some(local_path) => read_local_cached_blob(local_path, size_bytes).await,
+        None => None,
+    };
+
+    let ciphertext = if let Some(local_bytes) = cached_ciphertext {
+        local_bytes
     } else {
         super::auth::ensure_supabase_session(state).await;
         let mut download_res = {
@@ -566,9 +586,9 @@ async fn resolve_file_metadata_and_ciphertext(
         let downloaded = download_res?;
         if let Some(local_path) = local_blob_path.as_ref() {
             if let Some(parent) = local_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                let _ = tokio::fs::create_dir_all(parent).await;
             }
-            let _ = std::fs::write(local_path, &downloaded);
+            let _ = tokio::fs::write(local_path, &downloaded).await;
         }
         downloaded
     };
@@ -859,5 +879,24 @@ mod tests {
         let resolved = safe_blob_path(data_dir, valid).expect("valid storage path");
         assert!(resolved.starts_with(&blobs_root));
         assert!(resolved.ends_with("22222222-2222-2222-2222-222222222222.bin"));
+    }
+
+    #[tokio::test]
+    async fn local_cached_blob_reads_without_network_and_rejects_truncated() {
+        let dir = std::env::temp_dir().join(format!("ldchat-blob-test-{}", Uuid::new_v4()));
+        let blob_path = safe_blob_path(&dir, "files/ch1/test-file.bin").unwrap();
+        std::fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        std::fs::write(&blob_path, b"encrypted-ciphertext-payload").unwrap();
+
+        let hit = read_local_cached_blob(&blob_path, 16).await;
+        assert_eq!(hit.as_deref(), Some(b"encrypted-ciphertext-payload".as_slice()));
+
+        // Truncated local blob must return None so caller re-fetches from Supabase instead of failing permanently.
+        assert!(read_local_cached_blob(&blob_path, 1024).await.is_none());
+
+        let missing = safe_blob_path(&dir, "files/ch1/missing.bin").unwrap();
+        assert!(read_local_cached_blob(&missing, 1).await.is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

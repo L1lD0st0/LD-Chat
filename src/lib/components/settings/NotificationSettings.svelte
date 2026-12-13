@@ -3,8 +3,8 @@
   import Toggle from '../ui/Toggle.svelte';
   import VeilSelect from '../ui/VeilSelect.svelte';
   import Icon from '../ui/Icon.svelte';
-  import { settingsApi, type AppSettings, type NotificationPreview } from '$lib/api/tauri';
-  import { toastStore } from '$lib/stores/notifications';
+  import { settingsApi, notificationApi, type AppSettings, type NotificationPreview } from '$lib/api/tauri';
+  import { toastStore, invalidateNotificationSettingsCache } from '$lib/stores/notifications';
   import { settingsPrefs, type ReactionNotifyMode } from '$lib/stores/settingsPrefs';
   import {
     playMessageSound,
@@ -24,8 +24,8 @@
 
   const reactionOptions: Array<{ value: ReactionNotifyMode; label: string }> = [
     { value: 'all', label: 'Tüm mesajlar' },
-    { value: 'dm_only', label: "Yalnızca DM'ler" },
-    { value: 'never', label: 'Asla' },
+    { value: 'own_messages', label: 'Yalnızca kendi mesajlarım' },
+    { value: 'off', label: 'Kapalı' },
   ];
 
   onMount(async () => {
@@ -45,6 +45,7 @@
     settings = next;
     try {
       settings = await settingsApi.update(next);
+      invalidateNotificationSettingsCache();
       return true;
     } catch {
       settings = previous;
@@ -137,30 +138,6 @@
           checked={$settingsPrefs.taskbarFlash}
           label="Görev çubuğu yanıp sönme"
           onChange={(v) => settingsPrefs.update({ taskbarFlash: v })}
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Yayın başlangıcı bildirimi</div>
-          <div class="veil-settings-row-desc">Bulunduğun ses kanalında bir üye ekran paylaşımı başlattığında uyar.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.notifyStreamStart}
-          label="Yayın başlangıcı bildirimi"
-          onChange={(v) => settingsPrefs.update({ notifyStreamStart: v })}
-        />
-      </div>
-
-      <div class="veil-settings-row">
-        <div class="veil-settings-row-info">
-          <div class="veil-settings-row-label">Çevrimiçi arkadaşlar bildirimi</div>
-          <div class="veil-settings-row-desc">Arkadaşlarından biri çevrimiçi olduğunda bildirim al.</div>
-        </div>
-        <Toggle
-          checked={$settingsPrefs.notifyFriendsOnline}
-          label="Çevrimiçi arkadaşlar bildirimi"
-          onChange={(v) => settingsPrefs.update({ notifyFriendsOnline: v })}
         />
       </div>
 
@@ -379,15 +356,9 @@
           type="button"
           class="btn btn-secondary btn-sm"
           onclick={() => {
-            void toastStore.notifyMessage({
-              senderName: 'LD Chat Bot',
-              content: `Bildirimler ve ses efektleri aktif (${new Date().toLocaleTimeString('tr-TR')})`,
-              channelName: 'genel',
-              isMention: false,
-              isDm: false,
-            });
+            void notificationApi.sendTest().catch(() => {});
             toastStore.success('Test bildirimi gönderildi ✓');
-            void toastStore.notifySystem('Test Bildirimi', 'Bildirim sistemi aktif.');
+            void toastStore.notifySystem('Test Bildirimi', 'Masaüstü ve sesli bildirimler aktif.');
           }}
         >
           <Icon name="sparkle" size={14} />

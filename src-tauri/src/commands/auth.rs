@@ -2409,6 +2409,7 @@ pub async fn sign_out(state: State<'_, AppState>) -> Result<(), VeilError> {
     *state.supabase_refresh_token.write().await = None;
     SESSION_REFRESH.forget_access_token();
     super::files::clear_attachment_caches();
+    super::notifications::clear_notification_runtime(&state.app).await;
     state.keystore.clear_cached_secrets();
     state.clear_db_key().await;
     info!("User signed out");

@@ -34,6 +34,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0021_user_profile_gradient", MIGRATION_0021),
     ("0022_e2ee_file_metadata_and_tables", MIGRATION_0022),
     ("0023_perf_indexes", MIGRATION_0023),
+    ("0024_channel_read_state", MIGRATION_0024),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -203,6 +204,23 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
                         [],
                     )?;
                 }
+            } else if *name == "0024_channel_read_state" {
+                let cols: &[(&str, &str)] = &[
+                    ("mention_count", "ALTER TABLE channels ADD COLUMN mention_count INTEGER NOT NULL DEFAULT 0"),
+                    ("last_read_message_id", "ALTER TABLE channels ADD COLUMN last_read_message_id TEXT"),
+                    ("last_read_at", "ALTER TABLE channels ADD COLUMN last_read_at INTEGER NOT NULL DEFAULT 0"),
+                ];
+                for (col, alter_sql) in cols {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('channels') WHERE name = ?1)",
+                        [*col],
+                        |row| row.get(0),
+                    )?;
+                    if !exists {
+                        tx.execute(alter_sql, [])?;
+                    }
+                }
+                tx.execute_batch(sql)?;
             } else {
                 tx.execute_batch(sql)?;
             }
@@ -734,5 +752,10 @@ CREATE INDEX IF NOT EXISTS idx_activity_games_total ON activity_games(total_seco
 CREATE INDEX IF NOT EXISTS idx_activity_games_recent ON activity_games(last_played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_tracks_recent ON activity_tracks(played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pending_dm_created ON pending_dm_messages(channel_id, created_at ASC);
+"#;
+
+// ── Migration 0024: Channel read state & mention counts ──────────────────────
+const MIGRATION_0024: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_channels_unread ON channels(unread_count, mention_count) WHERE unread_count > 0 OR mention_count > 0;
 "#;
 

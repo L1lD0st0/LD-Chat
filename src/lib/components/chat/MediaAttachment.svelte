@@ -5,6 +5,16 @@
   import { save } from '@tauri-apps/plugin-dialog';
   import { toastStore } from '$lib/stores/notifications';
   import { privacySettingsStore } from '$lib/stores/privacySettings';
+  import {
+    acquireMediaBlob,
+    decodeDataUrlToBlob,
+    evictMediaEntry,
+    getCachedMedia,
+    makeMediaCacheKey,
+    MediaLoadCancelledError,
+    peekCachedMedia,
+    type MediaLoadHandle,
+  } from '$lib/stores/mediaBlobCache';
   import Icon from '../ui/Icon.svelte';
   import LightboxModal from '../ui/LightboxModal.svelte';
 
@@ -19,18 +29,30 @@
 
   let { attachment } = $props<{ attachment: Attachment }>();
 
-  let dataUrl = $state<string | null>(null);
-  let blobUrl = $state<string | null>(null);
+  let containerEl = $state<HTMLDivElement | null>(null);
+  let mediaUrl = $state<string | null>(null);
+  let resolvedMimeType = $state<string | null>(null);
+  let mediaUrlCached = true;
   let loading = $state(false);
   let error = $state(false);
   let manualLoadRequested = $state(false);
+  let inViewport = $state(typeof IntersectionObserver === 'undefined');
   let loadStarted = false;
   let pendingKeyRetry = false;
-  let lastLoadedFileId = '';
+  let activeHandle: MediaLoadHandle | null = null;
+  let lastLoadedKey = '';
+  let lastDecodedAudioUrl = '';
   let unmounted = false;
   let lightboxOpen = $state(false);
   let downloading = $state(false);
   const ATTACHMENT_FETCH_TIMEOUT_MS = 35_000;
+
+  const cacheKey = $derived(
+    attachment.fileId ? makeMediaCacheKey(attachment.fileId, attachment.r2Key) : '',
+  );
+  const syncCacheHit = $derived(cacheKey ? peekCachedMedia(cacheKey) : null);
+  const effectiveMediaUrl = $derived(mediaUrl ?? syncCacheHit?.url ?? null);
+  const effectiveMimeType = $derived(resolvedMimeType ?? syncCacheHit?.mimeType ?? null);
 
   // ── Audio player state ───────────────────────────────────────────────────
   let audioEl = $state<HTMLAudioElement | null>(null);
@@ -69,12 +91,13 @@
   const mime = $derived.by(() => {
     const fn = (attachment.fileName || '').toLowerCase();
     const hint = (attachment.mimeTypeHint || '').toLowerCase();
+    const resolved = (effectiveMimeType || '').toLowerCase();
     if (fn.includes('ses-kaydi') || fn.includes('ses') || fn.includes('voice') || fn.includes('audio')) return 'audio';
-    if (dataUrl?.startsWith('data:audio/')) return 'audio';
+    if (resolved.startsWith('audio/')) return 'audio';
     if (hint.startsWith('audio/') || hint.includes('opus') || hint.includes('weba') || hint.includes('voice')) return 'audio';
     if (fn.endsWith('.mp3') || fn.endsWith('.wav') || fn.endsWith('.ogg') || fn.endsWith('.m4a') || fn.endsWith('.flac') || fn.endsWith('.weba') || fn.endsWith('.aac') || (fn.endsWith('.webm') && !hint.startsWith('video/'))) return 'audio';
-    if (dataUrl?.startsWith('data:image/')) return 'image';
-    if (dataUrl?.startsWith('data:video/')) return 'video';
+    if (resolved.startsWith('image/')) return 'image';
+    if (resolved.startsWith('video/')) return 'video';
     if (hint.startsWith('image/')) return 'image';
     if (hint.startsWith('video/')) return 'video';
     if (fn.endsWith('.png') || fn.endsWith('.jpg') || fn.endsWith('.jpeg') || fn.endsWith('.gif') || fn.endsWith('.webp') || fn.endsWith('.bmp') || fn.endsWith('.svg')) return 'image';
@@ -113,7 +136,7 @@
     }
   });
 
-  const mediaSourceUrl = $derived(blobUrl || dataUrl);
+  const mediaSourceUrl = $derived(effectiveMediaUrl);
 
   let calculatedWaveform = $state<number[] | null>(null);
 
@@ -167,24 +190,6 @@
     return dataUrlMime || 'application/octet-stream';
   }
 
-  function createBlobFromDataUrl(url: string): Blob | null {
-    try {
-      const parts = url.split(',');
-      if (parts.length < 2) return null;
-      const match = parts[0].match(/:(.*?);/);
-      const rawMime = match ? match[1] : 'application/octet-stream';
-      const effectiveMime = getEffectiveMimeType(rawMime);
-      const binary = atob(parts[1]);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      return new Blob([bytes], { type: effectiveMime });
-    } catch {
-      return null;
-    }
-  }
-
   async function decodeAudioDurationAndPeaks(url: string) {
     try {
       let arrayBuf: ArrayBuffer;
@@ -221,19 +226,27 @@
     }
   }
 
-  function revokeBlobUrl() {
-    if (blobUrl) {
-      URL.revokeObjectURL(blobUrl);
-      blobUrl = null;
+  function releaseUncachedUrl() {
+    if (!mediaUrlCached && mediaUrl) {
+      URL.revokeObjectURL(mediaUrl);
     }
+    mediaUrl = null;
+    resolvedMimeType = null;
+    mediaUrlCached = true;
   }
 
   function retryPreview() {
-    revokeBlobUrl();
+    activeHandle?.cancel();
+    activeHandle = null;
+    if (cacheKey) {
+      evictMediaEntry(cacheKey);
+    }
+    releaseUncachedUrl();
+    lastDecodedAudioUrl = '';
     loadStarted = false;
     pendingKeyRetry = false;
+    manualLoadRequested = true;
     error = false;
-    dataUrl = null;
     startLoadAttachment();
   }
 
@@ -249,32 +262,82 @@
     });
   }
 
+  function maybeDecodeAudio(url: string, mimeType: string | null) {
+    if (lastDecodedAudioUrl === url) return;
+    if (
+      mime === 'audio' ||
+      mimeType?.startsWith('audio/') ||
+      attachment.mimeTypeHint?.startsWith('audio/')
+    ) {
+      lastDecodedAudioUrl = url;
+      void decodeAudioDurationAndPeaks(url);
+    }
+  }
+
   function startLoadAttachment() {
     const fileId = attachment.fileId;
-    if (loadStarted || unmounted || !fileId) return;
+    const key = cacheKey;
+    if (loadStarted || unmounted || !fileId || !key) return;
+
+    const cached = getCachedMedia(key);
+    if (cached) {
+      mediaUrl = cached.url;
+      resolvedMimeType = cached.mimeType;
+      mediaUrlCached = cached.cached;
+      loading = false;
+      error = false;
+      inViewport = true;
+      maybeDecodeAudio(cached.url, cached.mimeType);
+      return;
+    }
+
     loadStarted = true;
     loading = true;
     error = false;
-    fetchWithTimeout(fileId)
-      .then((url) => {
-        if (unmounted || attachment.fileId !== fileId) return;
-        if (url) {
-          revokeBlobUrl();
-          dataUrl = url;
-          loading = false;
-          const blob = createBlobFromDataUrl(url);
-          if (blob) {
-            blobUrl = URL.createObjectURL(blob);
+
+    const handle = acquireMediaBlob(key, async () => {
+      const rawDataUrl = await fetchWithTimeout(fileId);
+      if (!rawDataUrl) {
+        throw new Error('empty_attachment_data');
+      }
+      const decoded = decodeDataUrlToBlob(rawDataUrl, getEffectiveMimeType);
+      if (!decoded) {
+        throw new Error('invalid_attachment_data');
+      }
+      const objectUrl = URL.createObjectURL(decoded.blob);
+      return {
+        url: objectUrl,
+        mimeType: decoded.mimeType,
+        byteSize: decoded.byteSize,
+      };
+    });
+    activeHandle = handle;
+
+    handle.promise
+      .then((entry) => {
+        if (activeHandle === handle) activeHandle = null;
+        if (unmounted || cacheKey !== key) {
+          if (!entry.cached) {
+            URL.revokeObjectURL(entry.url);
           }
-          if (mime === 'audio' || url.startsWith('data:audio/') || attachment.mimeTypeHint?.startsWith('audio/')) {
-            void decodeAudioDurationAndPeaks(url);
-          }
-        } else {
-          loading = false;
+          return;
         }
+        releaseUncachedUrl();
+        mediaUrl = entry.url;
+        resolvedMimeType = entry.mimeType;
+        mediaUrlCached = entry.cached;
+        loading = false;
+        error = false;
+        maybeDecodeAudio(entry.url, entry.mimeType);
       })
-      .catch(() => {
-        if (unmounted || attachment.fileId !== fileId) return;
+      .catch((err) => {
+        if (activeHandle === handle) activeHandle = null;
+        if (unmounted || cacheKey !== key) return;
+        if (err instanceof MediaLoadCancelledError) {
+          loading = false;
+          loadStarted = false;
+          return;
+        }
         if (pendingKeyRetry) {
           pendingKeyRetry = false;
           loadStarted = false;
@@ -287,18 +350,67 @@
   }
 
   $effect(() => {
+    const el = containerEl;
+    if (effectiveMediaUrl || manualLoadRequested || inViewport || !el) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      inViewport = true;
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          inViewport = true;
+          observer.disconnect();
+        }
+      },
+      { root: null, rootMargin: '400px 0px', threshold: 0 },
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  });
+
+  $effect(() => {
+    const key = cacheKey;
     const fid = attachment.fileId;
-    if (fid !== lastLoadedFileId) {
-      lastLoadedFileId = fid;
-      revokeBlobUrl();
+    if (key !== lastLoadedKey) {
+      activeHandle?.cancel();
+      activeHandle = null;
+      releaseUncachedUrl();
+      lastLoadedKey = key;
+      lastDecodedAudioUrl = '';
       loadStarted = false;
       pendingKeyRetry = false;
-      dataUrl = null;
       error = false;
       loading = false;
+
+      const hit = key ? getCachedMedia(key) : null;
+      if (hit) {
+        mediaUrl = hit.url;
+        resolvedMimeType = hit.mimeType;
+        mediaUrlCached = hit.cached;
+        inViewport = true;
+        maybeDecodeAudio(hit.url, hit.mimeType);
+        return;
+      }
+      inViewport = typeof IntersectionObserver === 'undefined';
+    } else if (!mediaUrl && key) {
+      const hit = getCachedMedia(key);
+      if (hit) {
+        mediaUrl = hit.url;
+        resolvedMimeType = hit.mimeType;
+        mediaUrlCached = hit.cached;
+        loading = false;
+        error = false;
+        inViewport = true;
+        maybeDecodeAudio(hit.url, hit.mimeType);
+        return;
+      }
     }
+
     const shouldAuto = $privacySettingsStore.loaded && $privacySettingsStore.autoDownloadMedia;
-    if ((shouldAuto || manualLoadRequested) && !loadStarted && fid) {
+    if (!mediaUrl && !loadStarted && fid && (manualLoadRequested || (shouldAuto && inViewport))) {
       startLoadAttachment();
     }
   });
@@ -311,7 +423,7 @@
       if (!ids.includes(attachment.fileId)) return;
       if (loading) {
         pendingKeyRetry = true;
-      } else if (error || !dataUrl) {
+      } else if (error || (!effectiveMediaUrl && (inViewport || manualLoadRequested))) {
         retryPreview();
       }
     })
@@ -323,7 +435,9 @@
     return () => {
       unmounted = true;
       unlisten?.();
-      revokeBlobUrl();
+      activeHandle?.cancel();
+      activeHandle = null;
+      releaseUncachedUrl();
     };
   });
 
@@ -522,13 +636,13 @@
   }
 </script>
 
-<div class="veil-media-attachment">
-  {#if loading || (!$privacySettingsStore.loaded && !manualLoadRequested)}
+<div class="veil-media-attachment" bind:this={containerEl}>
+  {#if !effectiveMediaUrl && (loading || (!$privacySettingsStore.loaded && !manualLoadRequested))}
     <div class="veil-media-skeleton">
       <div class="veil-spinner veil-spinner-sm"></div>
       <span>{$privacySettingsStore.loaded ? 'Dosya şifresi çözülüyor…' : 'Yükleniyor…'}</span>
     </div>
-  {:else if !dataUrl && !error && !manualLoadRequested && $privacySettingsStore.loaded && !$privacySettingsStore.autoDownloadMedia}
+  {:else if !effectiveMediaUrl && !error && !manualLoadRequested && $privacySettingsStore.loaded && !$privacySettingsStore.autoDownloadMedia}
     <div class="veil-file-card">
       <div class="veil-file-icon" style="color: {fileTypeConfig.color};">
         <Icon name="lock" size={20} />
@@ -547,7 +661,11 @@
         </button>
       </div>
     </div>
-  {:else if error || !dataUrl || !attachment.fileId || attachment.sizeBytes === 0}
+  {:else if !effectiveMediaUrl && !error && !inViewport && attachment.fileId && attachment.sizeBytes > 0}
+    <div class="veil-media-skeleton">
+      <span>Medya bekleniyor…</span>
+    </div>
+  {:else if error || !effectiveMediaUrl || !attachment.fileId || attachment.sizeBytes === 0}
     <!-- Error / download fallback card -->
     <div class="veil-file-card">
       <div class="veil-file-icon" style="color: {fileTypeConfig.color};">
