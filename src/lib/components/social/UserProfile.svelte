@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, untrack } from 'svelte';
+  import { get } from 'svelte/store';
   import { listen } from '@tauri-apps/api/event';
   import { invoke } from '@tauri-apps/api/core';
   import { uiStore } from '$lib/stores/ui';
@@ -37,6 +38,7 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { isDevMode } from '$lib/utils/devMode';
   import { getProfileGradient } from '$lib/constants/profileGradients';
+  import { resolveProfileFriendStatus, shouldResetProfileState } from './profileState';
 
   const ui = $derived($uiStore);
 
@@ -110,7 +112,15 @@
   let showRolePicker = $state(false);
   let serverRoleLoading = $state(false);
 
-  const status = $derived(full?.friendStatus ?? 'none');
+  const targetUserId = $derived(profile?.userId ?? '');
+  const activeSpaceId = $derived($uiStore.activeSpaceId ?? null);
+  let loadedProfileUserId = '';
+  let rolesRequestGen = 0;
+  let mutualsRequestGen = 0;
+
+  const status = $derived(
+    resolveProfileFriendStatus(full?.friendStatus, $friendsStore.friends, profile?.userId)
+  );
   const isSelf = $derived(!!profile && profile.userId === $authStore.identity?.id);
   const activeProfileGradient = $derived(
     getProfileGradient(
@@ -143,19 +153,35 @@
     });
   }
 
-  async function loadServerRoles() {
-    const spaceId = $uiStore.activeSpaceId;
-    if (!spaceId || !profile) return;
+  async function loadServerRoles(
+    userId: string,
+    spaceId: string | null,
+    isCancelled: () => boolean,
+  ) {
+    const reqGen = ++rolesRequestGen;
+    const stale = () => isCancelled() || reqGen !== rolesRequestGen;
+
+    if (!spaceId || !userId) {
+      serverRoles = [];
+      allSpaceRoles = [];
+      canManageRoles = false;
+      showRolePicker = false;
+      serverRoleLoading = false;
+      return;
+    }
+
     serverRoleLoading = true;
     try {
-      const currentSpace = $spaceStore.spaces.find(s => s.id === spaceId);
-      const myId = $authStore.identity?.id;
+      const currentSpace = get(spaceStore).spaces.find(s => s.id === spaceId);
+      const myId = get(authStore).identity?.id;
       const isOwner = !!(currentSpace && currentSpace.ownerId === myId);
 
       const [members, roles] = await Promise.all([
         memberApi.list(spaceId).catch(() => [] as MemberInfo[]),
         roleApi.list(spaceId).catch(() => [] as RoleInfo[]),
       ]);
+      if (stale()) return;
+
       allSpaceRoles = roles;
 
       const myMember = members.find(m => m.userId === myId);
@@ -163,7 +189,7 @@
       const hasPerm = myRoles.some(r => r.permissions.includes('manage_roles') || r.permissions.includes('administrator'));
       canManageRoles = isOwner || hasPerm;
 
-      const member = members.find(m => m.userId === profile!.userId);
+      const member = members.find(m => m.userId === userId);
       if (member) {
         serverRoles = roles.filter(r => member.roleIds.includes(r.id));
         // Covers openers that only pass a user id (message author, mention…).
@@ -172,27 +198,38 @@
         serverRoles = [];
       }
     } catch {
-      serverRoles = [];
+      if (!stale()) serverRoles = [];
     } finally {
-      serverRoleLoading = false;
+      if (!stale()) serverRoleLoading = false;
     }
   }
 
-  async function loadMutuals() {
-    if (!profile || isSelf || isBot) return;
+  async function loadMutuals(
+    userId: string,
+    targetIsSelf: boolean,
+    targetIsBot: boolean,
+    isCancelled: () => boolean,
+  ) {
+    if (!userId || targetIsSelf || targetIsBot) return;
+    const reqGen = ++mutualsRequestGen;
+    const stale = () => isCancelled() || reqGen !== mutualsRequestGen;
+
     mutualLoading = true;
     try {
       const [friends, spaces] = await Promise.all([
-        invoke<MutualFriend[]>('get_mutual_friends', { userId: profile.userId }).catch(() => []),
-        invoke<MutualSpace[]>('get_mutual_spaces', { userId: profile.userId }).catch(() => []),
+        invoke<MutualFriend[]>('get_mutual_friends', { userId }).catch(() => []),
+        invoke<MutualSpace[]>('get_mutual_spaces', { userId }).catch(() => []),
       ]);
+      if (stale()) return;
       mutualFriends = friends;
       mutualSpaces = spaces;
     } catch {
-      mutualFriends = [];
-      mutualSpaces = [];
+      if (!stale()) {
+        mutualFriends = [];
+        mutualSpaces = [];
+      }
     } finally {
-      mutualLoading = false;
+      if (!stale()) mutualLoading = false;
     }
   }
 
@@ -226,97 +263,121 @@
     initPeerActivityListener();
   });
 
-  // Reactive profile loader keyed on `profile?.userId` so navigating between
-  // profiles inside the open modal (e.g. mutual friends) always reloads data.
+  // Reactive profile loader keyed strictly on `targetUserId` so unrelated
+  // store updates (unread counts, presence, clock) never wipe or re-fetch.
   $effect(() => {
-    const targetUserId = profile?.userId ?? '';
-    const myId = $authStore.identity?.id ?? '';
-    const targetIsSelf = Boolean(targetUserId && myId && targetUserId === myId);
-
-    full = null;
-    mutualFriends = [];
-    mutualSpaces = [];
-    serverRoles = [];
-    canManageRoles = false;
-    showRolePicker = false;
-    spaceSaysBot = false;
-
-    if (!targetUserId) {
-      activitySummary = null;
-      loading = false;
-      return;
-    }
-
+    const userId = targetUserId;
     let cancelled = false;
-    loading = true;
-
-    void socialApi
-      .getUserProfile(targetUserId)
-      .then((next) => {
-        if (!cancelled) full = next;
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) loading = false;
-      });
-
-    void loadServerRoles();
-
-    const cached = targetIsSelf ? null : getCachedPeerActivitySummary(targetUserId);
-    activitySummary = cached;
-    if (!cached) {
-      void invoke<ActivitySummary>('get_activity_summary', { userId: targetUserId })
-        .then((summary) => {
-          if (cancelled) return;
-          activitySummary = summary;
-          if (!targetIsSelf) cachePeerActivitySummary(targetUserId, summary);
-        })
-        .catch(() => {});
-    }
-
-    if (!targetIsSelf) {
-      void loadMutuals();
-    }
-
     let unlistenProfile: (() => void) | null = null;
-    void listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>(
-      'user:updated',
-      (event) => {
-        const changedId = event.payload?.id ?? event.payload?.userId ?? event.payload?.user_id;
-        if (cancelled || !changedId || changedId !== targetUserId) return;
-        void socialApi
-          .getUserProfile(targetUserId)
-          .then((next) => {
-            if (!cancelled && next) full = next;
+    let unlistenHistory: (() => void) | null = null;
+
+    untrack(() => {
+      const myId = get(authStore).identity?.id ?? '';
+      const targetIsSelf = Boolean(userId && myId && userId === myId);
+      const initialIsBot = profile?.isBot === true;
+      const userChanged = shouldResetProfileState(loadedProfileUserId, userId);
+      loadedProfileUserId = userId;
+
+      if (userChanged) {
+        full = null;
+        mutualFriends = [];
+        mutualSpaces = [];
+        serverRoles = [];
+        allSpaceRoles = [];
+        canManageRoles = false;
+        showRolePicker = false;
+        spaceSaysBot = false;
+      }
+
+      if (!userId) {
+        activitySummary = null;
+        loading = false;
+        return;
+      }
+
+      loading = !full || userChanged;
+
+      void socialApi
+        .getUserProfile(userId)
+        .then((next) => {
+          if (!cancelled) full = next;
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) loading = false;
+        });
+
+      const cached = targetIsSelf ? null : getCachedPeerActivitySummary(userId);
+      if (cached) {
+        activitySummary = cached;
+      } else {
+        if (userChanged) activitySummary = null;
+        void invoke<ActivitySummary>('get_activity_summary', { userId })
+          .then((summary) => {
+            if (cancelled) return;
+            activitySummary = summary;
+            if (!targetIsSelf) cachePeerActivitySummary(userId, summary);
           })
           .catch(() => {});
-      },
-    )
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlistenProfile = fn;
-      })
-      .catch(() => {});
+      }
 
-    let unlistenHistory: (() => void) | null = null;
-    void listen('veilanon:activity-history-updated', () => {
-      if (cancelled || !targetIsSelf) return;
-      void invoke<ActivitySummary>('get_activity_summary', { userId: targetUserId })
-        .then((summary) => {
-          if (!cancelled) activitySummary = summary;
+      if (!targetIsSelf) {
+        void loadMutuals(userId, targetIsSelf, initialIsBot, () => cancelled);
+      }
+
+      void listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>(
+        'user:updated',
+        (event) => {
+          const changedId = event.payload?.id ?? event.payload?.userId ?? event.payload?.user_id;
+          if (cancelled || !changedId || changedId !== userId) return;
+          void socialApi
+            .getUserProfile(userId)
+            .then((next) => {
+              if (!cancelled && next) full = next;
+            })
+            .catch(() => {});
+        },
+      )
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenProfile = fn;
         })
         .catch(() => {});
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlistenHistory = fn;
+
+      void listen('veilanon:activity-history-updated', () => {
+        if (cancelled || !targetIsSelf) return;
+        void invoke<ActivitySummary>('get_activity_summary', { userId })
+          .then((summary) => {
+            if (!cancelled) activitySummary = summary;
+          })
+          .catch(() => {});
       })
-      .catch(() => {});
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenHistory = fn;
+        })
+        .catch(() => {});
+    });
 
     return () => {
       cancelled = true;
       unlistenProfile?.();
       unlistenHistory?.();
+    };
+  });
+
+  // Refresh server roles only when the target user or active space changes.
+  $effect(() => {
+    const userId = targetUserId;
+    const spaceId = activeSpaceId;
+    let cancelled = false;
+
+    untrack(() => {
+      void loadServerRoles(userId, spaceId, () => cancelled);
+    });
+
+    return () => {
+      cancelled = true;
     };
   });
 

@@ -1,7 +1,7 @@
 /**
  * Spaces (communities) store
  */
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { spaceApi, channelApi, dmApi, inviteApi, mlsApi, type ChannelType, type ChannelOverrideItem, type SpaceInfo } from '$lib/api/tauri';
 export type { ChannelType };
 
@@ -77,6 +77,93 @@ function saveHiddenDmIds(ids: string[]) {
   } catch {
     // ignore storage quota errors
   }
+}
+
+function samePermissionOverrides(a?: ChannelOverrideItem[], b?: ChannelOverrideItem[]): boolean {
+  if (!a?.length && !b?.length) return true;
+  if ((a?.length ?? 0) !== (b?.length ?? 0)) return false;
+  if (!a || !b) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.targetType !== y.targetType ||
+      x.targetId !== y.targetId ||
+      x.allow !== y.allow ||
+      x.deny !== y.deny
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sameChannelList(a: Channel[], b: Channel[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.spaceId !== y.spaceId ||
+      x.name !== y.name ||
+      x.channelType !== y.channelType ||
+      x.position !== y.position ||
+      x.isNsfw !== y.isNsfw ||
+      x.isE2ee !== y.isE2ee ||
+      x.unreadCount !== y.unreadCount ||
+      x.mentioned !== y.mentioned ||
+      (x.mentionCount ?? 0) !== (y.mentionCount ?? 0) ||
+      x.lastMessageId !== y.lastMessageId ||
+      (x.lastReadMessageId ?? null) !== (y.lastReadMessageId ?? null) ||
+      (x.lastReadAt ?? 0) !== (y.lastReadAt ?? 0) ||
+      (x.topic ?? null) !== (y.topic ?? null) ||
+      (x.slowModeSeconds ?? 0) !== (y.slowModeSeconds ?? 0) ||
+      (x.avatarHash ?? null) !== (y.avatarHash ?? null) ||
+      (x.peerId ?? null) !== (y.peerId ?? null) ||
+      (x.onlineStatus ?? null) !== (y.onlineStatus ?? null) ||
+      Boolean(x.isPrivate) !== Boolean(y.isPrivate) ||
+      !samePermissionOverrides(x.permissionOverrides, y.permissionOverrides)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeDmChannels(existing: Channel[], channels: Channel[]): Channel[] {
+  // One conversation per channel id AND per peer. When the backend list
+  // still carries a stale duplicate for a peer, keep the id the UI already
+  // knows about so `ui.activeDmId` stays resolvable.
+  const knownIds = new Set(existing.map(c => c.id));
+  const keeperByPeer = new Map<string, string>();
+  for (const ch of channels) {
+    if (ch.peerId && knownIds.has(ch.id)) keeperByPeer.set(ch.peerId, ch.id);
+  }
+  const seenIds = new Set<string>();
+  const seenPeers = new Set<string>();
+  return channels
+    .filter(ch => {
+      if (seenIds.has(ch.id)) return false;
+      seenIds.add(ch.id);
+      if (!ch.peerId) return true;
+      const keeper = keeperByPeer.get(ch.peerId);
+      if (keeper && keeper !== ch.id) return false;
+      if (!keeper && seenPeers.has(ch.peerId)) return false;
+      seenPeers.add(ch.peerId);
+      return true;
+    })
+    .map(ch => {
+      const pending = pendingUnreadByChannel.get(ch.id);
+      if (!pending) return ch;
+      return {
+        ...ch,
+        unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
+        mentionCount: Math.max(ch.mentionCount || 0, pending.mentionCount),
+        mentioned: Boolean(ch.mentioned || pending.mentioned),
+      };
+    });
 }
 
 function createSpaceStore() {
@@ -375,44 +462,35 @@ function createSpaceStore() {
     },
 
     setDmChannels(channels: Channel[]) {
+      const current = get({ subscribe });
+      const nextDmChannels = normalizeDmChannels(current.dmChannels, channels);
+      if (sameChannelList(current.dmChannels, nextDmChannels)) return;
+
       update(s => {
-        // One conversation per channel id AND per peer. When the backend list
-        // still carries a stale duplicate for a peer, keep the id the UI already
-        // knows about so `ui.activeDmId` stays resolvable.
-        const knownIds = new Set(s.dmChannels.map(c => c.id));
-        const keeperByPeer = new Map<string, string>();
-        for (const ch of channels) {
-          if (ch.peerId && knownIds.has(ch.id)) keeperByPeer.set(ch.peerId, ch.id);
-        }
-        const seenIds = new Set<string>();
-        const seenPeers = new Set<string>();
-        const dmChannels = channels
-          .filter(ch => {
-            if (seenIds.has(ch.id)) return false;
-            seenIds.add(ch.id);
-            if (!ch.peerId) return true;
-            const keeper = keeperByPeer.get(ch.peerId);
-            if (keeper && keeper !== ch.id) return false;
-            if (!keeper && seenPeers.has(ch.peerId)) return false;
-            seenPeers.add(ch.peerId);
-            return true;
-          })
-          .map(ch => {
-            const pending = pendingUnreadByChannel.get(ch.id);
-            if (!pending) return ch;
-            return {
-              ...ch,
-              unreadCount: Math.max(ch.unreadCount || 0, pending.unreadCount),
-              mentionCount: Math.max(ch.mentionCount || 0, pending.mentionCount),
-              mentioned: Boolean(ch.mentioned || pending.mentioned),
-            };
-          });
-        return { ...s, dmChannels };
+        const dmChannels = normalizeDmChannels(s.dmChannels, channels);
+        return sameChannelList(s.dmChannels, dmChannels) ? s : { ...s, dmChannels };
       });
     },
 
     markRead(channelId: string, lastReadMessageId?: string | null) {
       pendingUnreadByChannel.delete(channelId);
+      const current = get({ subscribe });
+      const needsChannelReadUpdate = (ch: Channel) => {
+        if (ch.id !== channelId) return false;
+        const nextLastReadId = lastReadMessageId ?? ch.lastMessageId ?? ch.lastReadMessageId ?? null;
+        return (
+          (ch.unreadCount || 0) !== 0 ||
+          (ch.mentionCount || 0) !== 0 ||
+          Boolean(ch.mentioned) ||
+          nextLastReadId !== (ch.lastReadMessageId ?? null)
+        );
+      };
+      const hasSpaceChange = Object.values(current.channelsBySpace).some(list =>
+        list.some(needsChannelReadUpdate)
+      );
+      const hasDmChange = current.dmChannels.some(needsChannelReadUpdate);
+      if (!hasSpaceChange && !hasDmChange) return;
+
       const readAt = Math.floor(Date.now() / 1000);
       update(s => {
         const nextBySpace: Record<string, Channel[]> = {};
