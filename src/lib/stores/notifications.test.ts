@@ -204,3 +204,125 @@ describe('spaceStore unread snapshot & markRead watermark', () => {
     }
   });
 });
+
+describe('NotificationCenter helpers, dedup & preview privacy', () => {
+  it('normalizes duplicate # prefixes and extracts embed previews', async () => {
+    const { formatChannelTag, extractEmbedPreview } = await import('./notifications');
+    expect(formatChannelTag('duyuru')).toBe('#duyuru');
+    expect(formatChannelTag('#duyuru')).toBe('#duyuru');
+    expect(formatChannelTag('## 💬genel')).toBe('#💬genel');
+    expect(formatChannelTag('')).toBe('#kanal');
+
+    expect(
+      extractEmbedPreview([{ title: 'Bakim', description: 'Sistem yenilendi.' }])
+    ).toBe('Bakim — Sistem yenilendi.');
+    expect(
+      extractEmbedPreview({ fields: [{ name: 'Versiyon', value: 'v1.2.2' }] })
+    ).toBe('Versiyon: v1.2.2');
+    expect(extractEmbedPreview(null)).toBeNull();
+  });
+
+  it('deduplicates existing stored notifications on load and rejects duplicate messageId', async () => {
+    const env = installMockStorage({
+      veilanon_notifications_history_v1: JSON.stringify([
+        { id: '1', messageId: 'msg-1', type: 'message', title: 'T1', body: 'B1', timestamp: 1000, read: false },
+        { id: '2', messageId: 'msg-1', type: 'message', title: 'T1', body: 'B1', timestamp: 1020, read: false },
+        { id: '3', channelId: 'c1', type: 'system', title: 'Sys', body: 'Body', timestamp: 2001, read: false },
+        { id: '4', channelId: 'c1', type: 'system', title: 'Sys', body: 'Body', timestamp: 2003, read: false },
+      ]),
+    });
+    try {
+      vi.resetModules();
+      const { notificationStore } = await import('./notifications');
+      expect(get(notificationStore)).toHaveLength(2);
+
+      const first = notificationStore.add({
+        messageId: 'msg-new',
+        type: 'message',
+        title: 'A',
+        body: 'Hello',
+        channelId: 'c2',
+      });
+      expect(first).not.toBeNull();
+      const dup = notificationStore.add({
+        messageId: 'msg-new',
+        type: 'message',
+        title: 'A',
+        body: 'Hello',
+        channelId: 'c2',
+      });
+      expect(dup).toBeNull();
+      expect(get(notificationStore)).toHaveLength(3);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('masks NotificationCenter history when notificationPreview is sender or none', async () => {
+    const env = installMockStorage();
+    try {
+      vi.resetModules();
+      const tauriMod = await import('$lib/api/tauri');
+      const getSpy = vi.spyOn(tauriMod.settingsApi, 'get').mockResolvedValue({
+        notificationPreview: 'sender',
+        desktopNotifications: false,
+        notificationSound: false,
+        mentionOnly: false,
+        dndSuppressNotifications: true,
+        soundMessages: true,
+        soundMentions: true,
+        soundFriends: true,
+      } as unknown as import('$lib/api/tauri').AppSettings);
+
+      const notifMod = await import('./notifications');
+      await notifMod.toastStore.notifyMessage({
+        messageId: 'm-sender',
+        senderName: 'LD BOT',
+        content: '',
+        embed: { title: 'Gizli Embed Basligi' },
+        channelName: '#duyuru',
+        channelId: 'ch-bot',
+        spaceId: 'sp-1',
+        spaceName: 'LD Sunucu',
+      });
+
+      const itemsSender = get(notifMod.notificationStore);
+      expect(itemsSender).toHaveLength(1);
+      expect(itemsSender[0].title).toBe('#duyuru · LD BOT');
+      expect(itemsSender[0].body).toBe('Yeni mesaj');
+      expect(itemsSender[0].body).not.toContain('Gizli Embed Basligi');
+
+      // Wait out cooldown and switch preview to 'none'
+      getSpy.mockResolvedValue({
+        notificationPreview: 'none',
+        desktopNotifications: false,
+        notificationSound: false,
+        mentionOnly: false,
+        dndSuppressNotifications: true,
+        soundMessages: true,
+        soundMentions: true,
+        soundFriends: true,
+      } as unknown as import('$lib/api/tauri').AppSettings);
+      notifMod.invalidateNotificationSettingsCache();
+      await new Promise((r) => setTimeout(r, 1600));
+
+      await notifMod.toastStore.notifyMessage({
+        messageId: 'm-none',
+        senderName: 'Gizli Kullanici',
+        content: 'Cok gizli metin',
+        channelName: 'ozel',
+        channelId: 'ch-2',
+        spaceId: 'sp-1',
+      });
+      const itemsNone = get(notifMod.notificationStore);
+      expect(itemsNone).toHaveLength(2);
+      expect(itemsNone[0].title).toBe('LD Chat');
+      expect(itemsNone[0].body).toBe('Yeni bildirim');
+      expect(itemsNone[0].username).toBeUndefined();
+      expect(itemsNone[0].spaceName).toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+      env.restore();
+    }
+  });
+});

@@ -35,6 +35,7 @@ pub struct IncomingNotificationEvent {
     pub kind: String,
     pub channel_id: String,
     pub space_id: Option<String>,
+    pub space_name: Option<String>,
     pub channel_name: String,
     pub sender_id: String,
     pub sender_name: String,
@@ -45,6 +46,7 @@ pub struct IncomingNotificationEvent {
     pub play_web_audio: bool,
     pub os_notified: bool,
     pub is_muted: bool,
+    pub record_in_center: bool,
     pub timestamp: i64,
 }
 
@@ -300,6 +302,73 @@ fn is_locked_or_local_status(status: &str) -> bool {
     )
 }
 
+fn format_channel_label(channel_name: &str) -> String {
+    let clean = channel_name.trim().trim_start_matches('#').trim();
+    if clean.is_empty() {
+        "#kanal".to_string()
+    } else {
+        format!("#{clean}")
+    }
+}
+
+fn extract_embed_summary(embed: &serde_json::Value) -> Option<String> {
+    let obj = match embed {
+        serde_json::Value::Array(items) => items.first()?,
+        other => other,
+    };
+    let map = obj.as_object()?;
+    let title = map
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let desc = map
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (title, desc) {
+        (Some(t), Some(d)) => return Some(format!("{t} — {d}")),
+        (Some(t), None) => return Some(t.to_string()),
+        (None, Some(d)) => return Some(d.to_string()),
+        (None, None) => {}
+    }
+
+    if let Some(fields) = map.get("fields").and_then(|v| v.as_array()) {
+        for f in fields {
+            let fname = f
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fval = f
+                .get("value")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (fname, fval) {
+                (Some(n), Some(v)) => return Some(format!("{n}: {v}")),
+                (None, Some(v)) => return Some(v.to_string()),
+                (Some(n), None) => return Some(n.to_string()),
+                (None, None) => {}
+            }
+        }
+    }
+    None
+}
+
+fn truncate_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
 fn format_notification_display(
     msg: &MessageResponse,
     sender_name: &str,
@@ -310,19 +379,19 @@ fn format_notification_display(
     let full_title = if is_dm {
         sender_name.to_string()
     } else {
-        format!("{sender_name} (#{channel_name})")
+        let ch_label = format_channel_label(channel_name);
+        format!("{sender_name} ({ch_label})")
     };
     let text_preview = || {
         if let Some(ref text) = msg.content {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                let mut chars = trimmed.chars();
-                let preview: String = chars.by_ref().take(140).collect();
-                return if chars.next().is_some() {
-                    format!("{preview}…")
-                } else {
-                    preview
-                };
+                return truncate_preview(trimmed, 140);
+            }
+        }
+        if let Some(ref embed) = msg.embed {
+            if let Some(summary) = extract_embed_summary(embed) {
+                return truncate_preview(&summary, 140);
             }
         }
         if !msg.attachments.is_empty() {
@@ -454,10 +523,14 @@ pub async fn process_incoming_messages(
 
     let unlocked_set: HashSet<&str> = newly_unlocked_ids.iter().map(String::as_str).collect();
 
-    let (space_id, channel_name, is_dm, is_dnd_active, reply_owners) = {
+    let (space_id, space_name, channel_name, is_dm, is_dnd_active, reply_owners) = {
         let db = state.db.read().await;
         let ch = db.get_channel_row(&channel_uuid).ok().flatten();
-        let space_id = ch.as_ref().and_then(|r| r.space_id.map(|s| s.to_string()));
+        let space_id_uuid = ch.as_ref().and_then(|r| r.space_id);
+        let space_id = space_id_uuid.map(|s| s.to_string());
+        let space_name = space_id_uuid
+            .and_then(|sid| db.get_space(&sid).ok().flatten())
+            .map(|s| s.name);
         let ch_name = ch
             .as_ref()
             .map(|r| r.name.clone())
@@ -492,7 +565,7 @@ pub async fn process_incoming_messages(
                 }
             }
         }
-        (space_id, ch_name, is_dm, dnd, reply_owners)
+        (space_id, space_name, ch_name, is_dm, dnd, reply_owners)
     };
 
     let app_settings = state.settings.read().await.clone();
@@ -557,16 +630,14 @@ pub async fn process_incoming_messages(
             .as_deref()
             .and_then(|rid| reply_owners.get(rid).copied())
             .unwrap_or(false);
-        let is_mention = if is_dm {
-            true
-        } else {
-            is_mention_or_reply(
-                msg.content.as_deref(),
-                &identity.username,
-                &identity.display_name,
-                reply_to_own,
-            )
-        };
+        // Normal DMs keep `is_mention = false` unless they genuinely `@mention` or
+        // reply to our message, so they appear under Tümü instead of Bahsetmeler.
+        let is_mention = is_mention_or_reply(
+            msg.content.as_deref(),
+            &identity.username,
+            &identity.display_name,
+            reply_to_own,
+        );
 
         let ctx = NotifyContext {
             is_active_channel,
@@ -656,6 +727,7 @@ pub async fn process_incoming_messages(
                 kind: kind.to_string(),
                 channel_id: channel_id.to_string(),
                 space_id: space_id.clone(),
+                space_name: space_name.clone(),
                 channel_name: channel_name.clone(),
                 sender_id: msg.sender_id.clone(),
                 sender_name,
@@ -666,6 +738,7 @@ pub async fn process_incoming_messages(
                 play_web_audio: decision.play_web_audio,
                 os_notified,
                 is_muted,
+                record_in_center: decision.count_unread,
                 timestamp: msg.created_at,
             },
         );
@@ -932,5 +1005,131 @@ mod tests {
         let d = evaluate_notify_decision(&settings, &scrolled_up);
         assert!(d.count_unread);
         assert!(d.notify_os);
+    }
+
+    #[test]
+    fn format_channel_label_strips_duplicate_hash() {
+        assert_eq!(format_channel_label("duyuru"), "#duyuru");
+        assert_eq!(format_channel_label("#duyuru"), "#duyuru");
+        assert_eq!(format_channel_label("## 💬genel"), "#💬genel");
+        assert_eq!(format_channel_label("   "), "#kanal");
+    }
+
+    #[test]
+    fn embed_preview_extracts_title_description_and_respects_privacy() {
+        let base_msg = MessageResponse {
+            id: "m1".into(),
+            channel_id: "c1".into(),
+            sender_id: "bot".into(),
+            sender_name: Some("LD BOT".into()),
+            sender_avatar_hash: None,
+            sender_role_color: None,
+            author_is_bot: true,
+            content: Some("  ".into()),
+            embed: Some(serde_json::json!([{
+                "title": "Yeni Duyuru",
+                "description": "Sunucu bakimi tamamlandi."
+            }])),
+            components: None,
+            message_type: "text".into(),
+            status: "sent".into(),
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: 100,
+            deleted_at: None,
+            disappears_at: None,
+        };
+        let (title, body) = format_notification_display(
+            &base_msg,
+            "LD BOT",
+            "#duyuru",
+            false,
+            &NotificationPreview::Full,
+        );
+        assert_eq!(title, "LD BOT (#duyuru)");
+        assert_eq!(body, "Yeni Duyuru — Sunucu bakimi tamamlandi.");
+
+        let field_msg = MessageResponse {
+            id: "m2".into(),
+            channel_id: "c1".into(),
+            sender_id: "bot".into(),
+            sender_name: Some("LD BOT".into()),
+            sender_avatar_hash: None,
+            sender_role_color: None,
+            author_is_bot: true,
+            content: None,
+            embed: Some(serde_json::json!({
+                "fields": [{ "name": "Durum", "value": "Aktif" }]
+            })),
+            components: None,
+            message_type: "text".into(),
+            status: "sent".into(),
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: 101,
+            deleted_at: None,
+            disappears_at: None,
+        };
+        let (_, field_body) = format_notification_display(
+            &field_msg,
+            "LD BOT",
+            "duyuru",
+            false,
+            &NotificationPreview::Full,
+        );
+        assert_eq!(field_body, "Durum: Aktif");
+
+        let (sender_title, sender_body) = format_notification_display(
+            &base_msg,
+            "LD BOT",
+            "duyuru",
+            false,
+            &NotificationPreview::Sender,
+        );
+        assert_eq!(sender_title, "LD BOT (#duyuru)");
+        assert_eq!(sender_body, "Yeni mesaj");
+
+        let (hidden_title, hidden_body) = format_notification_display(
+            &base_msg,
+            "LD BOT",
+            "duyuru",
+            false,
+            &NotificationPreview::None,
+        );
+        assert_eq!(hidden_title, "LD Chat");
+        assert_eq!(hidden_body, "Yeni bildirim");
+    }
+
+    #[test]
+    fn dm_without_mention_stays_non_mention_while_mention_only_allows_dms() {
+        let mut settings = default_settings();
+        settings.mention_only = true;
+        let is_mention = is_mention_or_reply(Some("Selam naber"), "dosto", "LilDosto", false);
+        assert!(!is_mention, "plain DM text must not be flagged as mention");
+
+        let dm_decision = evaluate_notify_decision(
+            &settings,
+            &NotifyContext {
+                is_active_channel: false,
+                window_focused: false,
+                window_visible: true,
+                chat_at_bottom: true,
+                is_dm: true,
+                is_mention,
+                is_muted: false,
+                is_dnd_active: false,
+                is_self: false,
+                is_deleted: false,
+                is_locked_or_local: false,
+            },
+        );
+        assert!(dm_decision.count_unread);
+        assert!(dm_decision.notify_os, "mention_only still permits DMs");
     }
 }

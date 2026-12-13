@@ -75,6 +75,7 @@ ci-artifacts/
 # Binaries & Installers
 *.exe
 *.msi
+*.sig
 *.dll
 *.so
 *.dylib

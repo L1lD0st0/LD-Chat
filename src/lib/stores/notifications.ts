@@ -40,6 +40,7 @@ export type NotificationCategory =
 
 export interface NotificationItem {
   id: string;
+  messageId?: string;
   type: NotificationCategory;
   title: string;
   body: string;
@@ -48,7 +49,9 @@ export interface NotificationItem {
   avatarHash?: string | null;
   username?: string;
   channelId?: string | null;
+  channelName?: string | null;
   spaceId?: string | null;
+  spaceName?: string | null;
   data?: Record<string, any>;
   actionLabel?: string;
 }
@@ -60,11 +63,13 @@ export interface MessageNotificationParams {
   suppressDesktop?: boolean;
   senderName: string;
   content: string;
+  embed?: unknown;
   channelName?: string;
   isMention?: boolean;
   isDm?: boolean;
   channelId?: string;
   spaceId?: string | null;
+  spaceName?: string | null;
   avatarHash?: string | null;
   username?: string;
 }
@@ -81,15 +86,18 @@ export interface SpaceInviteNotificationParams {
   inviteCode: string;
   spaceId?: string;
   inviterName?: string;
+  inviterAvatarHash?: string | null;
 }
 
 export interface ReactionNotificationParams {
   channelId: string;
   spaceId?: string | null;
+  spaceName?: string | null;
   channelName?: string;
   messageId: string;
   emoji: string;
   reactorName: string;
+  reactorAvatarHash?: string | null;
   isOwnMessage: boolean;
 }
 
@@ -98,6 +106,7 @@ interface IncomingNotificationPayload {
   kind: 'message' | 'mention' | 'dm';
   channelId: string;
   spaceId: string | null;
+  spaceName?: string | null;
   channelName: string;
   senderId: string;
   senderName: string;
@@ -108,7 +117,57 @@ interface IncomingNotificationPayload {
   playWebAudio: boolean;
   osNotified: boolean;
   isMuted: boolean;
+  recordInCenter?: boolean;
   timestamp: number;
+}
+
+export function formatChannelTag(channelName?: string | null): string {
+  const cleaned = (channelName ?? '').trim().replace(/^#+\s*/, '').trim();
+  return `#${cleaned || 'kanal'}`;
+}
+
+export function extractEmbedPreview(embed: unknown): string | null {
+  if (!embed) return null;
+  const obj = Array.isArray(embed) ? embed[0] : embed;
+  if (!obj || typeof obj !== 'object') return null;
+  const rec = obj as Record<string, unknown>;
+  const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+  const desc = typeof rec.description === 'string' ? rec.description.trim() : '';
+  if (title && desc) return `${title} — ${desc}`.slice(0, 140);
+  if (title) return title.slice(0, 140);
+  if (desc) return desc.slice(0, 140);
+  if (Array.isArray(rec.fields)) {
+    for (const f of rec.fields) {
+      if (!f || typeof f !== 'object') continue;
+      const fr = f as Record<string, unknown>;
+      const name = typeof fr.name === 'string' ? fr.name.trim() : '';
+      const val = typeof fr.value === 'string' ? fr.value.trim() : '';
+      if (name && val) return `${name}: ${val}`.slice(0, 140);
+      if (val) return val.slice(0, 140);
+      if (name) return name.slice(0, 140);
+    }
+  }
+  return null;
+}
+
+function dedupeNotifications(items: NotificationItem[]): NotificationItem[] {
+  const seenMsgIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const result: NotificationItem[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.messageId) {
+      if (seenMsgIds.has(item.messageId)) continue;
+      seenMsgIds.add(item.messageId);
+    }
+    const bucket = Math.floor((item.timestamp || 0) / 5);
+    const sig = `${item.channelId ?? ''}|${item.type}|${item.title}|${item.body}|${bucket}`;
+    if (seenKeys.has(sig)) continue;
+    seenKeys.add(sig);
+    result.push(item);
+    if (result.length >= 100) break;
+  }
+  return result;
 }
 
 const TOASTS_STORE = writable<Toast[]>([]);
@@ -120,7 +179,7 @@ function loadStoredNotifications(): NotificationItem[] {
     const raw = localStorage.getItem(NOTIFICATIONS_KEY);
     if (!raw) return [];
     const items = JSON.parse(raw);
-    return Array.isArray(items) ? items.slice(0, 100) : [];
+    return Array.isArray(items) ? dedupeNotifications(items as NotificationItem[]) : [];
   } catch {
     return [];
   }
@@ -421,15 +480,18 @@ export const notificationStore = {
   add(item: Omit<NotificationItem, 'id' | 'timestamp' | 'read'>) {
     const now = Math.floor(Date.now() / 1000);
     const existing = get(NOTIFICATIONS_STORE);
-    const isDuplicate = existing.some(
-      (n) =>
-        n.channelId &&
-        n.channelId === item.channelId &&
+    const isDuplicate = existing.some((n) => {
+      if (item.messageId && n.messageId && n.messageId === item.messageId) {
+        return true;
+      }
+      return (
+        (n.channelId ?? '') === (item.channelId ?? '') &&
         n.type === item.type &&
         n.title === item.title &&
         n.body === item.body &&
         Math.abs(n.timestamp - now) < 5
-    );
+      );
+    });
     if (isDuplicate) return null;
 
     const newItem: NotificationItem = {
@@ -541,22 +603,37 @@ export const toastStore = {
     }
 
     // 2. Add to Notification Center history (skip noisy popups in DND/Streamer)
+    const rawPreview = params.content?.trim() || extractEmbedPreview(params.embed) || 'Yeni bir ek veya mesaj paylaştı.';
     if (!suppressAlerts) {
-      const historyTitle = isMention
-        ? `📢 @${params.senderName} senden bahsetti`
-        : isDm
-        ? `💬 ${params.senderName}`
-        : `#${params.channelName || 'kanal'} · ${params.senderName}`;
-
-      notificationStore.add({
-        type: isMention ? 'mention' : 'message',
-        title: historyTitle,
-        body: params.content || 'Yeni bir ek veya mesaj paylaştı.',
-        avatarHash: params.avatarHash,
-        username: params.username || params.senderName,
-        channelId: params.channelId,
-        spaceId: params.spaceId,
-      });
+      if (preview === 'none') {
+        notificationStore.add({
+          messageId: params.messageId,
+          type: isMention ? 'mention' : 'message',
+          title: 'LD Chat',
+          body: 'Yeni bildirim',
+          channelId: params.channelId,
+          spaceId: params.spaceId,
+        });
+      } else {
+        const chTag = formatChannelTag(params.channelName);
+        const historyTitle = isDm
+          ? `💬 ${params.senderName}`
+          : isMention
+            ? `📢 @${params.senderName} senden bahsetti`
+            : `${chTag} · ${params.senderName}`;
+        notificationStore.add({
+          messageId: params.messageId,
+          type: isMention ? 'mention' : 'message',
+          title: historyTitle,
+          body: preview === 'sender' ? 'Yeni mesaj' : rawPreview,
+          avatarHash: params.avatarHash,
+          username: params.username || params.senderName,
+          channelId: params.channelId,
+          channelName: params.channelName ?? null,
+          spaceId: params.spaceId,
+          spaceName: params.spaceName ?? null,
+        });
+      }
     }
 
     // 3. Desktop notification
@@ -564,10 +641,11 @@ export const toastStore = {
       const hasPerm = await checkDesktopPermission();
       if (!hasPerm) return;
 
+      const chTag = formatChannelTag(params.channelName);
       let title = isDm
         ? `Direkt Mesaj — ${params.senderName}`
         : params.channelName
-        ? `#${params.channelName} — ${params.senderName}`
+        ? `${chTag} — ${params.senderName}`
         : params.senderName;
 
       if (isMention) {
@@ -576,10 +654,11 @@ export const toastStore = {
 
       let body = '';
       if (preview === 'full') {
-        body = params.content || 'Yeni bir ek veya mesaj paylaştı.';
+        body = rawPreview;
       } else if (preview === 'sender') {
         body = `${params.senderName} sana bir mesaj gönderdi.`;
       } else {
+        title = 'LD Chat';
         body = 'Yeni mesajınız var.';
       }
 
@@ -663,7 +742,10 @@ export const toastStore = {
       type: 'space_invite',
       title,
       body: `"${params.spaceName}" topluluğuna katılmak için davet edildin.`,
+      avatarHash: params.inviterAvatarHash ?? null,
+      username: params.inviterName,
       spaceId: params.spaceId,
+      spaceName: params.spaceName,
       actionLabel: 'Katıl',
       data: { inviteCode: params.inviteCode },
     });
@@ -701,12 +783,35 @@ export const toastStore = {
       playSound('message', { volume: computeVolume(settings, 0.85) });
     }
 
+    const preview: NotificationPreview = settings?.notificationPreview ?? 'full';
+    if (preview === 'none') {
+      notificationStore.add({
+        messageId: `react:${params.messageId}:${params.emoji}:${params.reactorName}`,
+        type: 'message',
+        title: 'LD Chat',
+        body: 'Yeni bildirim',
+        channelId: params.channelId,
+        spaceId: params.spaceId ?? null,
+      });
+      return;
+    }
+
+    const chTag = formatChannelTag(params.channelName);
     notificationStore.add({
+      messageId: `react:${params.messageId}:${params.emoji}:${params.reactorName}`,
       type: 'message',
-      title: `${params.reactorName} tepki bıraktı (${params.emoji})`,
-      body: params.channelName ? `#${params.channelName} kanalında mesajına tepki verildi.` : 'Mesajına tepki verildi.',
+      title: preview === 'sender' ? params.reactorName : `${params.reactorName} tepki bıraktı (${params.emoji})`,
+      body: preview === 'sender'
+        ? 'Yeni tepki'
+        : params.channelName
+          ? `${chTag} kanalında mesajına tepki verildi.`
+          : 'Mesajına tepki verildi.',
+      avatarHash: params.reactorAvatarHash ?? null,
+      username: params.reactorName,
       channelId: params.channelId,
+      channelName: params.channelName ?? null,
       spaceId: params.spaceId ?? null,
+      spaceName: params.spaceName ?? null,
     });
   },
 
@@ -769,21 +874,37 @@ export function initNotificationListeners(): UnlistenFn {
       }
     }
 
-    if (!suppressAlerts && (!isMuted || p.isMention)) {
-      const historyTitle = p.isMention
-        ? `📢 @${p.senderName} senden bahsetti`
-        : p.isDm
+    if (p.recordInCenter !== false && !suppressAlerts && (!isMuted || p.isMention)) {
+      const preview: NotificationPreview = settings?.notificationPreview ?? 'full';
+      if (preview === 'none') {
+        notificationStore.add({
+          messageId: p.id,
+          type: p.isMention ? 'mention' : 'message',
+          title: 'LD Chat',
+          body: 'Yeni bildirim',
+          channelId: p.channelId,
+          spaceId: p.spaceId,
+        });
+      } else {
+        const chTag = formatChannelTag(p.channelName);
+        const historyTitle = p.isDm
           ? `💬 ${p.senderName}`
-          : `#${p.channelName || 'kanal'} · ${p.senderName}`;
-      notificationStore.add({
-        type: p.isMention ? 'mention' : 'message',
-        title: historyTitle,
-        body: p.body || 'Yeni mesaj',
-        avatarHash: p.senderAvatarHash,
-        username: p.senderName,
-        channelId: p.channelId,
-        spaceId: p.spaceId,
-      });
+          : p.isMention
+            ? `📢 @${p.senderName} senden bahsetti`
+            : `${chTag} · ${p.senderName}`;
+        notificationStore.add({
+          messageId: p.id,
+          type: p.isMention ? 'mention' : 'message',
+          title: historyTitle,
+          body: preview === 'sender' ? 'Yeni mesaj' : (p.body || 'Yeni mesaj'),
+          avatarHash: p.senderAvatarHash,
+          username: p.senderName,
+          channelId: p.channelId,
+          channelName: p.channelName || null,
+          spaceId: p.spaceId,
+          spaceName: p.spaceName ?? null,
+        });
+      }
     }
   })
     .then((u) => {

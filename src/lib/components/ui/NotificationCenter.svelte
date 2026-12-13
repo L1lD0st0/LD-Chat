@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { notificationStore, type NotificationItem, type NotificationCategory } from '$lib/stores/notifications';
+  import { notificationStore, formatChannelTag, type NotificationItem, type NotificationCategory } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { toastStore } from '$lib/stores/notifications';
@@ -12,6 +12,7 @@
   let activeTab = $state<TabFilter>('all');
 
   const notifications = $derived($notificationStore);
+  const spaceState = $derived($spaceStore);
   const unreadCount = $derived(notifications.filter(n => !n.read).length);
 
   const filteredNotifications = $derived(
@@ -44,28 +45,78 @@
     }
   }
 
+  function resolveContextLabel(item: NotificationItem): string | null {
+    if (!item.spaceId && !item.spaceName && !item.channelName) return null;
+    const spaceLabel =
+      item.spaceName ??
+      (item.spaceId ? spaceState.spaces.find(s => s.id === item.spaceId)?.name : null);
+    const chLabel = item.channelName ? formatChannelTag(item.channelName) : null;
+    if (spaceLabel && chLabel) return `${spaceLabel} · ${chLabel}`;
+    return spaceLabel || chLabel || null;
+  }
+
+  function scrollToMessageTarget(messageId?: string) {
+    if (!messageId || messageId.startsWith('react:')) return;
+    let attempts = 0;
+    const tryScroll = () => {
+      attempts += 1;
+      const el = document.getElementById(`msg-${messageId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.style.transition = 'background-color 0.35s ease';
+        el.style.backgroundColor = 'color-mix(in srgb, var(--veil-brand) 20%, transparent)';
+        setTimeout(() => {
+          el.style.backgroundColor = '';
+        }, 1600);
+        return;
+      }
+      if (attempts < 8) {
+        setTimeout(tryScroll, 90);
+      }
+    };
+    setTimeout(tryScroll, 80);
+  }
+
   async function handleNotificationClick(item: NotificationItem) {
     notificationStore.markAsRead(item.id);
 
     if (item.channelId) {
       if (item.spaceId) {
+        await uiStore.navigateSpace(item.spaceId);
         uiStore.navigate(item.spaceId, item.channelId);
       } else {
         uiStore.navigateDm(item.channelId);
       }
       onClose();
-    } else if (item.type === 'friend_request') {
+      scrollToMessageTarget(item.messageId);
+      return;
+    }
+
+    if (item.type === 'friend_request') {
       uiStore.navigate(null, null);
       onClose();
-    } else if (item.type === 'space_invite' && item.data?.inviteCode) {
+      return;
+    }
+
+    if (item.type === 'space_invite' && item.data?.inviteCode) {
       try {
         const space = await spaceStore.redeem(item.data.inviteCode);
         toastStore.success(`"${space.name}" topluluğuna katıldın!`);
-        uiStore.navigate(space.id, null);
+        await uiStore.navigateSpace(space.id);
       } catch {
         toastStore.error('Davet kodu geçersiz veya süresi dolmuş.');
       }
       onClose();
+      return;
+    }
+
+    onClose();
+  }
+
+  function onItemKeydown(e: KeyboardEvent, item: NotificationItem) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      void handleNotificationClick(item);
     }
   }
 
@@ -175,13 +226,15 @@
         {:else}
           <div class="veil-notif-list">
             {#each filteredNotifications as item (item.id)}
-              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              {@const contextLabel = resolveContextLabel(item)}
               <div
                 class="veil-notif-item"
                 class:unread={!item.read}
+                class:read={item.read}
                 role="button"
                 tabindex="0"
-                onclick={() => handleNotificationClick(item)}
+                onclick={() => void handleNotificationClick(item)}
+                onkeydown={(e) => onItemKeydown(e, item)}
               >
                 <div class="veil-notif-avatar-col">
                   {#if item.username}
@@ -201,6 +254,9 @@
                     <span class="veil-notif-item-title">{item.title}</span>
                     <span class="veil-notif-time">{formatRelativeTime(item.timestamp)}</span>
                   </div>
+                  {#if contextLabel}
+                    <span class="veil-notif-context">{contextLabel}</span>
+                  {/if}
                   <p class="veil-notif-body-text">{item.body}</p>
                 </div>
 
@@ -382,6 +438,13 @@
   .veil-notif-item.unread:hover {
     background: color-mix(in srgb, var(--veil-brand) 12%, transparent);
   }
+  .veil-notif-item.read {
+    opacity: 0.78;
+  }
+  .veil-notif-item.read .veil-notif-item-title {
+    font-weight: 500;
+    color: var(--veil-text-secondary);
+  }
   .veil-notif-avatar-col {
     position: relative;
     flex-shrink: 0;
@@ -444,6 +507,14 @@
     font-size: var(--text-xs);
     color: var(--veil-text-muted);
     flex-shrink: 0;
+  }
+  .veil-notif-context {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--veil-text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .veil-notif-body-text {
     font-size: var(--text-xs);

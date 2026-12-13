@@ -4,6 +4,7 @@
 param(
     [string]$Notes = "",
     [switch]$SkipBuild = $false,
+    [switch]$SkipGitHub = $false,
     [string]$ServerHost = "80.253.246.50",
     [string]$SshKey = "$env:USERPROFILE\.ssh\ldchat_vps",
     [string]$RemoteUpdateDir = "/opt/tylorindar-safelink/static/updates/ld-chat",
@@ -217,4 +218,66 @@ if ($isServerReachable) {
     Write-Host "Sunucunuz hazÄ±r olduÄŸunda 'publish.bat' Ã§alÄ±ÅŸtÄ±rarak" -ForegroundColor White
     Write-Host "tek tÄ±kla yayÄ±na alabilirsiniz!" -ForegroundColor Green
     Write-Host "----------------------------------------------------------" -ForegroundColor Yellow
+}
+
+# 7. GitHub Push & GitHub Release Otomasyonu
+if (!$SkipGitHub) {
+    Write-Host "[4/4] GitHub push ve Release islemi baslatiliyor..." -ForegroundColor Cyan
+
+    $originUrl = & git remote get-url origin 2>$null
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($originUrl)) {
+        & git push -u origin HEAD --follow-tags
+        $gitPushOk = ($LASTEXITCODE -eq 0)
+
+        & git rev-parse -q --verify "refs/tags/v$version" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            & git push origin "refs/tags/v$version"
+            if ($LASTEXITCODE -ne 0) { $gitPushOk = $false }
+        }
+
+        if ($gitPushOk) {
+            Write-Host "[BILGI] Git branch ve v$version tag'i origin'e pushlandi." -ForegroundColor Green
+        } else {
+            Write-Host "[UYARI] git push basarisiz oldu (kimlik dogrulama veya ag hatasi)." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "[UYARI] 'origin' git remote tanimli degil; GitHub push atlandi." -ForegroundColor Yellow
+    }
+
+    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+    $ghExe = if ($ghCmd) {
+        $ghCmd.Source
+    } elseif (Test-Path "$env:ProgramFiles\GitHub CLI\gh.exe") {
+        "$env:ProgramFiles\GitHub CLI\gh.exe"
+    } else {
+        $null
+    }
+
+    if ($ghExe) {
+        & $ghExe auth status 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            & $ghExe release view "v$version" 2>$null | Out-Null
+            $releaseExists = ($LASTEXITCODE -eq 0)
+
+            if ($releaseExists) {
+                & $ghExe release upload "v$version" "$destSetupExe" "$destSetupSig" --clobber
+            } elseif ($PSBoundParameters.ContainsKey('Notes') -and -not [string]::IsNullOrWhiteSpace($Notes)) {
+                & $ghExe release create "v$version" "$destSetupExe" "$destSetupSig" --title "LD Chat v$version" --notes "$Notes"
+            } else {
+                & $ghExe release create "v$version" "$destSetupExe" "$destSetupSig" --title "LD Chat v$version" --generate-notes
+            }
+
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "[BILGI] GitHub Release v$version basariyla yayinlandi." -ForegroundColor Green
+            } else {
+                Write-Host "[UYARI] GitHub Release yukleme adiminda hata olustu." -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "[UYARI] GitHub CLI (gh) oturumu kapali. GitHub Release yuklemek icin 'gh auth login' calistirin." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "[UYARI] GitHub CLI (gh) kurulu degil. Kurmak icin: winget install --id GitHub.cli && gh auth login" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "[BILGI] GitHub adimi (-SkipGitHub) atlandi." -ForegroundColor Yellow
 }

@@ -1048,7 +1048,12 @@ function createMessageStore() {
      */
     applyRealtimeMessageRow(channelId: string, messageId: string, row: Partial<Message>): boolean {
       let found = false;
-      const pendingReactionNotifs: Array<{ emoji: string; reactorName: string; isOwnMessage: boolean }> = [];
+      const pendingReactionNotifs: Array<{
+        emoji: string;
+        reactorName: string;
+        reactorAvatarHash: string | null;
+        isOwnMessage: boolean;
+      }> = [];
       let selfId: string | null = null;
       try {
         selfId = get(authStore).identity?.id ?? null;
@@ -1081,6 +1086,7 @@ function createMessageStore() {
                 pendingReactionNotifs.push({
                   emoji: nextReaction.emoji,
                   reactorName: row.senderName || m.senderName || 'Bir kullanıcı',
+                  reactorAvatarHash: row.senderAvatarHash ?? m.senderAvatarHash ?? null,
                   isOwnMessage,
                 });
               }
@@ -1121,6 +1127,7 @@ function createMessageStore() {
         const spState = get(spaceStore);
         let channelName = '';
         let spaceId: string | null = null;
+        let spaceName: string | null = null;
         const foundDm = spState.dmChannels.find(d => d.id === channelId);
         if (foundDm) {
           channelName = foundDm.name;
@@ -1130,6 +1137,7 @@ function createMessageStore() {
             if (ch) {
               channelName = ch.name;
               spaceId = sid;
+              spaceName = spState.spaces.find(sp => sp.id === sid)?.name ?? null;
               break;
             }
           }
@@ -1138,10 +1146,12 @@ function createMessageStore() {
           void toastStore.notifyReaction({
             channelId,
             spaceId,
+            spaceName,
             channelName,
             messageId,
             emoji: item.emoji,
             reactorName: item.reactorName,
+            reactorAvatarHash: item.reactorAvatarHash,
             isOwnMessage: item.isOwnMessage,
           });
         }
