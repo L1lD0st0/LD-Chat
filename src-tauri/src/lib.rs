@@ -565,6 +565,7 @@ pub fn run() {
             social::presence_update,
             social::typing_set,
             activity::get_local_activity,
+            activity::get_local_activities,
             activity_history::record_game_activity,
             activity_history::record_track_activity,
             activity_history::get_activity_summary,

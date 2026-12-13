@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { ActivitySummary } from '$lib/api/tauri';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { writable, type Readable } from 'svelte/store';
+import { derived, writable, type Readable } from 'svelte/store';
 import { settingsApi, type AppSettings } from '$lib/api/tauri';
 
 /** Mirrors `LocalActivity` in `src-tauri/src/commands/activity.rs`. */
@@ -15,10 +15,16 @@ export interface LocalActivity {
   startedAt?: number | null;
 }
 
+/** Paired live game + music state so both render simultaneously. */
+export interface LiveActivities {
+  game: LocalActivity | null;
+  music: LocalActivity | null;
+}
+
 type ActivityAwareSettings = AppSettings & { showActivity?: boolean };
 
-const local = writable<LocalActivity | null>(null);
-const peers = writable<Map<string, LocalActivity>>(new Map());
+const localPair = writable<LiveActivities>({ game: null, music: null });
+const peerPairs = writable<Map<string, LiveActivities>>(new Map());
 const peerSummaries = writable<Map<string, ActivitySummary>>(new Map());
 const artworkCache = new Map<string, string | null>();
 const peerHistoryCache = new Map<string, { at: number; summary: ActivitySummary }>();
@@ -62,10 +68,24 @@ export function cachePeerActivitySummary(userId: string, summary: ActivitySummar
   setBoundedMap(peerHistoryCache, userId, { at: Date.now(), summary });
 }
 
-/** My own activity ("Şu An Dinliyor / Oynuyor") — mirrored directly from Rust ActivityEngine. */
-export const localActivity: Readable<LocalActivity | null> = { subscribe: local.subscribe };
-/** Peer activities keyed by user id. */
-export const peerActivity: Readable<Map<string, LocalActivity>> = { subscribe: peers.subscribe };
+/** Paired local activities (`game` + `music`) mirrored directly from Rust ActivityEngine. */
+export const localActivities: Readable<LiveActivities> = { subscribe: localPair.subscribe };
+/** Paired peer activities (`game` + `music`) keyed by user id. */
+export const peerActivities: Readable<Map<string, LiveActivities>> = { subscribe: peerPairs.subscribe };
+/** Primary local activity ("Şu An Dinliyor / Oynuyor") — game preferred over music. */
+export const localActivity: Readable<LocalActivity | null> = derived(
+  localPair,
+  ($pair) => $pair.game ?? $pair.music,
+);
+/** Primary peer activities keyed by user id — game preferred over music. */
+export const peerActivity: Readable<Map<string, LocalActivity>> = derived(peerPairs, ($map) => {
+  const out = new Map<string, LocalActivity>();
+  for (const [userId, pair] of $map) {
+    const primary = pair.game ?? pair.music;
+    if (primary) out.set(userId, primary);
+  }
+  return out;
+});
 /** Peer activity showcase summaries keyed by user id. */
 export const peerActivitySummaries: Readable<Map<string, ActivitySummary>> = { subscribe: peerSummaries.subscribe };
 
@@ -138,10 +158,57 @@ function signature(activity: LocalActivity | null): string {
   return [activity.kind, activity.name, activity.detail ?? '', activity.imageUrl ?? ''].join('|');
 }
 
+function pairSignature(pair: LiveActivities): string {
+  if (!pair.game && !pair.music) return '';
+  return `${signature(pair.game)}||${signature(pair.music)}`;
+}
+
+function normalizeIncomingPair(
+  payload:
+    | LiveActivities
+    | { game?: LocalActivity | null; music?: LocalActivity | null }
+    | LocalActivity
+    | null
+    | undefined,
+): LiveActivities {
+  if (!payload || typeof payload !== 'object') {
+    return { game: null, music: null };
+  }
+  if ('game' in payload || 'music' in payload) {
+    const dual = payload as { game?: LocalActivity | null; music?: LocalActivity | null };
+    return {
+      game: dual.game && dual.game.name ? dual.game : null,
+      music: dual.music && dual.music.name ? dual.music : null,
+    };
+  }
+  const single = payload as LocalActivity;
+  if (!single.name) return { game: null, music: null };
+  return single.kind === 'listening'
+    ? { game: null, music: single }
+    : { game: single, music: null };
+}
+
+function resolveSlotStart(next: LocalActivity | null, prev: LocalActivity | null): LocalActivity | null {
+  if (!next || !next.name) return null;
+  const sameItem =
+    prev &&
+    prev.kind === next.kind &&
+    prev.name === next.name &&
+    (prev.detail ?? '') === (next.detail ?? '');
+  const resolvedStart =
+    next.startedAt && next.startedAt > 0
+      ? next.startedAt
+      : sameItem && prev?.startedAt
+        ? prev.startedAt
+        : Math.floor(Date.now() / 1000);
+  return { ...next, startedAt: resolvedStart };
+}
+
 export function setPeerActivity(
   userId: string,
   activity: LocalActivity | null,
   summary?: ActivitySummary | null,
+  dual?: { game?: LocalActivity | null; music?: LocalActivity | null },
 ): void {
   if (summary !== undefined) {
     if (summary && summaryHasContent(summary)) {
@@ -158,22 +225,14 @@ export function setPeerActivity(
       peerHistoryCache.delete(userId);
     }
   }
-  peers.update((map) => {
+  const incoming = normalizeIncomingPair(dual !== undefined ? dual : activity);
+  peerPairs.update((map) => {
     const next = new Map(map);
-    if (activity && activity.name) {
-      const prev = map.get(userId);
-      const sameItem =
-        prev &&
-        prev.kind === activity.kind &&
-        prev.name === activity.name &&
-        (prev.detail ?? '') === (activity.detail ?? '');
-      const resolvedStart =
-        activity.startedAt && activity.startedAt > 0
-          ? activity.startedAt
-          : sameItem && prev?.startedAt
-            ? prev.startedAt
-            : Math.floor(Date.now() / 1000);
-      next.set(userId, { ...activity, startedAt: resolvedStart });
+    const prev = map.get(userId);
+    const nextGame = resolveSlotStart(incoming.game, prev?.game ?? null);
+    const nextMusic = resolveSlotStart(incoming.music, prev?.music ?? null);
+    if (nextGame || nextMusic) {
+      next.set(userId, { game: nextGame, music: nextMusic });
     } else {
       // Keep the last persisted summary when the live session ends; closing a
       // game must not erase the user's recent history from their profile.
@@ -183,13 +242,31 @@ export function setPeerActivity(
   });
 }
 
-function mirrorLocalActivity(activity: LocalActivity | null): void {
-  const next = enabled && activity && activity.name ? activity : null;
-  const sig = signature(next);
+function mirrorLocalActivities(payload: LiveActivities | LocalActivity | null | undefined): void {
+  const next = enabled ? normalizeIncomingPair(payload) : { game: null, music: null };
+  const sig = pairSignature(next);
   if (sig !== lastSignature) {
     lastSignature = sig;
-    local.set(next);
+    localPair.set(next);
   }
+}
+
+function hydrateLocalActivities(expectedGen?: number): void {
+  void invoke<LiveActivities>('get_local_activities')
+    .then((pair) => {
+      if (expectedGen === undefined || expectedGen === watcherGen) {
+        mirrorLocalActivities(pair);
+      }
+    })
+    .catch(() => {
+      void invoke<LocalActivity | null>('get_local_activity')
+        .then((act) => {
+          if (expectedGen === undefined || expectedGen === watcherGen) {
+            mirrorLocalActivities(act);
+          }
+        })
+        .catch(() => {});
+    });
 }
 
 function onSettingsUpdated(): void {
@@ -199,11 +276,9 @@ function onSettingsUpdated(): void {
       enabled = (settings as ActivityAwareSettings).showActivity !== false;
       if (!enabled) {
         lastSignature = '';
-        local.set(null);
+        localPair.set({ game: null, music: null });
       } else {
-        void invoke<LocalActivity | null>('get_local_activity')
-          .then((act) => mirrorLocalActivity(act))
-          .catch(() => {});
+        hydrateLocalActivities();
       }
     })
     .catch(() => {});
@@ -217,12 +292,21 @@ export function initPeerActivityListener(): void {
     user_id?: string;
     status?: string;
     activity?: LocalActivity | null;
+    game?: LocalActivity | null;
+    music?: LocalActivity | null;
     summary?: ActivitySummary | null;
   }>('veilanon:broadcast', (event) => {
     const payload = event.payload;
     if (!payload?.user_id) return;
     if (payload.type === 'presence_activity') {
-      setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary);
+      if ('game' in payload || 'music' in payload) {
+        setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary, {
+          game: payload.game ?? null,
+          music: payload.music ?? null,
+        });
+      } else {
+        setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary);
+      }
     } else if (payload.type === 'presence' && payload.status === 'offline') {
       setPeerActivity(payload.user_id, null);
     }
@@ -255,9 +339,12 @@ export async function startActivityWatcher(): Promise<void> {
   }
 
   if (localActivityUnlisten === null) {
-    const unlisten = await listen<LocalActivity | null>('veilanon:local-activity-tick', (event) => {
-      mirrorLocalActivity(event.payload ?? null);
-    });
+    const unlisten = await listen<LiveActivities | LocalActivity | null>(
+      'veilanon:local-activity-tick',
+      (event) => {
+        mirrorLocalActivities(event.payload ?? null);
+      },
+    );
     if (myGen !== watcherGen) {
       unlisten();
       return;
@@ -267,13 +354,9 @@ export async function startActivityWatcher(): Promise<void> {
 
   // Hydrate initial state from Rust ActivityEngine immediately.
   if (enabled) {
-    void invoke<LocalActivity | null>('get_local_activity')
-      .then((act) => {
-        if (myGen === watcherGen) mirrorLocalActivity(act);
-      })
-      .catch(() => {});
+    hydrateLocalActivities(myGen);
   } else {
-    local.set(null);
+    localPair.set({ game: null, music: null });
   }
 }
 
@@ -293,13 +376,13 @@ export function stopActivityWatcher(): void {
     localActivityUnlisten = null;
   }
   lastSignature = '';
-  local.set(null);
+  localPair.set({ game: null, music: null });
 }
 
 export function resetActivityStore(): void {
   lastSignature = '';
-  local.set(null);
-  peers.set(new Map());
+  localPair.set({ game: null, music: null });
+  peerPairs.set(new Map());
   peerSummaries.set(new Map());
   artworkCache.clear();
   peerHistoryCache.clear();

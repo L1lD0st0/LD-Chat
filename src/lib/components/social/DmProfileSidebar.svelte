@@ -8,15 +8,15 @@
   import { socialApi, type UserProfileInfo, type ActivitySummary } from '$lib/api/tauri';
   import { getProfileGradient } from '$lib/constants/profileGradients';
   import {
-    localActivity,
-    peerActivity,
+    localActivities,
+    peerActivities,
     peerActivitySummaries,
     initPeerActivityListener,
     getCachedPeerActivitySummary,
     cachePeerActivitySummary,
     fetchActivityArtwork,
     formatActivityElapsedLong,
-    type LocalActivity,
+    type LiveActivities,
   } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
   import type { Channel } from '$lib/stores/spaces';
@@ -62,33 +62,60 @@
   const shownActivitySummary = $derived(
     hasActivityContent(peerLiveSummary) ? peerLiveSummary : activitySummary,
   );
-  const liveActivity = $derived<LocalActivity | null>(
-    isSelf
-      ? ($localActivity ?? $peerActivity.get(targetUserId) ?? null)
-      : (targetUserId ? ($peerActivity.get(targetUserId) ?? null) : null),
-  );
+  const livePair = $derived.by<LiveActivities>(() => {
+    const peerPair = targetUserId
+      ? ($peerActivities.get(targetUserId) ?? { game: null, music: null })
+      : { game: null, music: null };
+    if (isSelf) {
+      const own = $localActivities;
+      if (own.game || own.music) return own;
+    }
+    return peerPair;
+  });
 
-  let resolvedLiveArt = $state<string | null>(null);
-  const liveActivityArt = $derived(liveActivity?.imageUrl || resolvedLiveArt);
+  let resolvedGameArt = $state<string | null>(null);
+  let resolvedMusicArt = $state<string | null>(null);
+  const liveGameArt = $derived(livePair.game?.imageUrl || resolvedGameArt);
+  const liveMusicArt = $derived(livePair.music?.imageUrl || resolvedMusicArt);
 
   onMount(() => {
     initPeerActivityListener();
   });
 
   $effect(() => {
-    const act = liveActivity;
+    const act = livePair.game;
     if (!act) {
-      resolvedLiveArt = null;
+      resolvedGameArt = null;
       return;
     }
     if (act.imageUrl) {
-      resolvedLiveArt = act.imageUrl;
+      resolvedGameArt = act.imageUrl;
       return;
     }
     let cancelled = false;
-    resolvedLiveArt = null;
+    resolvedGameArt = null;
     void fetchActivityArtwork(act).then((url) => {
-      if (!cancelled) resolvedLiveArt = url;
+      if (!cancelled) resolvedGameArt = url;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    const act = livePair.music;
+    if (!act) {
+      resolvedMusicArt = null;
+      return;
+    }
+    if (act.imageUrl) {
+      resolvedMusicArt = act.imageUrl;
+      return;
+    }
+    let cancelled = false;
+    resolvedMusicArt = null;
+    void fetchActivityArtwork(act).then((url) => {
+      if (!cancelled) resolvedMusicArt = url;
     });
     return () => {
       cancelled = true;
@@ -311,29 +338,59 @@
       </div>
     </div>
 
-    {#if liveActivity}
-      <div class="veil-dmp-activity-card" class:listening={liveActivity.kind === 'listening'}>
-        <div class="veil-dmp-act-art">
-          <ActivityCover
-            url={liveActivityArt}
-            name={liveActivity.name}
-            kind={liveActivity.kind === 'listening' ? 'music' : 'game'}
-          />
-        </div>
-        <div class="veil-dmp-act-body">
-          <div class="veil-dmp-act-kicker">
-            <span class="veil-dmp-act-dot"></span>
-            {liveActivity.kind === 'listening' ? 'ŞU AN DİNLİYOR' : 'OYNUYOR'}
+    {#if livePair.game || livePair.music}
+      <div class="veil-dmp-activity-stack">
+        {#if livePair.game}
+          <div class="veil-dmp-activity-card">
+            <div class="veil-dmp-act-art">
+              <ActivityCover
+                url={liveGameArt}
+                name={livePair.game.name}
+                kind="game"
+              />
+            </div>
+            <div class="veil-dmp-act-body">
+              <div class="veil-dmp-act-kicker">
+                <span class="veil-dmp-act-dot"></span>
+                OYNUYOR
+              </div>
+              <div class="veil-dmp-act-name" title={livePair.game.name}>{livePair.game.name}</div>
+              {#if livePair.game.detail}
+                <div class="veil-dmp-act-detail" title={livePair.game.detail}>{livePair.game.detail}</div>
+              {/if}
+              <div class="veil-dmp-act-elapsed">
+                <Icon name="clock" size={11} />
+                <span>{formatActivityElapsedLong(livePair.game.startedAt, 'playing', $clockSeconds)}</span>
+              </div>
+            </div>
           </div>
-          <div class="veil-dmp-act-name" title={liveActivity.name}>{liveActivity.name}</div>
-          {#if liveActivity.detail}
-            <div class="veil-dmp-act-detail" title={liveActivity.detail}>{liveActivity.detail}</div>
-          {/if}
-          <div class="veil-dmp-act-elapsed">
-            <Icon name="clock" size={11} />
-            <span>{formatActivityElapsedLong(liveActivity.startedAt, liveActivity.kind, $clockSeconds)}</span>
+        {/if}
+
+        {#if livePair.music}
+          <div class="veil-dmp-activity-card listening">
+            <div class="veil-dmp-act-art">
+              <ActivityCover
+                url={liveMusicArt}
+                name={livePair.music.name}
+                kind="music"
+              />
+            </div>
+            <div class="veil-dmp-act-body">
+              <div class="veil-dmp-act-kicker">
+                <span class="veil-dmp-act-dot"></span>
+                DİNLİYOR
+              </div>
+              <div class="veil-dmp-act-name" title={livePair.music.name}>{livePair.music.name}</div>
+              {#if livePair.music.detail}
+                <div class="veil-dmp-act-detail" title={livePair.music.detail}>{livePair.music.detail}</div>
+              {/if}
+              <div class="veil-dmp-act-elapsed">
+                <Icon name="clock" size={11} />
+                <span>{formatActivityElapsedLong(livePair.music.startedAt, 'listening', $clockSeconds)}</span>
+              </div>
+            </div>
           </div>
-        </div>
+        {/if}
       </div>
     {/if}
 
@@ -543,8 +600,15 @@
     color: var(--veil-text-primary);
   }
 
-  .veil-dmp-activity-card {
+  .veil-dmp-activity-stack {
     margin: 12px 16px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .veil-dmp-activity-card {
+    margin: 0;
     padding: 10px 12px;
     background: var(--veil-bg-surface);
     border: 1px solid var(--veil-border);

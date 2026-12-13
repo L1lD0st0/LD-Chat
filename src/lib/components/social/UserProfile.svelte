@@ -10,12 +10,12 @@
   import { toastStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
   import {
-    localActivity,
-    peerActivity,
+    localActivities,
+    peerActivities,
     initPeerActivityListener,
     formatActivityElapsedLong,
     fetchActivityArtwork,
-    type LocalActivity,
+    type LiveActivities,
   } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
   import LinkifiedText from '$lib/components/ui/LinkifiedText.svelte';
@@ -356,31 +356,56 @@
   // cached yet.
   const description = $derived(isBot ? (bio ?? profile?.botDescription ?? null) : bio);
 
-  /** "Şu An Dinliyor / Oynuyor" — kendi aktivitem ya da eşin yayınladığı aktivite. */
+  /** "Şu An Dinliyor / Oynuyor" — kendi aktivitelerim ya da eşin yayınladığı aktiviteler (oyun + müzik). */
   const isSelfOrMyId = $derived(isSelf || (profile?.userId !== undefined && profile.userId === $authStore.identity?.id));
-  const activity = $derived<LocalActivity | null>(
-    isSelfOrMyId
-      ? ($localActivity ?? $peerActivity.get(profile?.userId ?? '') ?? null)
-      : ($peerActivity.get(profile?.userId ?? '') ?? null)
-  );
+  const livePair = $derived.by<LiveActivities>(() => {
+    const peerPair = $peerActivities.get(profile?.userId ?? '') ?? { game: null, music: null };
+    if (isSelfOrMyId) {
+      const own = $localActivities;
+      if (own.game || own.music) return own;
+    }
+    return peerPair;
+  });
 
-  let resolvedActivityArt = $state<string | null>(null);
-  const activityArtSrc = $derived(activity?.imageUrl || resolvedActivityArt);
+  let resolvedGameArt = $state<string | null>(null);
+  let resolvedMusicArt = $state<string | null>(null);
+  const liveGameArt = $derived(livePair.game?.imageUrl || resolvedGameArt);
+  const liveMusicArt = $derived(livePair.music?.imageUrl || resolvedMusicArt);
 
   $effect(() => {
-    const act = activity;
+    const act = livePair.game;
     if (!act) {
-      resolvedActivityArt = null;
+      resolvedGameArt = null;
       return;
     }
     if (act.imageUrl) {
-      resolvedActivityArt = act.imageUrl;
+      resolvedGameArt = act.imageUrl;
       return;
     }
     let cancelled = false;
-    resolvedActivityArt = null;
+    resolvedGameArt = null;
     void fetchActivityArtwork(act).then((url) => {
-      if (!cancelled) resolvedActivityArt = url;
+      if (!cancelled) resolvedGameArt = url;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  $effect(() => {
+    const act = livePair.music;
+    if (!act) {
+      resolvedMusicArt = null;
+      return;
+    }
+    if (act.imageUrl) {
+      resolvedMusicArt = act.imageUrl;
+      return;
+    }
+    let cancelled = false;
+    resolvedMusicArt = null;
+    void fetchActivityArtwork(act).then((url) => {
+      if (!cancelled) resolvedMusicArt = url;
     });
     return () => {
       cancelled = true;
@@ -768,29 +793,59 @@
           </div>
         {/if}
 
-        {#if activity}
-          <div class="ldp-activity-card" class:listening={activity.kind === 'listening'}>
-            <div class="ldp-act-art">
-              <ActivityCover
-                url={activityArtSrc}
-                name={activity.name}
-                kind={activity.kind === 'listening' ? 'music' : 'game'}
-              />
-            </div>
-            <div class="ldp-act-body">
-              <div class="ldp-act-kicker">
-                <span class="ldp-act-pulse"></span>
-                {activity.kind === 'listening' ? 'ŞU AN DİNLİYOR' : 'OYNUYOR'}
+        {#if livePair.game || livePair.music}
+          <div class="ldp-activity-stack">
+            {#if livePair.game}
+              <div class="ldp-activity-card">
+                <div class="ldp-act-art">
+                  <ActivityCover
+                    url={liveGameArt}
+                    name={livePair.game.name}
+                    kind="game"
+                  />
+                </div>
+                <div class="ldp-act-body">
+                  <div class="ldp-act-kicker">
+                    <span class="ldp-act-pulse"></span>
+                    OYNUYOR
+                  </div>
+                  <div class="ldp-act-name">{livePair.game.name}</div>
+                  {#if livePair.game.detail}
+                    <div class="ldp-act-detail">{livePair.game.detail}</div>
+                  {/if}
+                  <div class="ldp-act-elapsed">
+                    <Icon name="clock" size={11} />
+                    <span>{formatActivityElapsedLong(livePair.game.startedAt, 'playing', $clockSeconds)}</span>
+                  </div>
+                </div>
               </div>
-              <div class="ldp-act-name">{activity.name}</div>
-              {#if activity.detail}
-                <div class="ldp-act-detail">{activity.detail}</div>
-              {/if}
-              <div class="ldp-act-elapsed">
-                <Icon name="clock" size={11} />
-                <span>{formatActivityElapsedLong(activity.startedAt, activity.kind, $clockSeconds)}</span>
+            {/if}
+
+            {#if livePair.music}
+              <div class="ldp-activity-card listening">
+                <div class="ldp-act-art">
+                  <ActivityCover
+                    url={liveMusicArt}
+                    name={livePair.music.name}
+                    kind="music"
+                  />
+                </div>
+                <div class="ldp-act-body">
+                  <div class="ldp-act-kicker">
+                    <span class="ldp-act-pulse"></span>
+                    DİNLİYOR
+                  </div>
+                  <div class="ldp-act-name">{livePair.music.name}</div>
+                  {#if livePair.music.detail}
+                    <div class="ldp-act-detail">{livePair.music.detail}</div>
+                  {/if}
+                  <div class="ldp-act-elapsed">
+                    <Icon name="clock" size={11} />
+                    <span>{formatActivityElapsedLong(livePair.music.startedAt, 'listening', $clockSeconds)}</span>
+                  </div>
+                </div>
               </div>
-            </div>
+            {/if}
           </div>
         {/if}
 
@@ -982,8 +1037,13 @@
   .ldp-space-icon { width: 24px; height: 24px; border-radius: 7px; background: #1f2937; color: #9ca3af; display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; }
   .ldp-empty { padding: 18px 0; text-align: center; }
 
-  .ldp-activity-card {
+  .ldp-activity-stack {
     margin-top: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .ldp-activity-card {
     padding: 10px 12px;
     border-radius: 12px;
     background: linear-gradient(135deg, rgba(16, 185, 129, 0.1) 0%, rgba(255, 255, 255, 0.03) 100%);

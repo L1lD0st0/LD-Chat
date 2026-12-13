@@ -14,8 +14,8 @@
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
   import {
-    localActivity,
-    peerActivity,
+    localActivities,
+    peerActivities,
     initPeerActivityListener,
     formatActivityElapsedShort,
     type LocalActivity,
@@ -575,10 +575,18 @@
         </div>
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
-          {@const activity = (m.userId === auth.identity?.id ? $localActivity : null) ?? $peerActivity.get(m.userId) ?? null}
+          {@const selfPair = m.userId === auth.identity?.id ? $localActivities : null}
+          {@const peerPair = $peerActivities.get(m.userId) ?? null}
+          {@const pair = (selfPair && (selfPair.game || selfPair.music)) ? selfPair : peerPair}
+          {@const gameAct = pair?.game ?? null}
+          {@const musicAct = pair?.music ?? null}
+          {@const activity = gameAct ?? musicAct}
+          {@const hasDual = Boolean(gameAct && musicAct)}
           {@const customStatus = (m as MemberInfo & { customStatus?: string | null }).customStatus?.trim() || ''}
           {@const elapsed = activity ? formatActivityElapsedShort(activity.startedAt, $clockSeconds) : ''}
-          {@const fullLabel = activity ? (elapsed ? `${activityLabel(activity)} · ${elapsed}` : activityLabel(activity)) : customStatus}
+          {@const musicTooltip = musicAct ? (musicAct.detail ? `Dinliyor: ${musicAct.name} — ${musicAct.detail}` : `Dinliyor: ${musicAct.name}`) : ''}
+          {@const baseLabel = activity ? (elapsed ? `${activityLabel(activity)} · ${elapsed}` : activityLabel(activity)) : customStatus}
+          {@const fullLabel = hasDual && musicTooltip ? `${baseLabel} • ${musicTooltip}` : baseLabel}
           <button
             class="veil-member-row"
             class:offline={!isMemberActive(m)}
@@ -602,6 +610,9 @@
                   <span class="veil-act-title">{activity.name}</span>
                   {#if elapsed}
                     <span class="veil-act-time">· {elapsed}</span>
+                  {/if}
+                  {#if hasDual}
+                    <span class="veil-act-music-badge" title={musicTooltip} aria-label={musicTooltip}>♪</span>
                   {/if}
                 </span>
               {:else if customStatus}
@@ -750,6 +761,14 @@
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
+  }
+  .veil-act-music-badge {
+    color: var(--veil-brand);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    flex-shrink: 0;
+    margin-left: 1px;
   }
   .veil-member-row.offline { opacity: 0.58; }
 

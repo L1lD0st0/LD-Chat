@@ -61,7 +61,7 @@ pub(crate) fn clear_activity_caches() {
 #[derive(Default)]
 struct EngineRuntimeState {
     tracker: SessionTracker,
-    current_live: Option<LocalActivity>,
+    current_live: LocalActivities,
     last_live_sig: Option<String>,
     last_broadcast_at: Option<Instant>,
     merged_user_id: Option<String>,
@@ -142,6 +142,39 @@ pub struct LocalActivity {
     pub started_at: Option<i64>,
 }
 
+/// Paired local live activities so playing a game and listening to music at the
+/// same time are tracked and published independently without overwriting each other.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalActivities {
+    pub game: Option<LocalActivity>,
+    pub music: Option<LocalActivity>,
+}
+
+impl LocalActivities {
+    pub fn primary(&self) -> Option<LocalActivity> {
+        self.game.clone().or_else(|| self.music.clone())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.game.is_none() && self.music.is_none()
+    }
+
+    pub fn from_single(activity: Option<LocalActivity>) -> Self {
+        match activity {
+            Some(act) if act.kind == "listening" => Self {
+                game: None,
+                music: Some(act),
+            },
+            Some(act) => Self {
+                game: Some(act),
+                music: None,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
 /// Executable → (display name, optional Steam AppID). First match wins, so order is priority.
 const GAMES: &[(&str, &str, Option<u32>)] = &[
     ("valorant-win64-shipping.exe", "VALORANT", None),
@@ -176,7 +209,9 @@ const GAMES: &[(&str, &str, Option<u32>)] = &[
     ("hollow_knight.exe", "Hollow Knight", Some(367520)),
 ];
 
-/// Helper/launcher processes that must never count as gameplay.
+/// Helper/launcher/utility processes that must never count as gameplay.
+/// Note: real-game mod runners (`stardewmoddingapi.exe`, `tmodloader.exe`,
+/// `javaw.exe`, `java.exe`, `minecraft.windows.exe`) are intentionally NOT listed.
 const NOT_GAMES: &[&str] = &[
     "riotclientservices.exe",
     "riotclientux.exe",
@@ -201,7 +236,318 @@ const NOT_GAMES: &[&str] = &[
     "legacy launcher.exe",
     "steam.exe",
     "steamwebhelper.exe",
+    // Desktop / Wallpaper / VR Overlay
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+    "ui32.exe",
+    "webwallpaper32.exe",
+    "applicationwallpaperinject32.exe",
+    "applicationwallpaperinject64.exe",
+    "displayfusion.exe",
+    "displayfusionhookapp32.exe",
+    "displayfusionhookapp64.exe",
+    "displayfusionservice.exe",
+    "virtualdesktop.streamer.exe",
+    "virtualdesktop.server.exe",
+    "virtualdesktop.service.exe",
+    "virtual desktop.exe",
+    "desktopplus.exe",
+    "desktopplusui.exe",
+    "xsoverlay.exe",
+    "ovrtoolkit.exe",
+    "advancedsettings.exe",
+    "turnsignal.exe",
+    "fpsvr.exe",
+    "vrserver.exe",
+    "vrmonitor.exe",
+    "vrcompositor.exe",
+    "vrdashboard.exe",
+    "rainmeter.exe",
+    "lively.exe",
+    "lively.ui.winui.exe",
+    "translucenttb.exe",
+    // Scaling / Screen / Crosshair / FPS Overlay
+    "losslessscaling.exe",
+    "borderlessgaming.exe",
+    "crosshairx.exe",
+    "crosshairv2.exe",
+    "hudsight.exe",
+    "fpsmonitor.exe",
+    "fpsmonitor64.exe",
+    "capframex.exe",
+    "msiafterburner.exe",
+    "rtss.exe",
+    "rtsshooksloader64.exe",
+    // Audio / Streaming / Capture / VTuber / Avatar
+    "soundpad.exe",
+    "obs64.exe",
+    "obs32.exe",
+    "sharex.exe",
+    "action.exe",
+    "action_x64.exe",
+    "action_svc.exe",
+    "vtube studio.exe",
+    "animaze.exe",
+    "facerig.exe",
+    "warudo.exe",
+    "streamavatars.exe",
+    "veadotube-mini.exe",
+    "veadotube.exe",
+    "voicemoddesktop.exe",
+    "voicemod.exe",
+    "medal.exe",
+    "medalencoder.exe",
+    "overwolf.exe",
+    "overwolfbrowser.exe",
+    "overwolfhelper.exe",
+    // Benchmark / System / Controller / Mod Managers
+    "3dmark.exe",
+    "pcmark10.exe",
+    "vrmark.exe",
+    "driverbooster.exe",
+    "controllercompanion.exe",
+    "ds4windows.exe",
+    "joytokey.exe",
+    "rewasd.exe",
+    "rewasdengine.exe",
+    "processlasso.exe",
+    "governor.exe",
+    "vortex.exe",
+    "modorganizer.exe",
+    "wemod.exe",
+    "cheatengine-x86_64.exe",
+    "cheatengine-x86_64-sse4-avx2.exe",
+    "cheatengine-i386.exe",
+    "playnite.desktopapp.exe",
+    "playnite.fullscreenapp.exe",
+    "heroic.exe",
+    // 3D / Design / Engine / Dev Tools
+    "blender.exe",
+    "aseprite.exe",
+    "krita.exe",
+    "godot.exe",
+    "gamemaker.exe",
+    "sfm.exe",
+    "rpgmv.exe",
+    "rpgmz.exe",
+    "rpgvxace.exe",
+    "rpgvx.exe",
+    "rpgxp.exe",
 ];
+
+/// Steam AppIDs for non-game utilities, overlays, tools, VTubers, benchmarks,
+/// and engines that must never be detected or persisted as played games.
+const BLACKLISTED_STEAM_APP_IDS: &[u32] = &[
+    431960,  // Wallpaper Engine
+    227260,  // DisplayFusion
+    382110,  // Virtual Desktop
+    1494460, // Desktop+
+    1173510, // XSOverlay
+    1068820, // OVR Toolkit
+    1009850, // OVR Advanced Settings
+    689580,  // TurnSignal
+    908520,  // fpsVR
+    250820,  // SteamVR
+    993090,  // Lossless Scaling
+    388080,  // Borderless Gaming
+    1366800, // Crosshair X
+    2250040, // Crosshair V2
+    1477830, // HudSight
+    966610,  // FPS Monitor
+    629520,  // Soundpad
+    1905180, // OBS Studio
+    400040,  // ShareX
+    228180,  // Action!
+    1325860, // VTube Studio
+    1364390, // Animaze
+    274920,  // FaceRig
+    2079120, // Warudo
+    665300,  // Stream Avatars
+    223850,  // 3DMark
+    524390,  // PCMark 10
+    464170,  // VRMark
+    920490,  // Driver Booster
+    367670,  // Controller Companion
+    228980,  // Steamworks Common Redistributables
+    365670,  // Blender
+    431730,  // Aseprite
+    280680,  // Krita
+    404790,  // Godot Engine
+    1670460, // GameMaker
+    1840,    // Source Filmmaker
+];
+
+const BLACKLISTED_APP_NAMES: &[&str] = &[
+    "wallpaper engine",
+    "displayfusion",
+    "virtual desktop",
+    "virtual desktop classic",
+    "desktop",
+    "xsoverlay",
+    "ovr toolkit",
+    "ovr advanced settings",
+    "turnsignal",
+    "fpsvr",
+    "steamvr",
+    "rainmeter",
+    "lively wallpaper",
+    "translucenttb",
+    "lossless scaling",
+    "borderless gaming",
+    "crosshair x",
+    "crosshair v2",
+    "hudsight",
+    "fps monitor",
+    "capframex",
+    "msi afterburner",
+    "rtss",
+    "rivatuner statistics server",
+    "soundpad",
+    "obs studio",
+    "sharex",
+    "action",
+    "vtube studio",
+    "animaze",
+    "animaze by facerig",
+    "facerig",
+    "warudo",
+    "stream avatars",
+    "veadotube",
+    "veadotube mini",
+    "voicemod",
+    "medal",
+    "overwolf",
+    "3dmark",
+    "pcmark 10",
+    "vrmark",
+    "driver booster",
+    "driver booster for steam",
+    "controller companion",
+    "steamworks common redistributables",
+    "ds4windows",
+    "joytokey",
+    "rewasd",
+    "process lasso",
+    "vortex",
+    "mod organizer",
+    "mod organizer 2",
+    "wemod",
+    "cheat engine",
+    "playnite",
+    "heroic",
+    "heroic games launcher",
+    "blender",
+    "aseprite",
+    "krita",
+    "godot",
+    "godot engine",
+    "gamemaker",
+    "gamemaker studio 2",
+    "source filmmaker",
+];
+
+const BLACKLISTED_NAME_SUBSTRINGS: &[&str] = &[
+    "dedicated server",
+    "redistributable",
+    "soundtrack",
+    "proton ",
+    "steam linux runtime",
+    "rpg maker",
+    "wallpaper engine",
+    "lossless scaling",
+    "soundpad",
+    "obs studio",
+    "vtube studio",
+    "displayfusion",
+    "borderless gaming",
+    "crosshair x",
+    "crosshair v2",
+    "ovr toolkit",
+    "ovr advanced settings",
+    "fps monitor",
+    "source filmmaker",
+    "mod organizer",
+    "cheat engine",
+    "driver booster",
+    "3dmark",
+    "pcmark 10",
+    "vrmark",
+];
+
+pub(crate) fn is_blacklisted_steam_appid(app_id: u32) -> bool {
+    BLACKLISTED_STEAM_APP_IDS.contains(&app_id)
+}
+
+pub(crate) fn is_blacklisted_process_exe(exe_name: &str) -> bool {
+    let exe = exe_name.trim().to_ascii_lowercase();
+    if exe.is_empty() {
+        return false;
+    }
+    // Always protect real-game mod runners & Minecraft runtimes.
+    if matches!(
+        exe.as_str(),
+        "stardewmoddingapi.exe"
+            | "tmodloader.exe"
+            | "minecraft.windows.exe"
+            | "javaw.exe"
+            | "java.exe"
+    ) {
+        return false;
+    }
+    if NOT_GAMES.contains(&exe.as_str()) {
+        return true;
+    }
+    exe.starts_with("godot")
+        || exe.starts_with("cheatengine")
+        || exe.starts_with("veadotube")
+        || exe.starts_with("rpgmaker")
+        || exe.starts_with("3dmark")
+        || exe.starts_with("pcmark")
+        || exe.starts_with("vrmark")
+        || exe.starts_with("displayfusion")
+}
+
+pub(crate) fn is_blacklisted_activity_game(name: &str, app_id: Option<&str>) -> bool {
+    let norm = normalize_game_name(name);
+    let raw_lower = name.trim().to_ascii_lowercase();
+
+    // Protect legitimate game mod loaders / Minecraft regardless of wrapper text.
+    if norm == "stardew valley"
+        || norm == "minecraft"
+        || norm == "tmodloader"
+        || raw_lower.contains("stardewmoddingapi")
+        || raw_lower.contains("tmodloader")
+    {
+        return false;
+    }
+
+    if app_id
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(is_blacklisted_steam_appid)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+
+    if raw_lower == "desktop+" || raw_lower == "action!" {
+        return true;
+    }
+    if norm.is_empty() {
+        return false;
+    }
+    // Avoid blocking generic word "desktop" unless exact "desktop+" (handled above).
+    if norm != "desktop" && BLACKLISTED_APP_NAMES.contains(&norm.as_str()) {
+        return true;
+    }
+    if BLACKLISTED_NAME_SUBSTRINGS
+        .iter()
+        .any(|needle| raw_lower.contains(needle))
+    {
+        return true;
+    }
+    norm.split_whitespace()
+        .any(|tok| tok == "sdk" || tok == "proton")
+}
 
 pub(crate) fn builtin_cover(name: &str) -> Option<&'static str> {
     match normalize_game_name(name).as_str() {
@@ -539,7 +885,7 @@ impl SessionTracker {
 
 #[cfg(target_os = "windows")]
 mod windows_sources {
-    use super::{builtin_cover, normalize_win_path, now_unix, path_matches_install_dir, steam_install_path, LocalActivity, GAMES, NOT_GAMES};
+    use super::{builtin_cover, normalize_win_path, now_unix, path_matches_install_dir, steam_install_path, LocalActivity, GAMES};
     use once_cell::sync::Lazy;
     use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
@@ -1271,7 +1617,7 @@ mod windows_sources {
                 let Ok(text) = std::fs::read_to_string(entry.path()) else {
                     continue;
                 };
-                let Some(appid) = acf_value(&text, "appid").and_then(|v| v.parse().ok()) else {
+                let Some(appid) = acf_value(&text, "appid").and_then(|v| v.parse::<u32>().ok()) else {
                     continue;
                 };
                 let Some(display) = acf_value(&text, "name") else {
@@ -1280,7 +1626,7 @@ mod windows_sources {
                 let Some(dir) = acf_value(&text, "installdir") else {
                     continue;
                 };
-                if display.eq_ignore_ascii_case("Steamworks Common Redistributables") {
+                if super::is_blacklisted_activity_game(&display, Some(&appid.to_string())) {
                     continue;
                 }
                 let install = steam_install_path(&lib, &dir);
@@ -1309,17 +1655,27 @@ mod windows_sources {
         let running_pids: HashSet<u32> = snapshot.iter().map(|p| p.pid).collect();
         let active_proc_paths: Vec<(String, String)> = snapshot
             .iter()
-            .filter(|p| !NOT_GAMES.contains(&p.name.to_ascii_lowercase().as_str()))
+            .filter(|p| !super::is_blacklisted_process_exe(&p.name))
             .map(|p| (p.name.to_ascii_lowercase(), normalize_win_path(&p.path)))
             .collect();
 
         // Collect all currently active Steam AppIDs & Epic paths so FIRST_SEEN
         // survives across 15s ticks without ever resetting started_at to `now`.
         let mut active_steam_keys: HashSet<String> = HashSet::new();
-        if running_appid > 0 {
-            active_steam_keys.insert(format!("steam:{running_appid}"));
+        if running_appid > 0 && !super::is_blacklisted_steam_appid(running_appid) {
+            if games
+                .iter()
+                .find(|g| g.0 == running_appid)
+                .map(|(appid, name, _, _)| !super::is_blacklisted_activity_game(name, Some(&appid.to_string())))
+                .unwrap_or(true)
+            {
+                active_steam_keys.insert(format!("steam:{running_appid}"));
+            }
         }
-        for (appid, _name, _dir, install_path) in games {
+        for (appid, name, _dir, install_path) in games {
+            if super::is_blacklisted_activity_game(name, Some(&appid.to_string())) {
+                continue;
+            }
             if active_proc_paths
                 .iter()
                 .any(|(_n, p)| path_matches_install_dir(p, install_path))
@@ -1386,23 +1742,28 @@ mod windows_sources {
 
         // 2. Steam RunningAppID (only if matching an installed Steam manifest; Non-Steam
         //    shortcuts won't match here and fall through to path / GAMES / Epic detection).
-        if running_appid > 0 {
+        if running_appid > 0 && !super::is_blacklisted_steam_appid(running_appid) {
             if let Some((appid, name, _dir, _path)) = games.iter().find(|g| g.0 == running_appid) {
-                let key = format!("steam:{appid}");
-                let started_at = *first_seen.entry(key).or_insert(now);
-                return Some(LocalActivity {
-                    kind: "playing".into(),
-                    name: name.clone(),
-                    detail: None,
-                    image_url: None,
-                    app_id: Some(appid.to_string()),
-                    started_at: Some(started_at),
-                });
+                if !super::is_blacklisted_activity_game(name, Some(&appid.to_string())) {
+                    let key = format!("steam:{appid}");
+                    let started_at = *first_seen.entry(key).or_insert(now);
+                    return Some(LocalActivity {
+                        kind: "playing".into(),
+                        name: name.clone(),
+                        detail: None,
+                        image_url: None,
+                        app_id: Some(appid.to_string()),
+                        started_at: Some(started_at),
+                    });
+                }
             }
         }
 
         // 3. Steam `\steamapps\common\<installdir>` path match
         for (appid, name, _dir, install_path) in games {
+            if super::is_blacklisted_activity_game(name, Some(&appid.to_string())) {
+                continue;
+            }
             if active_proc_paths
                 .iter()
                 .any(|(_proc_name, path)| path_matches_install_dir(path, install_path))
@@ -1421,10 +1782,14 @@ mod windows_sources {
         }
 
         // 4. Known standalone / non-Steam executable map (`GAMES`)
-        if let Some((exe, name, app_id)) = GAMES
-            .iter()
-            .find(|(exe, _, _)| running_names.contains(*exe))
-        {
+        if let Some((exe, name, app_id)) = GAMES.iter().find(|(exe, name, app_id)| {
+            !super::is_blacklisted_process_exe(exe)
+                && !super::is_blacklisted_activity_game(
+                    name,
+                    app_id.map(|v| v.to_string()).as_deref(),
+                )
+                && running_names.contains(*exe)
+        }) {
             let started_at = *first_seen
                 .entry(format!("exe:{exe}"))
                 .or_insert(now);
@@ -1440,6 +1805,9 @@ mod windows_sources {
 
         // 5. Epic Games manifests
         for (name, install, _launch) in epic {
+            if super::is_blacklisted_activity_game(name, None) {
+                continue;
+            }
             for (_proc_name, path) in &active_proc_paths {
                 if path_matches_install_dir(path, install) {
                     let key = format!("epic:{path}");
@@ -1703,6 +2071,44 @@ fn activity_signature(activity: Option<&LocalActivity>) -> Option<String> {
     ))
 }
 
+fn activities_signature(live: &LocalActivities) -> Option<String> {
+    if live.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}||{}",
+        activity_signature(live.game.as_ref()).unwrap_or_default(),
+        activity_signature(live.music.as_ref()).unwrap_or_default(),
+    ))
+}
+
+fn emit_local_activities(app: &tauri::AppHandle, live: &LocalActivities) {
+    if let Ok(payload) = serde_json::to_value(live) {
+        let _ = app.emit("veilanon:local-activity-tick", payload);
+    }
+}
+
+pub(crate) fn build_presence_activity_payload(
+    user_id: &str,
+    live: &LocalActivities,
+    summary: &activity_history::ActivitySummary,
+    is_public: bool,
+) -> serde_json::Value {
+    let published_summary = if is_public {
+        summary.clone()
+    } else {
+        activity_history::ActivitySummary::default()
+    };
+    serde_json::json!({
+        "type": "presence_activity",
+        "user_id": user_id,
+        "activity": if is_public { live.primary() } else { None },
+        "game": if is_public { live.game.clone() } else { None },
+        "music": if is_public { live.music.clone() } else { None },
+        "summary": published_summary,
+    })
+}
+
 async fn detect_local_activities() -> (Option<LocalActivity>, Option<LocalActivity>) {
     #[cfg(target_os = "windows")]
     {
@@ -1781,7 +2187,7 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
 async fn publish_activity_snapshot(
     state: &AppState,
     user_id: &str,
-    live: Option<LocalActivity>,
+    live: &LocalActivities,
     is_public: bool,
 ) {
     let summary = {
@@ -1789,18 +2195,9 @@ async fn publish_activity_snapshot(
         activity_history::summary_snapshot(&db)
     };
     persist_activity_summary(state, user_id, &summary, is_public).await;
-    let published_summary = if is_public {
-        summary
-    } else {
-        activity_history::ActivitySummary::default()
-    };
+    let payload = build_presence_activity_payload(user_id, live, &summary, is_public);
     let realtime = state.network.read().await.realtime.clone();
-    realtime.broadcast(serde_json::json!({
-        "type": "presence_activity",
-        "user_id": user_id,
-        "activity": if is_public { live } else { None },
-        "summary": published_summary,
-    }));
+    realtime.broadcast(payload);
 }
 
 async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
@@ -1809,9 +2206,9 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
     let Some(identity) = state.get_or_restore_identity().await else {
         let had_live = {
             let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let was_live = st.current_live.is_some();
+            let was_live = !st.current_live.is_empty();
             st.tracker = SessionTracker::default();
-            st.current_live = None;
+            st.current_live = LocalActivities::default();
             st.last_live_sig = None;
             st.last_broadcast_at = None;
             st.merged_user_id = None;
@@ -1819,7 +2216,7 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
             was_live
         };
         if had_live {
-            let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+            emit_local_activities(&state.app, &LocalActivities::default());
         }
         return;
     };
@@ -1841,7 +2238,9 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
         let (flushes, changed) = {
             let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
             let flushes = st.tracker.flush_all(now);
-            let changed = st.current_live.take().is_some() || force_broadcast;
+            let was_live = !st.current_live.is_empty();
+            st.current_live = LocalActivities::default();
+            let changed = was_live || force_broadcast;
             st.last_live_sig = None;
             st.last_broadcast_at = Some(now);
             st.initialized = true;
@@ -1849,26 +2248,27 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
         };
         apply_flush_actions(state, flushes).await;
         if changed {
-            let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+            emit_local_activities(&state.app, &LocalActivities::default());
         }
-        publish_activity_snapshot(state, &uid, None, false).await;
+        publish_activity_snapshot(state, &uid, &LocalActivities::default(), false).await;
         return;
     }
 
     let (game, music) = detect_local_activities().await;
     let now = Instant::now();
-    let live = game.clone().or_else(|| music.clone());
-    let next_sig = activity_signature(live.as_ref());
+    let live = LocalActivities { game, music };
+    let next_sig = activities_signature(&live);
 
     let (flushes, changed, should_broadcast) = {
         let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let flushes = st.tracker.tick(game.as_ref(), music.as_ref(), now);
+        let flushes = st.tracker.tick(live.game.as_ref(), live.music.as_ref(), now);
         let changed = st.last_live_sig != next_sig;
         let rebroadcast_due = st
             .last_broadcast_at
             .map(|at| at.elapsed() >= Duration::from_secs(REBROADCAST_INTERVAL_SECS))
             .unwrap_or(true);
-        let should_broadcast = force_broadcast || changed || (live.is_some() && rebroadcast_due);
+        let should_broadcast =
+            force_broadcast || changed || (!live.is_empty() && rebroadcast_due);
         st.current_live = live.clone();
         st.last_live_sig = next_sig;
         st.initialized = true;
@@ -1881,12 +2281,10 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
     apply_flush_actions(state, flushes).await;
 
     if changed || force_broadcast {
-        if let Ok(payload) = serde_json::to_value(&live) {
-            let _ = state.app.emit("veilanon:local-activity-tick", payload);
-        }
+        emit_local_activities(&state.app, &live);
     }
     if should_broadcast {
-        publish_activity_snapshot(state, &uid, live, true).await;
+        publish_activity_snapshot(state, &uid, &live, true).await;
     }
 }
 
@@ -1901,15 +2299,21 @@ pub(crate) async fn handle_show_activity_changed(state: &AppState, show_activity
     let flushes = {
         let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let f = st.tracker.flush_all(now);
-        st.current_live = None;
+        st.current_live = LocalActivities::default();
         st.last_live_sig = None;
         st.last_broadcast_at = Some(now);
         f
     };
     apply_flush_actions(state, flushes).await;
-    let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+    emit_local_activities(&state.app, &LocalActivities::default());
     if let Some(identity) = state.get_or_restore_identity().await {
-        publish_activity_snapshot(state, &identity.id.to_string(), None, false).await;
+        publish_activity_snapshot(
+            state,
+            &identity.id.to_string(),
+            &LocalActivities::default(),
+            false,
+        )
+        .await;
     }
 }
 
@@ -1926,9 +2330,13 @@ pub(crate) async fn handle_realtime_reconnected(state: &AppState) {
     let is_public = state.settings.read().await.show_activity;
     let live = {
         let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if is_public { st.current_live.clone() } else { None }
+        if is_public {
+            st.current_live.clone()
+        } else {
+            LocalActivities::default()
+        }
     };
-    publish_activity_snapshot(state, &identity.id.to_string(), live, is_public).await;
+    publish_activity_snapshot(state, &identity.id.to_string(), &live, is_public).await;
 }
 
 /// Deterministically flush accumulated game/music time to SQLite + Supabase
@@ -1939,7 +2347,7 @@ pub(crate) async fn flush_and_shutdown(state: &AppState) {
     let flushes = {
         let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let f = st.tracker.flush_all(now);
-        st.current_live = None;
+        st.current_live = LocalActivities::default();
         st.last_live_sig = None;
         st.last_broadcast_at = None;
         st.merged_user_id = None;
@@ -1950,9 +2358,15 @@ pub(crate) async fn flush_and_shutdown(state: &AppState) {
     if let Some(identity) = state.get_or_restore_identity().await {
         apply_flush_actions(state, flushes).await;
         let is_public = state.settings.read().await.show_activity;
-        publish_activity_snapshot(state, &identity.id.to_string(), None, is_public).await;
+        publish_activity_snapshot(
+            state,
+            &identity.id.to_string(),
+            &LocalActivities::default(),
+            is_public,
+        )
+        .await;
     }
-    let _ = state.app.emit("veilanon:local-activity-tick", serde_json::Value::Null);
+    emit_local_activities(&state.app, &LocalActivities::default());
 }
 
 /// Background ActivityEngine loop. Owns detection, playtime tracking, SQLite
@@ -1972,8 +2386,8 @@ pub(crate) fn spawn_activity_watcher(app: tauri::AppHandle) {
     });
 }
 
-/// Current local rich presence. Reads from the Rust ActivityEngine snapshot when
-/// active (or runs one immediate scan if called before the first engine tick).
+/// Current primary local rich presence. Reads from the Rust ActivityEngine snapshot
+/// when active (or runs one immediate scan if called before the first engine tick).
 #[tauri::command]
 pub async fn get_local_activity(state: State<'_, AppState>) -> Result<Option<LocalActivity>, VeilError> {
     if !state.settings.read().await.show_activity {
@@ -1982,11 +2396,28 @@ pub async fn get_local_activity(state: State<'_, AppState>) -> Result<Option<Loc
     {
         let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         if st.initialized {
-            return Ok(st.current_live.clone());
+            return Ok(st.current_live.primary());
         }
     }
     let (game, music) = detect_local_activities().await;
     Ok(game.or(music))
+}
+
+/// Current paired local rich presence (`{ game, music }`) so callers can render
+/// simultaneous game + music statuses without one shadowing the other.
+#[tauri::command]
+pub async fn get_local_activities(state: State<'_, AppState>) -> Result<LocalActivities, VeilError> {
+    if !state.settings.read().await.show_activity {
+        return Ok(LocalActivities::default());
+    }
+    {
+        let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.initialized {
+            return Ok(st.current_live.clone());
+        }
+    }
+    let (game, music) = detect_local_activities().await;
+    Ok(LocalActivities { game, music })
 }
 
 /// Tıklanan kullanıcı/aktivite kartı için oyun kapağı veya albüm görseli çözer.
@@ -2033,7 +2464,8 @@ pub async fn broadcast_activity(
         return Ok(());
     };
     let is_public = state.settings.read().await.show_activity;
-    publish_activity_snapshot(state.inner(), &identity.id.to_string(), activity, is_public).await;
+    let live = LocalActivities::from_single(activity);
+    publish_activity_snapshot(state.inner(), &identity.id.to_string(), &live, is_public).await;
     Ok(())
 }
 
@@ -2435,10 +2867,168 @@ mod tests {
                     "data": { "header_image": "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/header_hashed.jpg" }
                 }
             });
+        assert_eq!(
+            parse_appdetails_cover(&details, 4001890),
+            Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/header_hashed.jpg".to_string())
+        );
+    }
+
+        #[test]
+        fn utility_apps_and_tool_patterns_are_blacklisted_while_modded_games_stay_allowed() {
+            for (name, app_id) in [
+                ("Wallpaper Engine", Some("431960")),
+                ("Lossless Scaling", Some("993090")),
+                ("Soundpad", Some("629520")),
+                ("OBS Studio", Some("1905180")),
+                ("Blender", Some("365670")),
+                ("3DMark", Some("223850")),
+                ("VTube Studio", Some("1325860")),
+                ("Desktop+", Some("1494460")),
+                ("Crosshair X", Some("1366800")),
+                ("Palworld Dedicated Server", None),
+                ("Half-Life SDK", None),
+                ("Hollow Knight Soundtrack", None),
+                ("Proton Experimental", None),
+                ("Steam Linux Runtime 3.0 (sniper)", None),
+                ("RPG Maker MZ", None),
+                ("MSI Afterburner", None),
+                ("Rainmeter", None),
+                ("Vortex", None),
+                ("WeMod", None),
+                ("Cheat Engine", None),
+            ] {
+                assert!(
+                    is_blacklisted_activity_game(name, app_id),
+                    "expected {name} ({app_id:?}) to be blacklisted"
+                );
+            }
+
+            // Mod runners and real games must NOT be blocked.
+            assert!(!is_blacklisted_activity_game("Stardew Valley", Some("413150")));
+            assert!(!is_blacklisted_activity_game("StardewModdingAPI", None));
+            assert!(!is_blacklisted_activity_game("tModLoader", Some("1281930")));
+            assert!(!is_blacklisted_activity_game("Minecraft", None));
+            assert!(!is_blacklisted_process_exe("StardewModdingAPI.exe"));
+            assert!(!is_blacklisted_process_exe("tModLoader.exe"));
+            assert!(is_blacklisted_process_exe("wallpaper64.exe"));
+            assert!(is_blacklisted_process_exe("losslessscaling.exe"));
+            assert!(is_blacklisted_process_exe("obs64.exe"));
+
+            let steam_games = vec![
+                (
+                    431960,
+                    "Wallpaper Engine".to_string(),
+                    "wallpaper_engine".to_string(),
+                    steam_install_path(r"C:\Steam", "wallpaper_engine"),
+                ),
+                (
+                    993090,
+                    "Lossless Scaling".to_string(),
+                    "Lossless Scaling".to_string(),
+                    steam_install_path(r"C:\Steam", "Lossless Scaling"),
+                ),
+                (
+                    413150,
+                    "Stardew Valley".to_string(),
+                    "Stardew Valley".to_string(),
+                    steam_install_path(r"C:\Steam", "Stardew Valley"),
+                ),
+            ];
+            let blocked_snap = vec![
+                ProcessInfo {
+                    name: "wallpaper64.exe".into(),
+                    path: r"C:\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe".into(),
+                    pid: 1,
+                    cmd: vec![],
+                    titles: vec!["Wallpaper Engine".into()],
+                },
+                ProcessInfo {
+                    name: "losslessscaling.exe".into(),
+                    path: r"C:\Steam\steamapps\common\Lossless Scaling\LosslessScaling.exe".into(),
+                    pid: 2,
+                    cmd: vec![],
+                    titles: vec![],
+                },
+                ProcessInfo {
+                    name: "soundpad.exe".into(),
+                    path: r"C:\Steam\steamapps\common\Soundpad\Soundpad.exe".into(),
+                    pid: 3,
+                    cmd: vec![],
+                    titles: vec![],
+                },
+                ProcessInfo {
+                    name: "obs64.exe".into(),
+                    path: r"C:\Program Files\obs-studio\bin\64bit\obs64.exe".into(),
+                    pid: 4,
+                    cmd: vec![],
+                    titles: vec![],
+                },
+            ];
+            let mut fs = HashMap::new();
             assert_eq!(
-                parse_appdetails_cover(&details, 4001890),
-                Some("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/4001890/header_hashed.jpg".to_string())
+                detect_game_from_snapshot(&blocked_snap, &steam_games, 431960, &[], 1000, &mut fs),
+                None
             );
+
+            let smapi_snap = vec![
+                blocked_snap[0].clone(),
+                ProcessInfo {
+                    name: "stardewmoddingapi.exe".into(),
+                    path: r"C:\Steam\steamapps\common\Stardew Valley\StardewModdingAPI.exe".into(),
+                    pid: 5,
+                    cmd: vec![],
+                    titles: vec!["Stardew Valley".into()],
+                },
+            ];
+            let detected = detect_game_from_snapshot(&smapi_snap, &steam_games, 0, &[], 2000, &mut fs)
+                .expect("SMAPI must still be detected as Stardew Valley");
+            assert_eq!(detected.name, "Stardew Valley");
+            assert_eq!(detected.app_id.as_deref(), Some("413150"));
         }
+    }
+
+    #[test]
+    fn presence_activity_payload_carries_both_game_and_music_with_legacy_primary() {
+        let game = LocalActivity {
+            kind: "playing".into(),
+            name: "Counter-Strike 2".into(),
+            detail: None,
+            image_url: None,
+            app_id: Some("730".into()),
+            started_at: Some(100),
+        };
+        let music = LocalActivity {
+            kind: "listening".into(),
+            name: "Nightcall".into(),
+            detail: Some("Kavinsky".into()),
+            image_url: None,
+            app_id: None,
+            started_at: Some(200),
+        };
+        let dual = LocalActivities {
+            game: Some(game.clone()),
+            music: Some(music.clone()),
+        };
+        let summary = activity_history::ActivitySummary::default();
+
+        let payload = build_presence_activity_payload("u1", &dual, &summary, true);
+        assert_eq!(payload["type"], "presence_activity");
+        assert_eq!(payload["activity"]["name"], "Counter-Strike 2");
+        assert_eq!(payload["game"]["name"], "Counter-Strike 2");
+        assert_eq!(payload["music"]["name"], "Nightcall");
+
+        let music_only = LocalActivities {
+            game: None,
+            music: Some(music),
+        };
+        let music_payload = build_presence_activity_payload("u1", &music_only, &summary, true);
+        assert_eq!(music_payload["activity"]["name"], "Nightcall");
+        assert!(music_payload["game"].is_null());
+        assert_eq!(music_payload["music"]["name"], "Nightcall");
+
+        let private_payload = build_presence_activity_payload("u1", &dual, &summary, false);
+        assert!(private_payload["activity"].is_null());
+        assert!(private_payload["game"].is_null());
+        assert!(private_payload["music"].is_null());
     }
 }

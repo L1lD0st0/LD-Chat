@@ -17,12 +17,14 @@ use crate::state::AppState;
 
 static BACKFILL_DONE: AtomicBool = AtomicBool::new(false);
 static BACKFILL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static PURGE_DONE: AtomicBool = AtomicBool::new(false);
 static LAST_BACKFILL_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
 const BACKFILL_COOLDOWN: Duration = Duration::from_secs(600);
 
 pub(crate) fn reset_backfill_state() {
     BACKFILL_DONE.store(false, Ordering::SeqCst);
     BACKFILL_IN_FLIGHT.store(false, Ordering::SeqCst);
+    PURGE_DONE.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = LAST_BACKFILL_ATTEMPT.lock() {
         *guard = None;
     }
@@ -167,7 +169,10 @@ pub(crate) fn record_game_to_db(
     app_id: Option<String>,
     min_seconds: u64,
 ) -> VeilResult<bool> {
-    if seconds < min_seconds || name.trim().is_empty() {
+    if seconds < min_seconds
+        || name.trim().is_empty()
+        || super::activity::is_blacklisted_activity_game(name, app_id.as_deref())
+    {
         return Ok(false);
     }
     ensure_tables(db)?;
@@ -326,7 +331,9 @@ pub(crate) fn merge_remote_summary_into_db(
 
     for game in remote.recent_games.iter().chain(remote.top_games.iter()) {
         let clean_name = game.name.trim();
-        if clean_name.is_empty() {
+        if clean_name.is_empty()
+            || super::activity::is_blacklisted_activity_game(clean_name, game.app_id.as_deref())
+        {
             continue;
         }
         let secs = game.total_minutes.max(0).saturating_mul(60);
@@ -340,6 +347,9 @@ pub(crate) fn merge_remote_summary_into_db(
                 backfill_target_appid(None, game.cover_url.as_deref(), clean_name)
                     .map(|id| id.to_string())
             });
+        if super::activity::is_blacklisted_activity_game(clean_name, resolved_appid.as_deref()) {
+            continue;
+        }
         let official_or_cover = super::activity::builtin_cover(clean_name)
             .map(str::to_string)
             .or_else(|| {
@@ -418,8 +428,36 @@ pub(crate) fn merge_remote_summary_into_db(
     Ok(touched)
 }
 
+/// Remove previously recorded blacklisted non-game utilities (e.g. Wallpaper
+/// Engine, Lossless Scaling, Soundpad, Dedicated Servers) from local SQLite.
+pub(crate) fn purge_blacklisted_games(db: &Database) -> VeilResult<usize> {
+    ensure_tables(db)?;
+    let rows = db.query_map(
+        "SELECT game_key, name, app_id FROM activity_games",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )?;
+
+    let mut deleted = 0usize;
+    for (game_key, name, app_id) in rows {
+        if super::activity::is_blacklisted_activity_game(&name, app_id.as_deref()) {
+            deleted += db.execute(
+                "DELETE FROM activity_games WHERE game_key = ?1",
+                rusqlite::params![game_key],
+            )?;
+        }
+    }
+    Ok(deleted)
+}
+
 /// On sign-in / startup auth, merge any remote Supabase history into local SQLite
-/// monotonically (`MAX`), run cover backfill, and sync the combined state.
+/// monotonically (`MAX`), run cleanup/cover backfill, and sync the combined state.
 pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) {
     let api = state.network.read().await.api_snapshot();
     let filter = format!("user_id=eq.{}", user_id);
@@ -439,6 +477,18 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
                 );
             }
         }
+    }
+
+    let purged = {
+        let db = state.db.read().await;
+        purge_blacklisted_games(&db).unwrap_or(0)
+    };
+    PURGE_DONE.store(true, Ordering::SeqCst);
+    if purged > 0 {
+        let _ = state.app.emit(
+            "veilanon:activity-history-updated",
+            serde_json::json!({ "purged": purged }),
+        );
     }
 
     backfill_stale_game_covers_inner(state).await;
@@ -603,10 +653,10 @@ pub(crate) async fn sync_activity_summary_inner(state: &AppState) {
 
 fn game_rows(db: &Database, order: &str) -> VeilResult<Vec<GameStat>> {
     ensure_tables(db)?;
-    db.query_map(
+    let mut rows = db.query_map(
         &format!(
             "SELECT name, total_seconds, last_played_at, cover_url, app_id
-             FROM activity_games ORDER BY {order} LIMIT 3"
+             FROM activity_games ORDER BY {order} LIMIT 15"
         ),
         [],
         |row| {
@@ -622,7 +672,10 @@ fn game_rows(db: &Database, order: &str) -> VeilResult<Vec<GameStat>> {
                 app_id,
             })
         },
-    )
+    )?;
+    rows.retain(|g| !super::activity::is_blacklisted_activity_game(&g.name, g.app_id.as_deref()));
+    rows.truncate(3);
+    Ok(rows)
 }
 
 fn track_rows(db: &Database, order: &str, limit: i64) -> Vec<TrackStat> {
@@ -694,6 +747,15 @@ pub async fn get_activity_summary(
         .map(|identity| identity.id.to_string());
 
     if !is_foreign_user(user_id.as_deref(), self_id.as_deref()) {
+        if !PURGE_DONE.swap(true, Ordering::SeqCst) {
+            let purged = {
+                let db = state.db.read().await;
+                purge_blacklisted_games(&db).unwrap_or(0)
+            };
+            if purged > 0 {
+                sync_activity_summary_inner(state.inner()).await;
+            }
+        }
         backfill_stale_game_covers_inner(state.inner()).await;
         let db = state.db.read().await;
         return Ok(summary_snapshot(&db));
@@ -716,6 +778,12 @@ pub async fn get_activity_summary(
                 .filter(|row| row.is_public)
                 .and_then(|row| row.summary)
                 .unwrap_or_default();
+            summary.recent_games.retain(|g| {
+                !super::activity::is_blacklisted_activity_game(&g.name, g.app_id.as_deref())
+            });
+            summary.top_games.retain(|g| {
+                !super::activity::is_blacklisted_activity_game(&g.name, g.app_id.as_deref())
+            });
             resolve_summary_covers(&mut summary).await;
             Ok(summary)
         }
@@ -1201,5 +1269,69 @@ mod tests {
     #[test]
     fn track_keys_are_case_insensitive() {
         assert_eq!(track_key(" Song ", " Artist "), "song|artist");
+    }
+
+    #[test]
+    fn purge_blacklisted_games_cleans_utilities_and_guards_new_writes() {
+        let (db, path) = test_db();
+        ensure_tables(&db).unwrap();
+
+        for (k, name, app_id) in [
+            ("name:wallpaper engine", "Wallpaper Engine", Some("431960")),
+            ("name:lossless scaling", "Lossless Scaling", Some("993090")),
+            ("name:palworld dedicated server", "Palworld Dedicated Server", None),
+            ("name:stardew valley", "Stardew Valley", Some("413150")),
+            ("name:minecraft", "Minecraft", None),
+        ] {
+            db.execute(
+                "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at, app_id) VALUES (?1, ?2, 3600, 1000, ?3)",
+                rusqlite::params![k, name, app_id],
+            )
+            .unwrap();
+        }
+
+        let deleted = purge_blacklisted_games(&db).unwrap();
+        assert_eq!(deleted, 3);
+
+        let snap = summary_snapshot(&db);
+        let names: Vec<&str> = snap.recent_games.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"Stardew Valley"));
+        assert!(names.contains(&"Minecraft"));
+
+        // Guard new writes and remote merges against blacklisted entries.
+        assert!(!record_game_to_db(&db, "Wallpaper Engine", 120, None, Some("431960".into()), 1).unwrap());
+        assert!(!record_game_to_db(&db, "OBS Studio", 120, None, Some("1905180".into()), 1).unwrap());
+
+        let remote = ActivitySummary {
+            recent_games: vec![
+                GameStat {
+                    name: "Soundpad".into(),
+                    total_minutes: 99,
+                    last_played_at: 5000,
+                    cover_url: None,
+                    app_id: Some("629520".into()),
+                },
+                GameStat {
+                    name: "Counter-Strike 2".into(),
+                    total_minutes: 45,
+                    last_played_at: 5000,
+                    cover_url: None,
+                    app_id: Some("730".into()),
+                },
+            ],
+            top_games: vec![],
+            recent_tracks: vec![],
+            top_tracks: vec![],
+        };
+        let merged = merge_remote_summary_into_db(&db, &remote).unwrap();
+        assert_eq!(merged, 1);
+
+        let after = summary_snapshot(&db);
+        assert!(after.recent_games.iter().all(|g| g.name != "Soundpad" && g.name != "Wallpaper Engine"));
+        assert!(after.recent_games.iter().any(|g| g.name == "Counter-Strike 2"));
+
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }
