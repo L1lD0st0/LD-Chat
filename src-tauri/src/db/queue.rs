@@ -174,7 +174,10 @@ mod tests {
     use crate::models::message::{Message, MessageStatus, MessageType};
 
     fn in_memory_db() -> Database {
-        let db = Database { conn: Mutex::new(Connection::open_in_memory().unwrap()) };
+        let db = Database {
+            conn: Mutex::new(Connection::open_in_memory().unwrap()),
+            link_cache_ready: std::sync::atomic::AtomicBool::new(false),
+        };
         db.run_migrations().unwrap();
         db
     }

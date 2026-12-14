@@ -74,7 +74,6 @@ $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "D:\ca
 $targetBase = Join-Path $targetRoot "release"
 $nsisExe = Join-Path $targetBase "bundle\nsis\LD Chat_${version}_x64-setup.exe"
 $nsisSig = Join-Path $targetBase "bundle\nsis\LD Chat_${version}_x64-setup.exe.sig"
-$msiFile = Join-Path $targetBase "bundle\msi\LD Chat_${version}_x64_en-US.msi"
 
 if (!$SkipBuild) {
     Write-Host "[1/4] Tauri v2 Release derlemesi ve kriptografik imzalama baÅŸlatÄ±lÄ±yor..." -ForegroundColor Cyan
@@ -123,13 +122,9 @@ if (!(Test-Path $publishDir)) { New-Item -ItemType Directory -Path $publishDir -
 $localSetupName = "LD-Chat-Setup-v${version}.exe"
 $destSetupExe = Join-Path $updatesDir $localSetupName
 $destSetupSig = Join-Path $updatesDir "${localSetupName}.sig"
-$destMsi = Join-Path $updatesDir "LD-Chat-${version}.msi"
 
 Copy-Item -Path $nsisExe -Destination $destSetupExe -Force
 Copy-Item -Path $nsisSig -Destination $destSetupSig -Force
-if (Test-Path $msiFile) {
-    Copy-Item -Path $msiFile -Destination $destMsi -Force
-}
 
 Copy-Item -Path $destSetupExe -Destination (Join-Path $publishDir $localSetupName) -Force
 
@@ -193,8 +188,7 @@ if ($isServerReachable) {
     & scp -i "$SshKey" -o StrictHostKeyChecking=no "$latestJsonPath" "root@${ServerHost}:${RemoteUpdateDir}/latest.json"
     $otaOk = ($renameOk -and ($LASTEXITCODE -eq 0))
 
-    $appsArgs = @("$destSetupExe")
-    if (Test-Path $destMsi) { $appsArgs += $destMsi }
+    $appsArgs = @("$destSetupExe", "$destSetupSig")
     & scp -i "$SshKey" -o StrictHostKeyChecking=no @appsArgs "root@${ServerHost}:${RemoteAppsDir}/"
     $appsOk = ($LASTEXITCODE -eq 0)
 

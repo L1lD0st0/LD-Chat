@@ -1006,7 +1006,7 @@
       {/if}
     </div>
 
-    <MessageEmbeds content={message.content ?? ''} />
+    {#if message.status !== 'sending'}<MessageEmbeds content={message.content ?? ''} />{/if}
 
     <!-- ldchat://invite davet kartları (ham bağlantı metinden çıkarılır) -->
     {#if inviteCodes.length > 0}

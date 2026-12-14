@@ -483,15 +483,20 @@ pub(crate) fn is_blacklisted_process_exe(exe_name: &str) -> bool {
     if exe.is_empty() {
         return false;
     }
-    // Always protect real-game mod runners & Minecraft runtimes.
+    // Always protect real-game mod runners & Minecraft runtimes/clients.
     if matches!(
         exe.as_str(),
         "stardewmoddingapi.exe"
             | "tmodloader.exe"
             | "minecraft.windows.exe"
+            | "minecraft.exe"
             | "javaw.exe"
             | "java.exe"
-    ) {
+    ) || exe.starts_with("craftrise")
+        || exe.starts_with("sonoyuncu")
+        || exe.starts_with("salwyrr")
+        || exe.starts_with("zulu")
+    {
         return false;
     }
     if NOT_GAMES.contains(&exe.as_str()) {
@@ -958,6 +963,159 @@ mod windows_sources {
         window_titles_by_pid().into_values().flatten().collect()
     }
 
+    pub(super) fn split_windows_cmdline(cmdline: &str) -> Vec<String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut has_token = false;
+
+        for ch in cmdline.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    has_token = true;
+                }
+                c if c.is_whitespace() && !in_quotes => {
+                    if has_token {
+                        args.push(std::mem::take(&mut current));
+                        has_token = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    has_token = true;
+                }
+            }
+        }
+        if has_token {
+            args.push(current);
+        }
+        args
+    }
+
+    #[cfg(target_os = "windows")]
+    unsafe fn query_process_image_path(handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+        use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+        use windows::core::PWSTR;
+
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok()
+            && len > 0
+        {
+            let raw = String::from_utf16_lossy(&buf[..len as usize]);
+            let lower = raw.replace('/', "\\").to_ascii_lowercase();
+            return Some(lower.strip_prefix("\\\\?\\").unwrap_or(&lower).to_string());
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    unsafe fn query_process_cmdline(handle: windows::Win32::Foundation::HANDLE) -> Option<Vec<String>> {
+        use windows::Win32::Foundation::HANDLE;
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *const u16,
+        }
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryInformationProcess(
+                process_handle: HANDLE,
+                process_information_class: u32,
+                process_information: *mut core::ffi::c_void,
+                process_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+
+        const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+        let mut needed: u32 = 0;
+        let status = NtQueryInformationProcess(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            core::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        // STATUS_INFO_LENGTH_MISMATCH (0xC0000004) or STATUS_BUFFER_TOO_SMALL (0xC0000023)
+        if needed == 0 || (status != -1073741820 && status != -1073741789) {
+            return None;
+        }
+        let cap = (needed as usize).min(256 * 1024);
+        let mut buf = vec![0u8; cap];
+        let mut actual: u32 = 0;
+        let status2 = NtQueryInformationProcess(
+            handle,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr() as *mut core::ffi::c_void,
+            buf.len() as u32,
+            &mut actual,
+        );
+        if status2 < 0 || (actual as usize) < core::mem::size_of::<UnicodeString>() {
+            return None;
+        }
+        let us = &*(buf.as_ptr() as *const UnicodeString);
+        if us.buffer.is_null() || us.length == 0 {
+            return None;
+        }
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + buf.len();
+        let ptr_addr = us.buffer as usize;
+        let byte_len = us.length as usize;
+        if ptr_addr < buf_start || ptr_addr.saturating_add(byte_len) > buf_end || byte_len % 2 != 0 {
+            return None;
+        }
+        let slice = core::slice::from_raw_parts(us.buffer, byte_len / 2);
+        let cmd_str = String::from_utf16_lossy(slice);
+        let args = split_windows_cmdline(&cmd_str);
+        if args.is_empty() { None } else { Some(args) }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn query_process_fallback(
+        pid: u32,
+        need_path: bool,
+        need_cmd: bool,
+    ) -> Option<(Option<String>, Option<Vec<String>>)> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return None;
+            };
+            let fb_path = if need_path {
+                query_process_image_path(handle)
+            } else {
+                None
+            };
+            let fb_cmd = if need_cmd {
+                query_process_cmdline(handle)
+            } else {
+                None
+            };
+            let _ = CloseHandle(handle);
+            if fb_path.is_none() && fb_cmd.is_none() {
+                None
+            } else {
+                Some((fb_path, fb_cmd))
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn query_process_fallback(
+        _pid: u32,
+        _need_path: bool,
+        _need_cmd: bool,
+    ) -> Option<(Option<String>, Option<Vec<String>>)> {
+        None
+    }
+
     /// One in-process `sysinfo` scan paired with multi-window `EnumWindows` titles.
     /// Reuses a persistent `sysinfo::System` instance to avoid full allocations every 15s.
     fn process_snapshot() -> Vec<ProcessInfo> {
@@ -975,22 +1133,46 @@ mod windows_sources {
             .processes()
             .values()
             .map(|process| {
-                let path = process
+                let mut path = process
                     .exe()
                     .map(|value| value.to_string_lossy().replace('/', "\\").to_ascii_lowercase())
                     .unwrap_or_default();
-                let path = path.strip_prefix("\\\\?\\").unwrap_or(&path).to_string();
+                path = path.strip_prefix("\\\\?\\").unwrap_or(&path).to_string();
                 let pid = process.pid().as_u32();
+                let mut cmd: Vec<String> = process
+                    .cmd()
+                    .iter()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .collect();
+                let process_titles = titles.remove(&pid).unwrap_or_default();
+                let mut name = process.name().to_string_lossy().to_ascii_lowercase();
+                if pid > 4 && (path.is_empty() || cmd.is_empty()) {
+                    if let Some((fb_path, fb_cmd)) =
+                        query_process_fallback(pid, path.is_empty(), cmd.is_empty())
+                    {
+                        if path.is_empty() {
+                            if let Some(p) = fb_path {
+                                path = p;
+                            }
+                        }
+                        if cmd.is_empty() {
+                            if let Some(c) = fb_cmd {
+                                cmd = c;
+                            }
+                        }
+                    }
+                }
+                if name.is_empty() && !path.is_empty() {
+                    if let Some(file) = path.rsplit('\\').next() {
+                        name = file.to_string();
+                    }
+                }
                 ProcessInfo {
-                    name: process.name().to_string_lossy().to_ascii_lowercase(),
+                    name,
                     path,
                     pid,
-                    cmd: process
-                        .cmd()
-                        .iter()
-                        .map(|value| value.to_string_lossy().to_string())
-                        .collect(),
-                    titles: titles.remove(&pid).unwrap_or_default(),
+                    cmd,
+                    titles: process_titles,
                 }
             })
             .collect()
@@ -1089,9 +1271,95 @@ mod windows_sources {
         "all the mods",
         "skyfactory",
         "feed the beast",
+        "labymod",
+        "atm9",
+        "atm10",
+        "better mc",
+        "cobblemon",
+        "pixelmon",
+        "neoforge",
     ];
 
-    /// Classify a Java / Bedrock Minecraft process.
+    fn is_non_game_shell_or_browser(base: &str) -> bool {
+        matches!(
+            base,
+            "chrome"
+                | "msedge"
+                | "firefox"
+                | "brave"
+                | "opera"
+                | "opera_gx"
+                | "vivaldi"
+                | "zen"
+                | "arc"
+                | "waterfox"
+                | "librewolf"
+                | "explorer"
+                | "code"
+                | "cursor"
+                | "windsurf"
+                | "devenv"
+                | "idea64"
+                | "pycharm64"
+                | "webstorm64"
+                | "discord"
+                | "ld-chat"
+                | "slack"
+                | "teams"
+                | "telegram"
+                | "whatsapp"
+                | "spotify"
+                | "vlc"
+                | "mpv"
+                | "windowsterminal"
+                | "powershell"
+                | "pwsh"
+                | "cmd"
+                | "conhost"
+                | "steam"
+                | "steamwebhelper"
+                | "searchhost"
+                | "shellexperiencehost"
+                | "applicationframehost"
+        )
+    }
+
+    fn is_minecraft_launcher_menu_title(title_lower: &str) -> bool {
+        matches!(
+            title_lower,
+            "minecraft launcher"
+                | "tlauncher"
+                | "prismlauncher"
+                | "multimc"
+                | "modrinth app"
+                | "curseforge"
+                | "atlauncher"
+                | "sklauncher"
+                | "craftrise launcher"
+                | "sonoyuncu launcher"
+        ) || title_lower.starts_with("minecraft launcher ")
+            || ((title_lower.starts_with("prism launcher")
+                || title_lower.starts_with("multimc ")
+                || title_lower.starts_with("tlauncher "))
+                && !title_lower.contains("minecraft"))
+    }
+
+    fn is_strong_minecraft_gameplay_title(raw_title: &str) -> bool {
+        let t = raw_title.trim().to_ascii_lowercase();
+        if t.is_empty() || is_minecraft_launcher_menu_title(&t) {
+            return false;
+        }
+        t.starts_with("minecraft*")
+            || t.starts_with("minecraft 1.")
+            || t.starts_with("minecraft 26.")
+            || t == "minecraft"
+            || (t.contains("craftrise") && !t.contains("launcher"))
+            || (t.contains("sonoyuncu") && !t.contains("launcher"))
+            || ((t.contains("minecraft") || t.contains("salwyrr"))
+                && minecraft_version_from_title(raw_title).is_some())
+    }
+
+    /// Classify a Java / Bedrock / custom-client Minecraft process.
     /// Scans ALL visible window titles (`process.titles`) so multi-window or
     /// elevated Java processes (empty `path` / empty `cmd`) still match cleanly.
     pub(super) fn minecraft_java_match(process: &ProcessInfo) -> Option<(u8, Option<String>)> {
@@ -1104,18 +1372,29 @@ mod windows_sources {
                 .find_map(|t| minecraft_version_from_title(t));
             return Some((2, version));
         }
-        if base != "javaw" && base != "java" {
-            return None;
-        }
+
+        let is_java_runtime = base.starts_with("javaw")
+            || base == "java"
+            || base.starts_with("java-")
+            || base.starts_with("zulu");
+        let is_mc_client_exe = base == "minecraft"
+            || base.starts_with("craftrise")
+            || base.starts_with("sonoyuncu")
+            || base.starts_with("salwyrr");
 
         let cmdline = process.cmd.join(" ").to_ascii_lowercase();
         let title_match = process.titles.iter().any(|raw_title| {
             let title = raw_title.trim().to_ascii_lowercase();
             !title.is_empty()
+                && !is_minecraft_launcher_menu_title(&title)
                 && MINECRAFT_TITLE_NEEDLES
                     .iter()
                     .any(|needle| title.contains(needle))
         });
+        let strong_title_match = process
+            .titles
+            .iter()
+            .any(|raw_title| is_strong_minecraft_gameplay_title(raw_title));
 
         let client_signature = [
             "net.minecraft.client.main.main",
@@ -1129,6 +1408,10 @@ mod windows_sources {
             "org.multimc",
             "io.github.zekerzhayard",
             "com.mojang",
+            "com.moonsworth.lunar",
+            "net.badlion",
+            "net.digitalingot.feather",
+            "net.labymod",
         ]
         .iter()
         .any(|signature| cmdline.contains(signature));
@@ -1142,6 +1425,18 @@ mod windows_sources {
             "curseforge",
             "atlauncher",
             "sklauncher",
+            "microsoft.4297127d64ec6",
+            "java-runtime-",
+            ".lunarclient",
+            "com.moonsworth.lunar",
+            ".badlion",
+            "net.badlion",
+            ".feather",
+            "net.digitalingot.feather",
+            ".craftrise",
+            "craftrise",
+            ".sonoyuncu",
+            "sonoyuncu",
         ]
         .iter()
         .any(|hint| cmdline.contains(hint) || process.path.contains(hint));
@@ -1153,12 +1448,35 @@ mod windows_sources {
                 .find_map(|t| minecraft_version_from_title(t))
         });
 
-        if client_signature || title_match {
+        if is_java_runtime {
+            if client_signature || title_match {
+                return Some((2, version));
+            }
+            if path_hint {
+                return Some((1, version));
+            }
+            return None;
+        }
+
+        if is_mc_client_exe {
+            if client_signature || strong_title_match {
+                return Some((2, version));
+            }
+            // Dedicated Turkish/custom clients (CraftRise/SonOyuncu/Salwyrr) match
+            // when not stuck solely on an explicit launcher menu title.
+            if base != "minecraft" && process.titles.is_empty() && path_hint {
+                return Some((1, version));
+            }
+            return None;
+        }
+
+        if !super::is_blacklisted_process_exe(&name)
+            && !is_non_game_shell_or_browser(base)
+            && strong_title_match
+        {
             return Some((2, version));
         }
-        if path_hint {
-            return Some((1, version));
-        }
+
         None
     }
 
@@ -3030,5 +3348,88 @@ mod tests {
         assert!(private_payload["activity"].is_null());
         assert!(private_payload["game"].is_null());
         assert!(private_payload["music"].is_null());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn minecraft_detects_custom_clients_modpacks_msstore_and_ignores_browsers() {
+        use super::windows_sources::{minecraft_java_match, ProcessInfo};
+        // CraftRise & SonOyuncu custom executables and MS Store java-runtime paths
+        let craftrise = ProcessInfo {
+            name: "craftrise-x64.exe".into(),
+            path: r"c:\users\u\appdata\roaming\.craftrise\craftrise-x64.exe".into(),
+            pid: 501,
+            cmd: vec![],
+            titles: vec!["CraftRise 1.8.9".into()],
+        };
+        assert_eq!(minecraft_java_match(&craftrise), Some((2, Some("1.8.9".into()))));
+
+        let msstore_lunar = ProcessInfo {
+            name: "zulu-21.exe".into(),
+            path: r"c:\program files\windowsapps\microsoft.4297127d64ec6\java-runtime-delta\bin\zulu-21.exe".into(),
+            pid: 502,
+            cmd: vec![r"-Djava.library.path=C:\Users\u\.lunarclient\natives".into()],
+            titles: vec![],
+        };
+        assert_eq!(minecraft_java_match(&msstore_lunar), Some((1, None)));
+
+        let atm10 = ProcessInfo {
+            name: "javaw.exe".into(),
+            path: String::new(),
+            pid: 503,
+            cmd: vec![],
+            titles: vec!["ATM10 - NeoForge 1.21.1".into()],
+        };
+        assert_eq!(minecraft_java_match(&atm10), Some((2, Some("1.21.1".into()))));
+
+        // Official Minecraft.exe open only on launcher menu must not match,
+        // while a non-blacklisted custom binary showing gameplay window title matches.
+        let launcher_only = ProcessInfo {
+            name: "minecraft.exe".into(),
+            path: r"c:\xboxgames\minecraft launcher\content\minecraft.exe".into(),
+            pid: 504,
+            cmd: vec![],
+            titles: vec!["Minecraft Launcher".into()],
+        };
+        assert_eq!(minecraft_java_match(&launcher_only), None);
+
+        let renamed_client = ProcessInfo {
+            name: "customclient.exe".into(),
+            path: r"c:\games\customclient.exe".into(),
+            pid: 505,
+            cmd: vec![],
+            titles: vec!["Minecraft* 1.21.4 - Multiplayer".into()],
+        };
+        assert_eq!(minecraft_java_match(&renamed_client), Some((2, Some("1.21.4".into()))));
+
+        // Browsers with Minecraft titles must never match as Minecraft.
+        let browser = ProcessInfo {
+            name: "chrome.exe".into(),
+            path: r"c:\program files\google\chrome\application\chrome.exe".into(),
+            pid: 506,
+            cmd: vec![],
+            titles: vec!["Minecraft* 1.21.4".into()],
+        };
+        assert_eq!(minecraft_java_match(&browser), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn split_windows_cmdline_preserves_quoted_paths() {
+        use super::windows_sources::split_windows_cmdline;
+        let parsed = split_windows_cmdline(
+            r#""C:\Program Files\Java\bin\javaw.exe" -cp "C:\Users\My User\.lunarclient\game.jar" net.minecraft.client.main.Main --version "1.21.4""#,
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                r"C:\Program Files\Java\bin\javaw.exe",
+                "-cp",
+                r"C:\Users\My User\.lunarclient\game.jar",
+                "net.minecraft.client.main.Main",
+                "--version",
+                "1.21.4",
+            ]
+        );
     }
 }

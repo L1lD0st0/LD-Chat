@@ -5,12 +5,21 @@
 
 use crate::db::Database;
 use crate::error::VeilResult;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 pub const VERDICT_TABLE: &str = "link_security_cache";
 pub const EMBED_TABLE: &str = "embed_preview_cache";
 const MAX_ROWS: i64 = 5000;
+const PRUNE_WRITE_INTERVAL: u64 = 50;
+const PRUNE_TIME_INTERVAL_SECS: i64 = 600;
+
+static LINK_CACHE_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_PRUNE_AT: AtomicI64 = AtomicI64::new(0);
 
 pub fn ensure_tables(db: &Database) -> VeilResult<()> {
+    if db.is_link_cache_ready() {
+        return Ok(());
+    }
     db.execute(
         "CREATE TABLE IF NOT EXISTS link_security_cache (
             url TEXT PRIMARY KEY,
@@ -28,6 +37,7 @@ pub fn ensure_tables(db: &Database) -> VeilResult<()> {
         )",
         [],
     )?;
+    db.mark_link_cache_ready();
     Ok(())
 }
 
@@ -63,7 +73,12 @@ pub fn write(db: &Database, table: &str, url: &str, payload: &str, verdict: &str
             rusqlite::params![url, payload, now],
         )?;
     }
-    prune(db, table);
+    let writes = LINK_CACHE_WRITE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let last_prune = LAST_PRUNE_AT.load(Ordering::Relaxed);
+    if writes % PRUNE_WRITE_INTERVAL == 0 || now.saturating_sub(last_prune) >= PRUNE_TIME_INTERVAL_SECS {
+        LAST_PRUNE_AT.store(now, Ordering::Relaxed);
+        prune(db, table);
+    }
     Ok(())
 }
 
@@ -126,5 +141,19 @@ mod tests {
         let (_, at) = read(&db, EMBED_TABLE, "https://old.example").unwrap();
         assert!(unix_now() - at > 14 * 24 * 60 * 60);
         drop(db); let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ensure_tables_marks_ready_once_per_database_open() {
+        let (mut db, path) = test_db();
+        assert!(!db.is_link_cache_ready());
+        ensure_tables(&db).unwrap();
+        assert!(db.is_link_cache_ready());
+        db.force_close().unwrap();
+        assert!(!db.is_link_cache_ready());
+        ensure_tables(&db).unwrap();
+        assert!(db.is_link_cache_ready());
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }

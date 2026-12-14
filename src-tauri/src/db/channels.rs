@@ -2184,7 +2184,10 @@ mod tests {
     fn test_db() -> Database {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        let db = Database { conn: Mutex::new(conn) };
+        let db = Database {
+            conn: Mutex::new(conn),
+            link_cache_ready: std::sync::atomic::AtomicBool::new(false),
+        };
         db.run_migrations().unwrap();
         db
     }

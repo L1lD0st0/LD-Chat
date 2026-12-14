@@ -515,7 +515,7 @@
         if (updaterInterval) clearInterval(updaterInterval);
         updaterInterval = setInterval(() => {
           if (updaterStore.shouldAutoCheck() && navigator.onLine) {
-            void updaterStore.checkForUpdates(true);
+            void updaterStore.checkForUpdates(true, false, { forceShowBanner: true });
           }
         }, updaterStore.checkIntervalMs);
       }, 2500);

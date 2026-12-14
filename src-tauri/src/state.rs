@@ -51,9 +51,13 @@ pub struct AppState {
     pub current_presence: Arc<RwLock<String>>,
 }
 
+pub const CURRENT_SETTINGS_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub settings_version: u32,
     // Privacy
     pub presence_visibility: PresenceVisibility,
     pub show_read_receipts: bool,
@@ -309,6 +313,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         // Privacy-first defaults
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             presence_visibility: PresenceVisibility::ContactsOnly,
             show_read_receipts: false,
             show_typing_indicator: true,
@@ -487,6 +492,24 @@ impl AppSettings {
         // from legacy settings files that predate `noiseSuppressionMode`.
         if raw.get("noiseSuppressionMode").is_none() && !settings.noise_suppression {
             settings.noise_suppression_mode = NoiseSuppressionMode::Off;
+        }
+        // One-time v0 -> v1 migration so upgrades align changed defaults
+        // without overriding any manual toggles saved in v1+.
+        let stored_version = raw
+            .get("settingsVersion")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        if stored_version < CURRENT_SETTINGS_VERSION {
+            if !settings.auto_download_media {
+                settings.auto_download_media = true;
+            }
+            if settings.noise_suppression_mode == NoiseSuppressionMode::Deepfilternet3 {
+                settings.noise_suppression_mode = NoiseSuppressionMode::Rnnoise;
+            }
+            settings.settings_version = CURRENT_SETTINGS_VERSION;
+            let _ = settings.save(data_dir);
+        } else {
+            settings.settings_version = stored_version;
         }
         Some(settings)
     }
@@ -687,5 +710,51 @@ mod tests {
         let decoded: AppSettings = serde_json::from_str(partial).unwrap();
         assert_eq!(decoded.noise_suppression_mode, NoiseSuppressionMode::Rnnoise);
         assert!(!decoded.auto_gain_control);
+    }
+
+    #[test]
+    fn app_settings_load_migrates_v0_defaults_once_and_preserves_v1_manual_choices() {
+        let dir = std::env::temp_dir().join(format!("ldchat_settings_mig_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Legacy v0 settings file (no settingsVersion) with old defaults
+        let v0_json = serde_json::json!({
+            "autoDownloadMedia": false,
+            "noiseSuppression": true,
+            "noiseSuppressionMode": "deepfilternet3",
+            "linkPreviews": false
+        });
+        std::fs::write(dir.join("settings.json"), v0_json.to_string()).unwrap();
+
+        let migrated = AppSettings::load(&dir).expect("load migrated v0");
+        assert_eq!(migrated.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(migrated.auto_download_media, "v0 false -> true on one-time migration");
+        assert_eq!(migrated.noise_suppression_mode, NoiseSuppressionMode::Rnnoise);
+
+        // Verify persisted JSON now records settingsVersion: 1
+        let disk_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            disk_val.get("settingsVersion").and_then(|v| v.as_u64()),
+            Some(CURRENT_SETTINGS_VERSION as u64)
+        );
+
+        // User explicitly toggles them back in v1 -> reload must NOT override manual choices
+        let mut manual = migrated;
+        manual.auto_download_media = false;
+        manual.noise_suppression_mode = NoiseSuppressionMode::Deepfilternet3;
+        manual.save(&dir).unwrap();
+
+        let reloaded = AppSettings::load(&dir).expect("reload v1");
+        assert_eq!(reloaded.settings_version, CURRENT_SETTINGS_VERSION);
+        assert!(!reloaded.auto_download_media, "v1 manual false must be preserved");
+        assert_eq!(
+            reloaded.noise_suppression_mode,
+            NoiseSuppressionMode::Deepfilternet3,
+            "v1 manual deepfilternet3 must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

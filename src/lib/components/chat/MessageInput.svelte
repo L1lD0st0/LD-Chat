@@ -216,12 +216,13 @@
   let dismissedUrl = $state<string | null>(null);
   let linkPreviewDebounce: ReturnType<typeof setTimeout> | null = null;
 
-  const detectedUrl = $derived.by(() => {
+  const detectedDomain = $derived.by(() => {
     // Use universal domain detector — catches all domains worldwide, not just http/https
     const domains = detectDomains(content);
-    const first = domains.find(d => !d.suppressed);
-    return first?.url ?? null;
+    return domains.find(d => !d.suppressed) ?? null;
   });
+  const detectedUrl = $derived(detectedDomain?.url ?? null);
+  const detectedRawUrl = $derived(detectedDomain?.raw ?? null);
 
   $effect(() => {
     const url = detectedUrl;
@@ -434,9 +435,14 @@
     const prev = content;
     const files = pendingFiles;
     const replyTarget = ui.replyTo && ui.replyTo.channelId === channelId ? ui.replyTo : null;
+    if (linkPreviewDebounce) {
+      clearTimeout(linkPreviewDebounce);
+      linkPreviewDebounce = null;
+    }
     let messageToSend = trimmed;
-    if (detectedUrl && !linkPreviewEnabled && !messageToSend.includes(`<${detectedUrl}>`)) {
-      messageToSend = messageToSend.replace(detectedUrl, `<${detectedUrl}>`);
+    const rawTarget = detectedRawUrl ?? detectedUrl;
+    if (rawTarget && !linkPreviewEnabled && !messageToSend.includes(`<${rawTarget}>`)) {
+      messageToSend = messageToSend.replace(rawTarget, `<${rawTarget}>`);
     }
 
     pendingFiles = [];

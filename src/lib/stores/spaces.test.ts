@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { spaceApi, type SpaceInfo } from '$lib/api/tauri';
 import { spaceStore, type Channel } from './spaces';
 
 function makeChannel(overrides: Partial<Channel> = {}): Channel {
@@ -110,6 +111,52 @@ describe('spaceStore no-op emission guards', () => {
       expect(emissions).toBe(3);
     } finally {
       unsub();
+    }
+  });
+
+  it('skips emitting in loadSpaces when space list and bannerHash are unchanged, and emits when banner changes', async () => {
+    const baseSpace: SpaceInfo = {
+      id: 'sp-1',
+      name: 'LD Chat',
+      iconHash: 'icon-1',
+      bannerHash: 'banner-1',
+      ownerId: 'u-1',
+      memberCount: 5,
+      isOwner: true,
+      myRoles: ['admin'],
+      description: 'Test',
+      customLink: null,
+    };
+    const spy = vi.spyOn(spaceApi, 'list').mockResolvedValue([{ ...baseSpace, myRoles: [...baseSpace.myRoles] }]);
+
+    try {
+      await spaceStore.loadSpaces();
+
+      let emissions = 0;
+      let latestBanner: string | null | undefined = null;
+      const unsub = spaceStore.subscribe((s) => {
+        emissions += 1;
+        latestBanner = s.spaces[0]?.bannerHash;
+      });
+      try {
+        expect(emissions).toBe(1);
+        expect(latestBanner).toBe('banner-1');
+
+        // Background refresh with identical values (including fresh myRoles array) -> 0 emissions.
+        spy.mockResolvedValueOnce([{ ...baseSpace, myRoles: ['admin'] }]);
+        await spaceStore.loadSpaces();
+        expect(emissions).toBe(1);
+
+        // Banner change triggers a single store emission with the new hash.
+        spy.mockResolvedValueOnce([{ ...baseSpace, bannerHash: 'banner-2', myRoles: ['admin'] }]);
+        await spaceStore.loadSpaces();
+        expect(emissions).toBe(2);
+        expect(latestBanner).toBe('banner-2');
+      } finally {
+        unsub();
+      }
+    } finally {
+      spy.mockRestore();
     }
   });
 });

@@ -11,6 +11,7 @@ import {
 } from '$lib/utils/updater';
 import { toastStore } from '$lib/stores/notifications';
 import { mediaStore } from '$lib/stores/media';
+import { openExternalUrl } from '$lib/utils/openExternal';
 
 export type UpdaterStatus =
   | 'idle'
@@ -38,8 +39,37 @@ export interface UpdaterState {
 const SKIP_KEY = 'ldchat-update-skip-version';
 const SNOOZE_KEY = 'ldchat-update-snooze-until';
 const AUTO_CHECK_KEY = 'ldchat-auto-update-check';
+export const PENDING_UPDATE_KEY = 'ldchat-pending-update-version';
+export const MANUAL_DOWNLOAD_URL = 'https://github.com/L1lD0st0/LD-Chat/releases/latest';
 const CHECK_INTERVAL_MS = 45 * 60 * 1000;
 const SNOOZE_MS = 24 * 60 * 60 * 1000;
+
+export function compareSemver(a: string, b: string): number {
+  const pa = a
+    .replace(/^v/i, '')
+    .split(/[.-]/)
+    .slice(0, 3)
+    .map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b
+    .replace(/^v/i, '')
+    .split(/[.-]/)
+    .slice(0, 3)
+    .map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+export function evaluatePendingUpdate(
+  pendingVersion: string | null | undefined,
+  currentVersion: string,
+): 'none' | 'applied' | 'failed' {
+  const cleanPending = (pendingVersion ?? '').replace(/^v/i, '').trim();
+  if (!cleanPending) return 'none';
+  return compareSemver(currentVersion, cleanPending) >= 0 ? 'applied' : 'failed';
+}
 
 const initialProgress: UpdateProgress = {
   status: 'idle',
@@ -88,6 +118,7 @@ function createUpdaterStore() {
   let autoInstalledVersion: string | null = null;
   let runtimeDismissedVersion: string | null = null;
   let readyWatchStarted = false;
+  let pendingUpdateVerified = false;
 
   /** In a voice/video call the update is installed quietly and waits for the call to end. */
   function inCall(): boolean {
@@ -149,6 +180,7 @@ function createUpdaterStore() {
     }));
 
     try {
+      writeStorage(PENDING_UPDATE_KEY, state.updateInfo.version);
       await downloadAndApplyUpdate((progress) => {
         update((s) => ({
           ...s,
@@ -178,6 +210,7 @@ function createUpdaterStore() {
         }, 800);
       }
     } catch (err: unknown) {
+      writeStorage(PENDING_UPDATE_KEY, null);
       const message = err instanceof Error ? err.message : String(err ?? '');
       update((s) => ({
         ...s,
@@ -200,11 +233,42 @@ function createUpdaterStore() {
       update((s) => ({ ...s }));
     },
 
-    async initVersion() {
-      await resolveCurrentVersion();
+    async verifyPendingUpdate(
+      overrideCurrentVersion?: string,
+    ): Promise<'none' | 'applied' | 'failed'> {
+      const pending = readStorage(PENDING_UPDATE_KEY);
+      if (!pending) return 'none';
+      const current = overrideCurrentVersion ?? (await resolveCurrentVersion());
+      writeStorage(PENDING_UPDATE_KEY, null);
+      const outcome = evaluatePendingUpdate(pending, current);
+      if (outcome === 'failed') {
+        toastStore.warn(
+          'Güncelleme uygulanamadı — uygulama Yönetici olarak açık kalmış veya eski bir kurulum çakışıyor olabilir.',
+          12000,
+          {
+            label: 'Manuel İndir',
+            onClick: () => {
+              void openExternalUrl(MANUAL_DOWNLOAD_URL);
+            },
+          },
+        );
+      }
+      return outcome;
     },
 
-    async checkForUpdates(silent = false, autoInstall = false): Promise<UpdateInfo | null> {
+    async initVersion() {
+      const version = await resolveCurrentVersion();
+      if (!pendingUpdateVerified) {
+        pendingUpdateVerified = true;
+        await this.verifyPendingUpdate(version);
+      }
+    },
+
+    async checkForUpdates(
+      silent = false,
+      autoInstall = false,
+      options?: { forceShowBanner?: boolean },
+    ): Promise<UpdateInfo | null> {
       const current = get(store);
       if (
         current.status === 'downloading' ||
@@ -235,7 +299,10 @@ function createUpdaterStore() {
         const state = get(store);
         const version = info.version;
         const skipped = state.skippedVersion === version;
-        const showBanner = !skipped && !isSnoozed() && runtimeDismissedVersion !== version;
+        const showBanner =
+          !skipped &&
+          (Boolean(options?.forceShowBanner) ||
+            (!isSnoozed() && runtimeDismissedVersion !== version));
 
         update((s) => ({
           ...s,

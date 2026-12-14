@@ -22,6 +22,7 @@
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
+  import { computeBannerCollapsed } from './bannerCollapse';
 
   /** Mobile overlay state — controlled by AppLayout */
   let { open = false }: { open?: boolean } = $props();
@@ -39,18 +40,47 @@
 
   const currentSpace = $derived(spaces.spaces.find(s => s.id === ui.activeSpaceId) ?? null);
   const hasSpaceBanner = $derived(Boolean(currentSpace?.bannerHash));
-  let channelScrollTop = $state(0);
+  let bannerCollapsed = $state(false);
   let lastHeroSpaceId = $state<string | null>(null);
-  const bannerCollapsed = $derived(hasSpaceBanner && channelScrollTop > 40);
+  let bannerTransitionUntil = 0;
 
   $effect(() => {
     const sid = ui.activeSpaceId ?? null;
     if (sid !== lastHeroSpaceId) {
       lastHeroSpaceId = sid;
-      channelScrollTop = 0;
+      bannerCollapsed = false;
+      bannerTransitionUntil = 0;
       if (channelScrollEl) channelScrollEl.scrollTop = 0;
     }
   });
+
+  $effect(() => {
+    if (!hasSpaceBanner && bannerCollapsed) {
+      bannerCollapsed = false;
+      bannerTransitionUntil = 0;
+    }
+  });
+
+  function handleChannelScroll(e: Event) {
+    if (!hasSpaceBanner) {
+      if (bannerCollapsed) bannerCollapsed = false;
+      return;
+    }
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now < bannerTransitionUntil) return;
+    const el = e.currentTarget as HTMLElement;
+    const next = computeBannerCollapsed({
+      hasSpaceBanner,
+      currentlyCollapsed: bannerCollapsed,
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+    if (next !== bannerCollapsed) {
+      bannerCollapsed = next;
+      bannerTransitionUntil = now + 200;
+    }
+  }
 
   $effect(() => {
     const spaceId = currentSpace?.id;
@@ -1378,9 +1408,7 @@
   <div
     class="veil-channel-scroll"
     bind:this={channelScrollEl}
-    onscroll={(e) => {
-      channelScrollTop = (e.currentTarget as HTMLElement).scrollTop;
-    }}
+    onscroll={handleChannelScroll}
   >
     {#if ui.activeSpaceId}
       <!-- Text channels (text, announcement, forum) -->

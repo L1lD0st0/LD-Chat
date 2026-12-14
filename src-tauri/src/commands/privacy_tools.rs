@@ -377,10 +377,22 @@ pub async fn fetch_link_preview(url: String) -> VeilResult<LinkPreviewResult> {
             site_name: None, favicon: None, is_safe: true,
         });
     }
-    let body = resp.text().await.map_err(VeilError::NetworkError)?;
-    let mut cut = body.len().min(256_000);
-    while cut > 0 && !body.is_char_boundary(cut) { cut -= 1; }
-    let sample = &body[..cut];
+    const MAX_PREVIEW_BYTES: usize = 256 * 1024;
+    let mut raw_bytes: Vec<u8> = Vec::with_capacity(32 * 1024);
+    let mut resp = resp;
+    while let Some(chunk) = resp.chunk().await.map_err(VeilError::NetworkError)? {
+        let remaining = MAX_PREVIEW_BYTES.saturating_sub(raw_bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        raw_bytes.extend_from_slice(&chunk[..take]);
+        if raw_bytes.len() >= MAX_PREVIEW_BYTES {
+            break;
+        }
+    }
+    let body = String::from_utf8_lossy(&raw_bytes);
+    let sample = body.as_ref();
     let (title, description, mut image, mut site_name, mut favicon) = extract_html_meta(sample);
 
     if let Ok(base_url) = url::Url::parse(trimmed) {

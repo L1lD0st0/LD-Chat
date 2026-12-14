@@ -62,8 +62,11 @@ pub async fn update_settings(
             }
         }
 
-        let merged: AppSettings = serde_json::from_value(current_val)
+        let mut merged: AppSettings = serde_json::from_value(current_val)
             .map_err(|_| VeilError::SerializationError)?;
+        merged.settings_version = merged
+            .settings_version
+            .max(crate::state::CURRENT_SETTINGS_VERSION);
         *settings = merged;
         settings.save(&data_dir)?;
         (prev_show, settings.clone())
@@ -156,6 +159,87 @@ fn windows_autostart_set(enabled: bool) -> Result<(), VeilError> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "windows")]
+fn windows_autostart_read_path() -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = WINDOWS_RUN_VALUE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if status.0 != 0 || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize + 1) / 2];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+pub(crate) fn autostart_path_matches(registered_raw: &str, current_exe: &str) -> bool {
+    fn norm(s: &str) -> String {
+        let trimmed = s.trim().trim_matches('"').trim().replace('/', "\\");
+        trimmed
+            .strip_prefix("\\\\?\\")
+            .unwrap_or(&trimmed)
+            .to_ascii_lowercase()
+    }
+    let a = norm(registered_raw);
+    let b = norm(current_exe);
+    !a.is_empty() && a == b
+}
+
+/// If Windows autostart is registered to a stale install path (e.g. legacy
+/// Program Files MSI copy after moving to LocalAppData NSIS), retarget it
+/// silently to the active executable path.
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+pub(crate) fn sync_windows_autostart_path() {
+    let Some(registered) = windows_autostart_read_path() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let cur = exe.to_string_lossy();
+    if !autostart_path_matches(&registered, &cur) && windows_autostart_set(true).is_ok() {
+        info!("Synchronized Windows autostart path to active executable");
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(debug_assertions))))]
+pub(crate) fn sync_windows_autostart_path() {}
 
 #[cfg(target_os = "windows")]
 fn windows_autostart_is_enabled() -> bool {
@@ -400,4 +484,26 @@ pub async fn clear_local_data(
 
     info!("Local data cleared");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::autostart_path_matches;
+
+    #[test]
+    fn autostart_path_matches_normalizes_quotes_case_and_detects_msi_vs_nsis() {
+        assert!(autostart_path_matches(
+            r#""C:\Users\Alice\AppData\Local\LD Chat\ld-chat.exe""#,
+            r"c:\users\alice\appdata\local\ld chat\ld-chat.exe"
+        ));
+        assert!(autostart_path_matches(
+            r"\\?\C:/Users/Alice/AppData/Local/LD Chat/ld-chat.exe",
+            r"C:\Users\Alice\AppData\Local\LD Chat\ld-chat.exe"
+        ));
+        assert!(!autostart_path_matches(
+            r#""C:\Program Files\LD Chat\ld-chat.exe""#,
+            r"C:\Users\Alice\AppData\Local\LD Chat\ld-chat.exe"
+        ));
+        assert!(!autostart_path_matches("", r"C:\LD Chat\ld-chat.exe"));
+    }
 }

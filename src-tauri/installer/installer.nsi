@@ -727,6 +727,75 @@ Section WebView2
   ${EndIf}
 SectionEnd
 
+!macro LDChatCheckIfAppIsRunning executableName productName
+  !define UniqueID ${__LINE__}
+
+  nsis_tauri_utils::StrReplace "$(appRunning)" "{{product_name}}" "${productName}"
+  Pop $R1
+  nsis_tauri_utils::StrReplace "$(appRunningOkKill)" "{{product_name}}" "${productName}"
+  Pop $R2
+  nsis_tauri_utils::StrReplace "$(failedToKillApp)" "{{product_name}}" "${productName}"
+  Pop $R3
+
+  !if "${INSTALLMODE}" == "currentUser"
+    nsis_tauri_utils::FindProcessCurrentUser "${executableName}"
+  !else
+    nsis_tauri_utils::FindProcess "${executableName}"
+  !endif
+  Pop $R0
+  ${If} $R0 = 0
+      IfSilent kill_${UniqueID} 0
+      ${IfThen} $PassiveMode != 1 ${|} MessageBox MB_OKCANCEL $R2 IDOK kill_${UniqueID} IDCANCEL cancel_${UniqueID} ${|}
+      kill_${UniqueID}:
+        !if "${INSTALLMODE}" == "currentUser"
+          nsis_tauri_utils::KillProcessCurrentUser "${executableName}"
+        !else
+          nsis_tauri_utils::KillProcess "${executableName}"
+        !endif
+        Pop $R0
+
+        ; Poll up to ~4 seconds (16 x 250ms) for the process + WebView2 locks to clear.
+        StrCpy $R4 0
+        wait_exit_${UniqueID}:
+          Sleep 250
+          !if "${INSTALLMODE}" == "currentUser"
+            nsis_tauri_utils::FindProcessCurrentUser "${executableName}"
+          !else
+            nsis_tauri_utils::FindProcess "${executableName}"
+          !endif
+          Pop $R0
+          ${If} $R0 <> 0
+            Goto app_check_done_${UniqueID}
+          ${EndIf}
+          ${If} $R4 = 4
+            !if "${INSTALLMODE}" == "currentUser"
+              nsis_tauri_utils::KillProcessCurrentUser "${executableName}"
+            !else
+              nsis_tauri_utils::KillProcess "${executableName}"
+            !endif
+            Pop $R0
+          ${EndIf}
+          IntOp $R4 $R4 + 1
+          IntCmp $R4 16 wait_done_${UniqueID} wait_exit_${UniqueID} wait_done_${UniqueID}
+        wait_done_${UniqueID}:
+          IfSilent silent_${UniqueID} ui_${UniqueID}
+          silent_${UniqueID}:
+            System::Call 'kernel32::AttachConsole(i -1)i.r0'
+            ${If} $0 != 0
+              System::Call 'kernel32::GetStdHandle(i -11)i.r0'
+              System::call 'kernel32::SetConsoleTextAttribute(i r0, i 0x0004)'
+              FileWrite $0 "$R1$\n"
+            ${EndIf}
+            Abort
+          ui_${UniqueID}:
+            Abort $R3
+      cancel_${UniqueID}:
+        Abort $R1
+  ${EndIf}
+  app_check_done_${UniqueID}:
+    !undef UniqueID
+!macroend
+
 Section Install
   SetOutPath $INSTDIR
 
@@ -734,7 +803,7 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro LDChatCheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -887,7 +956,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro LDChatCheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -1030,10 +1099,17 @@ Function CreateOrUpdateStartMenuShortcut
   ; migrate old shortcuts to target the new MAINBINARYNAME
   StrCpy $R0 0
 
+  ${If} $AppStartMenuFolder == ""
+    !if "${STARTMENUFOLDER}" != ""
+      StrCpy $AppStartMenuFolder "${STARTMENUFOLDER}"
+    !endif
+  ${EndIf}
+
   !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\$OldMainBinaryName"
   Pop $0
   ${If} $0 = 1
     !insertmacro SetShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
     StrCpy $R0 1
   ${EndIf}
 
@@ -1041,20 +1117,34 @@ Function CreateOrUpdateStartMenuShortcut
   Pop $0
   ${If} $0 = 1
     !insertmacro SetShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
     StrCpy $R0 1
+  ${EndIf}
+
+  ${If} $UpdateMode = 1
+  ${AndIf} $NoShortcutMode <> 1
+    !if "${STARTMENUFOLDER}" != ""
+      ${If} ${FileExists} "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+        !insertmacro SetShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+        !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+        StrCpy $R0 1
+      ${EndIf}
+    !endif
+    ${If} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+      !insertmacro SetShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      !insertmacro SetLnkAppUserModelId "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+      StrCpy $R0 1
+    ${EndIf}
   ${EndIf}
 
   ${If} $R0 = 1
     Return
   ${EndIf}
 
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
-    ${EndIf}
+  ; Skip creating shortcut only in no-shortcut mode; during updates allow creating
+  ; if no Start Menu shortcut existed yet (e.g. migrating from an MSI install).
+  ${If} $NoShortcutMode = 1
+    Return
   ${EndIf}
 
   !if "${STARTMENUFOLDER}" != ""
@@ -1074,16 +1164,23 @@ Function CreateOrUpdateDesktopShortcut
   Pop $0
   ${If} $0 = 1
     !insertmacro SetShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
     Return
   ${EndIf}
 
-  ; Skip creating shortcut if in update mode or no shortcut mode
-  ; but always create if migrating from wix
-  ${If} $WixMode = 0
-    ${If} $UpdateMode = 1
-    ${OrIf} $NoShortcutMode = 1
-      Return
+  ; In update mode, refresh an existing desktop shortcut without recreating
+  ; one that the user intentionally removed.
+  ${If} $UpdateMode = 1
+    ${If} $NoShortcutMode <> 1
+    ${AndIf} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+      !insertmacro SetShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      !insertmacro SetLnkAppUserModelId "$DESKTOP\${PRODUCTNAME}.lnk"
     ${EndIf}
+    Return
+  ${EndIf}
+
+  ${If} $NoShortcutMode = 1
+    Return
   ${EndIf}
 
   CreateShortcut "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"

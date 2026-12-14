@@ -94,6 +94,7 @@ pub fn run() {
             app.manage(app_state);
             crate::commands::notifications::setup_notification_handlers(app);
             crate::commands::activity::spawn_activity_watcher(app.handle().clone());
+            crate::commands::settings::sync_windows_autostart_path();
             info!("LD Chat setup complete");
 
             // `register_all` Windows registry + Linux xdg-mime üzerinde

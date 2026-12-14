@@ -79,6 +79,31 @@ export interface SettingsPrefsState {
 }
 
 const STORAGE_KEY = 'ldchat_settings_prefs_v1';
+export const LEGACY_THEME_MIGRATED_KEY = 'ldchat_legacy_theme_migrated_v1';
+
+export function scrubLegacyThemeOverrides(force = false): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (!force && localStorage.getItem(LEGACY_THEME_MIGRATED_KEY) === '1') return;
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (
+        k === 'veilanon-accent' ||
+        k === 'veilanon-amoled' ||
+        k.startsWith('veilanon-accent:') ||
+        k.startsWith('veilanon-amoled:')
+      ) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      localStorage.removeItem(k);
+    }
+    localStorage.setItem(LEGACY_THEME_MIGRATED_KEY, '1');
+  } catch { /* storage unavailable */ }
+}
 
 export const DEFAULT_SETTINGS_PREFS: SettingsPrefsState = {
   // App Theme
@@ -160,6 +185,7 @@ function migrateReactionNotifyMode(raw: unknown, fallback: ReactionNotifyMode): 
 
 function loadPrefs(): SettingsPrefsState {
   if (typeof localStorage === 'undefined') return { ...DEFAULT_SETTINGS_PREFS };
+  scrubLegacyThemeOverrides();
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS_PREFS };
@@ -265,6 +291,7 @@ function createSettingsPrefsStore() {
 
     update(patch: Partial<SettingsPrefsState>): void {
       if (patch.appThemeId !== undefined) {
+        scrubLegacyThemeOverrides(true);
         applyAppTheme(patch.appThemeId);
       }
       mutate((s) => ({ ...s, ...patch }));

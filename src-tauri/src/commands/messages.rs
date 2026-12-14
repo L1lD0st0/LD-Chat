@@ -1606,8 +1606,8 @@ async fn insert_message_remote_inner(
 
     // 1. Direct insert, checking the status AND the returned row count.
     let direct = {
-        let network = state.network.read().await;
-        network.api.insert_checked("messages", payload).await
+        let api = state.network.read().await.api_snapshot();
+        api.insert_checked("messages", payload).await
     };
     match direct {
         Ok(n) if n > 0 => {
@@ -1622,8 +1622,8 @@ async fn insert_message_remote_inner(
                 return Err(VeilError::Unauthenticated);
             }
             let retry = {
-                let network = state.network.read().await;
-                network.api.insert_checked("messages", payload).await
+                let api = state.network.read().await.api_snapshot();
+                api.insert_checked("messages", payload).await
             };
             match retry {
                 Ok(n) if n > 0 => {
@@ -1651,10 +1651,9 @@ async fn insert_message_remote_inner(
     };
 
     {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         if let Some(ch) = &channel {
-            if let Err(e) = network
-                .api
+            if let Err(e) = api
                 .upsert(
                     "channels",
                     &serde_json::json!({
@@ -1683,8 +1682,7 @@ async fn insert_message_remote_inner(
                 if let Some(peer) = members.iter().find(|m| **m != *identity_id) {
                     // create_dm_channel also inserts both channel_members rows,
                     // which the realtime RLS read path depends on.
-                    if let Err(e) = network
-                        .api
+                    if let Err(e) = api
                         .rpc_void(
                             "create_dm_channel",
                             &serde_json::json!({
@@ -1700,8 +1698,7 @@ async fn insert_message_remote_inner(
             }
         }
         for m in &members {
-            let _ = network
-                .api
+            let _ = api
                 .upsert(
                     "channel_members",
                     &serde_json::json!({
@@ -1715,8 +1712,8 @@ async fn insert_message_remote_inner(
     }
 
     let retry = {
-        let network = state.network.read().await;
-        network.api.insert_checked("messages", payload).await
+        let api = state.network.read().await.api_snapshot();
+        api.insert_checked("messages", payload).await
     };
     match retry {
         Ok(n) if n > 0 => Ok(()),
@@ -3553,9 +3550,8 @@ fn remote_row_to_message(
 /// `sender_id`). Only called when a row actually needs it.
 async fn load_device_owners(state: &AppState) -> HashMap<String, Uuid> {
     let mut owners = HashMap::new();
-    let network = state.network.read().await;
-    let devices: Vec<serde_json::Value> = network
-        .api
+    let api = state.network.read().await.api_snapshot();
+    let devices: Vec<serde_json::Value> = api
         .select("devices", "select=id,user_id", None, Some(500))
         .await
         .unwrap_or_default();
@@ -3589,13 +3585,12 @@ async fn ensure_sender_profile(state: &AppState, sender_id: &Uuid) {
     if has_profile {
         return;
     }
-    let network = state.network.read().await;
+    let api = state.network.read().await.api_snapshot();
     let filter = format!(
         "id=eq.{}&select=id,username,display_name,avatar_hash,is_bot",
         sender_id
     );
-    if let Ok(rows) = network
-        .api
+    if let Ok(rows) = api
         .select::<serde_json::Value>("users", &filter, None, Some(1))
         .await
     {
@@ -3928,19 +3923,32 @@ async fn merge_remote_row(
     server_ts
 }
 
-/// Fetch one page of remote rows. Keeps the network read guard inside the call
-/// so the token-refresh write lock is never held across a page loop.
+/// Fetch one page of remote rows using a lock-free `ApiClient` snapshot and
+/// one automatic Supabase session refresh on 401/403 so expired tokens do not
+/// drop realtime sync onto the 30s fallback timer.
 async fn fetch_remote_rows(
     state: &AppState,
     filter: &str,
     order: Option<&str>,
     limit: u32,
 ) -> VeilResult<Vec<serde_json::Value>> {
-    let network = state.network.read().await;
-    network
-        .api
+    let api = state.network.read().await.api_snapshot();
+    match api
         .select::<serde_json::Value>("messages", filter, order, Some(limit))
         .await
+    {
+        Ok(rows) => Ok(rows),
+        Err(VeilError::Unauthenticated) | Err(VeilError::PermissionDenied) => {
+            if !super::auth::force_refresh_supabase_session(state).await {
+                return Err(VeilError::Unauthenticated);
+            }
+            let refreshed_api = state.network.read().await.api_snapshot();
+            refreshed_api
+                .select::<serde_json::Value>("messages", filter, order, Some(limit))
+                .await
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub(crate) struct SyncMessagesOutcome {
@@ -4012,9 +4020,9 @@ pub(crate) async fn sync_messages_inner(
         drop(db);
 
         if !has_channel {
-            let network = state.network.read().await;
+            let api = state.network.read().await.api_snapshot();
             let ch_filter = format!("id=eq.{}", channel_uuid);
-            if let Ok(ch_rows) = network.api.select::<serde_json::Value>("channels", &ch_filter, None, Some(1)).await {
+            if let Ok(ch_rows) = api.select::<serde_json::Value>("channels", &ch_filter, None, Some(1)).await {
                 if let Some(ch) = ch_rows.first() {
                     let cname = ch.get("name").and_then(|v| v.as_str()).unwrap_or("Sohbet");
                     let ctype_str = ch.get("channel_type").and_then(|v| v.as_str()).unwrap_or("dm");
@@ -4058,7 +4066,7 @@ pub(crate) async fn sync_messages_inner(
             }
 
             let cm_filter = format!("channel_id=eq.{}", channel_uuid);
-            if let Ok(cm_rows) = network.api.select::<serde_json::Value>("channel_members", &cm_filter, None, Some(50)).await {
+            if let Ok(cm_rows) = api.select::<serde_json::Value>("channel_members", &cm_filter, None, Some(50)).await {
                 let db = state.db.read().await;
                 for m in cm_rows {
                     if let Some(uid_str) = m.get("user_id").and_then(|v| v.as_str()) {
@@ -4070,7 +4078,7 @@ pub(crate) async fn sync_messages_inner(
             }
 
             if let Some(identity) = state.get_or_restore_identity().await.as_ref() {
-                let _ = network.api.upsert(
+                let _ = api.upsert(
                     "channel_members",
                     &serde_json::json!({
                         "channel_id": channel_uuid.to_string(),

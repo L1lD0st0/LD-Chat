@@ -1,6 +1,6 @@
 [package]
 name = "ld-chat"
-version = "1.2.4"
+version = "1.2.5"
 description = "LD Chat — Privacy-first desktop communication platform"
 authors = ["LD Apps"]
 license = "AGPL-3.0-or-later"
@@ -118,7 +118,7 @@ webview2-com = "0.39"
 windows-core = "0.62"
 windows-future = "0.3"
 # SMTC (Windows.Media.Control) for "Şu An Dinliyor" rich presence.
-windows = { version = "0.62", features = ["Foundation", "Media_Control", "Win32_System_Com", "Win32_Foundation", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Foundation", "Media_Control", "Win32_System_Com", "Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 default = ["custom-protocol"]

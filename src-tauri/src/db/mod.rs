@@ -15,6 +15,7 @@ pub mod migrations;
 pub mod queue;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::Connection;
@@ -28,6 +29,7 @@ use uuid::Uuid;
 
 pub struct Database {
     conn: Mutex<Connection>,
+    link_cache_ready: AtomicBool,
 }
 
 impl Database {
@@ -49,7 +51,10 @@ impl Database {
         let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64); // 128MB mmap (best-effort)
 
         info!("Database opened at {:?}", path);
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            link_cache_ready: AtomicBool::new(false),
+        })
     }
 
     /// Drop the on-disk SQLite connection and swap in an in-memory placeholder.
@@ -57,7 +62,16 @@ impl Database {
     /// Existing helpers keep working against the empty in-memory DB afterwards.
     pub fn force_close(&mut self) -> VeilResult<()> {
         self.conn = Mutex::new(Connection::open_in_memory()?);
+        self.link_cache_ready.store(false, Ordering::Release);
         Ok(())
+    }
+
+    pub fn is_link_cache_ready(&self) -> bool {
+        self.link_cache_ready.load(Ordering::Acquire)
+    }
+
+    pub fn mark_link_cache_ready(&self) {
+        self.link_cache_ready.store(true, Ordering::Release);
     }
 
     /// Legacy hook for SQLCipher-style key setting — kept for API stability.
@@ -485,6 +499,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let db = Database {
             conn: Mutex::new(conn),
+            link_cache_ready: AtomicBool::new(false),
         };
         db.run_migrations().unwrap();
         db
@@ -805,6 +820,45 @@ mod tests {
                 "Unexpected TEMP B-TREE sort for `{q}`: {joined}"
             );
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_0025_adds_is_bot_idempotently() {
+        let dir = std::env::temp_dir().join(format!("ldchat_0025_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let db = Database::open(&path).unwrap();
+        db.run_migrations().unwrap();
+
+        let has_is_bot: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('user_profiles') WHERE name = 'is_bot'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_is_bot, 1);
+
+        // Simulate a legacy DB that already gained `is_bot` lazily before 0025 ran.
+        db.execute(
+            "DELETE FROM _schema_migrations WHERE name = '0025_user_profiles_is_bot'",
+            [],
+        )
+        .unwrap();
+        db.run_migrations().unwrap();
+
+        let has_applied: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM _schema_migrations WHERE name = '0025_user_profiles_is_bot'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_is_bot, 1);
+        assert_eq!(has_applied, 1);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

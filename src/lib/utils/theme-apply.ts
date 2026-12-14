@@ -99,8 +99,11 @@ export function applyThemeTokensToDom(
 
   styleNode.textContent = `:root {\n${cssDeclarations}\n}`;
 
-  // If user has an explicit accent override, apply it on top
-  if (accentColor) {
+  const hasAppTheme = root.hasAttribute('data-app-theme');
+
+  // If user has an explicit accent override, apply it on top (unless the
+  // unified data-app-theme system owns palette tokens).
+  if (accentColor && !hasAppTheme) {
     const fg = getContrastForeground(accentColor);
     root.style.setProperty('--veil-brand', accentColor);
     root.style.setProperty('--veil-brand-hover', `color-mix(in srgb, ${accentColor} 88%, black)`);
@@ -117,8 +120,8 @@ export function applyThemeTokensToDom(
     root.style.removeProperty('--veil-brand-foreground');
   }
 
-  // Handle AMOLED attribute
-  if (isAmoled && isDark) {
+  // Handle AMOLED attribute (never let legacy veilanon-amoled override data-app-theme)
+  if (isAmoled && isDark && !hasAppTheme) {
     root.setAttribute('data-amoled', 'true');
   } else {
     root.removeAttribute('data-amoled');

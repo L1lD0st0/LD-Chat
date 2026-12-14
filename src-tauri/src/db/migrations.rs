@@ -35,6 +35,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0022_e2ee_file_metadata_and_tables", MIGRATION_0022),
     ("0023_perf_indexes", MIGRATION_0023),
     ("0024_channel_read_state", MIGRATION_0024),
+    ("0025_user_profiles_is_bot", MIGRATION_0025),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -221,6 +222,15 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
                     }
                 }
                 tx.execute_batch(sql)?;
+            } else if *name == "0025_user_profiles_is_bot" {
+                let has_is_bot: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('user_profiles') WHERE name = 'is_bot')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_is_bot {
+                    tx.execute_batch(sql)?;
+                }
             } else {
                 tx.execute_batch(sql)?;
             }
@@ -757,5 +767,10 @@ CREATE INDEX IF NOT EXISTS idx_pending_dm_created ON pending_dm_messages(channel
 // ── Migration 0024: Channel read state & mention counts ──────────────────────
 const MIGRATION_0024: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_channels_unread ON channels(unread_count, mention_count) WHERE unread_count > 0 OR mention_count > 0;
+"#;
+
+// ── Migration 0025: Persistent bot flag on user_profiles ─────────────────────
+const MIGRATION_0025: &str = r#"
+ALTER TABLE user_profiles ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;
 "#;
 

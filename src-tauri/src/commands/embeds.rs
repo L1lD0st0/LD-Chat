@@ -290,12 +290,14 @@ fn utf8_prefix(value: &str, max: usize) -> &str {
     &value[..end]
 }
 
+const OG_CHAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 async fn og_direct(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
     let mut response = client.get(url)
         .header("Accept-Language", "tr-TR,tr;q=0.9,en;q=0.8")
         .header("Accept", "text/html,application/xhtml+xml")
         .header("User-Agent", "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)")
-        .timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(4))
         .send().await.ok()?;
     if !response.status().is_success() { return None; }
     let html_owned = read_bounded_utf8(&mut response, MAX_OG_BYTES).await?;
@@ -325,14 +327,22 @@ async fn og_direct(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
 }
 
 async fn og_fetch(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
-    if let Some(card) = og_direct(client, url).await { return Some(card); }
-    preview_server(client, url).await
+    tokio::time::timeout(OG_CHAIN_TIMEOUT, async {
+        if let Some(card) = og_direct(client, url).await {
+            return Some(card);
+        }
+        preview_server(client, url).await
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn preview_server(client: &reqwest::Client, url: &str) -> Option<EmbedResult> {
     let response = client
         .post("https://translate.ttmadethat.shop/api/preview-og")
         .header("X-LD-Scan-Key", SCAN_KEY)
+        .timeout(Duration::from_secs(5))
         .json(&serde_json::json!({ "url": url }))
         .send()
         .await
@@ -591,12 +601,21 @@ async fn try_known(client: &reqwest::Client, url: &Url) -> Option<EmbedResult> {
     if host == "x.com" || host.ends_with("twitter.com") { return fetch_x(client, url).await; }
     if host.ends_with("tiktok.com") { return fetch_tiktok(client, url).await; }
     if host.ends_with("instagram.com") {
-        if let Some(og) = og_fetch(client, url.as_str()).await { return Some(og); }
-        for mirror in ["https://ddinstagram.com", "https://kkinstagram.com"] {
-            let alt = format!("{mirror}{}", url.path());
-            if let Some(og) = og_fetch(client, &alt).await { return Some(og); }
-        }
-        return None;
+        return tokio::time::timeout(OG_CHAIN_TIMEOUT, async {
+            if let Some(og) = og_fetch(client, url.as_str()).await {
+                return Some(og);
+            }
+            for mirror in ["https://ddinstagram.com", "https://kkinstagram.com"] {
+                let alt = format!("{mirror}{}", url.path());
+                if let Some(og) = og_fetch(client, &alt).await {
+                    return Some(og);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
     }
     if host.ends_with("reddit.com") || host == "redd.it" || host.ends_with("v.redd.it") { return fetch_reddit(client, url).await; }
     if host == "github.com" || host == "gitlab.com" { return fetch_github(client, url).await; }

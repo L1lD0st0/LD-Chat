@@ -166,6 +166,40 @@ function normalizeDmChannels(existing: Channel[], channels: Channel[]): Channel[
     });
 }
 
+function sameStringArray(a: string[], b: string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function sameSpaceList(a: Space[], b: Space[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.iconHash !== y.iconHash ||
+      x.ownerId !== y.ownerId ||
+      x.memberCount !== y.memberCount ||
+      x.isOwner !== y.isOwner ||
+      (x.bannerHash ?? null) !== (y.bannerHash ?? null) ||
+      (x.description ?? null) !== (y.description ?? null) ||
+      (x.customLink ?? null) !== (y.customLink ?? null) ||
+      !sameStringArray(x.myRoles, y.myRoles)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function createSpaceStore() {
   const { subscribe, update, set } = writable<SpaceState>({
     spaces: [],
@@ -183,20 +217,30 @@ function createSpaceStore() {
     async loadSpaces() {
       if (loadSpacesInFlight) return loadSpacesInFlight;
       loadSpacesInFlight = (async () => {
-        update(s => ({ ...s, loading: true }));
+        const initial = get({ subscribe });
+        if (initial.spaces.length === 0 && !initial.loading) {
+          update(s => (s.loading ? s : { ...s, loading: true }));
+        }
         try {
           const spaces = await spaceApi.list();
-          update(s => ({
-            ...s,
-            loading: false,
-            spaces: spaces.map((sp) => ({
-              ...sp,
-              bannerHash: sp.bannerHash ?? null,
-              iconHash: sp.iconHash ?? null,
-            })),
+          const nextSpaces = spaces.map((sp) => ({
+            ...sp,
+            bannerHash: sp.bannerHash ?? null,
+            iconHash: sp.iconHash ?? null,
           }));
+          const current = get({ subscribe });
+          if (!current.loading && sameSpaceList(current.spaces, nextSpaces)) {
+            return;
+          }
+          update(s =>
+            !s.loading && sameSpaceList(s.spaces, nextSpaces)
+              ? s
+              : { ...s, loading: false, spaces: nextSpaces },
+          );
         } catch {
-          update(s => ({ ...s, loading: false }));
+          if (get({ subscribe }).loading) {
+            update(s => ({ ...s, loading: false }));
+          }
         } finally {
           loadSpacesInFlight = null;
         }

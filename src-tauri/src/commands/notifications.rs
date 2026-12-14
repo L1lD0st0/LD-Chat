@@ -474,8 +474,32 @@ pub async fn refresh_tray_badge_inner(state: &AppState) {
     }
 }
 
+async fn retry_async_backoff<T, E, F, Fut>(backoff_ms: &[u64], mut op: F) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let Some(&delay_ms) = backoff_ms.get(attempt) else {
+                    return Err(err);
+                };
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+        }
+    }
+}
+
 pub async fn handle_realtime_message_insert(state: &AppState, channel_id: &str) {
-    match super::messages::sync_messages_inner(state, channel_id).await {
+    match retry_async_backoff(&[500, 1500], || {
+        super::messages::sync_messages_inner(state, channel_id)
+    })
+    .await
+    {
         Ok(outcome) => {
             if !outcome.messages.is_empty() {
                 let _ = state.app.emit(
@@ -497,7 +521,14 @@ pub async fn handle_realtime_message_insert(state: &AppState, channel_id: &str) 
             .await;
         }
         Err(e) => {
-            debug!("Realtime message sync failed for channel {}: {}", channel_id, e);
+            debug!(
+                "Realtime message sync failed after retries for channel {}: {}",
+                channel_id, e
+            );
+            let _ = state.app.emit(
+                "veilanon:realtime-channel-refresh",
+                serde_json::json!({ "channel_id": channel_id }),
+            );
         }
     }
 }
@@ -1131,5 +1162,33 @@ mod tests {
         );
         assert!(dm_decision.count_unread);
         assert!(dm_decision.notify_os, "mention_only still permits DMs");
+    }
+
+    #[tokio::test]
+    async fn retry_async_backoff_recovers_after_transient_failures_and_gives_up_cleanly() {
+        let mut attempts = 0usize;
+        let ok = retry_async_backoff(&[1, 1], || {
+            attempts += 1;
+            let n = attempts;
+            async move {
+                if n < 3 {
+                    Err("transient")
+                } else {
+                    Ok("synced")
+                }
+            }
+        })
+        .await;
+        assert_eq!(ok, Ok("synced"));
+        assert_eq!(attempts, 3);
+
+        let mut fail_attempts = 0usize;
+        let failed: Result<(), &'static str> = retry_async_backoff(&[1, 1], || {
+            fail_attempts += 1;
+            async move { Err("still offline") }
+        })
+        .await;
+        assert_eq!(failed, Err("still offline"));
+        assert_eq!(fail_attempts, 3);
     }
 }
