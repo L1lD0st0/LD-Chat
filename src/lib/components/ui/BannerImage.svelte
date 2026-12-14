@@ -20,12 +20,15 @@
 
   export function removeBannerCache(hash: string | null | undefined) {
     if (hash) {
-      bannerMemoryCache.delete(hash.trim());
+      const key = hash.trim();
+      bannerMemoryCache.delete(key);
+      failedPublicHashes.delete(key);
     }
   }
 
   export function clearBannerCache() {
     bannerMemoryCache.clear();
+    failedPublicHashes.clear();
   }
 </script>
 
@@ -33,6 +36,13 @@
   import { identityApi } from '$lib/api/tauri';
   import { invoke } from '@tauri-apps/api/core';
   import { getGiphyStillUrl, isAnimatedGifUrl } from '$lib/utils/giphy';
+  import {
+    isDirectBannerUrl,
+    normalizeBannerHash,
+    resolveBannerErrorRecovery,
+    resolveBannerSource,
+    type BannerResolverDeps,
+  } from '$lib/utils/bannerResolver';
 
   let {
     hash = null,
@@ -53,7 +63,10 @@
   let imgBroken = $state(false);
   let lastGoodSrc = $state<string | null>(null);
   let decodeRetried = $state(false);
-  let lastHash = $state<string | null>(null);
+  // Non-reactive tracker so reading/updating `lastHash` inside `$effect` never
+  // turns `$effect` into a self-retriggering loop that cancels in-flight loads.
+  let lastHash: string | null = null;
+  let loadedForCurrentHash = false;
   let hoverAnimated = $state(false);
 
   const stillSrc = $derived(resolvedSrc ? getGiphyStillUrl(resolvedSrc) : null);
@@ -64,59 +77,45 @@
   const displaySrc = $derived(imgBroken && lastGoodSrc ? lastGoodSrc : baseSrc);
   const showHoverAnimated = $derived(!animate && isAnimated && hoverAnimated && !!resolvedSrc && resolvedSrc !== displaySrc);
 
-  /** Current image failed to decode: try the backend public URL once if not
-   *  already failed for this hash, otherwise fall back to lastGoodSrc. */
-  function tryPublicBanner(hash: string, onDone: (ok: boolean) => void): void {
-    if (failedPublicHashes.has(hash)) {
-      onDone(false);
-      return;
-    }
-    console.warn('[BannerImage] IPC çözümlemesi başarısız, public URL denenecek:', hash);
-    invoke<string>('banner_public_url', { hash })
-      .then((url) => {
-        if (!url || failedPublicHashes.has(hash) || hash !== lastHash || url === resolvedSrc) {
-          onDone(false);
-          return;
-        }
-        console.info('[BannerImage] public banner URL:', url);
-        resolvedSrc = url;
-        imgBroken = false;
-        onDone(true);
-      })
-      .catch((error) => {
-        failedPublicHashes.add(hash);
-        console.warn('[BannerImage] public banner URL alınamadı:', hash, error);
-        onDone(false);
-      });
-  }
+  const bannerResolverDeps: BannerResolverDeps = {
+    getCached: (key) => bannerMemoryCache.get(key),
+    setCached: cacheBanner,
+    deleteCached: (key) => bannerMemoryCache.delete(key),
+    isPublicFailed: (key) => failedPublicHashes.has(key),
+    markPublicFailed: (key) => failedPublicHashes.add(key),
+    getAvatar: (key, refresh) => identityApi.getAvatar(key, refresh),
+    getPublicUrl: (key) => invoke<string>('banner_public_url', { hash: key }),
+  };
 
   function handleImgError() {
-    const hash = lastHash;
-    if (hash && resolvedSrc && /^https?:\/\//i.test(resolvedSrc)) {
-      failedPublicHashes.add(hash);
-    }
-    if (hash && !decodeRetried) {
-      decodeRetried = true;
-      bannerMemoryCache.delete(hash);
-      identityApi.getAvatar(hash, true).then((dataUrl) => {
-        if (!dataUrl || hash !== lastHash) return;
-        cacheBanner(hash, dataUrl);
-        resolvedSrc = dataUrl;
-        imgBroken = false;
-      }).catch(() => {
-        if (hash && hash === lastHash && !failedPublicHashes.has(hash)) {
-          tryPublicBanner(hash, (ok) => { if (!ok) imgBroken = true; });
-        } else {
-          imgBroken = true;
-        }
-      });
+    const errorHash = lastHash;
+    const failedSrc = resolvedSrc;
+    if (!errorHash) {
+      imgBroken = true;
       return;
     }
-    imgBroken = true;
+    const wasRetried = decodeRetried;
+    decodeRetried = true;
+    loadedForCurrentHash = false;
+    void resolveBannerErrorRecovery(
+      errorHash,
+      failedSrc,
+      wasRetried,
+      bannerResolverDeps,
+      () => lastHash === errorHash
+    ).then((recovered) => {
+      if (lastHash !== errorHash) return;
+      if (recovered) {
+        resolvedSrc = recovered.src;
+        imgBroken = false;
+      } else {
+        imgBroken = true;
+      }
+    });
   }
 
   $effect(() => {
-    const cleanHash = (hash && typeof hash === 'string') ? hash.trim() : null;
+    const cleanHash = normalizeBannerHash(hash);
     if (cleanHash === lastHash) {
       return;
     }
@@ -124,14 +123,15 @@
     imgBroken = false;
     decodeRetried = false;
     hoverAnimated = false;
+    loadedForCurrentHash = false;
+    lastGoodSrc = null;
 
     if (!cleanHash) {
       resolvedSrc = null;
-      lastGoodSrc = null;
       return;
     }
 
-    if (cleanHash.startsWith('data:') || cleanHash.startsWith('http://') || cleanHash.startsWith('https://')) {
+    if (isDirectBannerUrl(cleanHash)) {
       resolvedSrc = cleanHash;
       return;
     }
@@ -142,45 +142,21 @@
       return;
     }
 
-    // Keep the current banner visible while fetching the new one — no flicker.
-    let cancelled = false;
-    let resolvedForHash = false;
-    // Public URL is only a slow/offline-IPC fallback (never pre-renders alongside IPC).
-    const publicFallback = setTimeout(() => {
-      if (cancelled || resolvedForHash || failedPublicHashes.has(cleanHash)) return;
-      tryPublicBanner(cleanHash, (ok) => {
-        if (ok) resolvedForHash = true;
-      });
-    }, 2000);
-    const load = (attempt: number) => {
-      identityApi.getAvatar(cleanHash, attempt > 0).then((dataUrl) => {
-        if (cancelled || !dataUrl) return;
-        cacheBanner(cleanHash, dataUrl);
-        if (!resolvedForHash || imgBroken) {
-          resolvedSrc = dataUrl;
-          imgBroken = false;
-        }
-        resolvedForHash = true;
-      }).catch((error) => {
-        if (cancelled) return;
-        // Transient IPC/network/file error: keep the hash and the previous
-        // image, retry once. It must never clear the banner or its cache.
-        if (attempt === 0) {
-          setTimeout(() => { if (!cancelled) load(1); }, 800);
-        } else {
-          console.warn('[banner] could not resolve banner hash', cleanHash, error);
-          tryPublicBanner(cleanHash, (ok) => {
-            if (ok) {
-              resolvedForHash = true;
-            } else {
-              imgBroken = true;
-            }
-          });
-        }
-      });
-    };
-    load(0);
-    return () => { cancelled = true; clearTimeout(publicFallback); };
+    resolvedSrc = null;
+    const handle = resolveBannerSource(cleanHash, bannerResolverDeps, {
+      onSrc(src) {
+        if (lastHash !== cleanHash) return;
+        resolvedSrc = src;
+        imgBroken = false;
+      },
+      onBroken() {
+        if (lastHash !== cleanHash) return;
+        imgBroken = true;
+      },
+      hasLoaded: () => loadedForCurrentHash,
+      isBroken: () => imgBroken,
+    });
+    return () => handle.cancel();
   });
 </script>
 
@@ -197,7 +173,12 @@
       {alt}
       loading="eager"
       class="veil-banner-img loaded"
-      onload={() => { if (!imgBroken) lastGoodSrc = displaySrc; }}
+      onload={() => {
+        if (!imgBroken) {
+          loadedForCurrentHash = true;
+          lastGoodSrc = displaySrc;
+        }
+      }}
       onerror={handleImgError}
     />
     {#if showHoverAnimated}
