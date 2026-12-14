@@ -18,6 +18,7 @@ import { clearBannerCache } from '$lib/components/ui/BannerImage.svelte';
 import { clearAllRecentMedia } from '$lib/utils/recentMedia';
 import { resetActivityStore } from './activity';
 import { clearMediaBlobCache } from './mediaBlobCache';
+import { clearMemberListCache } from './memberListCache';
 
 export type { IdentityInfo };
 
@@ -80,6 +81,7 @@ function resetAllStores() {
   clearAllRecentMedia();
   resetActivityStore();
   clearMediaBlobCache();
+  clearMemberListCache();
   uiStore.navigate(null, null);
   uiStore.closeModal();
   uiStore.resetThemeToDefault();

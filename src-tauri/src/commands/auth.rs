@@ -2120,14 +2120,14 @@ where
 {
     ensure_supabase_session(state).await;
     let first = {
-        let network = state.network.read().await;
-        network.api.select::<T>(table, filter, order, limit).await
+        let api = state.network.read().await.api_snapshot();
+        api.select::<T>(table, filter, order, limit).await
     };
     match first {
         Err(VeilError::Unauthenticated | VeilError::PermissionDenied) => {
             if force_refresh_supabase_session(state).await {
-                let network = state.network.read().await;
-                network.api.select::<T>(table, filter, order, limit).await
+                let api = state.network.read().await.api_snapshot();
+                api.select::<T>(table, filter, order, limit).await
             } else {
                 first
             }

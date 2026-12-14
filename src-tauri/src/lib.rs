@@ -589,6 +589,8 @@ pub fn run() {
             spaces::invites_revoke,
             spaces::invites_redeem,
             spaces::members_list,
+            spaces::members_list_local,
+            spaces::roles_list_local,
             spaces::members_update,
             spaces::spaces_kick_member,
             spaces::spaces_ban_member,

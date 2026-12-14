@@ -2050,6 +2050,19 @@ pub async fn roles_list(space_id: String, state: State<'_, AppState>) -> Result<
     Ok(rows.iter().map(to_role_info).collect())
 }
 
+/// Fast SQLite-only read of cached roles for instant member-list rendering.
+#[tauri::command]
+pub async fn roles_list_local(
+    space_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<RoleInfo>, VeilError> {
+    state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let space_id = parse_space_id(&space_id)?;
+    let db = state.db.read().await;
+    let rows = db.list_roles(&space_id)?;
+    Ok(rows.iter().map(to_role_info).collect())
+}
+
 #[tauri::command]
 pub async fn roles_create(
     input: RoleCreateInput,
@@ -3179,19 +3192,31 @@ async fn fetch_bot_user_rows(state: &AppState, bot_ids: &[Uuid]) -> Vec<serde_js
 /// Role ids held by the bots, from `role_members` rows (`None` = the read
 /// failed, so local role ids must be left alone rather than cleared). Bots get
 /// roles through the bot API's MANAGE_ROLES path, so this is usually empty.
-async fn fetch_bot_role_ids(
+fn parse_bot_role_map(rows: Vec<serde_json::Value>) -> Vec<(Uuid, Vec<Uuid>)> {
+    let mut by_user: std::collections::HashMap<Uuid, Vec<Uuid>> = std::collections::HashMap::new();
+    for row in rows {
+        let rid = row
+            .get("role_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let uid = row
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        if let (Some(rid), Some(uid)) = (rid, uid) {
+            by_user.entry(uid).or_default().push(rid);
+        }
+    }
+    by_user.into_iter().collect()
+}
+
+/// Look up which roles each installed bot holds inside `space_role_ids`.
+/// Returns `None` if `role_members` query failed so callers leave cached role ids intact.
+async fn fetch_bot_role_ids_for_roles(
     state: &AppState,
-    space_id: &Uuid,
+    space_role_ids: &[String],
     bot_ids: &[Uuid],
 ) -> Option<Vec<(Uuid, Vec<Uuid>)>> {
-    let space_role_ids: Vec<String> = {
-        let db = state.db.read().await;
-        db.list_roles(space_id)
-            .unwrap_or_default()
-            .iter()
-            .map(|role| role.id.to_string())
-            .collect()
-    };
     if space_role_ids.is_empty() || bot_ids.is_empty() {
         return Some(Vec::new());
     }
@@ -3213,22 +3238,7 @@ async fn fetch_bot_role_ids(
     )
     .await
     .ok()?;
-
-    let mut by_user: std::collections::HashMap<Uuid, Vec<Uuid>> = std::collections::HashMap::new();
-    for row in rows {
-        let rid = row
-            .get("role_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok());
-        let uid = row
-            .get("user_id")
-            .and_then(|v| v.as_str())
-            .and_then(|s| Uuid::parse_str(s).ok());
-        if let (Some(rid), Some(uid)) = (rid, uid) {
-            by_user.entry(uid).or_default().push(rid);
-        }
-    }
-    Some(by_user.into_iter().collect())
+    Some(parse_bot_role_map(rows))
 }
 
 /// Distinct bot user ids from `server_bots` rows, independent of whether the
@@ -3255,17 +3265,16 @@ fn bot_install_ids(rows: &[serde_json::Value]) -> Vec<Uuid> {
 /// can never contain a bot. Here the install becomes a normal local member:
 /// cached profile (`is_bot`, description), `space_members` row, roles and an
 /// always-online presence, so every later local/offline read lists it too.
-async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
-    let Some(install_rows) = select_bot_install_rows(state, space_id).await else {
-        // Control plane unreachable: keep the state the last successful sync
-        // persisted — the offline path still lists those bots.
-        return;
-    };
-
-    let installed = bot_install_ids(&install_rows);
-
-    let user_rows = fetch_bot_user_rows(state, &installed).await;
-    for u in &user_rows {
+/// Mirror fetched bot `users`, optional role ids, and retired installs into SQLite.
+fn apply_bot_sync_to_db(
+    db: &crate::db::Database,
+    space_id: &Uuid,
+    installed: &[Uuid],
+    user_rows: &[serde_json::Value],
+    bot_roles: Option<Vec<(Uuid, Vec<Uuid>)>>,
+    retire_missing: bool,
+) {
+    for u in user_rows {
         let Some(uid) = u
             .get("id")
             .and_then(|v| v.as_str())
@@ -3283,7 +3292,6 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        // A bot user may be provisioned with blank names; never abort the row.
         let username = if username.is_empty() {
             format!("bot-{}", &uid.to_string()[..8])
         } else {
@@ -3298,18 +3306,14 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
             .get("avatar_hash")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
-        // Prefer the bot-specific description, then a normal bio.
         let description = u
             .get("bot_description")
             .and_then(|v| v.as_str())
             .or_else(|| u.get("bio").and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty());
 
-        let db = state.db.read().await;
         let _ = db.upsert_bot_profile(&uid, &username, &display_name, avatar_hash, description);
         let _ = db.add_space_member(space_id, &uid);
-        // Bots are always online. This is a cached status only: no presence
-        // heartbeat or broadcast is faked for them.
         let _ = db.update_presence(&uid, "online");
     }
 
@@ -3321,11 +3325,7 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
     }
 
     if !installed.is_empty() && !user_rows.is_empty() {
-        // Role ids are optional. `Some` means the read succeeded, so a bot whose
-        // roles were removed on the control plane is reset instead of keeping
-        // the stale ids; `None` leaves local role ids untouched. Only bots whose
-        // profile was actually mirrored take part — no profile-less member rows.
-        if let Some(bot_roles) = fetch_bot_role_ids(state, space_id, &installed).await {
+        if let Some(bot_roles) = bot_roles {
             let by_user: std::collections::HashMap<Uuid, Vec<Uuid>> = bot_roles.into_iter().collect();
             let mirrored: Vec<Uuid> = user_rows
                 .iter()
@@ -3335,7 +3335,6 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
                         .and_then(|s| Uuid::parse_str(s).ok())
                 })
                 .collect();
-            let db = state.db.read().await;
             for bot_id in installed.iter().filter(|id| mirrored.contains(id)) {
                 let role_ids = by_user.get(bot_id).cloned().unwrap_or_default();
                 let _ = db.update_space_member_roles(space_id, bot_id, &role_ids);
@@ -3343,11 +3342,7 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
         }
     }
 
-    // Retire local bots whose install was removed on the control plane. Reaching
-    // this point means the install list was read successfully — an empty list is
-    // authoritative too, so the last uninstalled bot disappears as well.
-    {
-        let db = state.db.read().await;
+    if retire_missing {
         for uid in db.list_space_bot_member_ids(space_id).unwrap_or_default() {
             if !installed.contains(&uid) {
                 let _ = db.remove_space_member(space_id, &uid);
@@ -3356,26 +3351,66 @@ async fn sync_space_bots(state: &AppState, space_id: &Uuid) {
     }
 }
 
+fn deduped_member_infos(
+    db: &crate::db::Database,
+    space_id: &Uuid,
+) -> VeilResult<Vec<MemberInfo>> {
+    let rows = db.list_space_members(space_id)?;
+    let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let members = rows
+        .iter()
+        .filter(|row| seen.insert(row.user_id))
+        .map(to_member_info)
+        .collect();
+    Ok(members)
+}
+
+/// Fast SQLite-only read of cached server members so UI renders immediately on channel/server switch.
+#[tauri::command]
+pub async fn members_list_local(
+    space_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<MemberInfo>, VeilError> {
+    state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let space_id = parse_space_id(&space_id)?;
+    let db = state.db.read().await;
+    deduped_member_infos(&db, &space_id)
+}
+
 #[tauri::command]
 pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Result<Vec<MemberInfo>, VeilError> {
     state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&space_id)?;
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let filter = format!("space_id=eq.{}&select=user_id,timeout_until", space_id);
-        if let Ok(memberships) = super::auth::select_authenticated::<serde_json::Value>(
-            &state,
-            "memberships",
-            &filter,
-            None,
-            Some(200),
-        )
-        .await
-        {
-            let now = chrono::Utc::now().timestamp();
-            let mut timeout_updates: Vec<(Uuid, Option<i64>)> = Vec::new();
-            let mut user_ids: Vec<String> = Vec::new();
-            for m in &memberships {
+        let app_state = state.inner();
+        let memberships_filter = format!("space_id=eq.{}&select=user_id,timeout_until", space_id);
+        let roles_filter = format!("space_id=eq.{}&select=id,space_id,name,color,permissions,position", space_id);
+
+        // Round 1: fetch memberships, roles, and bot installs concurrently.
+        let (memberships_res, roles_res, bot_installs_opt) = tokio::join!(
+            super::auth::select_authenticated::<serde_json::Value>(
+                app_state,
+                "memberships",
+                &memberships_filter,
+                None,
+                Some(200),
+            ),
+            super::auth::select_authenticated::<serde_json::Value>(
+                app_state,
+                "roles",
+                &roles_filter,
+                Some("position.asc"),
+                Some(100),
+            ),
+            select_bot_install_rows(app_state, &space_id),
+        );
+
+        let now = chrono::Utc::now().timestamp();
+        let mut user_ids: Vec<String> = Vec::new();
+        let mut timeout_updates: Vec<(Uuid, Option<i64>)> = Vec::new();
+        if let Ok(memberships) = &memberships_res {
+            for m in memberships {
                 if let Some(uid_str) = m.get("user_id").and_then(|v| v.as_str()) {
                     user_ids.push(uid_str.to_string());
                     if let Ok(uid) = Uuid::parse_str(uid_str) {
@@ -3388,19 +3423,57 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                     }
                 }
             }
-            if !timeout_updates.is_empty() {
-                let db = state.db.read().await;
-                for (uid, until_ts) in timeout_updates {
-                    let _ = db.set_member_timeout(&space_id, &uid, until_ts);
-                }
-            }
             user_ids.sort();
             user_ids.dedup();
+        }
 
-            if !user_ids.is_empty() {
-                let users_filter_full = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient", user_ids.join(","));
-                let users_res = match super::auth::select_authenticated::<serde_json::Value>(
-                    &state,
+        // Persist Round 1 roles & timeouts and collect up-to-date role IDs before Round 2.
+        let space_role_ids: Vec<String> = {
+            let db = state.db.read().await;
+            if let Ok(remote_roles) = roles_res {
+                for r in remote_roles {
+                    if let (Some(id_str), Some(name)) = (
+                        r.get("id").and_then(|v| v.as_str()),
+                        r.get("name").and_then(|v| v.as_str()),
+                    ) {
+                        if let Ok(id) = Uuid::parse_str(id_str) {
+                            let color = r.get("color").and_then(|v| v.as_str());
+                            let position = r.get("position").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                            let perms = permissions_from_value(
+                                r.get("permissions").unwrap_or(&serde_json::Value::Null),
+                            );
+                            let _ = db.upsert_role(&id, &space_id, name, color, &perms, position);
+                        }
+                    }
+                }
+            }
+            for (uid, until_ts) in timeout_updates {
+                let _ = db.set_member_timeout(&space_id, &uid, until_ts);
+            }
+            db.list_roles(&space_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.id.to_string())
+                .collect()
+        };
+
+        let installed_bots: Vec<Uuid> = bot_installs_opt
+            .as_deref()
+            .map(bot_install_ids)
+            .unwrap_or_default();
+
+        // Round 2: fetch users, role_members, presence, bot users, and bot roles concurrently.
+        let (users_res, role_members_res, presences_res, bot_user_rows, bot_roles_opt) = tokio::join!(
+            async {
+                if user_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let users_filter_full = format!(
+                    "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient",
+                    user_ids.join(",")
+                );
+                match super::auth::select_authenticated::<serde_json::Value>(
+                    app_state,
                     "users",
                     &users_filter_full,
                     None,
@@ -3410,9 +3483,12 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                 {
                     Ok(rows) => Ok(rows),
                     Err(_) => {
-                        let users_filter_fallback = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status", user_ids.join(","));
+                        let users_filter_fallback = format!(
+                            "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status",
+                            user_ids.join(",")
+                        );
                         super::auth::select_authenticated::<serde_json::Value>(
-                            &state,
+                            app_state,
                             "users",
                             &users_filter_fallback,
                             None,
@@ -3420,166 +3496,174 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                         )
                         .await
                     }
-                };
-                if let Ok(users) = users_res
-                {
-                    let db = state.db.read().await;
-                    for u in users {
-                        if let (Some(uid_str), Some(uname), Some(disp)) = (
-                            u.get("id").and_then(|v| v.as_str()),
-                            u.get("username").and_then(|v| v.as_str()),
-                            u.get("display_name").and_then(|v| v.as_str()),
-                        ) {
-                            if let Ok(uid) = Uuid::parse_str(uid_str) {
-                                let av = u.get("avatar_hash").and_then(|v| v.as_str());
-                                let banner = u.get("banner_hash").and_then(|v| v.as_str());
-                                let bio = u.get("bio").and_then(|v| v.as_str());
-                                let status = u.get("custom_status").and_then(|v| v.as_str());
-                                let _ = db.upsert_profile(&uid, uname, disp, av, None, None, banner, bio, status);
-                                if u.get("profile_gradient").is_some() {
-                                    let grad = u
-                                        .get("profile_gradient")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.is_empty() && *s != "none");
-                                    let _ = db.set_user_profile_gradient(&uid, grad);
-                                }
-                                let _ = db.add_space_member(&space_id, &uid);
-                            }
-                        }
-                    }
                 }
-
-                // 1. First sync roles for this space so space_role_ids is populated
-                let roles_filter = format!("space_id=eq.{}&select=id,space_id,name,color,permissions,position", space_id);
-                if let Ok(remote_roles) = super::auth::select_authenticated::<serde_json::Value>(
-                    &state,
-                    "roles",
-                    &roles_filter,
-                    Some("position.asc"),
-                    Some(100),
+            },
+            async {
+                if user_ids.is_empty() || space_role_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let role_members_filter = format!("role_id=in.({})", space_role_ids.join(","));
+                super::auth::select_authenticated::<serde_json::Value>(
+                    app_state,
+                    "role_members",
+                    &role_members_filter,
+                    None,
+                    Some(500),
                 )
                 .await
-                {
-                    let db = state.db.read().await;
-                    for r in remote_roles {
-                        if let (Some(id_str), Some(name)) = (r.get("id").and_then(|v| v.as_str()), r.get("name").and_then(|v| v.as_str())) {
-                            if let Ok(id) = Uuid::parse_str(id_str) {
-                                let color = r.get("color").and_then(|v| v.as_str());
-                                let position = r.get("position").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                                let perms = permissions_from_value(
-                                    r.get("permissions").unwrap_or(&serde_json::Value::Null),
-                                );
-                                let _ = db.upsert_role(&id, &space_id, name, color, &perms, position);
-                            }
-                        }
-                    }
+            },
+            async {
+                if user_ids.is_empty() {
+                    return Ok(Vec::new());
                 }
-
-                let space_roles = {
-                    let db = state.db.read().await;
-                    db.list_roles(&space_id).unwrap_or_default()
-                };
-                let space_role_ids: Vec<String> = space_roles.iter().map(|r| r.id.to_string()).collect();
-                if !space_role_ids.is_empty() {
-                    let role_members_filter = format!("role_id=in.({})", space_role_ids.join(","));
-                    if let Ok(rm_rows) = super::auth::select_authenticated::<serde_json::Value>(
-                        &state,
-                        "role_members",
-                        &role_members_filter,
-                        None,
-                        Some(500),
-                    )
-                    .await
-                    {
-                        let mut user_roles_map: std::collections::HashMap<Uuid, Vec<Uuid>> = std::collections::HashMap::new();
-                        for uid_str in &user_ids {
-                            if let Ok(uid) = Uuid::parse_str(uid_str) {
-                                user_roles_map.insert(uid, Vec::new());
-                            }
-                        }
-                        for rm in rm_rows {
-                            if let (Some(rid_str), Some(uid_str)) = (
-                                rm.get("role_id").and_then(|v| v.as_str()),
-                                rm.get("user_id").and_then(|v| v.as_str()),
-                            ) {
-                                if let (Ok(rid), Ok(uid)) = (Uuid::parse_str(rid_str), Uuid::parse_str(uid_str)) {
-                                    user_roles_map.entry(uid).or_default().push(rid);
-                                }
-                            }
-                        }
-                        let db = state.db.read().await;
-                        let modified = state.role_members_modified.read().await;
-                        for (uid, rids) in user_roles_map {
-                            let key = format!("{}:{}", space_id, uid);
-                            if let Some(last_mod) = modified.get(&key) {
-                                if last_mod.elapsed().as_secs() < 5 {
-                                    continue;
-                                }
-                            }
-                            let _ = db.update_space_member_roles(&space_id, &uid, &rids);
-                        }
-                    }
-                }
-
-                let presence_filter = format!("user_id=in.({})&select=user_id,status,heartbeat_at,last_seen", user_ids.join(","));
-                if let Ok(presences) = super::auth::select_authenticated::<serde_json::Value>(
-                    &state,
+                let presence_filter = format!(
+                    "user_id=in.({})&select=user_id,status,heartbeat_at,last_seen",
+                    user_ids.join(",")
+                );
+                super::auth::select_authenticated::<serde_json::Value>(
+                    app_state,
                     "presence",
                     &presence_filter,
                     None,
                     Some(200),
                 )
                 .await
-                {
-                    let db = state.db.read().await;
-                    let now = chrono::Utc::now();
-                    for p in presences {
-                        if let Some(uid_str) = p.get("user_id").and_then(|v| v.as_str()) {
-                            if let Ok(uid) = Uuid::parse_str(uid_str) {
-                                let mut status_str = p.get("status").and_then(|v| v.as_str()).unwrap_or("offline");
-                                if status_str != "offline" && status_str != "invisible" {
-                                    let hb_str = p.get("heartbeat_at").or_else(|| p.get("last_seen")).and_then(|v| v.as_str()).unwrap_or("");
-                                    if !hb_str.is_empty() {
-                                        if let Ok(hb_time) = chrono::DateTime::parse_from_rfc3339(hb_str) {
-                                            if (now - hb_time.with_timezone(&chrono::Utc)).num_seconds() > 90 {
-                                                status_str = "offline";
-                                            }
-                                        } else {
+            },
+            async {
+                if installed_bots.is_empty() {
+                    Vec::new()
+                } else {
+                    fetch_bot_user_rows(app_state, &installed_bots).await
+                }
+            },
+            async {
+                if installed_bots.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    fetch_bot_role_ids_for_roles(app_state, &space_role_ids, &installed_bots).await
+                }
+            }
+        );
+
+        let modified = state.role_members_modified.read().await;
+        let db = state.db.read().await;
+
+        if !user_ids.is_empty() {
+            if let Ok(users) = users_res {
+                for u in users {
+                    if let (Some(uid_str), Some(uname), Some(disp)) = (
+                        u.get("id").and_then(|v| v.as_str()),
+                        u.get("username").and_then(|v| v.as_str()),
+                        u.get("display_name").and_then(|v| v.as_str()),
+                    ) {
+                        if let Ok(uid) = Uuid::parse_str(uid_str) {
+                            let av = u.get("avatar_hash").and_then(|v| v.as_str());
+                            let banner = u.get("banner_hash").and_then(|v| v.as_str());
+                            let bio = u.get("bio").and_then(|v| v.as_str());
+                            let status = u.get("custom_status").and_then(|v| v.as_str());
+                            let _ = db.upsert_profile(&uid, uname, disp, av, None, None, banner, bio, status);
+                            if u.get("profile_gradient").is_some() {
+                                let grad = u
+                                    .get("profile_gradient")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty() && *s != "none");
+                                let _ = db.set_user_profile_gradient(&uid, grad);
+                            }
+                            let _ = db.add_space_member(&space_id, &uid);
+                        }
+                    }
+                }
+            }
+
+            if !space_role_ids.is_empty() {
+                if let Ok(rm_rows) = role_members_res {
+                    let mut user_roles_map: std::collections::HashMap<Uuid, Vec<Uuid>> =
+                        std::collections::HashMap::new();
+                    for uid_str in &user_ids {
+                        if let Ok(uid) = Uuid::parse_str(uid_str) {
+                            user_roles_map.insert(uid, Vec::new());
+                        }
+                    }
+                    for rm in rm_rows {
+                        if let (Some(rid_str), Some(uid_str)) = (
+                            rm.get("role_id").and_then(|v| v.as_str()),
+                            rm.get("user_id").and_then(|v| v.as_str()),
+                        ) {
+                            if let (Ok(rid), Ok(uid)) =
+                                (Uuid::parse_str(rid_str), Uuid::parse_str(uid_str))
+                            {
+                                user_roles_map.entry(uid).or_default().push(rid);
+                            }
+                        }
+                    }
+                    for (uid, rids) in user_roles_map {
+                        let key = format!("{}:{}", space_id, uid);
+                        if let Some(last_mod) = modified.get(&key) {
+                            if last_mod.elapsed().as_secs() < 5 {
+                                continue;
+                            }
+                        }
+                        let _ = db.update_space_member_roles(&space_id, &uid, &rids);
+                    }
+                }
+            }
+
+            if let Ok(presences) = presences_res {
+                let now_utc = chrono::Utc::now();
+                for p in presences {
+                    if let Some(uid_str) = p.get("user_id").and_then(|v| v.as_str()) {
+                        if let Ok(uid) = Uuid::parse_str(uid_str) {
+                            let mut status_str =
+                                p.get("status").and_then(|v| v.as_str()).unwrap_or("offline");
+                            if status_str != "offline" && status_str != "invisible" {
+                                let hb_str = p
+                                    .get("heartbeat_at")
+                                    .or_else(|| p.get("last_seen"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if !hb_str.is_empty() {
+                                    if let Ok(hb_time) =
+                                        chrono::DateTime::parse_from_rfc3339(hb_str)
+                                    {
+                                        if (now_utc - hb_time.with_timezone(&chrono::Utc))
+                                            .num_seconds()
+                                            > 90
+                                        {
                                             status_str = "offline";
                                         }
                                     } else {
                                         status_str = "offline";
                                     }
-                                }
-                                if status_str == "invisible" {
+                                } else {
                                     status_str = "offline";
                                 }
-                                let _ = db.update_presence(&uid, status_str);
                             }
+                            if status_str == "invisible" {
+                                status_str = "offline";
+                            }
+                            let _ = db.update_presence(&uid, status_str);
                         }
                     }
                 }
             }
         }
-    }
 
-    // Bots are not in `memberships` (the bot-api invite only writes
-    // `server_bots`), so they are unioned in separately and mirrored locally.
-    if config::configured("VEILANON_SUPABASE_URL") {
-        sync_space_bots(&state, &space_id).await;
+        if bot_installs_opt.is_some() {
+            apply_bot_sync_to_db(
+                &db,
+                &space_id,
+                &installed_bots,
+                &bot_user_rows,
+                bot_roles_opt,
+                true,
+            );
+        }
+
+        return deduped_member_infos(&db, &space_id);
     }
 
     let db = state.db.read().await;
-    let rows = db.list_space_members(&space_id)?;
-    // One logical user may hold both a membership row and a bot install; the
-    // primary key already prevents that, but the emitted list is deduped anyway.
-    let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    let members = rows
-        .iter()
-        .filter(|row| seen.insert(row.user_id))
-        .map(to_member_info)
-        .collect();
-    Ok(members)
+    deduped_member_infos(&db, &space_id)
 }
 
 #[tauri::command]
@@ -4271,6 +4355,63 @@ mod tests {
         let duplicate = serde_json::json!({ "bot_user_id": bot_a.to_string() });
         assert_eq!(bot_install_ids(&[duplicate.clone(), duplicate]), vec![bot_a]);
         assert!(bot_install_ids(&[serde_json::json!({ "permissions": 1 })]).is_empty());
+    }
+
+    #[test]
+    fn deduped_member_infos_and_local_roles_read_sqlite_without_network() {
+        let tmp_path = std::env::temp_dir().join(format!("ldchat_spaces_test_{}.db", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp_path).expect("open test sqlite db");
+        db.run_migrations().expect("run migrations");
+
+        let owner_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let space_id = Uuid::new_v4();
+        let role_id = Uuid::new_v4();
+
+        db.upsert_profile(&owner_id, "owner", "Owner", None, None, None, None, None, None)
+            .expect("insert owner");
+        db.upsert_profile(&member_id, "alice", "Alice", None, None, None, None, None, None)
+            .expect("insert alice");
+        db.insert_space(&space_id, "Test Space", None, &owner_id)
+            .expect("insert space");
+        db.upsert_role(&role_id, &space_id, "Moderator", Some("#5865f2"), &Permissions::default(), 1)
+            .expect("insert role");
+        db.add_space_member(&space_id, &owner_id).expect("add owner member");
+        db.add_space_member(&space_id, &member_id).expect("add alice member");
+        db.update_space_member_roles(&space_id, &member_id, &[role_id])
+            .expect("assign role");
+        db.update_presence(&member_id, "online").expect("update presence");
+
+        let roles: Vec<RoleInfo> = db.list_roles(&space_id).expect("list roles").iter().map(to_role_info).collect();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].name, "Moderator");
+
+        let members = deduped_member_infos(&db, &space_id).expect("list local members");
+        assert_eq!(members.len(), 2);
+        let alice = members.iter().find(|m| m.user_id == member_id.to_string()).expect("alice found");
+        assert_eq!(alice.role_ids, vec![role_id.to_string()]);
+        assert_eq!(alice.online_status, "online");
+
+        drop(db);
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(tmp_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn parse_bot_role_map_groups_multiple_roles_per_bot() {
+        let bot_a = Uuid::new_v4();
+        let role_1 = Uuid::new_v4();
+        let role_2 = Uuid::new_v4();
+        let rows = vec![
+            serde_json::json!({ "role_id": role_1.to_string(), "user_id": bot_a.to_string() }),
+            serde_json::json!({ "role_id": role_2.to_string(), "user_id": bot_a.to_string() }),
+            serde_json::json!({ "role_id": "not-a-uuid", "user_id": bot_a.to_string() }),
+        ];
+        let parsed = parse_bot_role_map(rows);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, bot_a);
+        assert_eq!(parsed[0].1, vec![role_1, role_2]);
     }
 }
 

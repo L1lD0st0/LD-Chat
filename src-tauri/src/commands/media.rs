@@ -28,6 +28,8 @@ pub struct LiveKitTokenResponse {
     pub e2ee_scope: String,
     /// MLS export secret'inden türetilmiş oda anahtarı (yalnızca IPC, sunucu görmez).
     pub e2ee_key: Option<String>,
+    /// Current MLS epoch of `e2ee_key` (`0` for 1:1 DM calls or non-E2EE rooms).
+    pub mls_epoch: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,7 +79,7 @@ fn validate_channel_id(channel_id: &str) -> VeilResult<Uuid> {
 /// refresh retry on `401 Unauthenticated` (cold auto-unlock / 1h JWT expiry).
 /// Zero local secret-based token signing fallback exists in the client binary.
 async fn fetch_livekit_token_from_edge(
-    state: &State<'_, AppState>,
+    state: &AppState,
     channel_id: &str,
     accent_color: Option<String>,
 ) -> VeilResult<EdgeLiveKitTokenResponse> {
@@ -92,20 +94,16 @@ async fn fetch_livekit_token_from_edge(
     super::auth::ensure_supabase_session(state).await;
 
     let first = {
-        let network = state.network.read().await;
-        network
-            .api
-            .invoke_function::<EdgeLiveKitTokenResponse>("livekit-token", &payload)
+        let api = state.network.read().await.api_snapshot();
+        api.invoke_function::<EdgeLiveKitTokenResponse>("livekit-token", &payload)
             .await
     };
 
     let result = match first {
         Err(VeilError::Unauthenticated) => {
             if super::auth::force_refresh_supabase_session(state).await {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .invoke_function::<EdgeLiveKitTokenResponse>("livekit-token", &payload)
+                let api = state.network.read().await.api_snapshot();
+                api.invoke_function::<EdgeLiveKitTokenResponse>("livekit-token", &payload)
                     .await
             } else {
                 Err(VeilError::Unauthenticated)
@@ -184,12 +182,7 @@ pub async fn join_voice_channel(
     info!("Joining voice channel '{}' for user: {} ({})", input.channel_id, identity.username, identity.id);
 
     let accent_color = state.settings.read().await.accent_color.clone();
-    let edge = fetch_livekit_token_from_edge(&state, &input.channel_id, accent_color).await?;
-
-    // Kanala ait MLS/DM E2EE oturumu varsa (veya DM kanalıysa) oda anahtarı türet.
-    let mut is_e2ee = false;
-    let mut e2ee_scope = "transport-encrypted".to_string();
-    let mut e2ee_key = None;
+    // Kanala ait MLS/DM E2EE oturumu varsa (veya DM kanalıysa) token ile paralel olarak oda anahtarı türet.
     let (e2ee, is_dm_like): (i64, bool) = {
         let db = state.db.read().await;
         db.query_row(
@@ -199,15 +192,43 @@ pub async fn join_voice_channel(
         )
         .unwrap_or((1, true))
     };
-    if e2ee != 0 || is_dm_like {
-        if let Ok(Some(key)) = super::mls::mls_call_key(input.channel_id.clone(), state.clone()).await {
-            is_e2ee = true;
-            e2ee_scope = if is_dm_like {
-                "X25519 + HKDF DM media E2EE".to_string()
+    let needs_e2ee_key = e2ee != 0 || is_dm_like;
+    let app_state = state.inner();
+    let (edge_res, key_res) = tokio::join!(
+        fetch_livekit_token_from_edge(app_state, &input.channel_id, accent_color),
+        async {
+            if needs_e2ee_key {
+                super::mls::mls_call_key_with_epoch(&input.channel_id, app_state).await
             } else {
-                "MLS media E2EE (odadaki herkes için uçtan uca)".to_string()
-            };
-            e2ee_key = Some(key);
+                Ok(None)
+            }
+        }
+    );
+    let edge = edge_res?;
+
+    let mut is_e2ee = false;
+    let mut e2ee_scope = "transport-encrypted".to_string();
+    let mut e2ee_key = None;
+    let mut mls_epoch = 0u64;
+    if needs_e2ee_key {
+        match key_res {
+            Ok(Some((key, epoch))) => {
+                is_e2ee = true;
+                e2ee_scope = if is_dm_like {
+                    "X25519 + HKDF DM media E2EE".to_string()
+                } else {
+                    "MLS media E2EE (odadaki herkes için uçtan uca)".to_string()
+                };
+                e2ee_key = Some(key);
+                mls_epoch = epoch;
+            }
+            Ok(None) => {}
+            Err(VeilError::InvalidInput(msg)) if !is_dm_like && e2ee != 0 => {
+                return Err(VeilError::InvalidInput(msg));
+            }
+            Err(err) => {
+                tracing::warn!("Voice E2EE key derivation failed without handshake block: {:?}", err);
+            }
         }
     }
 
@@ -230,6 +251,7 @@ pub async fn join_voice_channel(
         is_e2ee,
         e2ee_scope,
         e2ee_key,
+        mls_epoch,
     })
 }
 
@@ -259,10 +281,6 @@ pub async fn get_livekit_token(
     ensure_voice_channel_access(&state, &input.channel_id, &identity.id).await?;
 
     let accent_color = state.settings.read().await.accent_color.clone();
-    let edge = fetch_livekit_token_from_edge(&state, &input.channel_id, accent_color).await?;
-
-    let mut is_e2ee = false;
-    let mut e2ee_key = None;
     let e2ee: i64 = {
         let db = state.db.read().await;
         db.query_row(
@@ -272,16 +290,31 @@ pub async fn get_livekit_token(
         )
         .unwrap_or(0)
     };
-    if e2ee != 0 {
-        if let Ok(Some(key)) = super::mls::mls_call_key(input.channel_id.clone(), state.clone()).await {
-            is_e2ee = true;
-            e2ee_key = Some(key);
+    let app_state = state.inner();
+    let (edge_res, key_res) = tokio::join!(
+        fetch_livekit_token_from_edge(app_state, &input.channel_id, accent_color),
+        async {
+            if e2ee != 0 {
+                super::mls::mls_call_key_with_epoch(&input.channel_id, app_state).await
+            } else {
+                Ok(None)
+            }
         }
+    );
+    let edge = edge_res?;
+
+    let mut is_e2ee = false;
+    let mut e2ee_key = None;
+    let mut mls_epoch = 0u64;
+    if let Ok(Some((key, epoch))) = key_res {
+        is_e2ee = true;
+        e2ee_key = Some(key);
+        mls_epoch = epoch;
     }
 
     // Ephemeral signal over realtime so non-connected users in the space can see who is in the voice channel
-    let network = state.network.read().await;
-    network.realtime.broadcast(serde_json::json!({
+    let realtime = state.network.read().await.realtime.clone();
+    realtime.broadcast(serde_json::json!({
         "type": "voice_presence",
         "action": "join",
         "channel_id": input.channel_id,
@@ -298,6 +331,7 @@ pub async fn get_livekit_token(
         is_e2ee,
         e2ee_scope: if is_e2ee { "MLS media E2EE".into() } else { "transport-encrypted".into() },
         e2ee_key,
+        mls_epoch,
     })
 }
 

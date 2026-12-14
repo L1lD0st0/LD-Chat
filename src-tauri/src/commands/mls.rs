@@ -3216,6 +3216,41 @@ pub async fn mls_consume_welcome(input: MlsJoinInput, state: State<'_, AppState>
     Ok(())
 }
 
+/// Derives the 32-byte LiveKit media E2EE key and returns `(base64_key, mls_epoch)`
+/// (`0` for 1:1 DM calls). Synchronizes Welcome/Commits once before exporting.
+pub(crate) async fn mls_call_key_with_epoch(
+    channel_id: &str,
+    state: &AppState,
+) -> Result<Option<(String, u64)>, VeilError> {
+    let identity = state
+        .get_or_restore_identity()
+        .await
+        .ok_or(VeilError::Unauthenticated)?;
+    let channel_uuid = parse_channel_id(channel_id)?;
+
+    // 1:1 DM calls derive a deterministic X25519+HKDF media key instead of group MLS.
+    if let Some(ctx) = resolve_channel_context(state, &channel_uuid).await? {
+        if is_direct_dm_type(&ctx.channel_type) {
+            return Ok(derive_dm_call_key(state, &channel_uuid, &identity.id)
+                .await
+                .map(|key| (key, 0)));
+        }
+    }
+
+    // Auto-sync Welcome / Commits / Member additions BEFORE exporting the voice E2EE key!
+    let status = sync_channel_with_timeout(state, &channel_uuid).await?;
+    if !status.ready {
+        return Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()));
+    }
+
+    let lock = channel_lock(channel_uuid);
+    let _guard = lock.lock().await;
+    let session = load_session(state, &channel_uuid).await?;
+    let epoch = session.epoch();
+    let secret = session.export_secret("veilanon-media-e2ee")?;
+    Ok(Some((B64.encode(&secret), epoch)))
+}
+
 /// Sesli kanal E2EE anahtarı: önce MLS oturumunu otomatik senkronize eder (Welcome + Commit),
 /// ardından MLS export secret'inden 32 baytlık oda anahtarını türetir.
 #[tauri::command]
@@ -3223,30 +3258,9 @@ pub async fn mls_call_key(
     channel_id: String,
     state: State<'_, AppState>,
 ) -> Result<Option<String>, VeilError> {
-    let identity = state
-        .get_or_restore_identity()
-        .await
-        .ok_or(VeilError::Unauthenticated)?;
-    let channel_uuid = parse_channel_id(&channel_id)?;
-
-    // 1:1 DM calls derive a deterministic X25519+HKDF media key instead of group MLS.
-    if let Some(ctx) = resolve_channel_context(&state, &channel_uuid).await? {
-        if is_direct_dm_type(&ctx.channel_type) {
-            return Ok(derive_dm_call_key(&state, &channel_uuid, &identity.id).await);
-        }
-    }
-
-    // Auto-sync Welcome / Commits / Member additions BEFORE exporting the voice E2EE key!
-    let status = sync_channel_with_timeout(&state, &channel_uuid).await?;
-    if !status.ready {
-        return Err(VeilError::InvalidInput(MLS_PENDING_HANDSHAKE_MSG.into()));
-    }
-
-    let lock = channel_lock(channel_uuid);
-    let _guard = lock.lock().await;
-    let session = load_session(&state, &channel_uuid).await?;
-    let secret = session.export_secret("veilanon-media-e2ee")?;
-    Ok(Some(B64.encode(&secret)))
+    Ok(mls_call_key_with_epoch(&channel_id, state.inner())
+        .await?
+        .map(|(key, _)| key))
 }
 
 /// Otomatik KeyPackage havuzunu kontrol eder ve eksikleri Supabase'e yayınlar.

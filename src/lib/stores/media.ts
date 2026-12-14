@@ -416,6 +416,7 @@ function createMediaStore() {
    * ghost room or clobbering the newest session.
    */
   let joinSeq = 0;
+  let pendingLeaveCleanup: Promise<void> | null = null;
   /** User's own mute intent — deafen is tracked separately so undeafen restores it. */
   let mutedByUser = false;
   let previewStream: MediaStream | null = null;
@@ -670,6 +671,10 @@ function createMediaStore() {
     try {
       const s = await settingsApi.get();
       currentMicSettings = s;
+      const outputVol = (s as { outputVolume?: number }).outputVolume;
+      if (outputVol !== undefined) {
+        masterVolume = Math.min(1, Math.max(0, (outputVol ?? 100) / 100));
+      }
       const mode = resolveNoiseSuppressionMode(s);
       preloadNoiseSuppressionAssets(mode);
       return buildMicrophoneCaptureOptions(s);
@@ -1460,12 +1465,15 @@ function createMediaStore() {
    * throws: a failed enablement must not block the call.
    */
   async function ensureRoomE2ee(targetRoom: Room): Promise<boolean> {
-    if (!targetRoom.localParticipant?.isE2EEEnabled) {
-      try {
-        await targetRoom.setE2EEEnabled(true);
-      } catch (err) {
-        console.warn('[media] could not enable MLS media E2EE:', err);
+    try {
+      await targetRoom.setE2EEEnabled(true);
+      const localId = targetRoom.localParticipant?.identity;
+      const mgr = (targetRoom as any).e2eeManager;
+      if (localId && typeof mgr?.setParticipantCryptorEnabled === 'function') {
+        mgr.setParticipantCryptorEnabled(true, localId);
       }
+    } catch (err) {
+      console.warn('[media] could not enable MLS media E2EE:', err);
     }
     const active = Boolean(targetRoom.localParticipant?.isE2EEEnabled);
     if (room === targetRoom) {
@@ -1669,27 +1677,9 @@ function createMediaStore() {
         const spacesSnapshot = get(spaceStore);
         const dmChannel = spacesSnapshot.dmChannels.find(d => d.id === channelId);
         const isDirectDm = forceDirect || Boolean(dmChannel && dmChannel.channelType === 'dm');
-        /** MLS epoch of the key we are about to install (0 for 1:1 DM keys). */
-        let mlsEpoch = 0;
 
-        // For every server / group E2EE voice channel, sync OpenMLS (Welcome + Commits + member adds)
-        // BEFORE requesting the LiveKit token & call key so voice calls NEVER fall back to non-MLS DTLS-SRTP.
-        if (!isDirectDm) {
-          const mlsStatus = await mlsApi.syncChannel(channelId);
-          if (await abortIfStale()) return;
-          if (!mlsStatus.ready || mlsStatus.pendingHandshake) {
-            throw new Error(
-              mlsStatus.statusMessage ||
-                'Şifreli anahtar el sıkışması bekleniyor — sunucu sahibi veya mevcut bir üye çevrimiçi olduğunda sesli kanala katılabilirsiniz.'
-            );
-          }
-          // The MLS export secret (and therefore the call key) changes per epoch.
-          // Using the epoch as the SFrame key index keeps the key labelled the
-          // same way for everybody, including late joiners.
-          mlsEpoch = Number.isFinite(mlsStatus.epoch) ? Math.max(0, Math.trunc(mlsStatus.epoch)) : 0;
-        }
-
-        // Load audio settings & warm up local AI WASM/model assets in parallel with LiveKit token fetch
+        // Run edge token minting + OpenMLS sync/key derivation inside Rust concurrently
+        // with local audio settings + noise-suppression warmup.
         const [tokenResp, initialAudioOpts] = await Promise.all([
           invoke<{
             token: string;
@@ -1698,6 +1688,7 @@ function createMediaStore() {
             isE2ee: boolean;
             e2eeScope: string;
             e2eeKey?: string | null;
+            mlsEpoch?: number;
           }>('join_voice_channel', {
             input: { channelId, withCamera, withScreen }
           }),
@@ -1762,22 +1753,13 @@ function createMediaStore() {
           audioCaptureDefaults: initialAudioOpts,
         };
 
-        // The token fetch above runs `mls_call_key` (which syncs MLS itself), so
-        // re-read the epoch right before installing: the key belongs to the
-        // latest epoch, not necessarily to the one seen before the token call.
-        let initialKeyIndex = mlsEpoch;
-        if (effectiveE2eeKey && !isDirectDm) {
-          const latestStatus = await mlsApi.channelStatus(channelId).catch(() => null);
-          if (await abortIfStale()) return;
-          if (latestStatus && Number.isFinite(latestStatus.epoch)) {
-            initialKeyIndex = Math.max(mlsEpoch, Math.trunc(latestStatus.epoch));
-          }
-        }
+        const initialKeyIndex =
+          !isDirectDm && Number.isFinite(tokenResp.mlsEpoch)
+            ? Math.max(0, Math.trunc(tokenResp.mlsEpoch!))
+            : 0;
 
         activeKeyProvider = null;
         if (effectiveE2eeKey) {
-          // A key provider alone does not encrypt anything: media E2EE is enabled
-          // explicitly after connect (below), before the first track is published.
           const provider = new MlsE2eeKeyProvider();
           const worker = new E2EEWorker();
           keyProvider = provider;
@@ -1789,9 +1771,9 @@ function createMediaStore() {
             };
             targetRoom = new Room({ ...roomOpts, e2ee } as any);
             // Install the first call key at the current MLS epoch index (0 for DMs
-            // and brand-new channels) so late joiners and existing members label
-            // the same epoch key identically.
+            // and brand-new channels) then pre-arm E2EE before connect().
             await provider.setKey(base64ToBytes(effectiveE2eeKey), initialKeyIndex);
+            await targetRoom.setE2EEEnabled(true).catch(() => {});
           } catch (e2eeSetupErr) {
             console.warn('[media] MLS/DM media E2EE setup failed:', e2eeSetupErr);
             e2eeSetupFailed = true;
@@ -1928,21 +1910,19 @@ function createMediaStore() {
           audioEl.dataset.participantSid = participantId;
           audioEl.dataset.participantId = volKey;
           audioEl.autoplay = true;
-          const usingGain = ensureWebAudioGain(audioEl);
+          const cachedOutputDeviceId =
+            (currentMicSettings as { outputDeviceId?: string | null }).outputDeviceId ?? null;
+          const usingGain = ensureWebAudioGain(audioEl, cachedOutputDeviceId);
           if (!usingGain) {
+            if (cachedOutputDeviceId && typeof (audioEl as any).setSinkId === 'function') {
+              void (audioEl as any).setSinkId(cachedOutputDeviceId).catch(() => {});
+            }
             audioEl.muted = isDeafened;
             audioEl.volume = Math.min(1, computeEffectiveAudioVolume(track.source, volKey));
           }
-
-          settingsApi.get().then((st) => {
-            if (st.outputDeviceId && typeof (audioEl as any).setSinkId === 'function') {
-              (audioEl as any).setSinkId(st.outputDeviceId).catch(() => {});
-            }
-            if (!ensureWebAudioGain(audioEl, st.outputDeviceId ?? null)) {
-              audioEl.muted = get({ subscribe }).isDeafened;
-              audioEl.volume = Math.min(1, computeEffectiveAudioVolume(track.source, volKey));
-            }
-          }).catch(() => {});
+          if (remoteAudioCtx?.state === 'suspended') {
+            void remoteAudioCtx.resume().catch(() => {});
+          }
           document.body.appendChild(audioEl);
           void audioEl.play().catch(() => {});
           void r.startAudio().catch(() => {});
@@ -2247,6 +2227,10 @@ function createMediaStore() {
         });
 
         startSpeakingWatchdog();
+        if (pendingLeaveCleanup) {
+          await withTimeout(pendingLeaveCleanup, 3_000, 'Önceki ses oturumu temizliği').catch(() => {});
+          if (await abortIfStale()) return;
+        }
         // Bind `room` before connect so initial ConnectionStateChanged /
         // ParticipantConnected / TrackSubscribed events are not dropped.
         room = r;
@@ -2305,13 +2289,8 @@ function createMediaStore() {
           console.warn('LiveKit startAudio autoplay info:', err);
         });
 
-        const s = await settingsApi.get().catch(() => currentMicSettings);
-        if (await abortIfStale()) return;
-        currentMicSettings = s;
-        audioOpts = buildMicrophoneCaptureOptions(s);
-        if ((s as { outputVolume?: number }).outputVolume !== undefined) {
-          masterVolume = Math.min(1, Math.max(0, ((s as { outputVolume?: number }).outputVolume ?? 100) / 100));
-        }
+        const s = currentMicSettings;
+        audioOpts = initialAudioOpts;
         const pttActive = !!(s as { pushToTalk?: boolean }).pushToTalk;
         // Preserve mute/deafen: only open the mic when the user was neither
         // muted nor deafened; PTT keeps ownership of the mic in PTT mode.
@@ -2457,16 +2436,23 @@ function createMediaStore() {
       resetState();
       stopRingSfx();
       playSfx('leave');
-      await disposeRoomSession(r, worker);
-      try {
-        await invoke('leave_voice_channel');
-      } catch { /* idempotent */ }
+      const cleanup = (async () => {
+        await disposeRoomSession(r, worker);
+        try {
+          await invoke('leave_voice_channel');
+        } catch { /* idempotent */ }
+      })();
+      pendingLeaveCleanup = cleanup;
+      cleanup.finally(() => {
+        if (pendingLeaveCleanup === cleanup) pendingLeaveCleanup = null;
+      });
+      await cleanup;
     },
 
     async switchVoiceChannel(channelId: string, withCamera = false, forceDirect = false) {
       // A switch is a new generation: invalidate in-flight connects and carry
-      // the user's mute/deafen state into the new channel.
-      const seq = ++joinSeq;
+      // the user's mute/deafen state into the new channel. Note we do NOT advance
+      // `joinSeq` twice; `joinVoice` below increments `joinSeq` and handles stale guard.
       isJoining = false;
       stopRingSfx();
       const oldRoom = room;
@@ -2483,13 +2469,21 @@ function createMediaStore() {
         latencyMs: null,
       }));
 
-      await disposeRoomSession(oldRoom, oldWorker);
-      // A concurrent leave/switch must win: never reconnect behind the user.
-      if (seq !== joinSeq) return;
-      try {
-        await invoke('leave_voice_channel');
-      } catch { /* idempotent */ }
-      if (seq !== joinSeq) return;
+      // Overlap old room teardown + `leave_voice_channel` with new token/MLS setup;
+      // `joinVoice` awaits `pendingLeaveCleanup` right before `r.connect()`.
+      const prevCleanup = pendingLeaveCleanup;
+      const cleanup = (async () => {
+        if (prevCleanup) await prevCleanup.catch(() => {});
+        await disposeRoomSession(oldRoom, oldWorker);
+        try {
+          await invoke('leave_voice_channel');
+        } catch { /* idempotent */ }
+      })();
+      pendingLeaveCleanup = cleanup;
+      cleanup.finally(() => {
+        if (pendingLeaveCleanup === cleanup) pendingLeaveCleanup = null;
+      });
+
       await this.joinVoice(channelId, withCamera, false, forceDirect, true);
     },
 

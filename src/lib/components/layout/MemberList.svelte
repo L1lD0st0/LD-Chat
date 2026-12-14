@@ -21,6 +21,18 @@
     type LocalActivity,
   } from '$lib/stores/activity';
   import { clockSeconds } from '$lib/stores/clock';
+  import {
+    getMemberCacheKey,
+    getCachedMembers,
+    setCachedMembers,
+    getCachedRoles,
+    setCachedRoles,
+    markRemoteSyncAt,
+    shouldSkipThrottledSync,
+    runDedupedMemberSync,
+    applySinglePresenceUpdate,
+    applyPresencePayloadToMembers,
+  } from '$lib/stores/memberListCache';
 
   const ui = $derived($uiStore);
   const auth = $derived($authStore);
@@ -29,11 +41,8 @@
   let roles = $state<RoleInfo[]>([]);
   let loading = $state(false);
 
-  // Stale-while-revalidate caches — a spinner is only allowed for a genuinely
-  // empty first load; every later refresh updates the list in place.
-  const memberCache = new Map<string, MemberInfo[]>();
-  const roleCache = new Map<string, RoleInfo[]>();
   let loadSeq = 0;
+  let activeCacheKey: string | null = null;
   let destroyed = false;
 
   let menuOpen = $state(false);
@@ -90,8 +99,14 @@
     });
   }
 
-  async function refreshMembers(targetSpaceId: string | null = spaceId, targetGroupDmId: string | null = groupDmId): Promise<void> {
-    if (!targetSpaceId && !targetGroupDmId) {
+  async function refreshMembers(
+    targetSpaceId: string | null = spaceId,
+    targetGroupDmId: string | null = groupDmId,
+    forceRemote = false
+  ): Promise<void> {
+    const cacheKey = getMemberCacheKey(targetSpaceId, targetGroupDmId);
+    if (!cacheKey) {
+      activeCacheKey = null;
       members = [];
       roles = [];
       loading = false;
@@ -99,25 +114,73 @@
     }
 
     const seq = ++loadSeq;
-    const cacheKey = targetSpaceId ? targetSpaceId : `dm:${targetGroupDmId}`;
-    const cachedMembers = memberCache.get(cacheKey);
-    const cachedRoles = targetSpaceId ? roleCache.get(targetSpaceId) : [];
-    if (cachedMembers) members = cachedMembers;
-    if (cachedRoles) roles = cachedRoles;
+    const switchedTarget = activeCacheKey !== cacheKey;
+    activeCacheKey = cacheKey;
+
+    const cachedMembers = getCachedMembers(cacheKey);
+    const cachedRoles = targetSpaceId ? getCachedRoles(targetSpaceId) : [];
+
+    if (cachedMembers) {
+      if (!sameMemberList(members, cachedMembers)) members = cachedMembers;
+    } else if (switchedTarget) {
+      members = [];
+    }
+
+    if (cachedRoles && cachedRoles.length > 0) {
+      if (!sameRoleList(roles, cachedRoles)) roles = cachedRoles;
+    } else if (switchedTarget || !targetSpaceId) {
+      roles = [];
+    }
+
+    // Fast path: populate from local SQLite in ~1–3 ms whenever RAM cache is cold.
+    if (!cachedMembers && targetSpaceId) {
+      void Promise.all([
+        memberApi.listLocal(targetSpaceId),
+        roleApi.listLocal(targetSpaceId),
+      ])
+        .then(([localMembers, localRoles]) => {
+          if (destroyed || seq !== loadSeq) return;
+          if (localMembers.length > 0 && members.length === 0) {
+            members = localMembers;
+            setCachedMembers(cacheKey, localMembers);
+          }
+          if (localRoles.length > 0 && roles.length === 0) {
+            roles = localRoles;
+            setCachedRoles(targetSpaceId, localRoles);
+          }
+          if (localMembers.length > 0) loading = false;
+        })
+        .catch(() => {});
+    }
+
+    if (shouldSkipThrottledSync(cacheKey, forceRemote, Boolean(cachedMembers))) {
+      loading = false;
+      return;
+    }
 
     const showSpinner = !cachedMembers && members.length === 0;
     if (showSpinner) loading = true;
 
     try {
-      const [nextMembers, nextRoles] = await withTimeout(
-        targetSpaceId
-          ? Promise.all([memberApi.list(targetSpaceId), roleApi.list(targetSpaceId)])
-          : Promise.all([dmApi.members(targetGroupDmId!), Promise.resolve([] as RoleInfo[])]),
+      const { members: nextMembers, roles: nextRoles } = await withTimeout(
+        runDedupedMemberSync(cacheKey, async () => {
+          if (targetSpaceId) {
+            // `members_list` syncs both memberships and roles into SQLite concurrently,
+            // so `roles_list_local` gives fresh roles with zero duplicate HTTP calls.
+            const nextMembers = await memberApi.list(targetSpaceId);
+            const nextRoles = await roleApi.listLocal(targetSpaceId);
+            markRemoteSyncAt(cacheKey);
+            return { members: nextMembers, roles: nextRoles };
+          }
+          const nextMembers = await dmApi.members(targetGroupDmId!);
+          markRemoteSyncAt(cacheKey);
+          return { members: nextMembers, roles: [] as RoleInfo[] };
+        }),
         8000
       );
       if (destroyed || seq !== loadSeq) return;
-      memberCache.set(cacheKey, nextMembers);
-      if (targetSpaceId) roleCache.set(targetSpaceId, nextRoles);
+      setCachedMembers(cacheKey, nextMembers);
+      if (targetSpaceId) setCachedRoles(targetSpaceId, nextRoles);
       if (!sameMemberList(members, nextMembers)) members = nextMembers;
       if (!sameRoleList(roles, nextRoles)) roles = nextRoles;
     } catch {
@@ -149,7 +212,7 @@
       listen('roles:changed', (e: { payload?: { spaceId?: string } }) => {
         if (destroyed) return;
         if (spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) {
-          void refreshMembers(spaceId);
+          reloadMembers();
         }
       })
     );
@@ -158,7 +221,7 @@
       listen('members:changed', (e: { payload?: { spaceId?: string; channelId?: string } }) => {
         if (destroyed) return;
         if ((spaceId && (!e.payload?.spaceId || e.payload.spaceId === spaceId)) || (groupDmId && e.payload?.channelId === groupDmId)) {
-          void refreshMembers(spaceId, groupDmId);
+          reloadMembers();
         }
       })
     );
@@ -171,18 +234,23 @@
         const uid = p.user_id || p.userId;
         const status = p.status || 'online';
         if (uid) {
-          // Bots never take presence updates.
-          members = members.map((m) => (m.userId === uid && !m.isBot ? { ...m, onlineStatus: status } : m));
-        } else {
-          reloadMembers();
+          const { next, changed } = applySinglePresenceUpdate(members, uid, status);
+          if (changed) {
+            members = next;
+            if (activeCacheKey) setCachedMembers(activeCacheKey, next);
+          }
         }
       })
     );
 
     unlisteners.push(
-      listen('veilanon:presence', () => {
+      listen('veilanon:presence', (e: any) => {
         if (destroyed) return;
-        reloadMembers();
+        const { next, changed } = applyPresencePayloadToMembers(members, e.payload);
+        if (changed) {
+          members = next;
+          if (activeCacheKey) setCachedMembers(activeCacheKey, next);
+        }
       })
     );
 
@@ -207,9 +275,11 @@
         if (destroyed) return;
         const payload = e.payload;
         if (payload?.type === 'presence' && payload.user_id && payload.status) {
-          members = members.map((m) =>
-            m.userId === payload.user_id && !m.isBot ? { ...m, onlineStatus: payload.status } : m
-          );
+          const { next, changed } = applySinglePresenceUpdate(members, payload.user_id, payload.status);
+          if (changed) {
+            members = next;
+            if (activeCacheKey) setCachedMembers(activeCacheKey, next);
+          }
         }
       })
     );
@@ -554,7 +624,7 @@
 
   async function reloadMembersImmediate() {
     if (destroyed) return;
-    await refreshMembers(spaceId, groupDmId);
+    await refreshMembers(spaceId, groupDmId, true);
   }
 
   function reloadMembers() {

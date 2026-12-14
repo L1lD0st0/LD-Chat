@@ -176,6 +176,7 @@ export interface VoiceJoinResponse {
   isE2ee: boolean;
   e2eeScope: string;
   e2eeKey?: string | null;
+  mlsEpoch?: number;
 }
 
 export interface DeviceInfo {
@@ -677,6 +678,9 @@ export const roleApi = {
   list(spaceId: string) {
     return invoke<RoleInfo[]>('roles_list', { spaceId });
   },
+  listLocal(spaceId: string) {
+    return invoke<RoleInfo[]>('roles_list_local', { spaceId });
+  },
   create(input: { spaceId: string; name: string; color?: string | null; permissions: string[]; position?: number }) {
     return invoke<RoleInfo>('roles_create', { input });
   },
@@ -708,6 +712,9 @@ export const inviteApi = {
 export const memberApi = {
   list(spaceId: string) {
     return invoke<MemberInfo[]>('members_list', { spaceId });
+  },
+  listLocal(spaceId: string) {
+    return invoke<MemberInfo[]>('members_list_local', { spaceId });
   },
   update(input: { spaceId: string; userId: string; roleIds: string[] }) {
     return invoke<void>('members_update', { input });

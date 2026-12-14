@@ -723,8 +723,9 @@ impl RealtimeManager {
                 }
                 "presence" => {
                     let rec = record.clone().unwrap_or(Value::Null);
-                    let _ = app.emit("presence:changed", rec.clone());
-                    let _ = app.emit("members:changed", rec);
+                    for evt in postgres_table_events("presence") {
+                        let _ = app.emit(evt, rec.clone());
+                    }
                     info!("Realtime presence change received");
                 }
                 "users" => {
@@ -824,5 +825,36 @@ async fn connect_ws(
     })?;
     let connector = tokio_tungstenite::Connector::NativeTls(tls);
     connect_async_tls_with_config(request, None, false, Some(connector)).await
+}
+
+/// Maps Supabase `postgres_changes` table names to desktop frontend event names.
+/// Intentionally keeps `"presence"` isolated to `"presence:changed"` so global
+/// heartbeat churn does not trigger full server member-list reloads.
+pub(crate) fn postgres_table_events(table: &str) -> &'static [&'static str] {
+    match table {
+        "presence" => &["presence:changed"],
+        "users" => &["user:updated", "members:changed"],
+        "spaces" | "memberships" => &["spaces:changed", "members:changed"],
+        "roles" | "role_members" => &["roles:changed", "members:changed"],
+        "channels" | "channel_members" => &["channels:changed"],
+        "mls_welcomes" => &["mls:welcome"],
+        "mls_commits" => &["mls:commit"],
+        "mls_key_packages" => &["mls:key-package"],
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::postgres_table_events;
+
+    #[test]
+    fn presence_table_does_not_emit_members_changed() {
+        let events = postgres_table_events("presence");
+        assert_eq!(events, &["presence:changed"]);
+        assert!(!events.contains(&"members:changed"));
+        assert!(postgres_table_events("memberships").contains(&"members:changed"));
+        assert!(postgres_table_events("roles").contains(&"members:changed"));
+    }
 }
 
