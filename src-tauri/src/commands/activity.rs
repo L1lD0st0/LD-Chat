@@ -20,10 +20,22 @@ use super::activity_history;
 const TICK_INTERVAL_SECS: u64 = 15;
 const REBROADCAST_INTERVAL_SECS: u64 = 20;
 const GAME_CHECKPOINT_SECS: f64 = 60.0;
+const MUSIC_CHECKPOINT_SECS: f64 = 60.0;
 const TRACK_MIN_SECS: f64 = 15.0;
 const MAX_STEP_DELTA_SECS: f64 = 120.0;
+const BADGE_REMOTE_SYNC_INTERVAL_SECS: u64 = 15 * 60;
+const BADGE_REMOTE_SYNC_MIN_DELTA_SECS: i64 = 300;
+const BADGE_TIER_THRESHOLDS_SECS: &[i64] = &[
+    5 * 3600,
+    10 * 3600,
+    20 * 3600,
+    50 * 3600,
+    75 * 3600,
+    100 * 3600,
+];
 
 static LAST_ACTIVITY_SYNC: StdMutex<Option<(String, bool, Instant)>> = StdMutex::new(None);
+static LAST_BADGE_SYNC: StdMutex<Option<(i64, i64, Instant)>> = StdMutex::new(None);
 static ENGINE_OP_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 static ENGINE_STATE: Lazy<StdMutex<EngineRuntimeState>> =
     Lazy::new(|| StdMutex::new(EngineRuntimeState::default()));
@@ -54,8 +66,91 @@ pub(crate) fn clear_activity_caches() {
     if let Ok(mut guard) = LAST_ACTIVITY_SYNC.lock() {
         *guard = None;
     }
+    if let Ok(mut guard) = LAST_BADGE_SYNC.lock() {
+        *guard = None;
+    }
     #[cfg(target_os = "windows")]
     windows_sources::clear_first_seen();
+}
+
+pub(crate) fn badge_tier_for_seconds(secs: i64) -> u8 {
+    let mut tier = 0u8;
+    for &threshold in BADGE_TIER_THRESHOLDS_SECS {
+        if secs >= threshold {
+            tier += 1;
+        }
+    }
+    tier
+}
+
+/// Gate for sparse Supabase `public.users` writes so active play/listening never
+/// triggers realtime `members:changed` storms. Syncs only when:
+/// 1) a new badge tier (`5/10/20/50/75/100` h) is unlocked, OR
+/// 2) a game/music session ends with new accumulated seconds, OR
+/// 3) at least 15 minutes passed since the last sync AND >= 300 s accrued.
+pub(crate) fn should_sync_badge_totals(
+    prev_game: i64,
+    prev_music: i64,
+    next_game: i64,
+    next_music: i64,
+    session_ended: bool,
+    last_synced_game: i64,
+    last_synced_music: i64,
+    elapsed_since_last_sync: Option<Duration>,
+) -> bool {
+    if next_game <= last_synced_game && next_music <= last_synced_music {
+        return false;
+    }
+    if badge_tier_for_seconds(next_game) > badge_tier_for_seconds(last_synced_game)
+        || badge_tier_for_seconds(next_music) > badge_tier_for_seconds(last_synced_music)
+        || badge_tier_for_seconds(next_game) > badge_tier_for_seconds(prev_game)
+        || badge_tier_for_seconds(next_music) > badge_tier_for_seconds(prev_music)
+    {
+        return true;
+    }
+    if session_ended {
+        return true;
+    }
+    let delta = (next_game - last_synced_game).max(0) + (next_music - last_synced_music).max(0);
+    if delta < BADGE_REMOTE_SYNC_MIN_DELTA_SECS {
+        return false;
+    }
+    elapsed_since_last_sync
+        .map(|d| d >= Duration::from_secs(BADGE_REMOTE_SYNC_INTERVAL_SECS))
+        .unwrap_or(true)
+}
+
+pub(crate) fn record_badge_remote_baseline(remote_game: i64, remote_music: i64) {
+    if let Ok(mut guard) = LAST_BADGE_SYNC.lock() {
+        *guard = Some((remote_game.max(0), remote_music.max(0), Instant::now()));
+    }
+}
+
+pub(crate) async fn sync_user_activity_badges_remote(
+    state: &AppState,
+    user_id: &uuid::Uuid,
+    game_seconds: i64,
+    music_seconds: i64,
+) {
+    if !config::configured("VEILANON_SUPABASE_URL") {
+        return;
+    }
+    let api = state.network.read().await.api_snapshot();
+    let payload = serde_json::json!({
+        "total_game_seconds": game_seconds.max(0),
+        "total_music_seconds": music_seconds.max(0),
+    });
+    match api
+        .update("users", &format!("id=eq.{}", user_id), &payload)
+        .await
+    {
+        Ok(_) => {
+            record_badge_remote_baseline(game_seconds, music_seconds);
+        }
+        Err(err) => {
+            tracing::debug!("activity badge totals remote sync skipped/failed: {err}");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -659,12 +754,15 @@ pub(crate) enum HistoryFlushAction {
         seconds: u64,
         cover_url: Option<String>,
         app_id: Option<String>,
+        session_ended: bool,
     },
     Track {
         title: String,
         artist: String,
         art_url: Option<String>,
         seconds: u64,
+        increment_play_count: bool,
+        session_ended: bool,
     },
 }
 
@@ -685,9 +783,11 @@ struct ActiveTrackSession {
     title: String,
     artist: String,
     art_url: Option<String>,
+    elapsed_total: f64,
     seconds: f64,
     last_tick: Instant,
     recorded_once: bool,
+    checkpointed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -738,20 +838,26 @@ impl SessionTracker {
                     seconds: s.seconds.round().max(1.0) as u64,
                     cover_url: s.cover_url,
                     app_id: s.app_id,
+                    session_ended: true,
                 });
             }
         }
         if let Some(mut s) = self.track.take() {
             let delta = now.saturating_duration_since(s.last_tick).as_secs_f64();
             if delta <= MAX_STEP_DELTA_SECS {
+                s.elapsed_total += delta;
                 s.seconds += delta;
             }
-            if !s.recorded_once && s.seconds >= TRACK_MIN_SECS {
+            if (!s.recorded_once && s.elapsed_total >= TRACK_MIN_SECS)
+                || (s.checkpointed && s.seconds >= 1.0)
+            {
                 actions.push(HistoryFlushAction::Track {
                     title: s.title,
                     artist: s.artist,
                     art_url: s.art_url,
                     seconds: s.seconds.round().max(1.0) as u64,
+                    increment_play_count: !s.recorded_once,
+                    session_ended: true,
                 });
             }
         }
@@ -790,6 +896,7 @@ impl SessionTracker {
                         seconds: whole,
                         cover_url: s.cover_url.clone(),
                         app_id: s.app_id.clone(),
+                        session_ended: false,
                     });
                 }
                 return;
@@ -808,6 +915,7 @@ impl SessionTracker {
                     seconds: old.seconds.round().max(1.0) as u64,
                     cover_url: old.cover_url,
                     app_id: old.app_id,
+                    session_ended: true,
                 });
             }
         }
@@ -841,18 +949,38 @@ impl SessionTracker {
                 let delta = now.saturating_duration_since(s.last_tick).as_secs_f64();
                 s.last_tick = now;
                 if delta <= MAX_STEP_DELTA_SECS {
+                    s.elapsed_total += delta;
                     s.seconds += delta;
                 }
                 if act.image_url.is_some() {
                     s.art_url = act.image_url.clone();
                 }
-                if !s.recorded_once && s.seconds >= TRACK_MIN_SECS {
-                    s.recorded_once = true;
+                if !s.recorded_once && s.elapsed_total >= TRACK_MIN_SECS {
+                    let whole = s.seconds.floor() as u64;
+                    if whole >= 1 {
+                        s.seconds -= whole as f64;
+                        s.recorded_once = true;
+                        s.checkpointed = true;
+                        actions.push(HistoryFlushAction::Track {
+                            title: s.title.clone(),
+                            artist: s.artist.clone(),
+                            art_url: s.art_url.clone(),
+                            seconds: whole,
+                            increment_play_count: true,
+                            session_ended: false,
+                        });
+                    }
+                } else if s.recorded_once && s.seconds >= MUSIC_CHECKPOINT_SECS {
+                    let whole = s.seconds.floor() as u64;
+                    s.seconds -= whole as f64;
+                    s.checkpointed = true;
                     actions.push(HistoryFlushAction::Track {
                         title: s.title.clone(),
                         artist: s.artist.clone(),
                         art_url: s.art_url.clone(),
-                        seconds: s.seconds.round().max(1.0) as u64,
+                        seconds: whole,
+                        increment_play_count: false,
+                        session_ended: false,
                     });
                 }
                 return;
@@ -862,14 +990,19 @@ impl SessionTracker {
         if let Some(mut old) = self.track.take() {
             let delta = now.saturating_duration_since(old.last_tick).as_secs_f64();
             if delta <= MAX_STEP_DELTA_SECS {
+                old.elapsed_total += delta;
                 old.seconds += delta;
             }
-            if !old.recorded_once && old.seconds >= TRACK_MIN_SECS {
+            if (!old.recorded_once && old.elapsed_total >= TRACK_MIN_SECS)
+                || (old.checkpointed && old.seconds >= 1.0)
+            {
                 actions.push(HistoryFlushAction::Track {
                     title: old.title,
                     artist: old.artist,
                     art_url: old.art_url,
                     seconds: old.seconds.round().max(1.0) as u64,
+                    increment_play_count: !old.recorded_once,
+                    session_ended: true,
                 });
             }
         }
@@ -880,9 +1013,11 @@ impl SessionTracker {
                 title: act.name.trim().to_string(),
                 artist: act.detail.clone().unwrap_or_default(),
                 art_url: act.image_url.clone(),
+                elapsed_total: 0.0,
                 seconds: 0.0,
                 last_tick: now,
                 recorded_once: false,
+                checkpointed: false,
             });
         }
     }
@@ -2465,6 +2600,10 @@ async fn detect_local_activities() -> (Option<LocalActivity>, Option<LocalActivi
 
 async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>) {
     let mut changed = false;
+    let mut add_game_secs: i64 = 0;
+    let mut add_music_secs: i64 = 0;
+    let mut any_session_ended = false;
+
     for action in actions {
         match action {
             HistoryFlushAction::Game {
@@ -2472,6 +2611,7 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
                 seconds,
                 cover_url,
                 app_id,
+                session_ended,
             } => {
                 if let Ok(true) = activity_history::record_game_activity_inner(
                     state, &name, seconds, cover_url, app_id, 1, false,
@@ -2479,6 +2619,10 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
                 .await
                 {
                     changed = true;
+                    add_game_secs = add_game_secs.saturating_add(seconds as i64);
+                    if session_ended {
+                        any_session_ended = true;
+                    }
                 }
             }
             HistoryFlushAction::Track {
@@ -2486,19 +2630,77 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
                 artist,
                 art_url,
                 seconds,
+                increment_play_count,
+                session_ended,
             } => {
-                if let Ok(true) = activity_history::record_track_activity_inner(
-                    state, &title, &artist, art_url, seconds, 1, false,
-                )
-                .await
-                {
-                    changed = true;
+                if increment_play_count {
+                    if let Ok(true) = activity_history::record_track_activity_inner(
+                        state, &title, &artist, art_url, seconds, 1, false,
+                    )
+                    .await
+                    {
+                        changed = true;
+                    }
+                }
+                if !title.trim().is_empty() && seconds > 0 {
+                    add_music_secs = add_music_secs.saturating_add(seconds as i64);
+                    if session_ended {
+                        any_session_ended = true;
+                    }
                 }
             }
         }
     }
     if changed {
         activity_history::sync_activity_summary_inner(state).await;
+    }
+
+    if add_game_secs > 0 || add_music_secs > 0 || any_session_ended {
+        if let Some(identity) = state.get_or_restore_identity().await {
+            let (prev_game, prev_music, show_badges, next_game, next_music) = {
+                let db = state.db.read().await;
+                let (pg, pm, show) = db.get_local_activity_badges(&identity.id).unwrap_or((0, 0, true));
+                let (ng, nm) = db
+                    .add_local_activity_seconds(&identity.id, add_game_secs, add_music_secs)
+                    .unwrap_or((pg + add_game_secs, pm + add_music_secs));
+                (pg, pm, show, ng, nm)
+            };
+            {
+                let mut guard = state.identity.write().await;
+                if let Some(id_mut) = guard.as_mut() {
+                    if id_mut.id == identity.id {
+                        id_mut.total_game_seconds = next_game;
+                        id_mut.total_music_seconds = next_music;
+                    }
+                }
+            }
+            let _ = state.app.emit(
+                "veilanon:activity-badges-updated",
+                serde_json::json!({
+                    "userId": identity.id.to_string(),
+                    "totalGameSeconds": next_game,
+                    "totalMusicSeconds": next_music,
+                    "showActivityBadges": show_badges,
+                }),
+            );
+            let last_sync = LAST_BADGE_SYNC.lock().ok().and_then(|g| *g);
+            let (last_g, last_m, elapsed) = match last_sync {
+                Some((g, m, at)) => (g, m, Some(at.elapsed())),
+                None => (prev_game, prev_music, None),
+            };
+            if should_sync_badge_totals(
+                prev_game,
+                prev_music,
+                next_game,
+                next_music,
+                any_session_ended,
+                last_g,
+                last_m,
+                elapsed,
+            ) {
+                sync_user_activity_badges_remote(state, &identity.id, next_game, next_music).await;
+            }
+        }
     }
 }
 
@@ -2908,7 +3110,7 @@ mod tests {
 
         assert!(tracker.tick(Some(&game), Some(&track), t0).is_empty());
 
-        // +15s: track meets 15s threshold (recorded once!), game not yet at 60s.
+        // +15s: track meets 15s threshold (recorded once with play_count=true), game not yet at 60s.
         let t15 = t0 + Duration::from_secs(15);
         let a15 = tracker.tick(Some(&game), Some(&track), t15);
         assert_eq!(
@@ -2918,10 +3120,12 @@ mod tests {
                 artist: "Artist".into(),
                 art_url: Some("https://cdn/art.jpg".into()),
                 seconds: 15,
+                increment_play_count: true,
+                session_ended: false,
             }]
         );
 
-        // +60s from t0: game hits 60s checkpoint; continuous same track is NOT double-counted.
+        // +60s from t0: game hits 60s checkpoint; continuous same track hasn't reached next +60s yet.
         let t60 = t0 + Duration::from_secs(60);
         let a60 = tracker.tick(Some(&game), Some(&track), t60);
         assert_eq!(
@@ -2931,21 +3135,108 @@ mod tests {
                 seconds: 60,
                 cover_url: Some("/game-covers/minecraft.svg".into()),
                 app_id: None,
+                session_ended: false,
             }]
         );
 
-        // +95s: app shuts down -> remaining 35s of game is flushed cleanly.
+        // +75s from t0 (+60s since 15s): music hits 60s checkpoint WITHOUT incrementing play_count again.
+        let t75 = t0 + Duration::from_secs(75);
+        let a75 = tracker.tick(Some(&game), Some(&track), t75);
+        assert_eq!(
+            a75,
+            vec![HistoryFlushAction::Track {
+                title: "Midnight Remix".into(),
+                artist: "Artist".into(),
+                art_url: Some("https://cdn/art.jpg".into()),
+                seconds: 60,
+                increment_play_count: false,
+                session_ended: false,
+            }]
+        );
+
+        // +95s: app shuts down -> remaining 35s of game and remaining 20s of track flush with session_ended=true.
         let t95 = t0 + Duration::from_secs(95);
         let flush = tracker.flush_all(t95);
         assert_eq!(
             flush,
-            vec![HistoryFlushAction::Game {
-                name: "Minecraft".into(),
-                seconds: 35,
-                cover_url: Some("/game-covers/minecraft.svg".into()),
-                app_id: None,
-            }]
+            vec![
+                HistoryFlushAction::Game {
+                    name: "Minecraft".into(),
+                    seconds: 35,
+                    cover_url: Some("/game-covers/minecraft.svg".into()),
+                    app_id: None,
+                    session_ended: true,
+                },
+                HistoryFlushAction::Track {
+                    title: "Midnight Remix".into(),
+                    artist: "Artist".into(),
+                    art_url: Some("https://cdn/art.jpg".into()),
+                    seconds: 20,
+                    increment_play_count: false,
+                    session_ended: true,
+                },
+            ]
         );
+    }
+
+    #[test]
+    fn sparse_badge_sync_gates_regular_checkpoints_until_tier_end_or_interval() {
+        let five_h = 5 * 3600;
+        // Normal 60s checkpoint after 2 minutes -> DO NOT spam Supabase users table.
+        assert!(!should_sync_badge_totals(
+            60,
+            0,
+            120,
+            0,
+            false,
+            60,
+            0,
+            Some(Duration::from_secs(120)),
+        ));
+        // Crossing 5h tier -> sync immediately.
+        assert!(should_sync_badge_totals(
+            five_h - 30,
+            0,
+            five_h + 30,
+            0,
+            false,
+            five_h - 30,
+            0,
+            Some(Duration::from_secs(60)),
+        ));
+        // Session ended with new seconds -> sync immediately.
+        assert!(should_sync_badge_totals(
+            100,
+            0,
+            160,
+            0,
+            true,
+            100,
+            0,
+            Some(Duration::from_secs(60)),
+        ));
+        // >= 15 min elapsed AND >= 300s accrued -> sync.
+        assert!(should_sync_badge_totals(
+            1000,
+            0,
+            1360,
+            0,
+            false,
+            1000,
+            0,
+            Some(Duration::from_secs(16 * 60)),
+        ));
+        // >= 15 min elapsed BUT < 300s accrued -> skip.
+        assert!(!should_sync_badge_totals(
+            1000,
+            0,
+            1180,
+            0,
+            false,
+            1000,
+            0,
+            Some(Duration::from_secs(16 * 60)),
+        ));
     }
 
     #[cfg(target_os = "windows")]

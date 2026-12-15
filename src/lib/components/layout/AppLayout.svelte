@@ -310,6 +310,9 @@
     banner_hash?: string | null;
     custom_status?: string | null;
     profile_gradient?: string | null;
+    total_game_seconds?: number | null;
+    total_music_seconds?: number | null;
+    show_activity_badges?: boolean | null;
   };
 
   /**
@@ -327,7 +330,10 @@
       p.avatar_hash !== undefined ||
       p.banner_hash !== undefined ||
       p.custom_status !== undefined ||
-      p.profile_gradient !== undefined;
+      p.profile_gradient !== undefined ||
+      p.total_game_seconds !== undefined ||
+      p.total_music_seconds !== undefined ||
+      p.show_activity_badges !== undefined;
     if (!hasFields) return null;
     return JSON.stringify([
       p.username ?? null,
@@ -336,6 +342,9 @@
       p.banner_hash ?? null,
       p.custom_status ?? null,
       p.profile_gradient ?? null,
+      p.total_game_seconds ?? null,
+      p.total_music_seconds ?? null,
+      p.show_activity_badges ?? null,
     ]);
   }
 
@@ -473,6 +482,23 @@
         channelsReloader.schedule();
         permissionsReloader.schedule();
       }
+    });
+
+    addRealtimeListener<{
+      userId?: string;
+      totalGameSeconds?: number;
+      totalMusicSeconds?: number;
+      showActivityBadges?: boolean;
+    }>('veilanon:activity-badges-updated', (e) => {
+      const p = e.payload;
+      const self = $authStore.identity;
+      if (!p || !self) return;
+      if (p.userId && p.userId !== self.id) return;
+      authStore.updateIdentity({
+        ...(p.totalGameSeconds !== undefined ? { totalGameSeconds: p.totalGameSeconds } : {}),
+        ...(p.totalMusicSeconds !== undefined ? { totalMusicSeconds: p.totalMusicSeconds } : {}),
+        ...(p.showActivityBadges !== undefined ? { showActivityBadges: p.showActivityBadges } : {}),
+      });
     });
 
     addRealtimeListener('members:changed', () => {

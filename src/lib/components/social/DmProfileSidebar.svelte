@@ -26,6 +26,8 @@
   import LinkifiedText from '../ui/LinkifiedText.svelte';
   import ActivityCover from './ActivityCover.svelte';
   import ProfileActivityShowcase, { hasActivityContent } from './ProfileActivityShowcase.svelte';
+  import ActivityBadges from '../ui/ActivityBadges.svelte';
+  import { getVisibleActivityBadges } from '$lib/utils/activityBadges';
 
   let { dmChannel }: { dmChannel: Channel } = $props();
 
@@ -58,6 +60,28 @@
   let loading = $state(false);
 
   const isSelf = $derived(Boolean(targetUserId && targetUserId === $authStore.identity?.id));
+  const peerBadges = $derived.by(() => {
+    if (isSelf) {
+      return {
+        game: $authStore.identity?.totalGameSeconds ?? 0,
+        music: $authStore.identity?.totalMusicSeconds ?? 0,
+        show: $authStore.identity?.showActivityBadges !== false,
+      };
+    }
+    return {
+      game: Math.max(fullProfile?.totalGameSeconds ?? 0, peerFriend?.totalGameSeconds ?? 0),
+      music: Math.max(fullProfile?.totalMusicSeconds ?? 0, peerFriend?.totalMusicSeconds ?? 0),
+      show: fullProfile?.showActivityBadges ?? peerFriend?.showActivityBadges ?? true,
+    };
+  });
+  const peerBadgeVisibility = $derived(
+    getVisibleActivityBadges({
+      totalGameSeconds: peerBadges.game,
+      totalMusicSeconds: peerBadges.music,
+      showActivityBadges: peerBadges.show,
+      isBot: false,
+    })
+  );
   const peerLiveSummary = $derived(targetUserId ? ($peerActivitySummaries.get(targetUserId) ?? null) : null);
   const shownActivitySummary = $derived(
     hasActivityContent(peerLiveSummary) ? peerLiveSummary : activitySummary,
@@ -284,7 +308,15 @@
 
     <!-- Identity block -->
     <div class="veil-dmp-identity">
-      <h2 class="veil-dmp-name">{displayName}</h2>
+      <div class="veil-dmp-name-row">
+        <h2 class="veil-dmp-name">{displayName}</h2>
+        <ActivityBadges
+          totalGameSeconds={peerBadges.game}
+          totalMusicSeconds={peerBadges.music}
+          showActivityBadges={peerBadges.show}
+          variant="compact"
+        />
+      </div>
       {#if username}
         <div class="veil-dmp-handle">@{username}</div>
       {/if}
@@ -295,6 +327,18 @@
 
     <!-- Details card -->
     <div class="veil-dmp-card">
+      {#if peerBadgeVisibility.visible && peerBadgeVisibility.hasAny}
+        <div class="veil-dmp-section">
+          <div class="veil-dmp-label">AKTİVİTE ROZETLERİ</div>
+          <ActivityBadges
+            totalGameSeconds={peerBadges.game}
+            totalMusicSeconds={peerBadges.music}
+            showActivityBadges={peerBadges.show}
+            variant="profile"
+          />
+        </div>
+        <div class="veil-dmp-divider"></div>
+      {/if}
       {#if bio}
         <div class="veil-dmp-section">
           <div class="veil-dmp-label">HAKKIMDA</div>
@@ -469,6 +513,13 @@
 
   .veil-dmp-identity {
     padding: 8px 16px 12px;
+  }
+
+  .veil-dmp-name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   .veil-dmp-name {

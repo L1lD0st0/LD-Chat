@@ -22,6 +22,9 @@
   import { copyText as copyToClipboard } from '$lib/utils/clipboard';
   import { PROFILE_GRADIENTS, getProfileGradient } from '$lib/constants/profileGradients';
   import ProfileActivityShowcase from '$lib/components/social/ProfileActivityShowcase.svelte';
+  import Toggle from '$lib/components/ui/Toggle.svelte';
+  import ActivityBadges from '$lib/components/ui/ActivityBadges.svelte';
+  import { formatDurationHoursMinutes, getBadgeProgress } from '$lib/utils/activityBadges';
 
   let cropSrc = $state<string | null>(null);
   let avatarCropSrc = $state<string | null>(null);
@@ -50,6 +53,7 @@
   let mediaPickerMode = $state<'avatar' | 'banner' | null>(null);
   let gifPickerOpen = $state<'avatar' | 'banner' | null>(null);
   let savingGradient = $state(false);
+  let savingBadges = $state(false);
   let editing = $state<'name' | 'username' | 'bio' | null>(null);
   let linkCopied = $state(false);
 
@@ -57,6 +61,9 @@
   const identity = $derived(auth.identity);
   const selectedGradientId = $derived(identity?.profileGradient || 'none');
   const activeProfileGradient = $derived(getProfileGradient(selectedGradientId));
+  const badgesVisible = $derived(identity?.showActivityBadges !== false);
+  const gameBadgeProgress = $derived(getBadgeProgress('game', identity?.totalGameSeconds ?? 0));
+  const musicBadgeProgress = $derived(getBadgeProgress('music', identity?.totalMusicSeconds ?? 0));
 
   async function handleSelectGradient(nextId: string | null, label: string) {
     if (!identity || savingGradient) return;
@@ -77,6 +84,27 @@
       toastStore.error(humanizeError(err, 'Profil arka planı kaydedilemedi.'));
     } finally {
       savingGradient = false;
+    }
+  }
+
+  async function handleToggleActivityBadges(next: boolean) {
+    if (!identity || savingBadges) return;
+    const prev = identity.showActivityBadges !== false;
+    savingBadges = true;
+    authStore.updateIdentity({ showActivityBadges: next });
+    try {
+      await identityApi.updateProfile({
+        displayName: identity.displayName,
+        showActivityBadges: next,
+      });
+      toastStore.success(
+        next ? 'Aktivite rozetleri herkese görünür yapıldı.' : 'Aktivite rozetleri gizlendi.'
+      );
+    } catch (err) {
+      authStore.updateIdentity({ showActivityBadges: prev });
+      toastStore.error(humanizeError(err, 'Aktivite rozeti ayarı kaydedilemedi.'));
+    } finally {
+      savingBadges = false;
     }
   }
   const trimmedName = $derived(nameDraft.trim());
@@ -577,6 +605,60 @@
   </div>
     </div>
 
+  <div class="veil-settings-group" id="account-badges" style="margin-bottom: var(--space-4);">
+    <div class="veil-settings-group-label">Aktivite Rozetleri</div>
+    <div class="veil-settings-row">
+      <div class="veil-settings-row-info">
+        <div class="veil-settings-row-label">Oyun ve müzik rozetlerini ismin yanında göster</div>
+        <div class="veil-settings-row-desc">
+          5, 10, 20, 50, 75 ve 100 saatlik kademelerde açılan rozetlerin sohbet, üye listesi, ses kanalı ve profilinde görünmesini kontrol eder.
+        </div>
+      </div>
+      <Toggle
+        checked={badgesVisible}
+        disabled={!identity || savingBadges}
+        onChange={(v) => void handleToggleActivityBadges(v)}
+        label="Oyun ve müzik rozetlerini ismin yanında göster"
+      />
+    </div>
+    <div class="veil-settings-row veil-settings-row-stack">
+      <div class="veil-badges-preview-head">
+        <div class="veil-badges-self-row">
+          <span class="veil-badges-self-name">{identity?.displayName || identity?.username || 'Sen'}</span>
+          <ActivityBadges
+            totalGameSeconds={identity?.totalGameSeconds ?? 0}
+            totalMusicSeconds={identity?.totalMusicSeconds ?? 0}
+            showActivityBadges={true}
+            ignoreVisibility={true}
+            variant="compact"
+          />
+          {#if !badgesVisible}
+            <span class="veil-badges-hidden-pill">Diğer kullanıcılardan gizli</span>
+          {/if}
+        </div>
+        <span class="veil-badges-totals">
+          Oyun: {formatDurationHoursMinutes(gameBadgeProgress.totalSeconds)}
+          · Müzik: {formatDurationHoursMinutes(musicBadgeProgress.totalSeconds)}
+        </span>
+      </div>
+      {#if gameBadgeProgress.current || musicBadgeProgress.current}
+        <ActivityBadges
+          totalGameSeconds={identity?.totalGameSeconds ?? 0}
+          totalMusicSeconds={identity?.totalMusicSeconds ?? 0}
+          showActivityBadges={true}
+          ignoreVisibility={true}
+          variant="profile"
+        />
+      {:else}
+        <div class="veil-badges-empty">
+          Henüz açık rozet yok — ilk kademe (5 saat):
+          Oyun {formatDurationHoursMinutes(gameBadgeProgress.remainingSeconds)} ·
+          Müzik {formatDurationHoursMinutes(musicBadgeProgress.remainingSeconds)} kaldı.
+        </div>
+      {/if}
+    </div>
+  </div>
+
   <details class="veil-accordion" id="account-device" style="margin-bottom: var(--space-5);">
     <summary class="veil-accordion-summary">
       <span>Cihaz &amp; Kimlik Bilgileri</span>
@@ -1015,4 +1097,45 @@
   .veil-settings-group { box-sizing: border-box; }
   .veil-gradient-head { width: 100%; min-width: 0; }
   .veil-gradient-head .veil-settings-row-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+  .veil-badges-preview-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .veil-badges-self-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .veil-badges-self-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--veil-text-primary);
+  }
+  .veil-badges-hidden-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.14);
+    color: #fbbf24;
+    border: 1px solid rgba(245, 158, 11, 0.28);
+  }
+  .veil-badges-totals {
+    font-size: 11.5px;
+    color: var(--veil-text-muted);
+  }
+  .veil-badges-empty {
+    font-size: 12px;
+    color: var(--veil-text-muted);
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--veil-bg-elevated) 60%, transparent);
+    border: 1px dashed var(--veil-border-subtle);
+  }
 </style>

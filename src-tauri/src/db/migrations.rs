@@ -36,6 +36,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0023_perf_indexes", MIGRATION_0023),
     ("0024_channel_read_state", MIGRATION_0024),
     ("0025_user_profiles_is_bot", MIGRATION_0025),
+    ("0026_user_activity_badges", MIGRATION_0026),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -230,6 +231,52 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
                 )?;
                 if !has_is_bot {
                     tx.execute_batch(sql)?;
+                }
+            } else if *name == "0026_user_activity_badges" {
+                for table in ["local_identity", "user_profiles"] {
+                    for (col, decl) in [
+                        ("total_game_seconds", "INTEGER NOT NULL DEFAULT 0"),
+                        ("total_music_seconds", "INTEGER NOT NULL DEFAULT 0"),
+                        ("show_activity_badges", "INTEGER NOT NULL DEFAULT 1"),
+                    ] {
+                        let has_col: bool = tx.query_row(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"
+                            ),
+                            [col],
+                            |row| row.get(0),
+                        )?;
+                        if !has_col {
+                            tx.execute(
+                                &format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"),
+                                [],
+                            )?;
+                        }
+                    }
+                }
+                let has_activity_games: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'activity_games')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_activity_games {
+                    tx.execute(
+                        "UPDATE local_identity
+                         SET total_game_seconds = MAX(
+                             COALESCE(total_game_seconds, 0),
+                             COALESCE((SELECT SUM(total_seconds) FROM activity_games), 0)
+                         )",
+                        [],
+                    )?;
+                    tx.execute(
+                        "UPDATE user_profiles
+                         SET total_game_seconds = MAX(
+                             COALESCE(total_game_seconds, 0),
+                             COALESCE((SELECT total_game_seconds FROM local_identity WHERE local_identity.id = user_profiles.id), 0)
+                         )
+                         WHERE id IN (SELECT id FROM local_identity)",
+                        [],
+                    )?;
                 }
             } else {
                 tx.execute_batch(sql)?;
@@ -773,4 +820,8 @@ CREATE INDEX IF NOT EXISTS idx_channels_unread ON channels(unread_count, mention
 const MIGRATION_0025: &str = r#"
 ALTER TABLE user_profiles ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;
 "#;
+
+// ── Migration 0026: Persistent game/music activity badges ──────────────────
+// Column additions and activity_games backfill execute idempotently in run().
+const MIGRATION_0026: &str = "";
 

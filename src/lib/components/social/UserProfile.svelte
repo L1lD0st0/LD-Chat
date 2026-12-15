@@ -39,6 +39,9 @@
   import { isDevMode } from '$lib/utils/devMode';
   import { getProfileGradient } from '$lib/constants/profileGradients';
   import { resolveProfileFriendStatus, shouldResetProfileState } from './profileState';
+  import ActivityBadges from '../ui/ActivityBadges.svelte';
+  import { getCachedMembers } from '$lib/stores/memberListCache';
+  import { getVisibleActivityBadges } from '$lib/utils/activityBadges';
 
   const ui = $derived($uiStore);
 
@@ -122,6 +125,42 @@
     resolveProfileFriendStatus(full?.friendStatus, $friendsStore.friends, profile?.userId)
   );
   const isSelf = $derived(!!profile && profile.userId === $authStore.identity?.id);
+  const badgeStats = $derived.by(() => {
+    if (isBot) return { game: 0, music: 0, show: false };
+    if (isSelf) {
+      return {
+        game: $authStore.identity?.totalGameSeconds ?? 0,
+        music: $authStore.identity?.totalMusicSeconds ?? 0,
+        show: $authStore.identity?.showActivityBadges !== false,
+      };
+    }
+    const uid = profile?.userId;
+    const friend = uid ? $friendsStore.friends.find((f) => f.userId === uid) : undefined;
+    const member = uid && activeSpaceId
+      ? getCachedMembers(activeSpaceId)?.find((m) => m.userId === uid)
+      : undefined;
+    return {
+      game: Math.max(
+        full?.totalGameSeconds ?? 0,
+        friend?.totalGameSeconds ?? 0,
+        member?.totalGameSeconds ?? 0,
+      ),
+      music: Math.max(
+        full?.totalMusicSeconds ?? 0,
+        friend?.totalMusicSeconds ?? 0,
+        member?.totalMusicSeconds ?? 0,
+      ),
+      show: full?.showActivityBadges ?? friend?.showActivityBadges ?? member?.showActivityBadges ?? true,
+    };
+  });
+  const profileBadgeVisibility = $derived(
+    getVisibleActivityBadges({
+      totalGameSeconds: badgeStats.game,
+      totalMusicSeconds: badgeStats.music,
+      showActivityBadges: badgeStats.show,
+      isBot,
+    })
+  );
   const activeProfileGradient = $derived(
     getProfileGradient(
       isSelf
@@ -748,6 +787,13 @@
       <div class="ldp-identity-block">
       <div class="ldp-name-row">
         <span class="ldp-name">{displayName}</span>
+        <ActivityBadges
+          totalGameSeconds={badgeStats.game}
+          totalMusicSeconds={badgeStats.music}
+          showActivityBadges={badgeStats.show}
+          isBot={isBot}
+          variant="compact"
+        />
         <span class="ldp-presence" class:on={onlineStatus === 'online' || onlineStatus === 'dnd' || onlineStatus === 'away'}>
           {onlineStatus === 'online' ? 'Çevrimiçi' : onlineStatus === 'dnd' ? 'Rahatsız Etme' : onlineStatus === 'away' ? 'Uzakta' : 'Çevrimdışı'}
         </span>
@@ -757,6 +803,18 @@
       <div class="ldp-username">@{username || profile.displayName || 'kullanıcı'}</div>
       {#if description}<p class="ldp-bio"><LinkifiedText text={description} /></p>{/if}
       </div>
+
+      {#if profileBadgeVisibility.visible && profileBadgeVisibility.hasAny}
+        <div class="ldp-activity-badges">
+          <ActivityBadges
+            totalGameSeconds={badgeStats.game}
+            totalMusicSeconds={badgeStats.music}
+            showActivityBadges={badgeStats.show}
+            isBot={isBot}
+            variant="profile"
+          />
+        </div>
+      {/if}
 
       {#if isSelf}
         <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={activitySummary} /></div>
@@ -1032,6 +1090,7 @@
   }
   .ldp-content { padding: 10px 18px 18px; }
   .ldp-name-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .ldp-activity-badges { margin-top: 10px; }
   .ldp-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: #fff; }
   .ldp-presence {
     display: inline-flex; align-items: center; gap: 4px;
@@ -1299,6 +1358,7 @@
   .ldp[data-profile-tone] .ldp-act-kicker { color: var(--pf-label); font-weight: 700; }
   .ldp[data-profile-tone] .ldp-bio :global(a) { color: var(--pf-link); text-decoration: underline; text-underline-offset: 2px; }
   .ldp[data-profile-tone] .ldp-identity-block,
+  .ldp[data-profile-tone] .ldp-activity-badges,
   .ldp[data-profile-tone] .ldp-activity-showcase,
   .ldp[data-profile-tone] .ldp-section,
   .ldp[data-profile-tone] .ldp-joined-block {
@@ -1309,6 +1369,7 @@
     backdrop-filter: blur(8px);
   }
   .ldp[data-profile-tone] .ldp-identity-block { margin-top: 4px; }
+  .ldp[data-profile-tone] .ldp-activity-badges,
   .ldp[data-profile-tone] .ldp-activity-showcase,
   .ldp[data-profile-tone] .ldp-section,
   .ldp[data-profile-tone] .ldp-joined-block { margin-top: 10px; }

@@ -28,6 +28,9 @@ pub struct FriendInfo {
     pub profile_gradient: Option<String>,
     pub status: String,
     pub online_status: String,
+    pub total_game_seconds: i64,
+    pub total_music_seconds: i64,
+    pub show_activity_badges: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +62,7 @@ fn to_friend_info(row: &FriendRow) -> FriendInfo {
         "blocked" => "blocked",
         other => other,
     };
+    let expose_totals = row.show_activity_badges;
     FriendInfo {
         user_id: row.user_id.to_string(),
         username: row.username.clone(),
@@ -67,6 +71,9 @@ fn to_friend_info(row: &FriendRow) -> FriendInfo {
         profile_gradient: row.profile_gradient.clone(),
         status: mapped_status.to_string(),
         online_status: row.online_status.clone(),
+        total_game_seconds: if expose_totals { row.total_game_seconds.max(0) } else { 0 },
+        total_music_seconds: if expose_totals { row.total_music_seconds.max(0) } else { 0 },
+        show_activity_badges: row.show_activity_badges,
     }
 }
 
@@ -936,7 +943,7 @@ pub async fn friends_list(state: State<'_, AppState>) -> Result<Vec<FriendInfo>,
                 if !peer_ids.is_empty() {
                     // Sync peer profiles (fallback to core columns if extended profile columns aren't migrated yet)
                     let users_filter_full = format!(
-                        "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,custom_status,profile_gradient",
+                        "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,custom_status,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges",
                         peer_ids.join(",")
                     );
                     let users_res = match select_with_auth_retry::<serde_json::Value>(&state, "users", &users_filter_full, None, Some(200)).await {
@@ -972,6 +979,10 @@ pub async fn friends_list(state: State<'_, AppState>) -> Result<Vec<FriendInfo>,
                                             .and_then(|v| v.as_str())
                                             .filter(|s| !s.is_empty() && *s != "none");
                                         let _ = db.set_user_profile_gradient(&uid, grad);
+                                    }
+                                    let (bg, bm, bshow) = super::auth::extract_user_badge_fields(&u);
+                                    if bg.is_some() || bm.is_some() || bshow.is_some() {
+                                        let _ = db.set_user_profile_activity_badges(&uid, bg, bm, bshow);
                                     }
                                 }
                             }
@@ -1643,7 +1654,7 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
         missing_peers.sort();
         missing_peers.dedup();
         let p_ids: Vec<String> = missing_peers.iter().map(|u| u.to_string()).collect();
-        let u_filter_full = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,profile_gradient", p_ids.join(","));
+        let u_filter_full = format!("id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges", p_ids.join(","));
         let u_rows_res = match select_with_auth_retry::<serde_json::Value>(
             &state,
             "users",
@@ -1681,6 +1692,10 @@ pub async fn dm_list(state: State<'_, AppState>) -> Result<Vec<ChannelInfo>, Vei
                                 .and_then(|v| v.as_str())
                                 .filter(|s| !s.is_empty() && *s != "none");
                             let _ = db.set_user_profile_gradient(&uid, grad);
+                        }
+                        let (bg, bm, bshow) = super::auth::extract_user_badge_fields(&u);
+                        if bg.is_some() || bm.is_some() || bshow.is_some() {
+                            let _ = db.set_user_profile_activity_badges(&uid, bg, bm, bshow);
                         }
                     }
                 }
@@ -2033,6 +2048,9 @@ pub struct UserProfileResponse {
     /// Kayıt/hesap açma tarihi (unix saniye). `showJoinDate` kapalıyken
     /// yalnızca kullanıcının kendi profili için doldurulur.
     pub created_at: Option<i64>,
+    pub total_game_seconds: i64,
+    pub total_music_seconds: i64,
+    pub show_activity_badges: bool,
 }
 
 /// Kapsamlı profil görünümü: yerel önbellekten okur, bio'yu DB anahtarıyla
@@ -2083,7 +2101,7 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
 
     // Remote sync for profile if needed
     if !is_self && config::configured("VEILANON_SUPABASE_URL") {
-        let u_filter_full = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient", target);
+        let u_filter_full = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges", target);
         // Use the auth-retry helper: a stale access token must not silently
         // leave an old gradient in the local cache.
         let u_rows_res = match select_with_auth_retry::<serde_json::Value>(&state, "users", &u_filter_full, None, Some(1)).await {
@@ -2125,6 +2143,10 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
                         .filter(|s| !s.is_empty() && *s != "none");
                     let _ = db.set_user_profile_gradient(&target, grad);
                 }
+                let (bg, bm, bshow) = super::auth::extract_user_badge_fields(u);
+                if bg.is_some() || bm.is_some() || bshow.is_some() {
+                    let _ = db.set_user_profile_activity_badges(&target, bg, bm, bshow);
+                }
             }
         }
     }
@@ -2152,6 +2174,11 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
             if let Some(ref g) = identity.profile_gradient {
                 let _ = db.set_user_profile_gradient(&identity.id, Some(g));
             }
+            let (bg, bm, bshow) = db.get_local_activity_badges(&identity.id).unwrap_or((
+                identity.total_game_seconds,
+                identity.total_music_seconds,
+                identity.show_activity_badges,
+            ));
             let real_status = fetch_real_presence(&state, &identity.id, "online").await;
             return Ok(UserProfileResponse {
                 user_id: identity.id.to_string(),
@@ -2170,6 +2197,9 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
                 } else {
                     None
                 },
+                total_game_seconds: bg,
+                total_music_seconds: bm,
+                show_activity_badges: bshow,
             });
         }
         return Err(VeilError::InvalidInput("User not found".into()));
@@ -2208,6 +2238,10 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
     } else {
         None
     };
+    let (raw_game_seconds, raw_music_seconds, show_activity_badges) = db.get_profile_activity_badges(&target);
+    let expose_totals = is_self || show_activity_badges;
+    let total_game_seconds = if expose_totals { raw_game_seconds } else { 0 };
+    let total_music_seconds = if expose_totals { raw_music_seconds } else { 0 };
     drop(db);
 
     let real_online_status = fetch_real_presence(&state, &target, &online_status).await;
@@ -2224,6 +2258,9 @@ pub async fn get_user_profile(user_id: String, state: State<'_, AppState>) -> Re
         online_status: real_online_status,
         friend_status,
         created_at,
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
     })
 }
 
@@ -2240,8 +2277,22 @@ fn profile_revision(
     banner_hash: Option<&str>,
     custom_status: Option<&str>,
     profile_gradient: Option<&str>,
+    total_game_seconds: i64,
+    total_music_seconds: i64,
+    show_activity_badges: bool,
 ) -> String {
-    serde_json::json!([username, display_name, avatar_hash, banner_hash, custom_status, profile_gradient]).to_string()
+    serde_json::json!([
+        username,
+        display_name,
+        avatar_hash,
+        banner_hash,
+        custom_status,
+        profile_gradient,
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges
+    ])
+    .to_string()
 }
 
 /// Kendi profilini Supabase'ten yetkili olarak yeniden çeker ve yerel durumu
@@ -2256,13 +2307,16 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
     // end is gated on this snapshot actually changing: emitting unconditionally
     // here used to make `user:updated` -> `refresh_profile` -> `user:updated`
     // a self-sustaining loop.
-    let previous_profile = {
+    let (previous_profile, previous_badges) = {
         let db = state.db.read().await;
-        db.get_profile_full_by_id(&identity.id).ok().flatten()
+        (
+            db.get_profile_full_by_id(&identity.id).ok().flatten(),
+            db.get_local_activity_badges(&identity.id).ok(),
+        )
     };
 
     if config::configured("VEILANON_SUPABASE_URL") {
-        let filter_full = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient", identity.id);
+        let filter_full = format!("id=eq.{}&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges", identity.id);
         let rows = {
             let network = state.network.read().await;
             match network.api.select::<serde_json::Value>("users", &filter_full, None, Some(1)).await {
@@ -2285,6 +2339,31 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty() && *s != "none")
                 .map(str::to_string);
+            let (r_game, r_music, r_show_badges) = super::auth::extract_user_badge_fields(u);
+            if r_game.is_some() || r_music.is_some() || r_show_badges.is_some() {
+                let (mg, mm) = {
+                    let db = state.db.read().await;
+                    let (mg, mm) = db
+                        .merge_local_activity_totals(&identity.id, r_game.unwrap_or(0), r_music.unwrap_or(0))
+                        .unwrap_or((identity.total_game_seconds, identity.total_music_seconds));
+                    if let Some(show) = r_show_badges {
+                        let _ = db.set_local_show_activity_badges(&identity.id, show);
+                    }
+                    (mg, mm)
+                };
+                let mut guard = state.identity.write().await;
+                if let Some(id) = guard.as_mut() {
+                    id.total_game_seconds = mg;
+                    id.total_music_seconds = mm;
+                    if let Some(show) = r_show_badges {
+                        id.show_activity_badges = show;
+                    }
+                }
+                super::activity::record_badge_remote_baseline(
+                    r_game.unwrap_or(0),
+                    r_music.unwrap_or(0),
+                );
+            }
             if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() || rc.is_some() || has_rg {
                 // Only take the remote banner when this device can actually
                 // render it; a dangling remote hash would blank a working banner.
@@ -2324,11 +2403,16 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
     }
 
     let db_key = state.get_db_key().await;
-    let (username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status, profile_gradient) = {
+    let (username, display_name, avatar_hash, banner_hash, bio_ciphertext, online_status, custom_status, profile_gradient, current_badges) = {
         let db = state.db.read().await;
         let profile = db.get_profile_full_by_id(&identity.id)?;
+        let badges = db.get_local_activity_badges(&identity.id).unwrap_or((
+            identity.total_game_seconds,
+            identity.total_music_seconds,
+            identity.show_activity_badges,
+        ));
         drop(db);
-        profile.unwrap_or_else(|| (
+        let (u, d, a, b, bio, status, cs, grad) = profile.unwrap_or_else(|| (
             identity.username.clone(),
             identity.display_name.clone(),
             identity.avatar_hash.clone(),
@@ -2337,7 +2421,8 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
             "online".to_string(),
             None,
             identity.profile_gradient.clone(),
-        ))
+        ));
+        (u, d, a, b, bio, status, cs, grad, badges)
     };
 
     // Only announce a profile update when the payload actually changed. The
@@ -2354,6 +2439,7 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
                 || previous.3 != banner_hash
                 || previous.6 != custom_status
                 || previous.7 != profile_gradient
+                || previous_badges != Some(current_badges)
         }
     };
 
@@ -2365,6 +2451,9 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
             banner_hash.as_deref(),
             custom_status.as_deref(),
             profile_gradient.as_deref(),
+            current_badges.0,
+            current_badges.1,
+            current_badges.2,
         );
         let _ = state.app.emit(
             "user:updated",
@@ -2377,6 +2466,9 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
                 "banner_hash": &banner_hash,
                 "custom_status": &custom_status,
                 "profile_gradient": &profile_gradient,
+                "total_game_seconds": current_badges.0,
+                "total_music_seconds": current_badges.1,
+                "show_activity_badges": current_badges.2,
             }),
         );
         debug!(revision = %revision, "refresh_profile: emitted user:updated");
@@ -2403,9 +2495,11 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
     };
 
     let real_online_status = fetch_real_presence(&state, &identity.id, &online_status).await;
-    let created_at = {
+    let (created_at, total_game_seconds, total_music_seconds, show_activity_badges) = {
         let db = state.db.read().await;
-        db.get_profile_created_at(&identity.id).ok().flatten()
+        let created = db.get_profile_created_at(&identity.id).ok().flatten();
+        let (g, m, s) = db.get_local_activity_badges(&identity.id).unwrap_or((0, 0, true));
+        (created, g, m, s)
     };
 
     Ok(UserProfileResponse {
@@ -2420,6 +2514,9 @@ pub async fn refresh_profile(state: State<'_, AppState>) -> Result<UserProfileRe
         online_status: real_online_status,
         friend_status: "friends".into(),
         created_at,
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
     })
 }
 
@@ -2437,9 +2534,12 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
     }
 
     if clean_username.eq_ignore_ascii_case(&identity.username) || clean_username == identity.id.to_string() {
-        let full_self = {
+        let (full_self, (bg, bm, bshow)) = {
             let db = state.db.read().await;
-            db.get_profile_full_by_id(&identity.id).ok().flatten()
+            (
+                db.get_profile_full_by_id(&identity.id).ok().flatten(),
+                db.get_local_activity_badges(&identity.id).unwrap_or((0, 0, true)),
+            )
         };
         let local_status = full_self.as_ref().map(|p| p.5.as_str()).unwrap_or("online");
         let real_status = fetch_real_presence(&state, &identity.id, local_status).await;
@@ -2455,6 +2555,9 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
             online_status: real_status,
             friend_status: "friends".into(),
             created_at: None,
+            total_game_seconds: bg,
+            total_music_seconds: bm,
+            show_activity_badges: bshow,
         });
     }
 
@@ -2513,6 +2616,10 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
     let profile_gradient = full_target.as_ref().and_then(|p| p.7.clone());
     let bio = full_target.as_ref().and_then(|p| p.4.clone());
     let local_status = full_target.as_ref().map(|p| p.5.as_str()).unwrap_or("offline");
+    let (raw_game_seconds, raw_music_seconds, show_activity_badges) = db.get_profile_activity_badges(&target);
+    let expose_totals = target == identity.id || show_activity_badges;
+    let total_game_seconds = if expose_totals { raw_game_seconds } else { 0 };
+    let total_music_seconds = if expose_totals { raw_music_seconds } else { 0 };
     drop(db);
 
     let real_online_status = fetch_real_presence(&state, &target, local_status).await;
@@ -2529,6 +2636,9 @@ pub async fn resolve_username(username: String, state: State<'_, AppState>) -> R
         online_status: real_online_status,
         friend_status,
         created_at: None,
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
     })
 }
 
@@ -2696,7 +2806,7 @@ pub async fn channel_members_list(
     if !missing_profiles.is_empty() && config::configured("VEILANON_SUPABASE_URL") {
         let id_csv: Vec<String> = missing_profiles.iter().map(|u| u.to_string()).collect();
         let u_filter_full = format!(
-            "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,online_status,profile_gradient",
+            "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,online_status,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges",
             id_csv.join(",")
         );
         let u_rows_res = match select_with_auth_retry::<serde_json::Value>(
@@ -2744,6 +2854,10 @@ pub async fn channel_members_list(
                                 .and_then(|v| v.as_str())
                                 .filter(|s| !s.is_empty() && *s != "none");
                             let _ = db.set_user_profile_gradient(&uid, grad);
+                        }
+                        let (bg, bm, bshow) = super::auth::extract_user_badge_fields(&u);
+                        if bg.is_some() || bm.is_some() || bshow.is_some() {
+                            let _ = db.set_user_profile_activity_badges(&uid, bg, bm, bshow);
                         }
                     }
                 }
@@ -2816,6 +2930,9 @@ pub async fn channel_members_list(
         };
         let full_opt = db.get_profile_full_by_id(&uid).ok().flatten();
         let profile_gradient = full_opt.and_then(|p| p.7);
+        let (raw_game_seconds, raw_music_seconds, show_activity_badges) =
+            db.get_profile_activity_badges(&uid);
+        let expose_totals = uid == identity.id || show_activity_badges;
         members.push(super::spaces::MemberInfo {
             user_id: uid.to_string(),
             username,
@@ -2826,6 +2943,9 @@ pub async fn channel_members_list(
             online_status,
             is_bot: false,
             timeout_until: None,
+            total_game_seconds: if expose_totals { raw_game_seconds } else { 0 },
+            total_music_seconds: if expose_totals { raw_music_seconds } else { 0 },
+            show_activity_badges,
         });
     }
 
@@ -2874,6 +2994,46 @@ mod tests {
     #[test]
     fn unreachable_and_auth_messages_are_distinct() {
         assert_ne!(PROFILE_UNREACHABLE_MSG, PROFILE_AUTH_MSG);
+    }
+
+    #[test]
+    fn to_friend_info_masks_totals_when_badges_hidden() {
+        let row = FriendRow {
+            user_id: Uuid::new_v4(),
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            avatar_hash: None,
+            profile_gradient: None,
+            status: "accepted".into(),
+            online_status: "online".into(),
+            total_game_seconds: 72_000,
+            total_music_seconds: 36_000,
+            show_activity_badges: false,
+        };
+        let hidden = to_friend_info(&row);
+        assert_eq!(hidden.total_game_seconds, 0);
+        assert_eq!(hidden.total_music_seconds, 0);
+        assert!(!hidden.show_activity_badges);
+
+        let visible = to_friend_info(&FriendRow {
+            show_activity_badges: true,
+            ..row
+        });
+        assert_eq!(visible.total_game_seconds, 72_000);
+        assert_eq!(visible.total_music_seconds, 36_000);
+        assert!(visible.show_activity_badges);
+    }
+
+    #[test]
+    fn profile_revision_detects_activity_badge_changes() {
+        let base = profile_revision("alice", "Alice", None, None, None, None, 18_000, 9_000, true);
+        let toggled = profile_revision("alice", "Alice", None, None, None, None, 18_000, 9_000, false);
+        let more_game = profile_revision("alice", "Alice", None, None, None, None, 36_000, 9_000, true);
+        let more_music = profile_revision("alice", "Alice", None, None, None, None, 18_000, 18_000, true);
+
+        assert_ne!(base, toggled);
+        assert_ne!(base, more_game);
+        assert_ne!(base, more_music);
     }
 }
 

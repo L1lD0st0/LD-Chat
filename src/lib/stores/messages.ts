@@ -61,6 +61,9 @@ export interface Message {
   senderName?: string;
   senderAvatarHash?: string | null;
   senderRoleColor?: string | null;
+  senderTotalGameSeconds?: number;
+  senderTotalMusicSeconds?: number;
+  senderShowActivityBadges?: boolean;
   // Bot platform payloads (optional; opaque, normalized in `$lib/bots/api`)
   embed?: unknown;
   components?: unknown;
@@ -1099,6 +1102,9 @@ function createMessageStore() {
             editedAt: row.editedAt ?? m.editedAt,
             deletedAt: row.deletedAt ?? m.deletedAt,
             authorIsBot: botRow,
+            senderTotalGameSeconds: row.senderTotalGameSeconds ?? m.senderTotalGameSeconds,
+            senderTotalMusicSeconds: row.senderTotalMusicSeconds ?? m.senderTotalMusicSeconds,
+            senderShowActivityBadges: row.senderShowActivityBadges ?? m.senderShowActivityBadges,
           };
           if (contentIncluded && !isLocalOnly) {
             patched.content = row.content ?? null;
@@ -1260,7 +1266,15 @@ function createMessageStore() {
       }
 
       // Optimistic update
-      let currentUser: { id: string; displayName: string; username: string; avatarHash: string | null } | null = null;
+      let currentUser: {
+        id: string;
+        displayName: string;
+        username: string;
+        avatarHash: string | null;
+        totalGameSeconds: number;
+        totalMusicSeconds: number;
+        showActivityBadges: boolean;
+      } | null = null;
       try {
         const { authStore } = await import('$lib/stores/auth');
         const auth = get(authStore);
@@ -1270,6 +1284,9 @@ function createMessageStore() {
             displayName: auth.identity.displayName,
             username: auth.identity.username,
             avatarHash: auth.identity.avatarHash ?? null,
+            totalGameSeconds: auth.identity.totalGameSeconds ?? 0,
+            totalMusicSeconds: auth.identity.totalMusicSeconds ?? 0,
+            showActivityBadges: auth.identity.showActivityBadges !== false,
           };
         }
       } catch { /* ignored */ }
@@ -1293,6 +1310,9 @@ function createMessageStore() {
             senderId: currentUser?.id ?? 'self',
             senderName: currentUser?.displayName || currentUser?.username || 'Sen',
             senderAvatarHash: currentUser?.avatarHash ?? null,
+            senderTotalGameSeconds: currentUser?.totalGameSeconds ?? 0,
+            senderTotalMusicSeconds: currentUser?.totalMusicSeconds ?? 0,
+            senderShowActivityBadges: currentUser?.showActivityBadges !== false,
             content,
             messageType: 'text',
             status: 'sending',

@@ -52,6 +52,7 @@ pub struct UpdateProfileInput {
     pub profile_gradient: Option<String>,
     pub clear_profile_gradient: Option<bool>,
     pub custom_status: Option<String>,
+    pub show_activity_badges: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,6 +64,9 @@ pub struct IdentityResponse {
     pub avatar_hash: Option<String>,
     pub banner_hash: Option<String>,
     pub profile_gradient: Option<String>,
+    pub total_game_seconds: i64,
+    pub total_music_seconds: i64,
+    pub show_activity_badges: bool,
     pub device_id: String,
     pub public_key: DevicePublicIdentity,
     pub recovery_code: Option<String>,
@@ -322,6 +326,9 @@ pub async fn create_identity(
         avatar_hash: None,
         banner_hash: None,
         profile_gradient: None,
+        total_game_seconds: 0,
+        total_music_seconds: 0,
+        show_activity_badges: true,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -419,6 +426,9 @@ pub async fn create_identity(
         avatar_hash: None,
         banner_hash: None,
         profile_gradient: None,
+        total_game_seconds: 0,
+        total_music_seconds: 0,
+        show_activity_badges: true,
         device_id: identity.device_id.to_string(),
         public_key: public,
         recovery_code: Some(recovery_code),
@@ -678,6 +688,8 @@ pub async fn login_with_credentials(
             let _ = db.wipe_user_tables();
         }
         wipe_local_media_dirs(&state.app);
+        super::activity::clear_activity_caches();
+        super::activity_history::reset_backfill_state();
     }
 
     // Yeni oturum anahtarlarını kaydetmeden önce eski anahtarlık kaydını temizle
@@ -730,14 +742,21 @@ pub async fn login_with_credentials(
 
     let identity_id = auth_user_id.unwrap_or_else(|| stable_identity_id(&public.dh_public_key));
     let device_id = Uuid::new_v4();
+    let (local_game, local_music, mut local_show_badges) = {
+        let db = state.db.read().await;
+        db.get_local_activity_badges(&identity_id).unwrap_or((0, 0, true))
+    };
 
-    let identity = Identity {
+    let mut identity = Identity {
         id: identity_id,
         username: final_username.clone(),
         display_name: final_display.clone(),
         avatar_hash: avatar_hash.clone(),
         banner_hash: banner_hash.clone(),
         profile_gradient: profile_gradient.clone(),
+        total_game_seconds: local_game,
+        total_music_seconds: local_music,
+        show_activity_badges: local_show_badges,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -792,6 +811,28 @@ pub async fn login_with_credentials(
         );
     }
 
+    if let Some(uid) = auth_user_id {
+        let filter = format!("id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges", uid);
+        let rows = select_authenticated::<serde_json::Value>(&state, "users", &filter, None, Some(1))
+            .await
+            .unwrap_or_default();
+        if let Some(row) = rows.first() {
+            let (rg, rm, rshow) = extract_user_badge_fields(row);
+            let db = state.db.read().await;
+            let (mg, mm) = db
+                .merge_local_activity_totals(&identity_id, rg.unwrap_or(0), rm.unwrap_or(0))
+                .unwrap_or((local_game, local_music));
+            if let Some(s) = rshow {
+                local_show_badges = s;
+                let _ = db.set_local_show_activity_badges(&identity_id, s);
+            }
+            identity.total_game_seconds = mg;
+            identity.total_music_seconds = mm;
+            identity.show_activity_badges = local_show_badges;
+            super::activity::record_badge_remote_baseline(rg.unwrap_or(0), rm.unwrap_or(0));
+        }
+    }
+
     *state.identity.write().await = Some(identity.clone());
 
     if let Some(token) = state.supabase_refresh_token.read().await.clone() {
@@ -825,6 +866,9 @@ pub async fn login_with_credentials(
         avatar_hash,
         banner_hash,
         profile_gradient,
+        total_game_seconds: identity.total_game_seconds,
+        total_music_seconds: identity.total_music_seconds,
+        show_activity_badges: identity.show_activity_badges,
         device_id: identity.device_id.to_string(),
         public_key: public,
         recovery_code: None,
@@ -878,11 +922,12 @@ pub async fn update_profile(
         }
     }
 
-    let (identity_id, old_username, mut old_avatar, mut old_banner, mut old_gradient) = {
+    let (identity_id, old_username, old_display_name, mut old_avatar, mut old_banner, mut old_gradient) = {
         let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
         (
             identity.id,
             identity.username.clone(),
+            identity.display_name.clone(),
             identity.avatar_hash.clone(),
             identity.banner_hash.clone(),
             identity.profile_gradient.clone(),
@@ -904,6 +949,10 @@ pub async fn update_profile(
             old_gradient = old_gradient.or(db_gradient);
         }
     }
+
+    let old_avatar_rollback = old_avatar.clone();
+    let old_banner_rollback = old_banner.clone();
+    let old_gradient_rollback = old_gradient.clone();
 
     let target_avatar = if input.clear_avatar.unwrap_or(false) {
         None
@@ -1013,6 +1062,13 @@ pub async fn update_profile(
         rename_entropy = Some(entropy);
     }
 
+    let (total_game_seconds, total_music_seconds, prev_show_badges) = {
+        let db = state.db.read().await;
+        db.get_local_activity_badges(&identity_id).unwrap_or((0, 0, true))
+    };
+    let explicit_badges_change = input.show_activity_badges.is_some();
+    let target_show_badges = input.show_activity_badges.unwrap_or(prev_show_badges);
+
     let db_result: VeilResult<()> = async {
         let db = state.db.read().await;
         db.update_local_identity(&identity_id, display_name, target_avatar.as_deref())?;
@@ -1022,6 +1078,9 @@ pub async fn update_profile(
         db.set_local_identity_banner(&identity_id, target_banner.as_deref())?;
         db.set_local_identity_gradient(&identity_id, target_profile_gradient.as_deref())?;
         let _ = db.set_user_profile_gradient(&identity_id, target_profile_gradient.as_deref());
+        if explicit_badges_change {
+            db.set_local_show_activity_badges(&identity_id, target_show_badges)?;
+        }
         if let Some(cs) = &input.custom_status {
             let clean_cs = cs.trim();
             let cs_opt = if clean_cs.is_empty() { None } else { Some(clean_cs) };
@@ -1057,13 +1116,15 @@ pub async fn update_profile(
             identity.avatar_hash = target_avatar.clone();
             identity.banner_hash = target_banner.clone();
             identity.profile_gradient = target_profile_gradient.clone();
+            identity.show_activity_badges = target_show_badges;
         }
     }
 
     // Mirror the updated profile to the control plane so friends on other
-    // devices see the new name (best-effort, never fails the command).
+    // devices see the new name. Release `network` lock before `.await` and roll
+    // back local mutations if remote persistence fails.
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
+        let api = state.network.read().await.api_snapshot();
         let mut payload = serde_json::json!({
             "id": identity_id.to_string(),
             "username": target_username,
@@ -1071,6 +1132,7 @@ pub async fn update_profile(
             "avatar_hash": target_avatar.as_deref(),
             "banner_hash": target_banner.as_deref(),
             "profile_gradient": target_profile_gradient.as_deref(),
+            "show_activity_badges": target_show_badges,
         });
         if let Some(ref cs) = input.custom_status {
             let clean_cs = cs.trim();
@@ -1083,21 +1145,56 @@ pub async fn update_profile(
         if let Some(ref b) = input.bio {
             payload["bio"] = serde_json::json!(b.trim());
         }
-        if let Err(err) = network.api.upsert("users", &payload, "id").await {
-            if !explicit_gradient_change {
-                // Pre-migration Supabase deployments without `profile_gradient` must still allow
-                // avatar, banner, bio, and display-name edits.
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.remove("profile_gradient");
+        let upsert_res = match api.upsert("users", &payload, "id").await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if !explicit_gradient_change && !explicit_badges_change {
+                    // Pre-migration Supabase deployments without `profile_gradient` /
+                    // `show_activity_badges` must still allow core profile edits.
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.remove("profile_gradient");
+                        obj.remove("show_activity_badges");
+                    }
+                    api.upsert("users", &payload, "id").await
+                } else {
+                    Err(err)
                 }
-                if let Err(retry_err) = network.api.upsert("users", &payload, "id").await {
-                    tracing::warn!("profile remote upsert failed: {retry_err}");
-                    return Err(retry_err);
-                }
-            } else {
-                tracing::warn!("profile remote upsert failed: {err}");
-                return Err(err);
             }
+        };
+        if let Err(err) = upsert_res {
+            tracing::warn!("profile remote upsert failed: {err}");
+            {
+                let db = state.db.read().await;
+                let _ = db.update_local_identity(
+                    &identity_id,
+                    &old_display_name,
+                    old_avatar_rollback.as_deref(),
+                );
+                if username_changed {
+                    let _ = db.set_local_identity_username(&identity_id, &old_username);
+                }
+                let _ = db.set_local_identity_banner(&identity_id, old_banner_rollback.as_deref());
+                let _ = db.set_local_identity_gradient(&identity_id, old_gradient_rollback.as_deref());
+                let _ = db.set_user_profile_gradient(&identity_id, old_gradient_rollback.as_deref());
+                if explicit_badges_change {
+                    let _ = db.set_local_show_activity_badges(&identity_id, prev_show_badges);
+                }
+            }
+            if let Some(entropy) = rename_entropy {
+                let _ = update_remote_auth_identity(&state, &target_username, &old_username, &entropy).await;
+            }
+            {
+                let mut guard = state.identity.write().await;
+                if let Some(identity) = guard.as_mut() {
+                    identity.display_name = old_display_name;
+                    identity.username = old_username;
+                    identity.avatar_hash = old_avatar_rollback;
+                    identity.banner_hash = old_banner_rollback;
+                    identity.profile_gradient = old_gradient_rollback;
+                    identity.show_activity_badges = prev_show_badges;
+                }
+            }
+            return Err(err);
         }
 
         if let Some(ref cs) = input.custom_status {
@@ -1113,7 +1210,7 @@ pub async fn update_profile(
                     "custom_status": clean_cs,
                 })
             };
-            let _ = network.api.upsert("presence", &pres_payload, "user_id").await;
+            let _ = api.upsert("presence", &pres_payload, "user_id").await;
         }
     }
 
@@ -1133,6 +1230,16 @@ pub async fn update_profile(
         serde_json::json!({
             "userId": identity_id.to_string(),
             "profile_gradient": target_profile_gradient.as_deref(),
+            "show_activity_badges": target_show_badges,
+        }),
+    );
+    let _ = state.app.emit(
+        "veilanon:activity-badges-updated",
+        serde_json::json!({
+            "userId": identity_id.to_string(),
+            "totalGameSeconds": total_game_seconds,
+            "totalMusicSeconds": total_music_seconds,
+            "showActivityBadges": target_show_badges,
         }),
     );
     let _ = state.app.emit("presence:changed", serde_json::json!({ "userId": identity_id.to_string() }));
@@ -1498,6 +1605,22 @@ pub async fn load_identity(
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty() && *s != "none")
                         .map(str::to_string);
+                    let (r_game, r_music, r_show_badges) = extract_user_badge_fields(row);
+                    if r_game.is_some() || r_music.is_some() || r_show_badges.is_some() {
+                        let db = state.db.read().await;
+                        let _ = db.merge_local_activity_totals(
+                            &id,
+                            r_game.unwrap_or(0),
+                            r_music.unwrap_or(0),
+                        );
+                        if let Some(show) = r_show_badges {
+                            let _ = db.set_local_show_activity_badges(&id, show);
+                        }
+                        super::activity::record_badge_remote_baseline(
+                            r_game.unwrap_or(0),
+                            r_music.unwrap_or(0),
+                        );
+                    }
                     if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() || has_grad {
                         let ru = ru.unwrap_or_else(|| username.clone());
                         let rd = rd.unwrap_or_else(|| display_name.clone());
@@ -1573,6 +1696,11 @@ pub async fn load_identity(
         }
     }
 
+    let (total_game_seconds, total_music_seconds, show_activity_badges) = {
+        let db = state.db.read().await;
+        db.get_local_activity_badges(&id).unwrap_or((0, 0, true))
+    };
+
     debug!("load_identity: setting identity state");
     let identity = crate::models::user::Identity {
         id,
@@ -1581,6 +1709,9 @@ pub async fn load_identity(
         avatar_hash: avatar_hash.clone(),
         banner_hash: banner_hash.clone(),
         profile_gradient: profile_gradient.clone(),
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -1616,6 +1747,9 @@ pub async fn load_identity(
         avatar_hash,
         banner_hash,
         profile_gradient,
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
         device_id: device_id.to_string(),
         public_key: public,
         recovery_code: None,
@@ -1791,8 +1925,34 @@ pub async fn recover_identity(
     let public = device_identity.public_identity()?;
     let device_id = Uuid::new_v4();
 
-    // Load identity record from DB (rebuilds a stable row if it went missing).
+    // Clear previous user tables if recovery targets a different account on this device.
     let db = state.db.read().await;
+    let switching_recovered = db
+        .query_row("SELECT id, username FROM local_identity LIMIT 1", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok()
+        .map(|(old_id, old_un)| {
+            let id_mismatch = authenticated_user_id
+                .map(|aid| aid.to_string() != old_id)
+                .unwrap_or(false);
+            let un_mismatch = username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| !old_un.eq_ignore_ascii_case(u))
+                .unwrap_or(false);
+            id_mismatch || un_mismatch
+        })
+        .unwrap_or(false);
+    if switching_recovered {
+        let _ = db.wipe_user_tables();
+        wipe_local_media_dirs(&state.app);
+    }
+    super::activity::clear_activity_caches();
+    super::activity_history::reset_backfill_state();
+
+    // Load identity record from DB (rebuilds a stable row if it went missing).
     let (mut id, un, display_name, avatar_hash, banner_hash, profile_gradient, device_id) =
         load_or_rebuild_identity_row(&db, &public, &device_id)?;
     // Cross-device recovery used to mint `stable_identity_id(dh_public)` here,
@@ -1839,6 +1999,11 @@ pub async fn recover_identity(
         }
     }
 
+    let (total_game_seconds, total_music_seconds, show_activity_badges) = {
+        let db = state.db.read().await;
+        db.get_local_activity_badges(&id).unwrap_or((0, 0, true))
+    };
+
     let identity = crate::models::user::Identity {
         id,
         username: final_username.clone(),
@@ -1846,6 +2011,9 @@ pub async fn recover_identity(
         avatar_hash: avatar_hash.clone(),
         banner_hash: banner_hash.clone(),
         profile_gradient: profile_gradient.clone(),
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -1871,6 +2039,9 @@ pub async fn recover_identity(
         avatar_hash,
         banner_hash,
         profile_gradient,
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
         device_id: device_id.to_string(),
         public_key: public,
         recovery_code: new_recovery_code,
@@ -1879,6 +2050,24 @@ pub async fn recover_identity(
 }
 
 // ── Control plane binding & resilient session/profile helpers ───────────────
+
+pub(crate) fn extract_user_badge_fields(row: &serde_json::Value) -> (Option<i64>, Option<i64>, Option<bool>) {
+    let g = row
+        .get("total_game_seconds")
+        .or_else(|| row.get("totalGameSeconds"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.max(0));
+    let m = row
+        .get("total_music_seconds")
+        .or_else(|| row.get("totalMusicSeconds"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.max(0));
+    let show = row
+        .get("show_activity_badges")
+        .or_else(|| row.get("showActivityBadges"))
+        .and_then(|v| v.as_bool());
+    (g, m, show)
+}
 
 /// Upsert a user's `public.users` row resiliently.
 /// Only includes optional columns when non-empty (avoiding NOT NULL violations on
@@ -2409,6 +2598,8 @@ pub async fn sign_out(state: State<'_, AppState>) -> Result<(), VeilError> {
     *state.supabase_refresh_token.write().await = None;
     SESSION_REFRESH.forget_access_token();
     super::files::clear_attachment_caches();
+    super::activity::clear_activity_caches();
+    super::activity_history::reset_backfill_state();
     super::notifications::clear_notification_runtime(&state.app).await;
     state.keystore.clear_cached_secrets();
     state.clear_db_key().await;

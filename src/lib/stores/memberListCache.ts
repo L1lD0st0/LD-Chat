@@ -1,9 +1,13 @@
+import { writable } from 'svelte/store';
 import type { MemberInfo, PresenceStatus, RoleInfo } from '$lib/api/tauri';
 
 const memberCache = new Map<string, MemberInfo[]>();
 const roleCache = new Map<string, RoleInfo[]>();
 const lastRemoteSyncAt = new Map<string, number>();
 const inFlightRemote = new Map<string, Promise<{ members: MemberInfo[]; roles: RoleInfo[] }>>();
+
+/** Bumped whenever cached space members change so passive readers (MessageItem) re-derive reactively. */
+export const memberCacheVersion = writable(0);
 
 export const MEMBER_SYNC_THROTTLE_MS = 1500;
 
@@ -19,6 +23,7 @@ export function getCachedMembers(cacheKey: string): MemberInfo[] | undefined {
 
 export function setCachedMembers(cacheKey: string, list: MemberInfo[]): void {
   memberCache.set(cacheKey, list);
+  memberCacheVersion.update((v) => v + 1);
 }
 
 export function getCachedRoles(spaceId: string): RoleInfo[] | undefined {
@@ -71,6 +76,7 @@ export function clearMemberListCache(): void {
   roleCache.clear();
   lastRemoteSyncAt.clear();
   inFlightRemote.clear();
+  memberCacheVersion.update((v) => v + 1);
 }
 
 const VALID_PRESENCE = new Set<PresenceStatus>(['online', 'away', 'dnd', 'offline']);

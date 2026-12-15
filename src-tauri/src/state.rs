@@ -421,7 +421,7 @@ impl AppState {
         // Fallback: restore from local_identity table in SQLite
         let restored = {
             let db = self.db.read().await;
-            db.query_row(
+            let base = db.query_row(
                 "SELECT id, username, display_name, avatar_hash, banner_hash, profile_gradient, dh_public_key, signing_public_key, device_id FROM local_identity LIMIT 1",
                 [],
                 |r| {
@@ -436,20 +436,28 @@ impl AppState {
                     let signing_key_public: String = r.get(7)?;
                     let device_id_str: String = r.get(8)?;
                     let device_id = uuid::Uuid::parse_str(&device_id_str).map_err(|e| rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e)))?;
-                    Ok(Identity {
-                        id,
-                        username,
-                        display_name,
-                        avatar_hash,
-                        banner_hash,
-                        profile_gradient,
-                        identity_key_public,
-                        signing_key_public,
-                        created_at: chrono::Utc::now(),
-                        device_id,
-                    })
+                    Ok((id, username, display_name, avatar_hash, banner_hash, profile_gradient, identity_key_public, signing_key_public, device_id))
                 },
-            ).ok()
+            ).ok();
+            base.map(|(id, username, display_name, avatar_hash, banner_hash, profile_gradient, identity_key_public, signing_key_public, device_id)| {
+                let (total_game_seconds, total_music_seconds, show_activity_badges) =
+                    db.get_local_activity_badges(&id).unwrap_or((0, 0, true));
+                Identity {
+                    id,
+                    username,
+                    display_name,
+                    avatar_hash,
+                    banner_hash,
+                    profile_gradient,
+                    total_game_seconds,
+                    total_music_seconds,
+                    show_activity_badges,
+                    identity_key_public,
+                    signing_key_public,
+                    created_at: chrono::Utc::now(),
+                    device_id,
+                }
+            })
         };
 
         if let Some(ref identity) = restored {

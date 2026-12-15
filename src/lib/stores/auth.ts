@@ -151,6 +151,15 @@ function createAuthStore() {
           if (p.avatarHash) next.avatarHash = p.avatarHash;
           if (p.bannerHash) next.bannerHash = p.bannerHash;
           if (p.profileGradient !== undefined) next.profileGradient = p.profileGradient ?? null;
+          if (p.totalGameSeconds !== undefined) {
+            next.totalGameSeconds = Math.max(next.totalGameSeconds ?? 0, p.totalGameSeconds);
+          }
+          if (p.totalMusicSeconds !== undefined) {
+            next.totalMusicSeconds = Math.max(next.totalMusicSeconds ?? 0, p.totalMusicSeconds);
+          }
+          if (p.showActivityBadges !== undefined) {
+            next.showActivityBadges = p.showActivityBadges;
+          }
           return { ...s, identity: next };
         });
       } catch { /* best-effort: yerel durum korunur */ }
@@ -338,6 +347,18 @@ function createAuthStore() {
                 partial.profileGradient !== undefined
                   ? partial.profileGradient
                   : s.identity.profileGradient,
+              totalGameSeconds:
+                partial.totalGameSeconds !== undefined
+                  ? partial.totalGameSeconds
+                  : s.identity.totalGameSeconds,
+              totalMusicSeconds:
+                partial.totalMusicSeconds !== undefined
+                  ? partial.totalMusicSeconds
+                  : s.identity.totalMusicSeconds,
+              showActivityBadges:
+                partial.showActivityBadges !== undefined
+                  ? partial.showActivityBadges
+                  : s.identity.showActivityBadges,
             }
           : s.identity;
         const hint = s.identityHint

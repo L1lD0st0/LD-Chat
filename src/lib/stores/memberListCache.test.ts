@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { get } from 'svelte/store';
 import type { MemberInfo, RoleInfo } from '$lib/api/tauri';
 import {
   applyPresencePayloadToMembers,
@@ -8,6 +9,7 @@ import {
   getCachedRoles,
   getMemberCacheKey,
   markRemoteSyncAt,
+  memberCacheVersion,
   runDedupedMemberSync,
   setCachedMembers,
   setCachedRoles,
@@ -114,5 +116,15 @@ describe('memberListCache', () => {
     expect(diff.changed).toBe(true);
     expect(diff.next.find((m) => m.userId === 'u-a')?.onlineStatus).toBe('away');
     expect(diff.next.find((m) => m.userId === 'u-b')?.onlineStatus).toBe('offline');
+  });
+
+  it('bumps memberCacheVersion when cached members change or clear', () => {
+    const start = get(memberCacheVersion);
+    setCachedMembers('space-1', [makeMember()]);
+    const afterSet = get(memberCacheVersion);
+    expect(afterSet).toBeGreaterThan(start);
+
+    clearMemberListCache();
+    expect(get(memberCacheVersion)).toBeGreaterThan(afterSet);
   });
 });

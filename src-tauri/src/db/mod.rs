@@ -179,6 +179,105 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_local_activity_badges(&self, id: &Uuid) -> VeilResult<(i64, i64, bool)> {
+        match self.query_row(
+            "SELECT COALESCE(total_game_seconds, 0), COALESCE(total_music_seconds, 0), COALESCE(show_activity_badges, 1)
+             FROM local_identity WHERE id = ?1",
+            rusqlite::params![id.to_string()],
+            |r| Ok((r.get::<_, i64>(0)?.max(0), r.get::<_, i64>(1)?.max(0), r.get::<_, i64>(2)? != 0)),
+        ) {
+            Ok(vals) => Ok(vals),
+            Err(VeilError::DatabaseError(rusqlite::Error::SqliteFailure(_, _))) => Ok((0, 0, true)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn add_local_activity_seconds(
+        &self,
+        id: &Uuid,
+        add_game: i64,
+        add_music: i64,
+    ) -> VeilResult<(i64, i64)> {
+        let g = add_game.max(0);
+        let m = add_music.max(0);
+        let id_str = id.to_string();
+        if g > 0 || m > 0 {
+            let updated = self.execute(
+                "UPDATE local_identity
+                 SET total_game_seconds = COALESCE(total_game_seconds, 0) + ?1,
+                     total_music_seconds = COALESCE(total_music_seconds, 0) + ?2
+                 WHERE id = ?3",
+                rusqlite::params![g, m, id_str],
+            )?;
+            if updated == 0 {
+                let _ = self.execute(
+                    "UPDATE local_identity
+                     SET total_game_seconds = COALESCE(total_game_seconds, 0) + ?1,
+                         total_music_seconds = COALESCE(total_music_seconds, 0) + ?2",
+                    rusqlite::params![g, m],
+                );
+            }
+        }
+        let (tot_g, tot_m, _) = self.get_local_activity_badges(id).unwrap_or((g, m, true));
+        let _ = self.execute(
+            "UPDATE user_profiles
+             SET total_game_seconds = MAX(COALESCE(total_game_seconds, 0), ?1),
+                 total_music_seconds = MAX(COALESCE(total_music_seconds, 0), ?2),
+                 updated_at = unixepoch()
+             WHERE id = ?3",
+            rusqlite::params![tot_g, tot_m, id_str],
+        );
+        Ok((tot_g, tot_m))
+    }
+
+    pub fn merge_local_activity_totals(
+        &self,
+        id: &Uuid,
+        remote_game: i64,
+        remote_music: i64,
+    ) -> VeilResult<(i64, i64)> {
+        let rg = remote_game.max(0);
+        let rm = remote_music.max(0);
+        let id_str = id.to_string();
+        let _ = self.execute(
+            "UPDATE local_identity
+             SET total_game_seconds = MAX(COALESCE(total_game_seconds, 0), ?1),
+                 total_music_seconds = MAX(COALESCE(total_music_seconds, 0), ?2)
+             WHERE id = ?3",
+            rusqlite::params![rg, rm, id_str],
+        );
+        let (tot_g, tot_m, _) = self.get_local_activity_badges(id).unwrap_or((rg, rm, true));
+        let _ = self.execute(
+            "UPDATE user_profiles
+             SET total_game_seconds = MAX(COALESCE(total_game_seconds, 0), ?1),
+                 total_music_seconds = MAX(COALESCE(total_music_seconds, 0), ?2),
+                 updated_at = unixepoch()
+             WHERE id = ?3",
+            rusqlite::params![tot_g, tot_m, id_str],
+        );
+        Ok((tot_g, tot_m))
+    }
+
+    pub fn set_local_show_activity_badges(&self, id: &Uuid, show: bool) -> VeilResult<()> {
+        let flag = if show { 1i64 } else { 0i64 };
+        let id_str = id.to_string();
+        let updated = self.execute(
+            "UPDATE local_identity SET show_activity_badges = ?1 WHERE id = ?2",
+            rusqlite::params![flag, id_str],
+        )?;
+        if updated == 0 {
+            let _ = self.execute(
+                "UPDATE local_identity SET show_activity_badges = ?1",
+                rusqlite::params![flag],
+            );
+        }
+        let _ = self.execute(
+            "UPDATE user_profiles SET show_activity_badges = ?1, updated_at = unixepoch() WHERE id = ?2",
+            rusqlite::params![flag, id_str],
+        );
+        Ok(())
+    }
+
     /// Persist the Supabase refresh token so the SAME anonymous control-plane
     /// user is reused across app restarts (no MAU bloat / orphaned rows).
     pub fn save_supabase_refresh_token(&self, id: &Uuid, refresh_token: &str) -> VeilResult<()> {

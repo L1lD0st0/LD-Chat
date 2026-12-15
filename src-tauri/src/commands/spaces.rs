@@ -105,6 +105,9 @@ pub struct MemberInfo {
     /// Bot platform account — MemberList renders the BOT badge from `isBot`.
     pub is_bot: bool,
     pub timeout_until: Option<i64>,
+    pub total_game_seconds: i64,
+    pub total_music_seconds: i64,
+    pub show_activity_badges: bool,
 }
 
 // ── Inputs (Tauri maps camelCase JS keys onto these snake_case fields) ───────
@@ -352,8 +355,10 @@ fn parse_remote_timestamp(v: &serde_json::Value) -> Option<chrono::DateTime<chro
     None
 }
 
-fn to_member_info(row: &MemberRow) -> MemberInfo {
+fn to_member_info(row: &MemberRow, viewer_id: Option<&Uuid>) -> MemberInfo {
     let now = chrono::Utc::now().timestamp();
+    let is_self = viewer_id.map(|v| *v == row.user_id).unwrap_or(false);
+    let expose_totals = !row.is_bot && (is_self || row.show_activity_badges);
     MemberInfo {
         user_id: row.user_id.to_string(),
         username: row.username.clone(),
@@ -369,6 +374,9 @@ fn to_member_info(row: &MemberRow) -> MemberInfo {
         },
         is_bot: row.is_bot,
         timeout_until: row.timeout_until.filter(|u| *u > now),
+        total_game_seconds: if expose_totals { row.total_game_seconds.max(0) } else { 0 },
+        total_music_seconds: if expose_totals { row.total_music_seconds.max(0) } else { 0 },
+        show_activity_badges: !row.is_bot && row.show_activity_badges,
     }
 }
 
@@ -3354,13 +3362,14 @@ fn apply_bot_sync_to_db(
 fn deduped_member_infos(
     db: &crate::db::Database,
     space_id: &Uuid,
+    viewer_id: Option<&Uuid>,
 ) -> VeilResult<Vec<MemberInfo>> {
     let rows = db.list_space_members(space_id)?;
     let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     let members = rows
         .iter()
         .filter(|row| seen.insert(row.user_id))
-        .map(to_member_info)
+        .map(|row| to_member_info(row, viewer_id))
         .collect();
     Ok(members)
 }
@@ -3371,15 +3380,15 @@ pub async fn members_list_local(
     space_id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<MemberInfo>, VeilError> {
-    state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&space_id)?;
     let db = state.db.read().await;
-    deduped_member_infos(&db, &space_id)
+    deduped_member_infos(&db, &space_id, Some(&identity.id))
 }
 
 #[tauri::command]
 pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Result<Vec<MemberInfo>, VeilError> {
-    state.get_or_restore_identity().await.as_ref().ok_or(VeilError::Unauthenticated)?;
+    let identity = state.get_or_restore_identity().await.ok_or(VeilError::Unauthenticated)?;
     let space_id = parse_space_id(&space_id)?;
 
     if config::configured("VEILANON_SUPABASE_URL") {
@@ -3469,7 +3478,7 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                     return Ok(Vec::new());
                 }
                 let users_filter_full = format!(
-                    "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient",
+                    "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges",
                     user_ids.join(",")
                 );
                 match super::auth::select_authenticated::<serde_json::Value>(
@@ -3569,6 +3578,10 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                                     .filter(|s| !s.is_empty() && *s != "none");
                                 let _ = db.set_user_profile_gradient(&uid, grad);
                             }
+                            let (bg, bm, bshow) = super::auth::extract_user_badge_fields(&u);
+                            if bg.is_some() || bm.is_some() || bshow.is_some() {
+                                let _ = db.set_user_profile_activity_badges(&uid, bg, bm, bshow);
+                            }
                             let _ = db.add_space_member(&space_id, &uid);
                         }
                     }
@@ -3659,11 +3672,11 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
             );
         }
 
-        return deduped_member_infos(&db, &space_id);
+        return deduped_member_infos(&db, &space_id, Some(&identity.id));
     }
 
     let db = state.db.read().await;
-    deduped_member_infos(&db, &space_id)
+    deduped_member_infos(&db, &space_id, Some(&identity.id))
 }
 
 #[tauri::command]
@@ -4310,8 +4323,11 @@ mod tests {
             online_status: "offline".into(),
             is_bot: true,
             timeout_until: None,
+            total_game_seconds: 0,
+            total_music_seconds: 0,
+            show_activity_badges: true,
         };
-        let info = to_member_info(&bot);
+        let info = to_member_info(&bot, None);
         assert_eq!(info.online_status, "online", "bots are always online");
         let json = serde_json::to_value(&info).expect("MemberInfo serializes");
         // The frontend keys off camelCase `isBot` to render the BOT badge.
@@ -4328,8 +4344,11 @@ mod tests {
             online_status: "away".into(),
             is_bot: false,
             timeout_until: None,
+            total_game_seconds: 0,
+            total_music_seconds: 0,
+            show_activity_badges: true,
         };
-        let info = to_member_info(&human);
+        let info = to_member_info(&human, None);
         assert_eq!(info.online_status, "away");
         let json = serde_json::to_value(&info).expect("MemberInfo serializes");
         assert_eq!(json["isBot"], serde_json::json!(false));
@@ -4386,7 +4405,7 @@ mod tests {
         assert_eq!(roles.len(), 1);
         assert_eq!(roles[0].name, "Moderator");
 
-        let members = deduped_member_infos(&db, &space_id).expect("list local members");
+        let members = deduped_member_infos(&db, &space_id, Some(&owner_id)).expect("list local members");
         assert_eq!(members.len(), 2);
         let alice = members.iter().find(|m| m.user_id == member_id.to_string()).expect("alice found");
         assert_eq!(alice.role_ids, vec![role_id.to_string()]);
@@ -4412,6 +4431,45 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, bot_a);
         assert_eq!(parsed[0].1, vec![role_1, role_2]);
+    }
+
+    #[test]
+    fn to_member_info_masks_badge_totals_for_hidden_foreign_users_only() {
+        let user_id = Uuid::new_v4();
+        let viewer_id = Uuid::new_v4();
+        let hidden_row = MemberRow {
+            user_id,
+            username: "hidden_user".into(),
+            display_name: "Hidden".into(),
+            avatar_hash: None,
+            profile_gradient: None,
+            role_ids: Vec::new(),
+            online_status: "online".into(),
+            is_bot: false,
+            timeout_until: None,
+            total_game_seconds: 42_000,
+            total_music_seconds: 19_000,
+            show_activity_badges: false,
+        };
+        let foreign_view = to_member_info(&hidden_row, Some(&viewer_id));
+        assert_eq!(foreign_view.total_game_seconds, 0);
+        assert_eq!(foreign_view.total_music_seconds, 0);
+        assert!(!foreign_view.show_activity_badges);
+
+        let self_view = to_member_info(&hidden_row, Some(&user_id));
+        assert_eq!(self_view.total_game_seconds, 42_000);
+        assert_eq!(self_view.total_music_seconds, 19_000);
+        assert!(!self_view.show_activity_badges);
+
+        let bot_row = MemberRow {
+            is_bot: true,
+            show_activity_badges: true,
+            ..hidden_row
+        };
+        let bot_view = to_member_info(&bot_row, Some(&viewer_id));
+        assert_eq!(bot_view.total_game_seconds, 0);
+        assert_eq!(bot_view.total_music_seconds, 0);
+        assert!(!bot_view.show_activity_badges);
     }
 }
 

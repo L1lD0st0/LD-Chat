@@ -95,6 +95,9 @@ pub struct MemberRow {
     /// badge and always reports these as online.
     pub is_bot: bool,
     pub timeout_until: Option<i64>,
+    pub total_game_seconds: i64,
+    pub total_music_seconds: i64,
+    pub show_activity_badges: bool,
 }
 
 pub struct BanRow {
@@ -114,6 +117,9 @@ pub struct FriendRow {
     pub profile_gradient: Option<String>,
     pub status: String,
     pub online_status: String,
+    pub total_game_seconds: i64,
+    pub total_music_seconds: i64,
+    pub show_activity_badges: bool,
 }
 
 // ── Join bundle (one atomic local write per join) ──────────────────────────
@@ -1015,6 +1021,7 @@ impl Database {
         // Bots are ordinary `space_members` rows here (mirrored from
         // `server_bots` on every sync), so the same query returns them.
         let _ = self.ensure_profile_bot_column();
+        let _ = self.ensure_profile_activity_badge_columns();
         let bot_aware = self.query_map(
             r#"SELECT m.user_id,
                       COALESCE(p.username, i.username, 'kullanici-' || substr(m.user_id, 1, 8)) AS username,
@@ -1025,7 +1032,13 @@ impl Database {
                            ELSE COALESCE(p.online_status, 'offline') END AS online_status,
                       COALESCE(p.is_bot, 0) AS is_bot,
                       m.timeout_until,
-                      COALESCE(p.profile_gradient, i.profile_gradient) AS profile_gradient
+                      COALESCE(p.profile_gradient, i.profile_gradient) AS profile_gradient,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0
+                           ELSE MAX(COALESCE(p.total_game_seconds, 0), COALESCE(i.total_game_seconds, 0)) END AS total_game_seconds,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0
+                           ELSE MAX(COALESCE(p.total_music_seconds, 0), COALESCE(i.total_music_seconds, 0)) END AS total_music_seconds,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0
+                           ELSE COALESCE(i.show_activity_badges, p.show_activity_badges, 1) END AS show_activity_badges
                FROM space_members m
                LEFT JOIN user_profiles p ON p.id = m.user_id
                LEFT JOIN local_identity i ON i.id = m.user_id
@@ -1035,8 +1048,8 @@ impl Database {
         );
         match bot_aware {
             Ok(rows) => Ok(rows),
-            // A database whose `user_profiles` predates the bot column (the
-            // ALTER is best-effort) must still list its members.
+            // A database whose `user_profiles` predates the bot/badge columns
+            // must still list its members.
             Err(_) => self.query_map(
                 r#"SELECT m.user_id,
                           COALESCE(p.username, i.username, 'kullanici-' || substr(m.user_id, 1, 8)) AS username,
@@ -1055,6 +1068,36 @@ impl Database {
                 row_to_member_row,
             ),
         }
+    }
+
+    fn ensure_profile_activity_badge_columns(&self) -> VeilResult<()> {
+        static ENSURED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering;
+        if ENSURED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        for table in ["user_profiles", "local_identity"] {
+            for (col, decl) in [
+                ("total_game_seconds", "INTEGER NOT NULL DEFAULT 0"),
+                ("total_music_seconds", "INTEGER NOT NULL DEFAULT 0"),
+                ("show_activity_badges", "INTEGER NOT NULL DEFAULT 1"),
+            ] {
+                let has_col: i64 = self.query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+                    params![col],
+                    |row| row.get(0),
+                )?;
+                if has_col == 0
+                    && self
+                        .execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])
+                        .is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        ENSURED.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// `user_profiles` predates the bot platform, so `is_bot` is added lazily
@@ -1544,14 +1587,28 @@ impl Database {
     }
 
     pub fn list_friends(&self, user_id: &Uuid) -> VeilResult<Vec<FriendRow>> {
-        self.query_map(
-            r#"SELECT f.friend_id, COALESCE(p.username, 'kullanici'), COALESCE(p.display_name, 'Kullanıcı'), p.avatar_hash, f.status, COALESCE(p.online_status, 'offline'), p.profile_gradient
+        let _ = self.ensure_profile_activity_badge_columns();
+        match self.query_map(
+            r#"SELECT f.friend_id, COALESCE(p.username, 'kullanici'), COALESCE(p.display_name, 'Kullanıcı'), p.avatar_hash, f.status, COALESCE(p.online_status, 'offline'), p.profile_gradient,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.total_game_seconds, 0) END AS total_game_seconds,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.total_music_seconds, 0) END AS total_music_seconds,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.show_activity_badges, 1) END AS show_activity_badges
                FROM friends f
                LEFT JOIN user_profiles p ON p.id = f.friend_id
                WHERE f.user_id = ?1 ORDER BY p.display_name ASC"#,
             params![user_id.to_string()],
             row_to_friend_row,
-        )
+        ) {
+            Ok(rows) => Ok(rows),
+            Err(_) => self.query_map(
+                r#"SELECT f.friend_id, COALESCE(p.username, 'kullanici'), COALESCE(p.display_name, 'Kullanıcı'), p.avatar_hash, f.status, COALESCE(p.online_status, 'offline'), p.profile_gradient
+                   FROM friends f
+                   LEFT JOIN user_profiles p ON p.id = f.friend_id
+                   WHERE f.user_id = ?1 ORDER BY p.display_name ASC"#,
+                params![user_id.to_string()],
+                row_to_friend_row,
+            ),
+        }
     }
 
     #[allow(dead_code)] // unfriend flow lands next
@@ -1911,6 +1968,52 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_user_profile_activity_badges(
+        &self,
+        user_id: &Uuid,
+        game_seconds: Option<i64>,
+        music_seconds: Option<i64>,
+        show_badges: Option<bool>,
+    ) -> VeilResult<()> {
+        let _ = self.ensure_profile_activity_badge_columns();
+        let g = game_seconds.map(|v| v.max(0));
+        let m = music_seconds.map(|v| v.max(0));
+        let show = show_badges.map(|v| if v { 1i64 } else { 0i64 });
+        let _ = self.execute(
+            "UPDATE user_profiles
+             SET total_game_seconds = CASE WHEN ?1 IS NOT NULL THEN MAX(COALESCE(total_game_seconds, 0), ?1) ELSE total_game_seconds END,
+                 total_music_seconds = CASE WHEN ?2 IS NOT NULL THEN MAX(COALESCE(total_music_seconds, 0), ?2) ELSE total_music_seconds END,
+                 show_activity_badges = COALESCE(?3, show_activity_badges),
+                 updated_at = unixepoch()
+             WHERE id = ?4",
+            params![g, m, show, user_id.to_string()],
+        );
+        Ok(())
+    }
+
+    pub fn get_profile_activity_badges(&self, user_id: &Uuid) -> (i64, i64, bool) {
+        let _ = self.ensure_profile_activity_badge_columns();
+        self.query_row(
+            "SELECT COALESCE(p.is_bot, 0),
+                    MAX(COALESCE(p.total_game_seconds, 0), COALESCE(i.total_game_seconds, 0)),
+                    MAX(COALESCE(p.total_music_seconds, 0), COALESCE(i.total_music_seconds, 0)),
+                    COALESCE(i.show_activity_badges, p.show_activity_badges, 1)
+             FROM user_profiles p
+             LEFT JOIN local_identity i ON i.id = p.id
+             WHERE p.id = ?1",
+            params![user_id.to_string()],
+            |r| {
+                let is_bot = r.get::<_, i64>(0)? != 0;
+                if is_bot {
+                    Ok((0, 0, false))
+                } else {
+                    Ok((r.get::<_, i64>(1)?.max(0), r.get::<_, i64>(2)?.max(0), r.get::<_, i64>(3)? != 0))
+                }
+            },
+        )
+        .unwrap_or((0, 0, true))
+    }
+
     pub fn update_presence(&self, user_id: &Uuid, status: &str) -> VeilResult<()> {
         self.execute(
             "UPDATE user_profiles SET online_status = ?1, updated_at = unixepoch() WHERE id = ?2",
@@ -2150,6 +2253,21 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
     let is_bot = row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0;
     let timeout_until: Option<i64> = row.get::<_, Option<i64>>(7).ok().flatten();
     let profile_gradient: Option<String> = row.get::<_, Option<String>>(8).ok().flatten();
+    let total_game_seconds = if is_bot {
+        0
+    } else {
+        row.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(0).max(0)
+    };
+    let total_music_seconds = if is_bot {
+        0
+    } else {
+        row.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0).max(0)
+    };
+    let show_activity_badges = if is_bot {
+        false
+    } else {
+        row.get::<_, Option<i64>>(11).ok().flatten().unwrap_or(1) != 0
+    };
 
     Ok(MemberRow {
         user_id: Uuid::parse_str(&user_id_str).unwrap_or_else(|_| Uuid::nil()),
@@ -2161,6 +2279,9 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
         online_status: online_status.unwrap_or_else(|| "offline".to_string()),
         is_bot,
         timeout_until,
+        total_game_seconds,
+        total_music_seconds,
+        show_activity_badges,
     })
 }
 
@@ -2173,6 +2294,9 @@ fn row_to_friend_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FriendRow> {
         profile_gradient: row.get::<_, Option<String>>(6).ok().flatten(),
         status: row.get(4)?,
         online_status: row.get(5)?,
+        total_game_seconds: row.get::<_, Option<i64>>(7).ok().flatten().unwrap_or(0).max(0),
+        total_music_seconds: row.get::<_, Option<i64>>(8).ok().flatten().unwrap_or(0).max(0),
+        show_activity_badges: row.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(1) != 0,
     })
 }
 
@@ -2695,5 +2819,57 @@ mod tests {
         assert_eq!(muted_row.unread_count, 0);
         assert_eq!(muted_row.mention_count, 0);
         assert_eq!(muted_row.last_read_message_id, Some(msg2));
+    }
+
+    #[test]
+    fn migration_0026_backfills_game_seconds_and_merges_monotonically() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let db = Database {
+            conn: Mutex::new(conn),
+            link_cache_ready: std::sync::atomic::AtomicBool::new(false),
+        };
+        db.run_migrations().unwrap();
+
+        let uid = me();
+        {
+            let guard = db.lock().unwrap();
+            guard.execute(
+                "INSERT INTO local_identity (id, username, display_name, dh_public_key, signing_public_key, device_id)
+                 VALUES (?1, 'me', 'Me', 'pk', 'sk', ?2)",
+                rusqlite::params![uid.to_string(), Uuid::new_v4().to_string()],
+            ).unwrap();
+            guard.execute(
+                "CREATE TABLE IF NOT EXISTS activity_games (game_key TEXT PRIMARY KEY, name TEXT NOT NULL, total_seconds INTEGER NOT NULL DEFAULT 0, last_played_at INTEGER NOT NULL DEFAULT 0, cover_url TEXT, app_id TEXT)",
+                [],
+            ).unwrap();
+            guard.execute(
+                "INSERT INTO activity_games (game_key, name, total_seconds, last_played_at) VALUES ('app:730', 'CS2', 18000, 100)",
+                [],
+            ).unwrap();
+            // Simulate re-running migration 0026 backfill (idempotent)
+            guard.execute("DELETE FROM _schema_migrations WHERE name = '0026_user_activity_badges'", []).unwrap();
+        }
+        {
+            let mut conn = db.conn.lock().unwrap();
+            crate::db::migrations::run(&mut conn).unwrap();
+        }
+
+        let (g, m, show) = db.get_local_activity_badges(&uid).unwrap();
+        assert_eq!(g, 18000);
+        assert_eq!(m, 0);
+        assert!(show);
+
+        // Smaller remote must never clobber local; larger remote wins monotonically.
+        let (mg, mm) = db.merge_local_activity_totals(&uid, 120, 36000).unwrap();
+        assert_eq!(mg, 18000);
+        assert_eq!(mm, 36000);
+
+        let (ag, am) = db.add_local_activity_seconds(&uid, 60, 120).unwrap();
+        assert_eq!(ag, 18060);
+        assert_eq!(am, 36120);
+
+        db.set_local_show_activity_badges(&uid, false).unwrap();
+        assert!(!db.get_local_activity_badges(&uid).unwrap().2);
     }
 }

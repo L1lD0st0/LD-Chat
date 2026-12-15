@@ -934,7 +934,7 @@
           <iframe
             bind:this={ytFrame}
             class="wt-frame"
-            src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}`}
+            src={`https://ttmadethat.shop/watch-player.html?v=${youtubeId ?? ''}&cb=2`}
             title="YouTube"
             allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
             referrerpolicy="strict-origin-when-cross-origin"

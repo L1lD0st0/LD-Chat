@@ -23,6 +23,7 @@
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
   import { computeBannerCollapsed } from './bannerCollapse';
+  import ActivityBadges from '../ui/ActivityBadges.svelte';
 
   /** Mobile overlay state — controlled by AppLayout */
   let { open = false }: { open?: boolean } = $props();
@@ -32,8 +33,12 @@
   const permCache = permissionsStore.cache;
   let memberAvatars = $state<Record<string, string | null>>({});
   let memberAvatarsByName = $state<Record<string, string | null>>({});
+  type CachedBadgeInfo = { game: number; music: number; show: boolean; isBot: boolean };
   let memberGradients = $state<Record<string, string | null>>({});
   let memberGradientsByName = $state<Record<string, string | null>>({});
+  let memberBadges = $state<Record<string, CachedBadgeInfo>>({});
+  let memberBadgesByName = $state<Record<string, CachedBadgeInfo>>({});
+  let memberRefreshTick = $state(0);
   const auth = $derived($authStore);
   const media = $derived($mediaStore);
   const friends = $derived($friendsStore);
@@ -83,6 +88,7 @@
   }
 
   $effect(() => {
+    void memberRefreshTick;
     const spaceId = currentSpace?.id;
     if (!spaceId) return;
     let cancelled = false;
@@ -92,24 +98,54 @@
       const byName: Record<string, string | null> = {};
       const grads: Record<string, string | null> = {};
       const gradsByName: Record<string, string | null> = {};
+      const badges: Record<string, CachedBadgeInfo> = {};
+      const badgesByName: Record<string, CachedBadgeInfo> = {};
       for (const m of rows) {
+        const badgeInfo: CachedBadgeInfo = {
+          game: m.totalGameSeconds ?? 0,
+          music: m.totalMusicSeconds ?? 0,
+          show: m.showActivityBadges ?? true,
+          isBot: Boolean(m.isBot),
+        };
         map[m.userId] = m.avatarHash ?? null;
         grads[m.userId] = m.profileGradient ?? null;
+        badges[m.userId] = badgeInfo;
         if (m.username) {
           byName[m.username.toLowerCase()] = m.avatarHash ?? null;
           gradsByName[m.username.toLowerCase()] = m.profileGradient ?? null;
+          badgesByName[m.username.toLowerCase()] = badgeInfo;
         }
         if (m.displayName) {
           byName[m.displayName.toLowerCase()] = m.avatarHash ?? null;
           gradsByName[m.displayName.toLowerCase()] = m.profileGradient ?? null;
+          badgesByName[m.displayName.toLowerCase()] = badgeInfo;
         }
       }
       memberAvatars = map;
       memberAvatarsByName = byName;
       memberGradients = grads;
       memberGradientsByName = gradsByName;
+      memberBadges = badges;
+      memberBadgesByName = badgesByName;
     }).catch(() => {});
     return () => { cancelled = true; };
+  });
+
+  $effect(() => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const unlistenP = listen('user:updated', () => {
+      if (disposed) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!disposed) memberRefreshTick += 1;
+      }, 180);
+    });
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+      void unlistenP.then((fn) => fn()).catch(() => {});
+    };
   });
 
   $effect(() => {
@@ -216,6 +252,32 @@
   );
   const friendById = $derived(new Map(friends.friends.map(f => [f.userId, f])));
 
+  function resolveVoiceBadges(id: string, name?: string, isBot?: boolean): CachedBadgeInfo {
+    const cleanId = id.replace(/^bot-/, '');
+    if (isBot || id.startsWith('bot-')) {
+      return { game: 0, music: 0, show: false, isBot: true };
+    }
+    if (id === auth.identity?.id) {
+      return {
+        game: auth.identity?.totalGameSeconds ?? 0,
+        music: auth.identity?.totalMusicSeconds ?? 0,
+        show: auth.identity?.showActivityBadges !== false,
+        isBot: false,
+      };
+    }
+    const cached =
+      memberBadges[id] ??
+      memberBadges[cleanId] ??
+      (name ? memberBadgesByName[name.toLowerCase()] : undefined);
+    const friend = friendById.get(id) ?? friendById.get(cleanId);
+    return {
+      game: Math.max(cached?.game ?? 0, friend?.totalGameSeconds ?? 0),
+      music: Math.max(cached?.music ?? 0, friend?.totalMusicSeconds ?? 0),
+      show: friend?.showActivityBadges ?? cached?.show ?? true,
+      isBot: Boolean(cached?.isBot),
+    };
+  }
+
   function resolveDmMeta(dm: Channel) {
     const isGroup = dm.channelType === 'group_dm';
     if (isGroup) {
@@ -226,6 +288,9 @@
         presence: null as 'online' | 'away' | 'dnd' | 'offline' | null,
         peerId: null as string | null,
         username: '',
+        totalGameSeconds: 0,
+        totalMusicSeconds: 0,
+        showActivityBadges: false,
       };
     }
     const peer = dm.peerId ? friendById.get(dm.peerId) : undefined;
@@ -238,6 +303,9 @@
       presence,
       peerId: dm.peerId ?? peer?.userId ?? null,
       username: peer?.username ?? '',
+      totalGameSeconds: peer?.totalGameSeconds ?? 0,
+      totalMusicSeconds: peer?.totalMusicSeconds ?? 0,
+      showActivityBadges: peer?.showActivityBadges ?? true,
     };
   }
 
@@ -1662,6 +1730,7 @@
                   {#each media.participants as p (p.id)}
                     {@const pUserId = p.userId ?? voiceRowId(p.id)}
                     {@const pIsBot = !!p.isBot || p.id.startsWith('bot-')}
+                    {@const pBadges = resolveVoiceBadges(p.id, p.name, pIsBot)}
                     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <div
                       class="veil-voice-member"
@@ -1676,7 +1745,16 @@
                       onclick={(e) => openVoiceProfile(p, e)}
                     >
                       <Avatar name={p.name} hash={p.avatarHash ?? memberAvatars[p.id] ?? memberAvatars[p.id.replace(/^bot-/, '')] ?? memberAvatarsByName[p.name?.toLowerCase()] ?? null} size="sm" speaking={p.isSpeaking} />
-                      <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
+                      <span class="veil-voice-name-wrap">
+                        <span class="veil-voice-member-name" class:speaking={p.isSpeaking}>{p.name}</span>
+                        <ActivityBadges
+                          totalGameSeconds={pBadges.game}
+                          totalMusicSeconds={pBadges.music}
+                          showActivityBadges={pBadges.show}
+                          isBot={pBadges.isBot}
+                          variant="compact"
+                        />
+                      </span>
                       {#if p.isBot || p.id.startsWith('bot-')}
                         <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
                       {/if}
@@ -1718,8 +1796,17 @@
                       size="sm"
                       speaking={media.isSpeaking}
                     />
-                    <span class="veil-voice-member-name" class:speaking={media.isSpeaking}>
-                      {auth.identity?.displayName || auth.identity?.username || 'Sen'}
+                    <span class="veil-voice-name-wrap">
+                      <span class="veil-voice-member-name" class:speaking={media.isSpeaking}>
+                        {auth.identity?.displayName || auth.identity?.username || 'Sen'}
+                      </span>
+                      <ActivityBadges
+                        totalGameSeconds={auth.identity?.totalGameSeconds ?? 0}
+                        totalMusicSeconds={auth.identity?.totalMusicSeconds ?? 0}
+                        showActivityBadges={auth.identity?.showActivityBadges !== false}
+                        isBot={false}
+                        variant="compact"
+                      />
                     </span>
                     <div class="veil-voice-badges">
                       {#if media.isMuted}
@@ -1741,6 +1828,7 @@
                 <div class="veil-voice-members" role="list" aria-label="Ses kanalındakiler">
                   {#each remoteVoiceUsers[ch.id] as user (user.id)}
                     {@const rUserId = voiceRowId(user.id)}
+                    {@const rBadges = resolveVoiceBadges(user.id, user.name, !!user.isBot)}
                     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_noninteractive_element_interactions -->
 <div
                       class="veil-voice-member"
@@ -1755,7 +1843,16 @@
                       onclick={(e) => openVoiceProfile(user, e)}
                     >
                       <Avatar name={user.name} hash={user.avatarHash ?? memberAvatars[user.id] ?? memberAvatars[user.id.replace(/^bot-/, '')] ?? memberAvatarsByName[user.name?.toLowerCase()] ?? null} size="sm" speaking={user.isSpeaking} />
-                      <span class="veil-voice-member-name" class:speaking={user.isSpeaking}>{user.name}</span>
+                      <span class="veil-voice-name-wrap">
+                        <span class="veil-voice-member-name" class:speaking={user.isSpeaking}>{user.name}</span>
+                        <ActivityBadges
+                          totalGameSeconds={rBadges.game}
+                          totalMusicSeconds={rBadges.music}
+                          showActivityBadges={rBadges.show}
+                          isBot={rBadges.isBot}
+                          variant="compact"
+                        />
+                      </span>
                       {#if user.isBot}
                         <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
                       {/if}
@@ -1871,11 +1968,23 @@
                   </div>
                 {/if}
                 <div class="veil-dm-text-col">
-                  <span class="veil-channel-name" data-streamer-mask="dm">
-                    {$streamerMode.enabled && $streamerMode.hideDmContent ? maskDmText(meta.name) : meta.name}
-                  </span>
                   {#if meta.isGroup}
+                    <span class="veil-channel-name" data-streamer-mask="dm">
+                      {$streamerMode.enabled && $streamerMode.hideDmContent ? maskDmText(meta.name) : meta.name}
+                    </span>
                     <span class="veil-dm-sub-label">Grup DM</span>
+                  {:else}
+                    <span class="veil-dm-name-row">
+                      <span class="veil-channel-name" data-streamer-mask="dm">
+                        {$streamerMode.enabled && $streamerMode.hideDmContent ? maskDmText(meta.name) : meta.name}
+                      </span>
+                      <ActivityBadges
+                        totalGameSeconds={meta.totalGameSeconds}
+                        totalMusicSeconds={meta.totalMusicSeconds}
+                        showActivityBadges={meta.showActivityBadges}
+                        variant="compact"
+                      />
+                    </span>
                   {/if}
                 </div>
                 {#if isInThisCall}
@@ -2347,6 +2456,16 @@
     font-weight: 600;
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
   }
+  .veil-voice-name-wrap {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .veil-voice-name-wrap .veil-voice-member-name {
+    flex: 0 1 auto;
+  }
   .veil-voice-member-name {
     flex: 1;
     min-width: 0;
@@ -2546,6 +2665,18 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
+  }
+  .veil-dm-name-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .veil-dm-name-row .veil-channel-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .veil-dm-sub-label {
     font-size: 10px;

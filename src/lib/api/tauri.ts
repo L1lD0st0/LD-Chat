@@ -97,6 +97,9 @@ export interface MemberInfo {
   /** Bot platform accounts carry a BOT badge. */
   isBot?: boolean;
   timeoutUntil?: number | null;
+  totalGameSeconds?: number;
+  totalMusicSeconds?: number;
+  showActivityBadges?: boolean;
 }
 
 export interface BanInfo {
@@ -116,6 +119,9 @@ export interface FriendInfo {
   profileGradient?: string | null;
   status: FriendStatus;
   onlineStatus: PresenceStatus;
+  totalGameSeconds?: number;
+  totalMusicSeconds?: number;
+  showActivityBadges?: boolean;
 }
 
 export interface IdentityInfo {
@@ -125,6 +131,9 @@ export interface IdentityInfo {
   avatarHash?: string | null;
   bannerHash?: string | null;
   profileGradient?: string | null;
+  totalGameSeconds?: number;
+  totalMusicSeconds?: number;
+  showActivityBadges?: boolean;
   bio?: string | null;
   customStatus?: string | null;
   deviceId: string;
@@ -167,6 +176,9 @@ export interface MessageInfo {
   embed?: unknown;
   components?: unknown;
   authorIsBot?: boolean;
+  senderTotalGameSeconds?: number;
+  senderTotalMusicSeconds?: number;
+  senderShowActivityBadges?: boolean;
 }
 
 export interface VoiceJoinResponse {
@@ -352,6 +364,7 @@ export const identityApi = {
     clearAvatar?: boolean;
     clearBanner?: boolean;
     clearProfileGradient?: boolean;
+    showActivityBadges?: boolean;
   }) {
     const payload = {
       ...input,
@@ -802,6 +815,9 @@ export interface UserProfileInfo {
   friendStatus: FriendStatus;
   bannerHash?: string | null;
   profileGradient?: string | null;
+  totalGameSeconds?: number;
+  totalMusicSeconds?: number;
+  showActivityBadges?: boolean;
   /** Kayıt/hesap açma tarihi (unix saniye); showJoinDate kapalıysa yalnızca kendi profilinde. */
   createdAt?: number | null;
   showJoinDate?: boolean;

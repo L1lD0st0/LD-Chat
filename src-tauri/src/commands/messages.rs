@@ -675,6 +675,9 @@ fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> 
         sender_avatar_hash: sender.avatar_hash,
         sender_role_color: sender.role_color,
         author_is_bot: sender.is_bot,
+        sender_total_game_seconds: sender.total_game_seconds,
+        sender_total_music_seconds: sender.total_music_seconds,
+        sender_show_activity_badges: sender.show_activity_badges,
         content: Some(content),
         embed: None,
         components: None,
@@ -708,6 +711,9 @@ pub struct SenderInfo {
     pub role_color: Option<String>,
     /// Cached `users.is_bot` state: the UI renders the BOT badge/embed with it.
     pub is_bot: bool,
+    pub total_game_seconds: i64,
+    pub total_music_seconds: i64,
+    pub show_activity_badges: bool,
 }
 
 /// Resolve a sender's display name, avatar and (in space channels) their
@@ -721,10 +727,24 @@ fn resolve_sender_info(
 ) -> SenderInfo {
     let mut info = SenderInfo::default();
     info.is_bot = db.profile_is_bot(sender_id);
+    let is_self = identity.map(|i| i.id == *sender_id).unwrap_or(false);
+    if !info.is_bot {
+        let (bg, bm, bshow) = db.get_profile_activity_badges(sender_id);
+        info.show_activity_badges = bshow;
+        if is_self || bshow {
+            info.total_game_seconds = bg;
+            info.total_music_seconds = bm;
+        }
+    }
     if let Some(identity) = identity {
         if identity.id == *sender_id {
             info.name = Some(identity.display_name.clone());
             info.avatar_hash = identity.avatar_hash.clone();
+            if !info.is_bot {
+                info.total_game_seconds = info.total_game_seconds.max(identity.total_game_seconds.max(0));
+                info.total_music_seconds = info.total_music_seconds.max(identity.total_music_seconds.max(0));
+                info.show_activity_badges = identity.show_activity_badges;
+            }
         }
     }
     if info.name.is_none() {
@@ -1285,6 +1305,10 @@ pub struct SendMessageInput {
     pub attachments: Vec<AttachmentRef>,
 }
 
+fn default_true_flag() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageResponse {
@@ -1296,6 +1320,12 @@ pub struct MessageResponse {
     pub sender_role_color: Option<String>,
     /// True when the sender is a bot account (BOT badge / plaintext rendering).
     pub author_is_bot: bool,
+    #[serde(default)]
+    pub sender_total_game_seconds: i64,
+    #[serde(default)]
+    pub sender_total_music_seconds: i64,
+    #[serde(default = "default_true_flag")]
+    pub sender_show_activity_badges: bool,
     pub content: Option<String>,  // Decrypted content — only in IPC response
     /// Bot payloads (opaque JSON) — only present for bot/plaintext rows.
     pub embed: Option<serde_json::Value>,
@@ -1882,6 +1912,9 @@ async fn build_send_response(
         sender_avatar_hash: sender.avatar_hash,
         sender_role_color: sender.role_color,
         author_is_bot: false,
+        sender_total_game_seconds: sender.total_game_seconds,
+        sender_total_music_seconds: sender.total_music_seconds,
+        sender_show_activity_badges: sender.show_activity_badges,
         content: Some(input.content.clone()),
         embed: None,
         components: None,
@@ -2664,6 +2697,9 @@ pub async fn edit_message(
         sender_avatar_hash: sender.avatar_hash,
         sender_role_color: sender.role_color,
         author_is_bot: sender.is_bot,
+        sender_total_game_seconds: sender.total_game_seconds,
+        sender_total_music_seconds: sender.total_music_seconds,
+        sender_show_activity_badges: sender.show_activity_badges,
         content: Some(new_content),
         embed: None,
         components: None,
@@ -4444,6 +4480,9 @@ pub(crate) async fn sync_messages_inner(
                     sender_avatar_hash: None,
                     sender_role_color: None,
                     author_is_bot: false,
+                    sender_total_game_seconds: 0,
+                    sender_total_music_seconds: 0,
+                    sender_show_activity_badges: false,
                     content: None,
                     embed: None,
                     components: None,
@@ -5701,5 +5740,50 @@ mod dm_crypto_tests {
             decrypt_message_content(&db_key, &legacy_msg).as_deref(),
             Some("eski kuyruk mesaji")
         );
+    }
+
+    #[test]
+    fn resolve_sender_info_masks_hidden_foreign_user_badge_totals() {
+        let tmp_path = std::env::temp_dir().join(format!("ldchat_msg_badge_{}.db", Uuid::new_v4()));
+        let db = crate::db::Database::open(&tmp_path).expect("open test db");
+        db.run_migrations().expect("migrations");
+
+        let viewer_id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+        let channel_id = Uuid::new_v4();
+
+        db.upsert_profile(&peer_id, "bob", "Bob", None, None, None, None, None, None).unwrap();
+        db.set_user_profile_activity_badges(&peer_id, Some(36_000), Some(18_000), Some(false)).unwrap();
+
+        let viewer_identity = crate::models::user::Identity {
+            id: viewer_id,
+            username: "alice".into(),
+            display_name: "Alice".into(),
+            avatar_hash: None,
+            banner_hash: None,
+            profile_gradient: None,
+            total_game_seconds: 72_000,
+            total_music_seconds: 9_000,
+            show_activity_badges: false,
+            identity_key_public: "pk".into(),
+            signing_key_public: "sk".into(),
+            created_at: chrono::Utc::now(),
+            device_id: Uuid::new_v4(),
+        };
+
+        let peer_info = resolve_sender_info(&db, &channel_id, &peer_id, Some(&viewer_identity));
+        assert!(!peer_info.show_activity_badges);
+        assert_eq!(peer_info.total_game_seconds, 0);
+        assert_eq!(peer_info.total_music_seconds, 0);
+
+        let self_info = resolve_sender_info(&db, &channel_id, &viewer_id, Some(&viewer_identity));
+        assert!(!self_info.show_activity_badges);
+        assert_eq!(self_info.total_game_seconds, 72_000);
+        assert_eq!(self_info.total_music_seconds, 9_000);
+
+        drop(db);
+        let _ = std::fs::remove_file(&tmp_path);
+        let _ = std::fs::remove_file(tmp_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp_path.with_extension("db-shm"));
     }
 }

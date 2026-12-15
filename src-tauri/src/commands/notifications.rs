@@ -1056,6 +1056,9 @@ mod tests {
             sender_avatar_hash: None,
             sender_role_color: None,
             author_is_bot: true,
+            sender_total_game_seconds: 0,
+            sender_total_music_seconds: 0,
+            sender_show_activity_badges: false,
             content: Some("  ".into()),
             embed: Some(serde_json::json!([{
                 "title": "Yeni Duyuru",
@@ -1091,6 +1094,9 @@ mod tests {
             sender_avatar_hash: None,
             sender_role_color: None,
             author_is_bot: true,
+            sender_total_game_seconds: 0,
+            sender_total_music_seconds: 0,
+            sender_show_activity_badges: false,
             content: None,
             embed: Some(serde_json::json!({
                 "fields": [{ "name": "Durum", "value": "Aktif" }]

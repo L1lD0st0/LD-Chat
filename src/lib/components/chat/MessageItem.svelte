@@ -165,6 +165,9 @@
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
   import { authStore } from '$lib/stores/auth';
+  import { friendsStore } from '$lib/stores/friends';
+  import { getCachedMembers, memberCacheVersion } from '$lib/stores/memberListCache';
+  import ActivityBadges from '../ui/ActivityBadges.svelte';
   import { fileApi, messageApi, friendApi, dmApi, privacyToolsApi } from '$lib/api/tauri';
   import { fetchMediaCard, translateText } from '$lib/api/cards';
   import { permissionsStore } from '$lib/stores/permissions';
@@ -729,6 +732,45 @@
     const raw = message as Message & { author_is_bot?: boolean; senderIsBot?: boolean };
     return raw.authorIsBot === true || raw.author_is_bot === true || raw.isBot === true || raw.senderIsBot === true;
   });
+
+  const resolvedAuthorBadges = $derived.by(() => {
+    void $memberCacheVersion;
+    if (isBotAuthor || message.senderId === 'system') {
+      return { game: 0, music: 0, show: false, isBot: true };
+    }
+    if (isOwn || message.senderId === 'self' || message.senderId === auth.identity?.id) {
+      return {
+        game: auth.identity?.totalGameSeconds ?? 0,
+        music: auth.identity?.totalMusicSeconds ?? 0,
+        show: auth.identity?.showActivityBadges !== false,
+        isBot: false,
+      };
+    }
+    const friend = $friendsStore.friends.find((f) => f.userId === message.senderId);
+    const spaceId = $uiStore.activeSpaceId;
+    const member = spaceId
+      ? getCachedMembers(spaceId)?.find((m) => m.userId === message.senderId)
+      : undefined;
+    const visible = friend?.showActivityBadges ?? member?.showActivityBadges ?? message.senderShowActivityBadges ?? true;
+    const isBot = Boolean(member?.isBot);
+    if (!visible || isBot) {
+      return { game: 0, music: 0, show: false, isBot };
+    }
+    return {
+      game: Math.max(
+        message.senderTotalGameSeconds ?? 0,
+        friend?.totalGameSeconds ?? 0,
+        member?.totalGameSeconds ?? 0,
+      ),
+      music: Math.max(
+        message.senderTotalMusicSeconds ?? 0,
+        friend?.totalMusicSeconds ?? 0,
+        member?.totalMusicSeconds ?? 0,
+      ),
+      show: true,
+      isBot: false,
+    };
+  });
   const botEmbed = $derived(isDeleted ? null : asEmbed(message.embed));
   const botRows = $derived(isDeleted ? [] : asActionRows(message.components));
   let interactionBusy = $state<string | null>(null);
@@ -878,6 +920,13 @@
           oncontextmenu={openUserMenu}
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openUserProfile(e); } }}
         >{resolvedAuthor.name}</span>
+        <ActivityBadges
+          totalGameSeconds={resolvedAuthorBadges.game}
+          totalMusicSeconds={resolvedAuthorBadges.music}
+          showActivityBadges={resolvedAuthorBadges.show}
+          isBot={resolvedAuthorBadges.isBot}
+          variant="compact"
+        />
         {#if isBotAuthor}
           <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
         {/if}

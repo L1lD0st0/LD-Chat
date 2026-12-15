@@ -10,6 +10,7 @@
   import { streamerMode, maskUserId } from '$lib/stores/streamerMode';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
+  import ActivityBadges from '../ui/ActivityBadges.svelte';
   import ContextMenu, { type ContextMenuItem } from '../ui/ContextMenu.svelte';
   import { copyText } from '$lib/utils/clipboard';
   import { isDevMode } from '$lib/utils/devMode';
@@ -71,6 +72,9 @@
         (x.avatarHash ?? null) !== (y.avatarHash ?? null) ||
         x.onlineStatus !== y.onlineStatus ||
         (x.isBot ?? false) !== (y.isBot ?? false) ||
+        (x.totalGameSeconds ?? 0) !== (y.totalGameSeconds ?? 0) ||
+        (x.totalMusicSeconds ?? 0) !== (y.totalMusicSeconds ?? 0) ||
+        (x.showActivityBadges ?? true) !== (y.showActivityBadges ?? true) ||
         x.roleIds.length !== y.roleIds.length ||
         x.roleIds.some((id, idx) => id !== y.roleIds[idx])
       ) {
@@ -669,6 +673,13 @@
                 <span class="veil-member-name" style={roleColor ? `color:${roleColor};` : ''}>
                   {myDisplayName(m)}
                 </span>
+                <ActivityBadges
+                  totalGameSeconds={m.userId === me?.id ? (me?.totalGameSeconds ?? m.totalGameSeconds ?? 0) : (m.totalGameSeconds ?? 0)}
+                  totalMusicSeconds={m.userId === me?.id ? (me?.totalMusicSeconds ?? m.totalMusicSeconds ?? 0) : (m.totalMusicSeconds ?? 0)}
+                  showActivityBadges={m.userId === me?.id ? (me?.showActivityBadges !== false) : (m.showActivityBadges ?? true)}
+                  isBot={Boolean(m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot)}
+                  variant="compact"
+                />
                 {#if m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot}
                   <span class="veil-bot-badge" title="Bot hesabı">BOT</span>
                 {/if}

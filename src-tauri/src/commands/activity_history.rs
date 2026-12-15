@@ -493,6 +493,58 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
 
     backfill_stale_game_covers_inner(state).await;
     sync_activity_summary_inner(state).await;
+
+    // Monotonic max(local, remote) badge sync on login + push backfilled totals once if local > remote.
+    if let Ok(uid) = uuid::Uuid::parse_str(user_id) {
+        let user_filter = format!("id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges", uid);
+        if let Ok(rows) = super::auth::select_authenticated::<serde_json::Value>(
+            state,
+            "users",
+            &user_filter,
+            None,
+            Some(1),
+        )
+        .await
+        {
+            if let Some(row) = rows.first() {
+                let (rg, rm, rshow) = super::auth::extract_user_badge_fields(row);
+                let remote_game = rg.unwrap_or(0).max(0);
+                let remote_music = rm.unwrap_or(0).max(0);
+                let (merged_g, merged_m, merged_show) = {
+                    let db = state.db.read().await;
+                    let (mg, mm) = db.merge_local_activity_totals(&uid, remote_game, remote_music).unwrap_or((remote_game, remote_music));
+                    if let Some(show) = rshow {
+                        let _ = db.set_local_show_activity_badges(&uid, show);
+                    }
+                    let show_final = db.get_local_activity_badges(&uid).map(|v| v.2).unwrap_or(true);
+                    (mg, mm, show_final)
+                };
+                {
+                    let mut guard = state.identity.write().await;
+                    if let Some(id_mut) = guard.as_mut() {
+                        if id_mut.id == uid {
+                            id_mut.total_game_seconds = merged_g;
+                            id_mut.total_music_seconds = merged_m;
+                            id_mut.show_activity_badges = merged_show;
+                        }
+                    }
+                }
+                super::activity::record_badge_remote_baseline(remote_game, remote_music);
+                let _ = state.app.emit(
+                    "veilanon:activity-badges-updated",
+                    serde_json::json!({
+                        "userId": uid.to_string(),
+                        "totalGameSeconds": merged_g,
+                        "totalMusicSeconds": merged_m,
+                        "showActivityBadges": merged_show,
+                    }),
+                );
+                if merged_g > remote_game || merged_m > remote_music {
+                    super::activity::sync_user_activity_badges_remote(state, &uid, merged_g, merged_m).await;
+                }
+            }
+        }
+    }
 }
 
 /// Upgrade stale/missing/broken covers across ALL local `activity_games` rows

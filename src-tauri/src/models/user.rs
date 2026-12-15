@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+fn default_true() -> bool {
+    true
+}
+
 /// User identity — stored locally, minimal server-side footprint
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Identity {
@@ -16,6 +20,12 @@ pub struct Identity {
     pub avatar_hash: Option<String>,
     pub banner_hash: Option<String>,
     pub profile_gradient: Option<String>,
+    #[serde(default)]
+    pub total_game_seconds: i64,
+    #[serde(default)]
+    pub total_music_seconds: i64,
+    #[serde(default = "default_true")]
+    pub show_activity_badges: bool,
     /// X25519 public key (hex-encoded) - safe for IPC
     pub identity_key_public: String,
     /// Ed25519 signing public key (hex-encoded) — safe for IPC
