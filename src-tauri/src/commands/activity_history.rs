@@ -515,7 +515,8 @@ pub(crate) fn purge_blacklisted_games(db: &Database) -> VeilResult<usize> {
 
 /// On sign-in / startup auth, merge any remote Supabase history into local SQLite
 /// monotonically (`MAX`), run cleanup/cover backfill, and sync the combined state.
-pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) {
+/// Returns `true` when remote user badge/discovery merge succeeded (or remote is not configured).
+pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) -> bool {
     let api = state.network.read().await.api_snapshot();
     let filter = format!("user_id=eq.{}", user_id);
     if let Ok(rows) = api
@@ -632,7 +633,7 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
                     || merged_games_cnt > remote_games_cnt
                     || merged_artists_cnt > remote_artists_cnt
                 {
-                    super::activity::sync_user_activity_badges_remote(
+                    return super::activity::sync_user_activity_badges_remote(
                         state,
                         &uid,
                         merged_g,
@@ -642,9 +643,11 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
                     )
                     .await;
                 }
+                return true;
             }
         }
     }
+    !crate::config::configured("VEILANON_SUPABASE_URL")
 }
 
 /// Upgrade stale/missing/broken covers across ALL local `activity_games` rows

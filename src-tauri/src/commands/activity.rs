@@ -8,6 +8,7 @@
 
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, State};
@@ -17,8 +18,10 @@ use crate::error::VeilError;
 use crate::state::AppState;
 use super::activity_history;
 
-const TICK_INTERVAL_SECS: u64 = 15;
-const REBROADCAST_INTERVAL_SECS: u64 = 20;
+const TICK_INTERVAL_SECS: u64 = 4;
+const REBROADCAST_INTERVAL_SECS: u64 = 15;
+const CLEAR_REBROADCAST_TICKS: u8 = 2;
+const LOGIN_MERGE_RETRY_SECS: u64 = 15;
 const GAME_CHECKPOINT_SECS: f64 = 60.0;
 const MUSIC_CHECKPOINT_SECS: f64 = 60.0;
 const TRACK_MIN_SECS: f64 = 15.0;
@@ -36,6 +39,8 @@ const BADGE_TIER_THRESHOLDS_SECS: &[i64] = &[
 
 static LAST_ACTIVITY_SYNC: StdMutex<Option<(String, bool, Instant)>> = StdMutex::new(None);
 static LAST_BADGE_SYNC: StdMutex<Option<(i64, i64, Instant)>> = StdMutex::new(None);
+static ART_PREFETCH_IN_FLIGHT: Lazy<StdMutex<HashSet<String>>> =
+    Lazy::new(|| StdMutex::new(HashSet::new()));
 static ENGINE_OP_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 static ENGINE_STATE: Lazy<StdMutex<EngineRuntimeState>> =
     Lazy::new(|| StdMutex::new(EngineRuntimeState::default()));
@@ -68,6 +73,9 @@ pub(crate) fn clear_activity_caches() {
     }
     if let Ok(mut guard) = LAST_BADGE_SYNC.lock() {
         *guard = None;
+    }
+    if let Ok(mut guard) = ART_PREFETCH_IN_FLIGHT.lock() {
+        guard.clear();
     }
     #[cfg(target_os = "windows")]
     windows_sources::clear_first_seen();
@@ -133,9 +141,9 @@ pub(crate) async fn sync_user_activity_badges_remote(
     music_seconds: i64,
     unique_games_count: i64,
     unique_artists_count: i64,
-) {
+) -> bool {
     if !config::configured("VEILANON_SUPABASE_URL") {
-        return;
+        return false;
     }
     let api = state.network.read().await.api_snapshot();
     let payload = serde_json::json!({
@@ -150,6 +158,7 @@ pub(crate) async fn sync_user_activity_badges_remote(
     {
         Ok(_) => {
             record_badge_remote_baseline(game_seconds, music_seconds);
+            true
         }
         Err(_) => {
             let fallback_payload = serde_json::json!({
@@ -162,9 +171,11 @@ pub(crate) async fn sync_user_activity_badges_remote(
             {
                 Ok(_) => {
                     record_badge_remote_baseline(game_seconds, music_seconds);
+                    true
                 }
                 Err(err) => {
                     tracing::debug!("activity badge totals remote sync skipped/failed: {err}");
+                    false
                 }
             }
         }
@@ -176,9 +187,66 @@ struct EngineRuntimeState {
     tracker: SessionTracker,
     current_live: LocalActivities,
     last_live_sig: Option<String>,
+    last_remote_live: LocalActivities,
+    last_remote_sig: Option<String>,
     last_broadcast_at: Option<Instant>,
+    clear_broadcasts_remaining: u8,
     merged_user_id: Option<String>,
+    last_merge_attempt_at: Option<Instant>,
     initialized: bool,
+}
+
+pub(crate) fn should_attempt_login_merge(
+    merged_user_id: Option<&str>,
+    current_uid: &str,
+    last_attempt_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if merged_user_id == Some(current_uid) {
+        return false;
+    }
+    if merged_user_id.is_some() {
+        return true;
+    }
+    last_attempt_at
+        .map(|at| now.saturating_duration_since(at) >= Duration::from_secs(LOGIN_MERGE_RETRY_SECS))
+        .unwrap_or(true)
+}
+
+pub(crate) fn decide_broadcast_action(
+    last_remote_sig: Option<&str>,
+    next_remote_sig: Option<&str>,
+    is_remote_empty: bool,
+    any_slot_cleared: bool,
+    last_broadcast_at: Option<Instant>,
+    clear_broadcasts_remaining: &mut u8,
+    force_broadcast: bool,
+    now: Instant,
+) -> (bool, bool) {
+    let changed = last_remote_sig != next_remote_sig;
+
+    if any_slot_cleared {
+        *clear_broadcasts_remaining = CLEAR_REBROADCAST_TICKS;
+    } else if !is_remote_empty && changed {
+        *clear_broadcasts_remaining = 0;
+    }
+
+    let rebroadcast_due = last_broadcast_at
+        .map(|at| now.saturating_duration_since(at) >= Duration::from_secs(REBROADCAST_INTERVAL_SECS))
+        .unwrap_or(true);
+
+    let should_broadcast = if changed || force_broadcast {
+        true
+    } else if *clear_broadcasts_remaining > 0 {
+        *clear_broadcasts_remaining -= 1;
+        true
+    } else if !is_remote_empty {
+        rebroadcast_due
+    } else {
+        false
+    };
+
+    (changed, should_broadcast)
 }
 
 fn summary_hash(summary: &activity_history::ActivitySummary) -> String {
@@ -1774,8 +1842,13 @@ mod windows_sources {
         let browser_titles = all_visible_titles();
 
         let manager = Manager::RequestAsync()
-            .and_then(|op| tauri::async_runtime::block_on(op.into_future()))
-            .ok()?;
+            .ok()
+            .and_then(|op| {
+                tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), op.into_future()).await.ok()
+                })
+            })
+            .and_then(|res| res.ok())?;
         let sessions = manager.GetSessions().ok()?;
 
         for session in sessions {
@@ -1793,10 +1866,14 @@ mod windows_sources {
                 .map(|v| v.to_string())
                 .unwrap_or_default();
 
-            let Ok(props) = session
-                .TryGetMediaPropertiesAsync()
-                .and_then(|op| tauri::async_runtime::block_on(op.into_future()))
-            else {
+            let Ok(Ok(props)) = session.TryGetMediaPropertiesAsync().map(|op| {
+                tauri::async_runtime::block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), op.into_future()).await
+                })
+            }) else {
+                continue;
+            };
+            let Ok(props) = props else {
                 continue;
             };
             let is_video = props
@@ -2529,6 +2606,87 @@ mod windows_sources {
         super::insert_bounded_cache(&mut cache, key, found.clone(), Duration::from_secs(600));
         found
     }
+
+    fn fresh_steam_cover_status(app_id: u32) -> Option<Option<String>> {
+        let cap_cached = CAPSULE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&app_id)
+            .cloned()
+            .and_then(|(value, at)| {
+                let ttl = if value.is_some() {
+                    Duration::from_secs(86_400)
+                } else {
+                    Duration::from_secs(300)
+                };
+                (at.elapsed() < ttl).then_some(value)
+            });
+        match cap_cached {
+            Some(Some(url)) => return Some(Some(url)),
+            None => return None,
+            Some(None) => {}
+        }
+        APPDETAILS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&app_id)
+            .cloned()
+            .and_then(|(value, at)| {
+                let ttl = if value.is_some() {
+                    Duration::from_secs(86_400)
+                } else {
+                    Duration::from_secs(300)
+                };
+                (at.elapsed() < ttl).then_some(value)
+            })
+    }
+
+    pub(super) fn cached_game_art(name: &str, steam_app_id: Option<u32>) -> (Option<String>, bool) {
+        if let Some(url) = builtin_cover(name) {
+            return (Some(url.to_string()), false);
+        }
+        if let Some(id) = steam_app_id.or_else(|| super::known_steam_app_id_by_name(name)) {
+            return match fresh_steam_cover_status(id) {
+                Some(val) => (val, false),
+                None => (None, true),
+            };
+        }
+        let term = name.trim();
+        if term.is_empty() {
+            return (None, false);
+        }
+        let key = format!("game|{}", term.to_lowercase());
+        if let Some((cached, at)) = ART_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            if at.elapsed() < Duration::from_secs(600) {
+                return (cached, false);
+            }
+        }
+        (None, true)
+    }
+
+    pub(super) fn cached_album_art(artist: &str, title: &str) -> (Option<String>, bool) {
+        let term = format!("{artist} {title}").trim().to_string();
+        if term.is_empty() {
+            return (None, false);
+        }
+        let key = format!("{artist}|{title}");
+        if let Some((cached, at)) = ART_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            if at.elapsed() < Duration::from_secs(600) {
+                return (cached, false);
+            }
+        }
+        (None, true)
+    }
 }
 
 fn activity_signature(activity: Option<&LocalActivity>) -> Option<String> {
@@ -2570,14 +2728,89 @@ pub(crate) fn build_presence_activity_payload(
     } else {
         activity_history::ActivitySummary::default()
     };
+    let activity_val = if is_public {
+        live.primary()
+            .and_then(|a| serde_json::to_value(a).ok())
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    let game_val = if is_public {
+        live.game
+            .as_ref()
+            .and_then(|a| serde_json::to_value(a).ok())
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    let music_val = if is_public {
+        live.music
+            .as_ref()
+            .and_then(|a| serde_json::to_value(a).ok())
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
     serde_json::json!({
         "type": "presence_activity",
         "user_id": user_id,
-        "activity": if is_public { live.primary() } else { None },
-        "game": if is_public { live.game.clone() } else { None },
-        "music": if is_public { live.music.clone() } else { None },
+        "activity": activity_val,
+        "game": game_val,
+        "music": music_val,
         "summary": published_summary,
     })
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_artwork_prefetch(game: Option<&LocalActivity>, music: Option<&LocalActivity>, need_game_art: bool, need_music_art: bool) {
+    if need_game_art {
+        if let Some(g) = game {
+            let prefetch_key = format!(
+                "game|{}|{}",
+                g.name.trim().to_lowercase(),
+                g.app_id.as_deref().unwrap_or("")
+            );
+            let inserted = ART_PREFETCH_IN_FLIGHT
+                .lock()
+                .map(|mut set| set.insert(prefetch_key.clone()))
+                .unwrap_or(false);
+            if inserted {
+                let name = g.name.clone();
+                let app_id = g.app_id.as_deref().and_then(|v| v.parse::<u32>().ok());
+                tauri::async_runtime::spawn(async move {
+                    let _ = windows_sources::game_art(&name, app_id).await;
+                    if let Ok(mut set) = ART_PREFETCH_IN_FLIGHT.lock() {
+                        set.remove(&prefetch_key);
+                    }
+                });
+            }
+        }
+    }
+    if need_music_art {
+        if let Some(m) = music {
+            if let Some(detail) = m.detail.as_ref() {
+                let prefetch_key = format!(
+                    "music|{}|{}",
+                    detail.trim().to_lowercase(),
+                    m.name.trim().to_lowercase()
+                );
+                let inserted = ART_PREFETCH_IN_FLIGHT
+                    .lock()
+                    .map(|mut set| set.insert(prefetch_key.clone()))
+                    .unwrap_or(false);
+                if inserted {
+                    let artist = detail.clone();
+                    let title = m.name.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = windows_sources::album_art(&artist, &title).await;
+                        if let Ok(mut set) = ART_PREFETCH_IN_FLIGHT.lock() {
+                            set.remove(&prefetch_key);
+                        }
+                    });
+                }
+            }
+        }
+    }
 }
 
 async fn detect_local_activities() -> (Option<LocalActivity>, Option<LocalActivity>) {
@@ -2588,6 +2821,7 @@ async fn detect_local_activities() -> (Option<LocalActivity>, Option<LocalActivi
             tauri::async_runtime::spawn_blocking(windows_sources::detect_music),
         );
 
+        let mut need_game_art = false;
         let mut game = game_res.ok().flatten();
         if let Some(ref mut g) = game {
             let legacy_guess = g
@@ -2597,15 +2831,24 @@ async fn detect_local_activities() -> (Option<LocalActivity>, Option<LocalActivi
                 .unwrap_or(false);
             if g.image_url.is_none() || legacy_guess {
                 let app_id = g.app_id.as_deref().and_then(|v| v.parse::<u32>().ok());
-                g.image_url = windows_sources::game_art(&g.name, app_id).await;
+                let (cached_url, missing) = windows_sources::cached_game_art(&g.name, app_id);
+                g.image_url = cached_url;
+                need_game_art = missing;
             }
         }
 
+        let mut need_music_art = false;
         let mut music = music_res.ok().flatten();
         if let Some(ref mut m) = music {
             if let Some(detail) = m.detail.clone() {
-                m.image_url = windows_sources::album_art(&detail, &m.name).await;
+                let (cached_url, missing) = windows_sources::cached_album_art(&detail, &m.name);
+                m.image_url = cached_url;
+                need_music_art = missing;
             }
+        }
+
+        if need_game_art || need_music_art {
+            spawn_artwork_prefetch(game.as_ref(), music.as_ref(), need_game_art, need_music_art);
         }
 
         (game, music)
@@ -2723,7 +2966,7 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
                 last_m,
                 elapsed,
             ) {
-                sync_user_activity_badges_remote(
+                let _ = sync_user_activity_badges_remote(
                     state,
                     &identity.id,
                     next_game,
@@ -2737,20 +2980,30 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
     }
 }
 
+async fn broadcast_presence_activity_now(
+    state: &AppState,
+    user_id: &str,
+    live: &LocalActivities,
+    is_public: bool,
+) -> activity_history::ActivitySummary {
+    let summary = {
+        let db = state.db.read().await;
+        activity_history::summary_snapshot(&db)
+    };
+    let payload = build_presence_activity_payload(user_id, live, &summary, is_public);
+    let realtime = state.network.read().await.realtime.clone();
+    realtime.broadcast(payload);
+    summary
+}
+
 async fn publish_activity_snapshot(
     state: &AppState,
     user_id: &str,
     live: &LocalActivities,
     is_public: bool,
 ) {
-    let summary = {
-        let db = state.db.read().await;
-        activity_history::summary_snapshot(&db)
-    };
+    let summary = broadcast_presence_activity_now(state, user_id, live, is_public).await;
     persist_activity_summary(state, user_id, &summary, is_public).await;
-    let payload = build_presence_activity_payload(user_id, live, &summary, is_public);
-    let realtime = state.network.read().await.realtime.clone();
-    realtime.broadcast(payload);
 }
 
 async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
@@ -2763,8 +3016,12 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
             st.tracker = SessionTracker::default();
             st.current_live = LocalActivities::default();
             st.last_live_sig = None;
+            st.last_remote_live = LocalActivities::default();
+            st.last_remote_sig = None;
             st.last_broadcast_at = None;
+            st.clear_broadcasts_remaining = 0;
             st.merged_user_id = None;
+            st.last_merge_attempt_at = None;
             st.initialized = false;
             was_live
         };
@@ -2777,12 +3034,20 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
     let uid = identity.id.to_string();
     let needs_login_merge = {
         let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        st.merged_user_id.as_deref() != Some(uid.as_str())
+        should_attempt_login_merge(
+            st.merged_user_id.as_deref(),
+            &uid,
+            st.last_merge_attempt_at,
+            Instant::now(),
+        )
     };
     if needs_login_merge {
-        activity_history::sync_remote_merge_on_login(state, &uid).await;
+        let merge_ok = activity_history::sync_remote_merge_on_login(state, &uid).await;
         let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        st.merged_user_id = Some(uid.clone());
+        st.last_merge_attempt_at = Some(Instant::now());
+        if merge_ok {
+            st.merged_user_id = Some(uid.clone());
+        }
     }
 
     let is_public = state.settings.read().await.show_activity;
@@ -2795,49 +3060,79 @@ async fn run_engine_tick(state: &AppState, force_broadcast: bool) {
             st.current_live = LocalActivities::default();
             let changed = was_live || force_broadcast;
             st.last_live_sig = None;
+            st.last_remote_live = LocalActivities::default();
+            st.last_remote_sig = None;
             st.last_broadcast_at = Some(now);
+            st.clear_broadcasts_remaining = 0;
             st.initialized = true;
             (flushes, changed)
         };
-        apply_flush_actions(state, flushes).await;
         if changed {
             emit_local_activities(&state.app, &LocalActivities::default());
         }
-        publish_activity_snapshot(state, &uid, &LocalActivities::default(), false).await;
+        let summary = broadcast_presence_activity_now(state, &uid, &LocalActivities::default(), false).await;
+        apply_flush_actions(state, flushes).await;
+        persist_activity_summary(state, &uid, &summary, false).await;
         return;
     }
+
+    let presence_status = state.current_presence.read().await.clone();
+    let hidden_by_presence = presence_status == "invisible" || presence_status == "offline";
 
     let (game, music) = detect_local_activities().await;
     let now = Instant::now();
     let live = LocalActivities { game, music };
     let next_sig = activities_signature(&live);
+    let broadcast_live = if hidden_by_presence {
+        LocalActivities::default()
+    } else {
+        live.clone()
+    };
+    let next_remote_sig = activities_signature(&broadcast_live);
 
-    let (flushes, changed, should_broadcast) = {
+    let (flushes, local_changed, should_broadcast) = {
         let mut st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let flushes = st.tracker.tick(live.game.as_ref(), live.music.as_ref(), now);
-        let changed = st.last_live_sig != next_sig;
-        let rebroadcast_due = st
-            .last_broadcast_at
-            .map(|at| at.elapsed() >= Duration::from_secs(REBROADCAST_INTERVAL_SECS))
-            .unwrap_or(true);
-        let should_broadcast =
-            force_broadcast || changed || (!live.is_empty() && rebroadcast_due);
+        let local_changed = st.last_live_sig != next_sig;
+        let any_slot_cleared = (st.last_remote_live.game.is_some() && broadcast_live.game.is_none())
+            || (st.last_remote_live.music.is_some() && broadcast_live.music.is_none());
+        let prev_remote_sig = st.last_remote_sig.clone();
+        let mut clear_rem = st.clear_broadcasts_remaining;
+        let (_remote_changed, should_broadcast) = decide_broadcast_action(
+            prev_remote_sig.as_deref(),
+            next_remote_sig.as_deref(),
+            broadcast_live.is_empty(),
+            any_slot_cleared,
+            st.last_broadcast_at,
+            &mut clear_rem,
+            force_broadcast && !hidden_by_presence,
+            now,
+        );
+        st.clear_broadcasts_remaining = clear_rem;
         st.current_live = live.clone();
         st.last_live_sig = next_sig;
+        st.last_remote_live = broadcast_live.clone();
+        st.last_remote_sig = next_remote_sig;
         st.initialized = true;
         if should_broadcast {
             st.last_broadcast_at = Some(now);
         }
-        (flushes, changed, should_broadcast)
+        (flushes, local_changed, should_broadcast)
+    };
+
+    if local_changed || force_broadcast {
+        emit_local_activities(&state.app, &live);
+    }
+    let broadcasted_summary = if should_broadcast {
+        Some(broadcast_presence_activity_now(state, &uid, &broadcast_live, true).await)
+    } else {
+        None
     };
 
     apply_flush_actions(state, flushes).await;
 
-    if changed || force_broadcast {
-        emit_local_activities(&state.app, &live);
-    }
-    if should_broadcast {
-        publish_activity_snapshot(state, &uid, &live, true).await;
+    if let Some(summary) = broadcasted_summary {
+        persist_activity_summary(state, &uid, &summary, true).await;
     }
 }
 
@@ -2854,19 +3149,20 @@ pub(crate) async fn handle_show_activity_changed(state: &AppState, show_activity
         let f = st.tracker.flush_all(now);
         st.current_live = LocalActivities::default();
         st.last_live_sig = None;
+        st.last_remote_live = LocalActivities::default();
+        st.last_remote_sig = None;
         st.last_broadcast_at = Some(now);
+        st.clear_broadcasts_remaining = 0;
         f
     };
-    apply_flush_actions(state, flushes).await;
     emit_local_activities(&state.app, &LocalActivities::default());
     if let Some(identity) = state.get_or_restore_identity().await {
-        publish_activity_snapshot(
-            state,
-            &identity.id.to_string(),
-            &LocalActivities::default(),
-            false,
-        )
-        .await;
+        let uid = identity.id.to_string();
+        let summary = broadcast_presence_activity_now(state, &uid, &LocalActivities::default(), false).await;
+        apply_flush_actions(state, flushes).await;
+        persist_activity_summary(state, &uid, &summary, false).await;
+    } else {
+        apply_flush_actions(state, flushes).await;
     }
 }
 
@@ -2877,13 +3173,14 @@ pub(crate) async fn handle_realtime_reconnected(state: &AppState) {
         return;
     };
     let status = state.current_presence.read().await.clone();
-    if status != "invisible" && status != "offline" {
+    let hidden_by_presence = status == "invisible" || status == "offline";
+    if !hidden_by_presence {
         let _ = super::social::broadcast_presence_inner(state, &status, false).await;
     }
     let is_public = state.settings.read().await.show_activity;
     let live = {
         let st = ENGINE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if is_public {
+        if is_public && !hidden_by_presence {
             st.current_live.clone()
         } else {
             LocalActivities::default()
@@ -2902,8 +3199,12 @@ pub(crate) async fn flush_and_shutdown(state: &AppState) {
         let f = st.tracker.flush_all(now);
         st.current_live = LocalActivities::default();
         st.last_live_sig = None;
+        st.last_remote_live = LocalActivities::default();
+        st.last_remote_sig = None;
         st.last_broadcast_at = None;
+        st.clear_broadcasts_remaining = 0;
         st.merged_user_id = None;
+        st.last_merge_attempt_at = None;
         st.initialized = false;
         f
     };
@@ -2926,7 +3227,7 @@ pub(crate) async fn flush_and_shutdown(state: &AppState) {
 /// checkpoints, and Supabase / Realtime publishing completely independently of WebView2.
 pub(crate) fn spawn_activity_watcher(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(TICK_INTERVAL_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -3002,7 +3303,7 @@ pub async fn sync_activity_summary(state: State<'_, AppState>) -> Result<(), Str
     let Some(identity) = state.get_or_restore_identity().await else {
         return Ok(());
     };
-    activity_history::sync_remote_merge_on_login(state.inner(), &identity.id.to_string()).await;
+    let _ = activity_history::sync_remote_merge_on_login(state.inner(), &identity.id.to_string()).await;
     Ok(())
 }
 
@@ -3755,5 +4056,235 @@ mod tests {
                 "1.21.4",
             ]
         );
+    }
+
+    #[test]
+    fn presence_activity_clear_payload_explicitly_serializes_null_fields() {
+        let summary = activity_history::ActivitySummary::default();
+        let empty = LocalActivities::default();
+        let payload = build_presence_activity_payload("user-1", &empty, &summary, true);
+        let obj = payload.as_object().expect("payload must be an object");
+        assert!(obj.get("activity").is_some_and(|v| v.is_null()));
+        assert!(obj.get("game").is_some_and(|v| v.is_null()));
+        assert!(obj.get("music").is_some_and(|v| v.is_null()));
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(serialized.contains("\"activity\":null"));
+        assert!(serialized.contains("\"game\":null"));
+        assert!(serialized.contains("\"music\":null"));
+    }
+
+    #[test]
+    fn broadcast_decision_never_throttles_start_or_clear_and_retries_clear() {
+        let t0 = Instant::now();
+        let mut clear_rem = 0u8;
+
+        // None -> Some: immediately broadcasts even without prior timestamp.
+        let (changed, bcast) = decide_broadcast_action(
+            None,
+            Some("playing|Game||"),
+            false,
+            false,
+            Some(t0),
+            &mut clear_rem,
+            false,
+            t0 + Duration::from_secs(1),
+        );
+        assert!(changed);
+        assert!(bcast);
+        assert_eq!(clear_rem, 0);
+
+        // Unchanged active state 4s later -> throttled until REBROADCAST_INTERVAL_SECS (15s).
+        let t1 = t0 + Duration::from_secs(1);
+        let (changed, bcast) = decide_broadcast_action(
+            Some("playing|Game||"),
+            Some("playing|Game||"),
+            false,
+            false,
+            Some(t1),
+            &mut clear_rem,
+            false,
+            t1 + Duration::from_secs(4),
+        );
+        assert!(!changed);
+        assert!(!bcast);
+
+        // Unchanged active state 15s later -> heartbeat rebroadcast.
+        let (changed, bcast) = decide_broadcast_action(
+            Some("playing|Game||"),
+            Some("playing|Game||"),
+            false,
+            false,
+            Some(t1),
+            &mut clear_rem,
+            false,
+            t1 + Duration::from_secs(REBROADCAST_INTERVAL_SECS),
+        );
+        assert!(!changed);
+        assert!(bcast);
+
+        // Some -> None just 1s after rebroadcast -> NEVER throttled + schedules CLEAR_REBROADCAST_TICKS retries.
+        let t_bcast = t1 + Duration::from_secs(REBROADCAST_INTERVAL_SECS);
+        let (changed, bcast) = decide_broadcast_action(
+            Some("playing|Game||"),
+            None,
+            true,
+            true,
+            Some(t_bcast),
+            &mut clear_rem,
+            false,
+            t_bcast + Duration::from_secs(1),
+        );
+        assert!(changed);
+        assert!(bcast);
+        assert_eq!(clear_rem, CLEAR_REBROADCAST_TICKS);
+
+        // Next 2 empty ticks rebroadcast the clear confirmation, then stop.
+        for expected_rem in (0..CLEAR_REBROADCAST_TICKS).rev() {
+            let (ch, bc) = decide_broadcast_action(
+                None,
+                None,
+                true,
+                false,
+                Some(t_bcast + Duration::from_secs(1)),
+                &mut clear_rem,
+                false,
+                t_bcast + Duration::from_secs(5),
+            );
+            assert!(!ch);
+            assert!(bc);
+            assert_eq!(clear_rem, expected_rem);
+        }
+
+        let (ch_done, bc_done) = decide_broadcast_action(
+            None,
+            None,
+            true,
+            false,
+            Some(t_bcast + Duration::from_secs(5)),
+            &mut clear_rem,
+            false,
+            t_bcast + Duration::from_secs(9),
+        );
+        assert!(!ch_done);
+        assert!(!bc_done);
+        assert_eq!(clear_rem, 0);
+    }
+
+    #[test]
+    fn decide_broadcast_action_retries_partial_slot_clear() {
+        let t0 = Instant::now();
+        let mut clear_rem = 0u8;
+
+        // Game + Music -> Game only (music stopped): changed + schedules 2 clear retries
+        let (changed, bcast) = decide_broadcast_action(
+            Some("playing|Game||::listening|Song|Artist|"),
+            Some("playing|Game||"),
+            false,
+            true,
+            Some(t0),
+            &mut clear_rem,
+            false,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(changed);
+        assert!(bcast);
+        assert_eq!(clear_rem, CLEAR_REBROADCAST_TICKS);
+
+        // Next 2 unchanged game-only ticks still send confirmation retries
+        for expected_rem in (0..CLEAR_REBROADCAST_TICKS).rev() {
+            let (_ch, bc) = decide_broadcast_action(
+                Some("playing|Game||"),
+                Some("playing|Game||"),
+                false,
+                false,
+                Some(t0 + Duration::from_secs(2)),
+                &mut clear_rem,
+                false,
+                t0 + Duration::from_secs(6),
+            );
+            assert!(bc);
+            assert_eq!(clear_rem, expected_rem);
+        }
+
+        // Subsequent tick within REBROADCAST_INTERVAL_SECS is throttled again
+        let (_ch, bc_after) = decide_broadcast_action(
+            Some("playing|Game||"),
+            Some("playing|Game||"),
+            false,
+            false,
+            Some(t0 + Duration::from_secs(6)),
+            &mut clear_rem,
+            false,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(!bc_after);
+    }
+
+    #[test]
+    fn login_merge_retries_until_remote_sync_succeeds_then_stops() {
+        let t0 = Instant::now();
+        // Auto-login startup: not merged yet -> attempt immediately
+        assert!(should_attempt_login_merge(None, "u1", None, t0));
+        // If remote sync failed at t0 -> wait LOGIN_MERGE_RETRY_SECS before retry
+        assert!(!should_attempt_login_merge(
+            None,
+            "u1",
+            Some(t0),
+            t0 + Duration::from_secs(LOGIN_MERGE_RETRY_SECS - 1),
+        ));
+        assert!(should_attempt_login_merge(
+            None,
+            "u1",
+            Some(t0),
+            t0 + Duration::from_secs(LOGIN_MERGE_RETRY_SECS),
+        ));
+        // Once merged_user_id matches current uid -> never repeat
+        assert!(!should_attempt_login_merge(
+            Some("u1"),
+            "u1",
+            Some(t0),
+            t0 + Duration::from_secs(600),
+        ));
+        // Switched user -> attempt again
+        assert!(should_attempt_login_merge(
+            Some("u1"),
+            "u2",
+            Some(t0),
+            t0 + Duration::from_secs(1),
+        ));
+    }
+
+    #[test]
+    fn session_tracker_does_not_accumulate_after_session_ends() {
+        let mut tracker = SessionTracker::default();
+        let t0 = Instant::now();
+        let game = LocalActivity {
+            kind: "playing".into(),
+            name: "Minecraft".into(),
+            detail: None,
+            image_url: None,
+            app_id: None,
+            started_at: Some(100),
+        };
+        let music = LocalActivity {
+            kind: "listening".into(),
+            name: "Track".into(),
+            detail: Some("Artist".into()),
+            image_url: None,
+            app_id: None,
+            started_at: Some(100),
+        };
+
+        assert!(tracker.tick(Some(&game), Some(&music), t0).is_empty());
+        assert_eq!(tracker.tick(Some(&game), Some(&music), t0 + Duration::from_secs(60)).len(), 2);
+
+        // Both end at +65s -> tail flushes with session_ended = true.
+        let end_actions = tracker.tick(None, None, t0 + Duration::from_secs(65));
+        assert_eq!(end_actions.len(), 2);
+
+        // Subsequent empty ticks (+125s and +1265s) must never accumulate extra time.
+        assert!(tracker.tick(None, None, t0 + Duration::from_secs(125)).is_empty());
+        assert!(tracker.tick(None, None, t0 + Duration::from_secs(1265)).is_empty());
+        assert!(tracker.flush_all(t0 + Duration::from_secs(1300)).is_empty());
     }
 }

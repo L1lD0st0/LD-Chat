@@ -1648,28 +1648,52 @@ pub async fn load_identity(
                         || r_ug.is_some()
                         || r_ua.is_some()
                     {
-                        let db = state.db.read().await;
-                        if r_game.is_some() || r_music.is_some() {
-                            let _ = db.merge_local_activity_totals(
-                                &id,
-                                r_game.unwrap_or(0),
-                                r_music.unwrap_or(0),
-                            );
-                        }
-                        if r_ug.is_some() || r_ua.is_some() {
-                            let _ = db.merge_local_activity_discovery_counts(
-                                &id,
-                                r_ug.unwrap_or(0),
-                                r_ua.unwrap_or(0),
-                            );
-                        }
-                        if let Some(show) = r_show_badges {
-                            let _ = db.set_local_show_activity_badges(&id, show);
-                        }
+                        let (merged_g, merged_m, merged_ug, merged_ua) = {
+                            let db = state.db.read().await;
+                            let (mg, mm) = db
+                                .merge_local_activity_totals(
+                                    &id,
+                                    r_game.unwrap_or(0),
+                                    r_music.unwrap_or(0),
+                                )
+                                .unwrap_or((r_game.unwrap_or(0), r_music.unwrap_or(0)));
+                            let _ = db.sync_local_discovery_counts(&id);
+                            let (mug, mua) = db
+                                .merge_local_activity_discovery_counts(
+                                    &id,
+                                    r_ug.unwrap_or(0),
+                                    r_ua.unwrap_or(0),
+                                )
+                                .unwrap_or((r_ug.unwrap_or(0), r_ua.unwrap_or(0)));
+                            if let Some(show) = r_show_badges {
+                                let _ = db.set_local_show_activity_badges(&id, show);
+                            }
+                            (mg, mm, mug, mua)
+                        };
                         super::activity::record_badge_remote_baseline(
                             r_game.unwrap_or(0),
                             r_music.unwrap_or(0),
                         );
+                        if merged_g > r_game.unwrap_or(0)
+                            || merged_m > r_music.unwrap_or(0)
+                            || merged_ug > r_ug.unwrap_or(0)
+                            || merged_ua > r_ua.unwrap_or(0)
+                        {
+                            let app_for_sync = state.app.clone();
+                            tokio::spawn(async move {
+                                if let Some(st) = app_for_sync.try_state::<AppState>() {
+                                    let _ = super::activity::sync_user_activity_badges_remote(
+                                        st.inner(),
+                                        &id,
+                                        merged_g,
+                                        merged_m,
+                                        merged_ug,
+                                        merged_ua,
+                                    )
+                                    .await;
+                                }
+                            });
+                        }
                     }
                     if ru.is_some() || rd.is_some() || ra.is_some() || rb.is_some() || has_grad {
                         let ru = ru.unwrap_or_else(|| username.clone());

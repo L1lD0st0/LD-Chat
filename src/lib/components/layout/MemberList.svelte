@@ -651,9 +651,8 @@
         </div>
         {#each group.members as m (m.userId)}
           {@const roleColor = memberRoleColor(m)}
-          {@const selfPair = m.userId === auth.identity?.id ? $localActivities : null}
-          {@const peerPair = $peerActivities.get(m.userId) ?? null}
-          {@const pair = (selfPair && (selfPair.game || selfPair.music)) ? selfPair : peerPair}
+          {@const isSelfMember = m.userId === auth.identity?.id}
+          {@const pair = isSelfMember ? $localActivities : (isMemberActive(m) ? ($peerActivities.get(m.userId) ?? null) : null)}
           {@const gameAct = pair?.game ?? null}
           {@const musicAct = pair?.music ?? null}
           {@const activity = gameAct ?? musicAct}

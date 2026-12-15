@@ -82,14 +82,12 @@
     hasActivityContent(peerLiveSummary) ? peerLiveSummary : activitySummary,
   );
   const livePair = $derived.by<LiveActivities>(() => {
-    const peerPair = targetUserId
+    if (isSelf) {
+      return $localActivities;
+    }
+    return targetUserId
       ? ($peerActivities.get(targetUserId) ?? { game: null, music: null })
       : { game: null, music: null };
-    if (isSelf) {
-      const own = $localActivities;
-      if (own.game || own.music) return own;
-    }
-    return peerPair;
   });
 
   let resolvedGameArt = $state<string | null>(null);

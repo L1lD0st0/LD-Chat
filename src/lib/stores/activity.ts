@@ -25,6 +25,8 @@ type ActivityAwareSettings = AppSettings & { showActivity?: boolean };
 
 const localPair = writable<LiveActivities>({ game: null, music: null });
 const peerPairs = writable<Map<string, LiveActivities>>(new Map());
+const peerUpdatedAt = new Map<string, number>();
+export const PEER_ACTIVITY_TTL_MS = 65_000;
 const peerSummaries = writable<Map<string, ActivitySummary>>(new Map());
 const artworkCache = new Map<string, string | null>();
 const peerHistoryCache = new Map<string, { at: number; summary: ActivitySummary }>();
@@ -146,6 +148,9 @@ let enabled = true;
 let lastSignature = '';
 let settingsListening = false;
 let peerListener: Promise<UnlistenFn> | null = null;
+let presenceChangedUnlisten: Promise<UnlistenFn> | null = null;
+let resyncUnlisten: Promise<UnlistenFn> | null = null;
+let peerPruneTimer: ReturnType<typeof setInterval> | null = null;
 let localActivityUnlisten: UnlistenFn | null = null;
 let watcherGen = 0;
 
@@ -209,6 +214,7 @@ export function setPeerActivity(
   activity: LocalActivity | null,
   summary?: ActivitySummary | null,
   dual?: { game?: LocalActivity | null; music?: LocalActivity | null },
+  nowMs = Date.now(),
 ): void {
   if (summary !== undefined) {
     if (summary && summaryHasContent(summary)) {
@@ -233,13 +239,48 @@ export function setPeerActivity(
     const nextMusic = resolveSlotStart(incoming.music, prev?.music ?? null);
     if (nextGame || nextMusic) {
       next.set(userId, { game: nextGame, music: nextMusic });
+      peerUpdatedAt.set(userId, nowMs);
     } else {
       // Keep the last persisted summary when the live session ends; closing a
       // game must not erase the user's recent history from their profile.
       next.delete(userId);
+      peerUpdatedAt.delete(userId);
     }
     return next;
   });
+}
+
+export function pruneStalePeerActivities(nowMs = Date.now()): void {
+  peerPairs.update((map) => {
+    if (map.size === 0) return map;
+    let changed = false;
+    const next = new Map(map);
+    for (const userId of map.keys()) {
+      const updatedAt = peerUpdatedAt.get(userId);
+      if (updatedAt === undefined || nowMs - updatedAt > PEER_ACTIVITY_TTL_MS) {
+        next.delete(userId);
+        peerUpdatedAt.delete(userId);
+        changed = true;
+      }
+    }
+    return changed ? next : map;
+  });
+}
+
+export function handlePeerPresenceStatus(userId: string, status: string | null | undefined): void {
+  if (!userId) return;
+  if (status === 'offline' || status === 'invisible') {
+    setPeerActivity(userId, null);
+  }
+}
+
+export function agePeerActivitiesOnResync(nowMs = Date.now()): void {
+  const clampTarget = nowMs - (PEER_ACTIVITY_TTL_MS - 35_000);
+  for (const [userId, updatedAt] of peerUpdatedAt) {
+    if (updatedAt > clampTarget) {
+      peerUpdatedAt.set(userId, clampTarget);
+    }
+  }
 }
 
 function mirrorLocalActivities(payload: LiveActivities | LocalActivity | null | undefined): void {
@@ -286,34 +327,64 @@ function onSettingsUpdated(): void {
 
 /** Lazy, idempotent listener for peers' activity broadcasts. */
 export function initPeerActivityListener(): void {
-  if (!isTauri() || peerListener) return;
-  peerListener = listen<{
-    type?: string;
-    user_id?: string;
-    status?: string;
-    activity?: LocalActivity | null;
-    game?: LocalActivity | null;
-    music?: LocalActivity | null;
-    summary?: ActivitySummary | null;
-  }>('veilanon:broadcast', (event) => {
-    const payload = event.payload;
-    if (!payload?.user_id) return;
-    if (payload.type === 'presence_activity') {
-      if ('game' in payload || 'music' in payload) {
-        setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary, {
-          game: payload.game ?? null,
-          music: payload.music ?? null,
-        });
-      } else {
-        setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary);
+  if (!isTauri()) return;
+  if (!peerListener) {
+    peerListener = listen<{
+      type?: string;
+      user_id?: string;
+      status?: string;
+      activity?: LocalActivity | null;
+      game?: LocalActivity | null;
+      music?: LocalActivity | null;
+      summary?: ActivitySummary | null;
+    }>('veilanon:broadcast', (event) => {
+      const payload = event.payload;
+      if (!payload?.user_id) return;
+      if (payload.type === 'presence_activity') {
+        if ('game' in payload || 'music' in payload) {
+          setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary, {
+            game: payload.game ?? null,
+            music: payload.music ?? null,
+          });
+        } else {
+          setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary);
+        }
+      } else if (payload.type === 'presence') {
+        handlePeerPresenceStatus(payload.user_id, payload.status);
       }
-    } else if (payload.type === 'presence' && payload.status === 'offline') {
-      setPeerActivity(payload.user_id, null);
-    }
-  });
-  peerListener.catch(() => {
-    peerListener = null;
-  });
+    });
+    peerListener.catch(() => {
+      peerListener = null;
+    });
+  }
+  if (!presenceChangedUnlisten) {
+    presenceChangedUnlisten = listen<{ user_id?: string; userId?: string; status?: string }>(
+      'presence:changed',
+      (event) => {
+        const p = event.payload;
+        const uid = p?.user_id || p?.userId;
+        if (uid) {
+          handlePeerPresenceStatus(uid, p?.status);
+        }
+      },
+    );
+    presenceChangedUnlisten.catch(() => {
+      presenceChangedUnlisten = null;
+    });
+  }
+  if (!resyncUnlisten) {
+    resyncUnlisten = listen('veilanon:realtime-resync', () => {
+      agePeerActivitiesOnResync();
+    });
+    resyncUnlisten.catch(() => {
+      resyncUnlisten = null;
+    });
+  }
+  if (!peerPruneTimer && typeof setInterval !== 'undefined') {
+    peerPruneTimer = setInterval(() => {
+      pruneStalePeerActivities();
+    }, 5_000);
+  }
 }
 
 /**
@@ -371,6 +442,20 @@ export function stopActivityWatcher(): void {
     peerListener = null;
     pending.then((unlisten) => unlisten()).catch(() => {});
   }
+  if (presenceChangedUnlisten) {
+    const pending = presenceChangedUnlisten;
+    presenceChangedUnlisten = null;
+    pending.then((unlisten) => unlisten()).catch(() => {});
+  }
+  if (resyncUnlisten) {
+    const pending = resyncUnlisten;
+    resyncUnlisten = null;
+    pending.then((unlisten) => unlisten()).catch(() => {});
+  }
+  if (peerPruneTimer) {
+    clearInterval(peerPruneTimer);
+    peerPruneTimer = null;
+  }
   if (localActivityUnlisten) {
     localActivityUnlisten();
     localActivityUnlisten = null;
@@ -383,6 +468,7 @@ export function resetActivityStore(): void {
   lastSignature = '';
   localPair.set({ game: null, music: null });
   peerPairs.set(new Map());
+  peerUpdatedAt.clear();
   peerSummaries.set(new Map());
   artworkCache.clear();
   peerHistoryCache.clear();

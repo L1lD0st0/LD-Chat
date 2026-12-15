@@ -462,12 +462,10 @@
   /** "Şu An Dinliyor / Oynuyor" — kendi aktivitelerim ya da eşin yayınladığı aktiviteler (oyun + müzik). */
   const isSelfOrMyId = $derived(isSelf || (profile?.userId !== undefined && profile.userId === $authStore.identity?.id));
   const livePair = $derived.by<LiveActivities>(() => {
-    const peerPair = $peerActivities.get(profile?.userId ?? '') ?? { game: null, music: null };
     if (isSelfOrMyId) {
-      const own = $localActivities;
-      if (own.game || own.music) return own;
+      return $localActivities;
     }
-    return peerPair;
+    return $peerActivities.get(profile?.userId ?? '') ?? { game: null, music: null };
   });
 
   let resolvedGameArt = $state<string | null>(null);

@@ -527,15 +527,6 @@ impl RealtimeManager {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
         *self.outbound.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
-        // Now that `outbound` is wired, re-publish presence & live activity so
-        // peers immediately see status + current activity after a reconnect.
-        let activity_app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Some(state) = activity_app.try_state::<AppState>() {
-                crate::commands::activity::handle_realtime_reconnected(&state).await;
-            }
-        });
-
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -603,13 +594,11 @@ impl RealtimeManager {
                     // down; pull current state even though the re-join retries.
                     emit_resync(app, "join-error");
                 }
-            } else if let Some(response) = response {
+            } else {
                 if topic == "realtime:postgres_changes" {
-                    // A join can report "ok" while fewer tables than requested
-                    // were bound (e.g. a table missing from the publication).
-                    // Surface that instead of believing the subscription is whole.
-                    if let Some(entries) =
-                        response.get("postgres_changes").and_then(|v| v.as_array())
+                    if let Some(entries) = response
+                        .and_then(|r| r.get("postgres_changes"))
+                        .and_then(|v| v.as_array())
                     {
                         if entries.len() < REALTIME_TABLES.len() {
                             warn!(
@@ -625,7 +614,7 @@ impl RealtimeManager {
                         }
                     }
                 }
-                if self.log_subscription_errors(topic, Some(response)) {
+                if self.log_subscription_errors(topic, response) {
                     self.resubscribe(topic);
                     if topic.starts_with("realtime:postgres_changes") {
                         emit_resync(app, "join-error");
@@ -635,6 +624,14 @@ impl RealtimeManager {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(topic);
+                    if topic == BROADCAST_TOPIC {
+                        let activity_app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Some(state) = activity_app.try_state::<AppState>() {
+                                crate::commands::activity::handle_realtime_reconnected(&state).await;
+                            }
+                        });
+                    }
                 }
             }
             return;
