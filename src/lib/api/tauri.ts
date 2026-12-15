@@ -100,6 +100,8 @@ export interface MemberInfo {
   totalGameSeconds?: number;
   totalMusicSeconds?: number;
   showActivityBadges?: boolean;
+  uniqueGamesCount?: number;
+  uniqueArtistsCount?: number;
 }
 
 export interface BanInfo {
@@ -122,6 +124,8 @@ export interface FriendInfo {
   totalGameSeconds?: number;
   totalMusicSeconds?: number;
   showActivityBadges?: boolean;
+  uniqueGamesCount?: number;
+  uniqueArtistsCount?: number;
 }
 
 export interface IdentityInfo {
@@ -134,6 +138,8 @@ export interface IdentityInfo {
   totalGameSeconds?: number;
   totalMusicSeconds?: number;
   showActivityBadges?: boolean;
+  uniqueGamesCount?: number;
+  uniqueArtistsCount?: number;
   bio?: string | null;
   customStatus?: string | null;
   deviceId: string;
@@ -179,6 +185,8 @@ export interface MessageInfo {
   senderTotalGameSeconds?: number;
   senderTotalMusicSeconds?: number;
   senderShowActivityBadges?: boolean;
+  senderUniqueGamesCount?: number;
+  senderUniqueArtistsCount?: number;
 }
 
 export interface VoiceJoinResponse {
@@ -818,6 +826,8 @@ export interface UserProfileInfo {
   totalGameSeconds?: number;
   totalMusicSeconds?: number;
   showActivityBadges?: boolean;
+  uniqueGamesCount?: number;
+  uniqueArtistsCount?: number;
   /** Kayıt/hesap açma tarihi (unix saniye); showJoinDate kapalıysa yalnızca kendi profilinde. */
   createdAt?: number | null;
   showJoinDate?: boolean;

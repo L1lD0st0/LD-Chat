@@ -67,6 +67,8 @@ pub struct IdentityResponse {
     pub total_game_seconds: i64,
     pub total_music_seconds: i64,
     pub show_activity_badges: bool,
+    pub unique_games_count: i64,
+    pub unique_artists_count: i64,
     pub device_id: String,
     pub public_key: DevicePublicIdentity,
     pub recovery_code: Option<String>,
@@ -329,6 +331,8 @@ pub async fn create_identity(
         total_game_seconds: 0,
         total_music_seconds: 0,
         show_activity_badges: true,
+        unique_games_count: 0,
+        unique_artists_count: 0,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -429,6 +433,8 @@ pub async fn create_identity(
         total_game_seconds: 0,
         total_music_seconds: 0,
         show_activity_badges: true,
+        unique_games_count: 0,
+        unique_artists_count: 0,
         device_id: identity.device_id.to_string(),
         public_key: public,
         recovery_code: Some(recovery_code),
@@ -746,6 +752,10 @@ pub async fn login_with_credentials(
         let db = state.db.read().await;
         db.get_local_activity_badges(&identity_id).unwrap_or((0, 0, true))
     };
+    let (local_games_cnt, local_artists_cnt) = {
+        let db = state.db.read().await;
+        db.get_local_activity_discovery_counts(&identity_id).unwrap_or((0, 0))
+    };
 
     let mut identity = Identity {
         id: identity_id,
@@ -757,6 +767,8 @@ pub async fn login_with_credentials(
         total_game_seconds: local_game,
         total_music_seconds: local_music,
         show_activity_badges: local_show_badges,
+        unique_games_count: local_games_cnt,
+        unique_artists_count: local_artists_cnt,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -812,16 +824,29 @@ pub async fn login_with_credentials(
     }
 
     if let Some(uid) = auth_user_id {
-        let filter = format!("id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges", uid);
-        let rows = select_authenticated::<serde_json::Value>(&state, "users", &filter, None, Some(1))
-            .await
-            .unwrap_or_default();
+        let filter_full = format!(
+            "id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges,unique_games_count,unique_artists_count",
+            uid
+        );
+        let rows = match select_authenticated::<serde_json::Value>(&state, "users", &filter_full, None, Some(1)).await {
+            Ok(rows) => rows,
+            Err(_) => {
+                let filter_fb = format!("id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges", uid);
+                select_authenticated::<serde_json::Value>(&state, "users", &filter_fb, None, Some(1))
+                    .await
+                    .unwrap_or_default()
+            }
+        };
         if let Some(row) = rows.first() {
             let (rg, rm, rshow) = extract_user_badge_fields(row);
+            let (rug, rua) = extract_user_discovery_counts(row);
             let db = state.db.read().await;
             let (mg, mm) = db
                 .merge_local_activity_totals(&identity_id, rg.unwrap_or(0), rm.unwrap_or(0))
                 .unwrap_or((local_game, local_music));
+            let (mg_cnt, ma_cnt) = db
+                .merge_local_activity_discovery_counts(&identity_id, rug.unwrap_or(0), rua.unwrap_or(0))
+                .unwrap_or((local_games_cnt, local_artists_cnt));
             if let Some(s) = rshow {
                 local_show_badges = s;
                 let _ = db.set_local_show_activity_badges(&identity_id, s);
@@ -829,6 +854,8 @@ pub async fn login_with_credentials(
             identity.total_game_seconds = mg;
             identity.total_music_seconds = mm;
             identity.show_activity_badges = local_show_badges;
+            identity.unique_games_count = mg_cnt;
+            identity.unique_artists_count = ma_cnt;
             super::activity::record_badge_remote_baseline(rg.unwrap_or(0), rm.unwrap_or(0));
         }
     }
@@ -869,6 +896,8 @@ pub async fn login_with_credentials(
         total_game_seconds: identity.total_game_seconds,
         total_music_seconds: identity.total_music_seconds,
         show_activity_badges: identity.show_activity_badges,
+        unique_games_count: identity.unique_games_count,
+        unique_artists_count: identity.unique_artists_count,
         device_id: identity.device_id.to_string(),
         public_key: public,
         recovery_code: None,
@@ -1066,6 +1095,10 @@ pub async fn update_profile(
         let db = state.db.read().await;
         db.get_local_activity_badges(&identity_id).unwrap_or((0, 0, true))
     };
+    let (unique_games_count, unique_artists_count) = {
+        let db = state.db.read().await;
+        db.get_local_activity_discovery_counts(&identity_id).unwrap_or((0, 0))
+    };
     let explicit_badges_change = input.show_activity_badges.is_some();
     let target_show_badges = input.show_activity_badges.unwrap_or(prev_show_badges);
 
@@ -1240,6 +1273,8 @@ pub async fn update_profile(
             "totalGameSeconds": total_game_seconds,
             "totalMusicSeconds": total_music_seconds,
             "showActivityBadges": target_show_badges,
+            "uniqueGamesCount": unique_games_count,
+            "uniqueArtistsCount": unique_artists_count,
         }),
     );
     let _ = state.app.emit("presence:changed", serde_json::json!({ "userId": identity_id.to_string() }));
@@ -1606,13 +1641,28 @@ pub async fn load_identity(
                         .filter(|s| !s.is_empty() && *s != "none")
                         .map(str::to_string);
                     let (r_game, r_music, r_show_badges) = extract_user_badge_fields(row);
-                    if r_game.is_some() || r_music.is_some() || r_show_badges.is_some() {
+                    let (r_ug, r_ua) = extract_user_discovery_counts(row);
+                    if r_game.is_some()
+                        || r_music.is_some()
+                        || r_show_badges.is_some()
+                        || r_ug.is_some()
+                        || r_ua.is_some()
+                    {
                         let db = state.db.read().await;
-                        let _ = db.merge_local_activity_totals(
-                            &id,
-                            r_game.unwrap_or(0),
-                            r_music.unwrap_or(0),
-                        );
+                        if r_game.is_some() || r_music.is_some() {
+                            let _ = db.merge_local_activity_totals(
+                                &id,
+                                r_game.unwrap_or(0),
+                                r_music.unwrap_or(0),
+                            );
+                        }
+                        if r_ug.is_some() || r_ua.is_some() {
+                            let _ = db.merge_local_activity_discovery_counts(
+                                &id,
+                                r_ug.unwrap_or(0),
+                                r_ua.unwrap_or(0),
+                            );
+                        }
                         if let Some(show) = r_show_badges {
                             let _ = db.set_local_show_activity_badges(&id, show);
                         }
@@ -1700,6 +1750,10 @@ pub async fn load_identity(
         let db = state.db.read().await;
         db.get_local_activity_badges(&id).unwrap_or((0, 0, true))
     };
+    let (unique_games_count, unique_artists_count) = {
+        let db = state.db.read().await;
+        db.get_local_activity_discovery_counts(&id).unwrap_or((0, 0))
+    };
 
     debug!("load_identity: setting identity state");
     let identity = crate::models::user::Identity {
@@ -1712,6 +1766,8 @@ pub async fn load_identity(
         total_game_seconds,
         total_music_seconds,
         show_activity_badges,
+        unique_games_count,
+        unique_artists_count,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -1750,6 +1806,8 @@ pub async fn load_identity(
         total_game_seconds,
         total_music_seconds,
         show_activity_badges,
+        unique_games_count,
+        unique_artists_count,
         device_id: device_id.to_string(),
         public_key: public,
         recovery_code: None,
@@ -2003,6 +2061,10 @@ pub async fn recover_identity(
         let db = state.db.read().await;
         db.get_local_activity_badges(&id).unwrap_or((0, 0, true))
     };
+    let (unique_games_count, unique_artists_count) = {
+        let db = state.db.read().await;
+        db.get_local_activity_discovery_counts(&id).unwrap_or((0, 0))
+    };
 
     let identity = crate::models::user::Identity {
         id,
@@ -2014,6 +2076,8 @@ pub async fn recover_identity(
         total_game_seconds,
         total_music_seconds,
         show_activity_badges,
+        unique_games_count,
+        unique_artists_count,
         identity_key_public: public.dh_public_key.clone(),
         signing_key_public: public.signing_public_key.clone(),
         created_at: chrono::Utc::now(),
@@ -2042,6 +2106,8 @@ pub async fn recover_identity(
         total_game_seconds,
         total_music_seconds,
         show_activity_badges,
+        unique_games_count,
+        unique_artists_count,
         device_id: device_id.to_string(),
         public_key: public,
         recovery_code: new_recovery_code,
@@ -2067,6 +2133,20 @@ pub(crate) fn extract_user_badge_fields(row: &serde_json::Value) -> (Option<i64>
         .or_else(|| row.get("showActivityBadges"))
         .and_then(|v| v.as_bool());
     (g, m, show)
+}
+
+pub(crate) fn extract_user_discovery_counts(row: &serde_json::Value) -> (Option<i64>, Option<i64>) {
+    let ug = row
+        .get("unique_games_count")
+        .or_else(|| row.get("uniqueGamesCount"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.max(0));
+    let ua = row
+        .get("unique_artists_count")
+        .or_else(|| row.get("uniqueArtistsCount"))
+        .and_then(|v| v.as_i64())
+        .map(|v| v.max(0));
+    (ug, ua)
 }
 
 /// Upsert a user's `public.users` row resiliently.

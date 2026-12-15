@@ -125,11 +125,13 @@
   );
   const isSelf = $derived(!!profile && profile.userId === $authStore.identity?.id);
   const badgeStats = $derived.by(() => {
-    if (isBot) return { game: 0, music: 0, show: false };
+    if (isBot) return { game: 0, music: 0, gamesCnt: 0, artistsCnt: 0, show: false };
     if (isSelf) {
       return {
         game: $authStore.identity?.totalGameSeconds ?? 0,
         music: $authStore.identity?.totalMusicSeconds ?? 0,
+        gamesCnt: $authStore.identity?.uniqueGamesCount ?? 0,
+        artistsCnt: $authStore.identity?.uniqueArtistsCount ?? 0,
         show: $authStore.identity?.showActivityBadges !== false,
       };
     }
@@ -148,6 +150,16 @@
         full?.totalMusicSeconds ?? 0,
         friend?.totalMusicSeconds ?? 0,
         member?.totalMusicSeconds ?? 0,
+      ),
+      gamesCnt: Math.max(
+        full?.uniqueGamesCount ?? 0,
+        friend?.uniqueGamesCount ?? 0,
+        member?.uniqueGamesCount ?? 0,
+      ),
+      artistsCnt: Math.max(
+        full?.uniqueArtistsCount ?? 0,
+        friend?.uniqueArtistsCount ?? 0,
+        member?.uniqueArtistsCount ?? 0,
       ),
       show: full?.showActivityBadges ?? friend?.showActivityBadges ?? member?.showActivityBadges ?? true,
     };
@@ -781,6 +793,8 @@
         <ActivityBadges
           totalGameSeconds={badgeStats.game}
           totalMusicSeconds={badgeStats.music}
+          uniqueGamesCount={badgeStats.gamesCnt}
+          uniqueArtistsCount={badgeStats.artistsCnt}
           showActivityBadges={badgeStats.show}
           isBot={isBot}
           size={18}

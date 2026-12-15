@@ -26,6 +26,10 @@ pub struct Identity {
     pub total_music_seconds: i64,
     #[serde(default = "default_true")]
     pub show_activity_badges: bool,
+    #[serde(default)]
+    pub unique_games_count: i64,
+    #[serde(default)]
+    pub unique_artists_count: i64,
     /// X25519 public key (hex-encoded) - safe for IPC
     pub identity_key_public: String,
     /// Ed25519 signing public key (hex-encoded) — safe for IPC

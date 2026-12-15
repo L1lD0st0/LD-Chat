@@ -64,12 +64,16 @@
       return {
         game: $authStore.identity?.totalGameSeconds ?? 0,
         music: $authStore.identity?.totalMusicSeconds ?? 0,
+        gamesCnt: $authStore.identity?.uniqueGamesCount ?? 0,
+        artistsCnt: $authStore.identity?.uniqueArtistsCount ?? 0,
         show: $authStore.identity?.showActivityBadges !== false,
       };
     }
     return {
       game: Math.max(fullProfile?.totalGameSeconds ?? 0, peerFriend?.totalGameSeconds ?? 0),
       music: Math.max(fullProfile?.totalMusicSeconds ?? 0, peerFriend?.totalMusicSeconds ?? 0),
+      gamesCnt: Math.max(fullProfile?.uniqueGamesCount ?? 0, peerFriend?.uniqueGamesCount ?? 0),
+      artistsCnt: Math.max(fullProfile?.uniqueArtistsCount ?? 0, peerFriend?.uniqueArtistsCount ?? 0),
       show: fullProfile?.showActivityBadges ?? peerFriend?.showActivityBadges ?? true,
     };
   });
@@ -304,6 +308,8 @@
         <ActivityBadges
           totalGameSeconds={peerBadges.game}
           totalMusicSeconds={peerBadges.music}
+          uniqueGamesCount={peerBadges.gamesCnt}
+          uniqueArtistsCount={peerBadges.artistsCnt}
           showActivityBadges={peerBadges.show}
           size={18}
         />

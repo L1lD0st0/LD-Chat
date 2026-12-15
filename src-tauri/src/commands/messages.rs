@@ -678,6 +678,8 @@ fn response_from_message(msg: &Message, content: String, sender: SenderInfo) -> 
         sender_total_game_seconds: sender.total_game_seconds,
         sender_total_music_seconds: sender.total_music_seconds,
         sender_show_activity_badges: sender.show_activity_badges,
+        sender_unique_games_count: sender.unique_games_count,
+        sender_unique_artists_count: sender.unique_artists_count,
         content: Some(content),
         embed: None,
         components: None,
@@ -714,6 +716,8 @@ pub struct SenderInfo {
     pub total_game_seconds: i64,
     pub total_music_seconds: i64,
     pub show_activity_badges: bool,
+    pub unique_games_count: i64,
+    pub unique_artists_count: i64,
 }
 
 /// Resolve a sender's display name, avatar and (in space channels) their
@@ -730,10 +734,13 @@ fn resolve_sender_info(
     let is_self = identity.map(|i| i.id == *sender_id).unwrap_or(false);
     if !info.is_bot {
         let (bg, bm, bshow) = db.get_profile_activity_badges(sender_id);
+        let (ug, ua) = db.get_profile_discovery_counts(sender_id);
         info.show_activity_badges = bshow;
         if is_self || bshow {
             info.total_game_seconds = bg;
             info.total_music_seconds = bm;
+            info.unique_games_count = ug;
+            info.unique_artists_count = ua;
         }
     }
     if let Some(identity) = identity {
@@ -744,6 +751,8 @@ fn resolve_sender_info(
                 info.total_game_seconds = info.total_game_seconds.max(identity.total_game_seconds.max(0));
                 info.total_music_seconds = info.total_music_seconds.max(identity.total_music_seconds.max(0));
                 info.show_activity_badges = identity.show_activity_badges;
+                info.unique_games_count = info.unique_games_count.max(identity.unique_games_count.max(0));
+                info.unique_artists_count = info.unique_artists_count.max(identity.unique_artists_count.max(0));
             }
         }
     }
@@ -1326,6 +1335,10 @@ pub struct MessageResponse {
     pub sender_total_music_seconds: i64,
     #[serde(default = "default_true_flag")]
     pub sender_show_activity_badges: bool,
+    #[serde(default)]
+    pub sender_unique_games_count: i64,
+    #[serde(default)]
+    pub sender_unique_artists_count: i64,
     pub content: Option<String>,  // Decrypted content — only in IPC response
     /// Bot payloads (opaque JSON) — only present for bot/plaintext rows.
     pub embed: Option<serde_json::Value>,
@@ -1915,6 +1928,8 @@ async fn build_send_response(
         sender_total_game_seconds: sender.total_game_seconds,
         sender_total_music_seconds: sender.total_music_seconds,
         sender_show_activity_badges: sender.show_activity_badges,
+        sender_unique_games_count: sender.unique_games_count,
+        sender_unique_artists_count: sender.unique_artists_count,
         content: Some(input.content.clone()),
         embed: None,
         components: None,
@@ -2700,6 +2715,8 @@ pub async fn edit_message(
         sender_total_game_seconds: sender.total_game_seconds,
         sender_total_music_seconds: sender.total_music_seconds,
         sender_show_activity_badges: sender.show_activity_badges,
+        sender_unique_games_count: sender.unique_games_count,
+        sender_unique_artists_count: sender.unique_artists_count,
         content: Some(new_content),
         embed: None,
         components: None,
@@ -4483,6 +4500,8 @@ pub(crate) async fn sync_messages_inner(
                     sender_total_game_seconds: 0,
                     sender_total_music_seconds: 0,
                     sender_show_activity_badges: false,
+                    sender_unique_games_count: 0,
+                    sender_unique_artists_count: 0,
                     content: None,
                     embed: None,
                     components: None,
@@ -5754,6 +5773,7 @@ mod dm_crypto_tests {
 
         db.upsert_profile(&peer_id, "bob", "Bob", None, None, None, None, None, None).unwrap();
         db.set_user_profile_activity_badges(&peer_id, Some(36_000), Some(18_000), Some(false)).unwrap();
+        db.set_user_profile_discovery_counts(&peer_id, Some(11), Some(24)).unwrap();
 
         let viewer_identity = crate::models::user::Identity {
             id: viewer_id,
@@ -5765,6 +5785,8 @@ mod dm_crypto_tests {
             total_game_seconds: 72_000,
             total_music_seconds: 9_000,
             show_activity_badges: false,
+            unique_games_count: 5,
+            unique_artists_count: 17,
             identity_key_public: "pk".into(),
             signing_key_public: "sk".into(),
             created_at: chrono::Utc::now(),
@@ -5775,11 +5797,15 @@ mod dm_crypto_tests {
         assert!(!peer_info.show_activity_badges);
         assert_eq!(peer_info.total_game_seconds, 0);
         assert_eq!(peer_info.total_music_seconds, 0);
+        assert_eq!(peer_info.unique_games_count, 0);
+        assert_eq!(peer_info.unique_artists_count, 0);
 
         let self_info = resolve_sender_info(&db, &channel_id, &viewer_id, Some(&viewer_identity));
         assert!(!self_info.show_activity_badges);
         assert_eq!(self_info.total_game_seconds, 72_000);
         assert_eq!(self_info.total_music_seconds, 9_000);
+        assert_eq!(self_info.unique_games_count, 5);
+        assert_eq!(self_info.unique_artists_count, 17);
 
         drop(db);
         let _ = std::fs::remove_file(&tmp_path);

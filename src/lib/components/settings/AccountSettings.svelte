@@ -628,6 +628,8 @@
           <ActivityBadges
             totalGameSeconds={identity?.totalGameSeconds ?? 0}
             totalMusicSeconds={identity?.totalMusicSeconds ?? 0}
+            uniqueGamesCount={identity?.uniqueGamesCount ?? 0}
+            uniqueArtistsCount={identity?.uniqueArtistsCount ?? 0}
             showActivityBadges={true}
             ignoreVisibility={true}
             size={18}

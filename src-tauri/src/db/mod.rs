@@ -278,6 +278,73 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_local_activity_discovery_counts(&self, id: &Uuid) -> VeilResult<(i64, i64)> {
+        match self.query_row(
+            "SELECT COALESCE(unique_games_count, 0), COALESCE(unique_artists_count, 0)
+             FROM local_identity WHERE id = ?1",
+            rusqlite::params![id.to_string()],
+            |r| Ok((r.get::<_, i64>(0)?.max(0), r.get::<_, i64>(1)?.max(0))),
+        ) {
+            Ok(vals) => Ok(vals),
+            Err(VeilError::DatabaseError(rusqlite::Error::SqliteFailure(_, _))) => Ok((0, 0)),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn sync_local_discovery_counts(&self, id: &Uuid) -> VeilResult<(i64, i64)> {
+        let games_cnt: i64 = self
+            .query_row(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'activity_discovered_games')
+                             THEN (SELECT COUNT(*) FROM activity_discovered_games)
+                             ELSE 0 END",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+            .max(0);
+        let artists_cnt: i64 = self
+            .query_row(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'activity_discovered_artists')
+                             THEN (SELECT COUNT(*) FROM activity_discovered_artists)
+                             ELSE 0 END",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+            .max(0);
+        self.merge_local_activity_discovery_counts(id, games_cnt, artists_cnt)
+    }
+
+    pub fn merge_local_activity_discovery_counts(
+        &self,
+        id: &Uuid,
+        remote_games: i64,
+        remote_artists: i64,
+    ) -> VeilResult<(i64, i64)> {
+        let rg = remote_games.max(0);
+        let ra = remote_artists.max(0);
+        let id_str = id.to_string();
+        let _ = self.execute(
+            "UPDATE local_identity
+             SET unique_games_count = MAX(COALESCE(unique_games_count, 0), ?1),
+                 unique_artists_count = MAX(COALESCE(unique_artists_count, 0), ?2)
+             WHERE id = ?3",
+            rusqlite::params![rg, ra, id_str],
+        );
+        let (tot_g, tot_a) = self
+            .get_local_activity_discovery_counts(id)
+            .unwrap_or((rg, ra));
+        let _ = self.execute(
+            "UPDATE user_profiles
+             SET unique_games_count = MAX(COALESCE(unique_games_count, 0), ?1),
+                 unique_artists_count = MAX(COALESCE(unique_artists_count, 0), ?2),
+                 updated_at = unixepoch()
+             WHERE id = ?3",
+            rusqlite::params![tot_g, tot_a, id_str],
+        );
+        Ok((tot_g, tot_a))
+    }
+
     /// Persist the Supabase refresh token so the SAME anonymous control-plane
     /// user is reused across app restarts (no MAU bloat / orphaned rows).
     pub fn save_supabase_refresh_token(&self, id: &Uuid, refresh_token: &str) -> VeilResult<()> {
@@ -533,6 +600,8 @@ const EXPORT_TABLES: &[&str] = &[
     "discord_webhooks",
     "activity_games",
     "activity_tracks",
+    "activity_discovered_games",
+    "activity_discovered_artists",
 ];
 
 /// Every user-data table — used by the identity reset command to wipe the

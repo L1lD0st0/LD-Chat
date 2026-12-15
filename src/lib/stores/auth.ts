@@ -160,6 +160,12 @@ function createAuthStore() {
           if (p.showActivityBadges !== undefined) {
             next.showActivityBadges = p.showActivityBadges;
           }
+          if (p.uniqueGamesCount !== undefined) {
+            next.uniqueGamesCount = Math.max(next.uniqueGamesCount ?? 0, p.uniqueGamesCount);
+          }
+          if (p.uniqueArtistsCount !== undefined) {
+            next.uniqueArtistsCount = Math.max(next.uniqueArtistsCount ?? 0, p.uniqueArtistsCount);
+          }
           return { ...s, identity: next };
         });
       } catch { /* best-effort: yerel durum korunur */ }
@@ -359,6 +365,14 @@ function createAuthStore() {
                 partial.showActivityBadges !== undefined
                   ? partial.showActivityBadges
                   : s.identity.showActivityBadges,
+              uniqueGamesCount:
+                partial.uniqueGamesCount !== undefined
+                  ? partial.uniqueGamesCount
+                  : s.identity.uniqueGamesCount,
+              uniqueArtistsCount:
+                partial.uniqueArtistsCount !== undefined
+                  ? partial.uniqueArtistsCount
+                  : s.identity.uniqueArtistsCount,
             }
           : s.identity;
         const hint = s.identityHint

@@ -33,7 +33,7 @@
   const permCache = permissionsStore.cache;
   let memberAvatars = $state<Record<string, string | null>>({});
   let memberAvatarsByName = $state<Record<string, string | null>>({});
-  type CachedBadgeInfo = { game: number; music: number; show: boolean; isBot: boolean };
+  type CachedBadgeInfo = { game: number; music: number; gamesCnt: number; artistsCnt: number; show: boolean; isBot: boolean };
   let memberGradients = $state<Record<string, string | null>>({});
   let memberGradientsByName = $state<Record<string, string | null>>({});
   let memberBadges = $state<Record<string, CachedBadgeInfo>>({});
@@ -104,6 +104,8 @@
         const badgeInfo: CachedBadgeInfo = {
           game: m.totalGameSeconds ?? 0,
           music: m.totalMusicSeconds ?? 0,
+          gamesCnt: m.uniqueGamesCount ?? 0,
+          artistsCnt: m.uniqueArtistsCount ?? 0,
           show: m.showActivityBadges ?? true,
           isBot: Boolean(m.isBot),
         };
@@ -255,12 +257,14 @@
   function resolveVoiceBadges(id: string, name?: string, isBot?: boolean): CachedBadgeInfo {
     const cleanId = id.replace(/^bot-/, '');
     if (isBot || id.startsWith('bot-')) {
-      return { game: 0, music: 0, show: false, isBot: true };
+      return { game: 0, music: 0, gamesCnt: 0, artistsCnt: 0, show: false, isBot: true };
     }
     if (id === auth.identity?.id) {
       return {
         game: auth.identity?.totalGameSeconds ?? 0,
         music: auth.identity?.totalMusicSeconds ?? 0,
+        gamesCnt: auth.identity?.uniqueGamesCount ?? 0,
+        artistsCnt: auth.identity?.uniqueArtistsCount ?? 0,
         show: auth.identity?.showActivityBadges !== false,
         isBot: false,
       };
@@ -273,6 +277,8 @@
     return {
       game: Math.max(cached?.game ?? 0, friend?.totalGameSeconds ?? 0),
       music: Math.max(cached?.music ?? 0, friend?.totalMusicSeconds ?? 0),
+      gamesCnt: Math.max(cached?.gamesCnt ?? 0, friend?.uniqueGamesCount ?? 0),
+      artistsCnt: Math.max(cached?.artistsCnt ?? 0, friend?.uniqueArtistsCount ?? 0),
       show: friend?.showActivityBadges ?? cached?.show ?? true,
       isBot: Boolean(cached?.isBot),
     };
@@ -290,6 +296,8 @@
         username: '',
         totalGameSeconds: 0,
         totalMusicSeconds: 0,
+        uniqueGamesCount: 0,
+        uniqueArtistsCount: 0,
         showActivityBadges: false,
       };
     }
@@ -305,6 +313,8 @@
       username: peer?.username ?? '',
       totalGameSeconds: peer?.totalGameSeconds ?? 0,
       totalMusicSeconds: peer?.totalMusicSeconds ?? 0,
+      uniqueGamesCount: peer?.uniqueGamesCount ?? 0,
+      uniqueArtistsCount: peer?.uniqueArtistsCount ?? 0,
       showActivityBadges: peer?.showActivityBadges ?? true,
     };
   }
@@ -1750,6 +1760,8 @@
                         <ActivityBadges
                           totalGameSeconds={pBadges.game}
                           totalMusicSeconds={pBadges.music}
+                          uniqueGamesCount={pBadges.gamesCnt}
+                          uniqueArtistsCount={pBadges.artistsCnt}
                           showActivityBadges={pBadges.show}
                           isBot={pBadges.isBot}
                           size={16}
@@ -1803,6 +1815,8 @@
                       <ActivityBadges
                         totalGameSeconds={auth.identity?.totalGameSeconds ?? 0}
                         totalMusicSeconds={auth.identity?.totalMusicSeconds ?? 0}
+                        uniqueGamesCount={auth.identity?.uniqueGamesCount ?? 0}
+                        uniqueArtistsCount={auth.identity?.uniqueArtistsCount ?? 0}
                         showActivityBadges={auth.identity?.showActivityBadges !== false}
                         isBot={false}
                         size={16}
@@ -1848,6 +1862,8 @@
                         <ActivityBadges
                           totalGameSeconds={rBadges.game}
                           totalMusicSeconds={rBadges.music}
+                          uniqueGamesCount={rBadges.gamesCnt}
+                          uniqueArtistsCount={rBadges.artistsCnt}
                           showActivityBadges={rBadges.show}
                           isBot={rBadges.isBot}
                           size={16}
@@ -1981,6 +1997,8 @@
                       <ActivityBadges
                         totalGameSeconds={meta.totalGameSeconds}
                         totalMusicSeconds={meta.totalMusicSeconds}
+                        uniqueGamesCount={meta.uniqueGamesCount}
+                        uniqueArtistsCount={meta.uniqueArtistsCount}
                         showActivityBadges={meta.showActivityBadges}
                         size={16}
                       />

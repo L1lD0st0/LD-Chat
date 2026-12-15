@@ -131,6 +131,8 @@ pub(crate) async fn sync_user_activity_badges_remote(
     user_id: &uuid::Uuid,
     game_seconds: i64,
     music_seconds: i64,
+    unique_games_count: i64,
+    unique_artists_count: i64,
 ) {
     if !config::configured("VEILANON_SUPABASE_URL") {
         return;
@@ -139,6 +141,8 @@ pub(crate) async fn sync_user_activity_badges_remote(
     let payload = serde_json::json!({
         "total_game_seconds": game_seconds.max(0),
         "total_music_seconds": music_seconds.max(0),
+        "unique_games_count": unique_games_count.max(0),
+        "unique_artists_count": unique_artists_count.max(0),
     });
     match api
         .update("users", &format!("id=eq.{}", user_id), &payload)
@@ -147,8 +151,22 @@ pub(crate) async fn sync_user_activity_badges_remote(
         Ok(_) => {
             record_badge_remote_baseline(game_seconds, music_seconds);
         }
-        Err(err) => {
-            tracing::debug!("activity badge totals remote sync skipped/failed: {err}");
+        Err(_) => {
+            let fallback_payload = serde_json::json!({
+                "total_game_seconds": game_seconds.max(0),
+                "total_music_seconds": music_seconds.max(0),
+            });
+            match api
+                .update("users", &format!("id=eq.{}", user_id), &fallback_payload)
+                .await
+            {
+                Ok(_) => {
+                    record_badge_remote_baseline(game_seconds, music_seconds);
+                }
+                Err(err) => {
+                    tracing::debug!("activity badge totals remote sync skipped/failed: {err}");
+                }
+            }
         }
     }
 }
@@ -2657,13 +2675,16 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
 
     if add_game_secs > 0 || add_music_secs > 0 || any_session_ended {
         if let Some(identity) = state.get_or_restore_identity().await {
-            let (prev_game, prev_music, show_badges, next_game, next_music) = {
+            let (prev_game, prev_music, show_badges, next_game, next_music, next_games_cnt, next_artists_cnt) = {
                 let db = state.db.read().await;
                 let (pg, pm, show) = db.get_local_activity_badges(&identity.id).unwrap_or((0, 0, true));
                 let (ng, nm) = db
                     .add_local_activity_seconds(&identity.id, add_game_secs, add_music_secs)
                     .unwrap_or((pg + add_game_secs, pm + add_music_secs));
-                (pg, pm, show, ng, nm)
+                let (ug, ua) = db
+                    .sync_local_discovery_counts(&identity.id)
+                    .unwrap_or((identity.unique_games_count, identity.unique_artists_count));
+                (pg, pm, show, ng, nm, ug, ua)
             };
             {
                 let mut guard = state.identity.write().await;
@@ -2671,6 +2692,8 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
                     if id_mut.id == identity.id {
                         id_mut.total_game_seconds = next_game;
                         id_mut.total_music_seconds = next_music;
+                        id_mut.unique_games_count = next_games_cnt;
+                        id_mut.unique_artists_count = next_artists_cnt;
                     }
                 }
             }
@@ -2681,6 +2704,8 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
                     "totalGameSeconds": next_game,
                     "totalMusicSeconds": next_music,
                     "showActivityBadges": show_badges,
+                    "uniqueGamesCount": next_games_cnt,
+                    "uniqueArtistsCount": next_artists_cnt,
                 }),
             );
             let last_sync = LAST_BADGE_SYNC.lock().ok().and_then(|g| *g);
@@ -2698,7 +2723,15 @@ async fn apply_flush_actions(state: &AppState, actions: Vec<HistoryFlushAction>)
                 last_m,
                 elapsed,
             ) {
-                sync_user_activity_badges_remote(state, &identity.id, next_game, next_music).await;
+                sync_user_activity_badges_remote(
+                    state,
+                    &identity.id,
+                    next_game,
+                    next_music,
+                    next_games_cnt,
+                    next_artists_cnt,
+                )
+                .await;
             }
         }
     }

@@ -74,6 +74,8 @@
         (x.isBot ?? false) !== (y.isBot ?? false) ||
         (x.totalGameSeconds ?? 0) !== (y.totalGameSeconds ?? 0) ||
         (x.totalMusicSeconds ?? 0) !== (y.totalMusicSeconds ?? 0) ||
+        (x.uniqueGamesCount ?? 0) !== (y.uniqueGamesCount ?? 0) ||
+        (x.uniqueArtistsCount ?? 0) !== (y.uniqueArtistsCount ?? 0) ||
         (x.showActivityBadges ?? true) !== (y.showActivityBadges ?? true) ||
         x.roleIds.length !== y.roleIds.length ||
         x.roleIds.some((id, idx) => id !== y.roleIds[idx])
@@ -676,6 +678,8 @@
                 <ActivityBadges
                   totalGameSeconds={m.userId === me?.id ? (me?.totalGameSeconds ?? m.totalGameSeconds ?? 0) : (m.totalGameSeconds ?? 0)}
                   totalMusicSeconds={m.userId === me?.id ? (me?.totalMusicSeconds ?? m.totalMusicSeconds ?? 0) : (m.totalMusicSeconds ?? 0)}
+                  uniqueGamesCount={m.userId === me?.id ? (me?.uniqueGamesCount ?? m.uniqueGamesCount ?? 0) : (m.uniqueGamesCount ?? 0)}
+                  uniqueArtistsCount={m.userId === me?.id ? (me?.uniqueArtistsCount ?? m.uniqueArtistsCount ?? 0) : (m.uniqueArtistsCount ?? 0)}
                   showActivityBadges={m.userId === me?.id ? (me?.showActivityBadges !== false) : (m.showActivityBadges ?? true)}
                   isBot={Boolean(m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot)}
                   size={16}

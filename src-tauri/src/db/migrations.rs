@@ -37,6 +37,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0024_channel_read_state", MIGRATION_0024),
     ("0025_user_profiles_is_bot", MIGRATION_0025),
     ("0026_user_activity_badges", MIGRATION_0026),
+    ("0027_activity_discovery_counts", MIGRATION_0027),
 ];
 
 pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
@@ -278,6 +279,139 @@ pub fn run(conn: &mut Connection) -> crate::error::VeilResult<()> {
                         [],
                     )?;
                 }
+            } else if *name == "0027_activity_discovery_counts" {
+                for table in ["local_identity", "user_profiles"] {
+                    for (col, decl) in [
+                        ("unique_games_count", "INTEGER NOT NULL DEFAULT 0"),
+                        ("unique_artists_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ] {
+                        let has_col: bool = tx.query_row(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"
+                            ),
+                            [col],
+                            |row| row.get(0),
+                        )?;
+                        if !has_col {
+                            tx.execute(
+                                &format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"),
+                                [],
+                            )?;
+                        }
+                    }
+                }
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS activity_discovered_games (
+                         game_key TEXT PRIMARY KEY,
+                         first_seen_at INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS activity_discovered_artists (
+                         artist_key TEXT PRIMARY KEY,
+                         first_seen_at INTEGER NOT NULL
+                     );",
+                )?;
+                let has_activity_games: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'activity_games')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_activity_games {
+                    let game_rows: Vec<(String, String, Option<String>, i64)> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT game_key, name, app_id, COALESCE(last_played_at, unixepoch()) FROM activity_games",
+                        )?;
+                        let mapped = stmt.query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                                row.get::<_, i64>(3)?,
+                            ))
+                        })?;
+                        let mut list = Vec::new();
+                        for r in mapped {
+                            if let Ok(item) = r {
+                                list.push(item);
+                            }
+                        }
+                        list
+                    };
+                    for (raw_key, name, app_id, ts) in game_rows {
+                        if name.trim().is_empty()
+                            || crate::commands::activity::is_blacklisted_activity_game(
+                                &name,
+                                app_id.as_deref(),
+                            )
+                        {
+                            continue;
+                        }
+                        let norm_key = format!("name:{}", name.trim().to_lowercase());
+                        let key = if norm_key.len() > 5 { norm_key } else { raw_key };
+                        tx.execute(
+                            "INSERT OR IGNORE INTO activity_discovered_games (game_key, first_seen_at) VALUES (?1, ?2)",
+                            rusqlite::params![key, ts.max(0)],
+                        )?;
+                    }
+                }
+                let has_activity_tracks: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'activity_tracks')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if has_activity_tracks {
+                    let track_rows: Vec<(String, i64)> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT artist, COALESCE(played_at, unixepoch()) FROM activity_tracks",
+                        )?;
+                        let mapped = stmt.query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                        })?;
+                        let mut list = Vec::new();
+                        for r in mapped {
+                            if let Ok(item) = r {
+                                list.push(item);
+                            }
+                        }
+                        list
+                    };
+                    for (raw_artist, ts) in track_rows {
+                        if let Some(artist_key) =
+                            crate::commands::activity_history::normalize_discovered_artist_key(
+                                &raw_artist,
+                            )
+                        {
+                            tx.execute(
+                                "INSERT OR IGNORE INTO activity_discovered_artists (artist_key, first_seen_at) VALUES (?1, ?2)",
+                                rusqlite::params![artist_key, ts.max(0)],
+                            )?;
+                        }
+                    }
+                }
+                tx.execute(
+                    "UPDATE local_identity
+                     SET unique_games_count = MAX(
+                             COALESCE(unique_games_count, 0),
+                             (SELECT COUNT(*) FROM activity_discovered_games)
+                         ),
+                         unique_artists_count = MAX(
+                             COALESCE(unique_artists_count, 0),
+                             (SELECT COUNT(*) FROM activity_discovered_artists)
+                         )",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE user_profiles
+                     SET unique_games_count = MAX(
+                             COALESCE(unique_games_count, 0),
+                             COALESCE((SELECT unique_games_count FROM local_identity WHERE local_identity.id = user_profiles.id), 0)
+                         ),
+                         unique_artists_count = MAX(
+                             COALESCE(unique_artists_count, 0),
+                             COALESCE((SELECT unique_artists_count FROM local_identity WHERE local_identity.id = user_profiles.id), 0)
+                         )
+                     WHERE id IN (SELECT id FROM local_identity)",
+                    [],
+                )?;
             } else {
                 tx.execute_batch(sql)?;
             }
@@ -824,4 +958,8 @@ ALTER TABLE user_profiles ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0;
 // ── Migration 0026: Persistent game/music activity badges ──────────────────
 // Column additions and activity_games backfill execute idempotently in run().
 const MIGRATION_0026: &str = "";
+
+// ── Migration 0027: Discovered games & artists counters ─────────────────────
+// Column additions, discovery tables, and backfill execute idempotently in run().
+const MIGRATION_0027: &str = "";
 

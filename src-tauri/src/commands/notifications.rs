@@ -1059,6 +1059,8 @@ mod tests {
             sender_total_game_seconds: 0,
             sender_total_music_seconds: 0,
             sender_show_activity_badges: false,
+            sender_unique_games_count: 0,
+            sender_unique_artists_count: 0,
             content: Some("  ".into()),
             embed: Some(serde_json::json!([{
                 "title": "Yeni Duyuru",
@@ -1097,6 +1099,8 @@ mod tests {
             sender_total_game_seconds: 0,
             sender_total_music_seconds: 0,
             sender_show_activity_badges: false,
+            sender_unique_games_count: 0,
+            sender_unique_artists_count: 0,
             content: None,
             embed: Some(serde_json::json!({
                 "fields": [{ "name": "Durum", "value": "Aktif" }]

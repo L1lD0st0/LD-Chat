@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   formatDurationHoursMinutes,
   getBadgeProgress,
+  getCategoryTooltipStats,
   getVisibleActivityBadges,
 } from './activityBadges';
 
@@ -83,5 +84,35 @@ describe('activityBadges', () => {
     expect(bot.visible).toBe(false);
     expect(bot.hasAny).toBe(false);
     expect(bot.totalGameSeconds).toBe(0);
+  });
+
+  it('builds category-specific hover tooltip rows without cross-leaking game and music stats', () => {
+    const gameStats = getCategoryTooltipStats({
+      kind: 'game',
+      totalGameSeconds: 24 * H + 2 * 60,
+      totalMusicSeconds: 99 * H,
+      uniqueGamesCount: 12,
+      uniqueArtistsCount: 44,
+    });
+    expect(gameStats).toEqual({
+      durationLabel: 'Oyun Süresi',
+      durationValue: '24 sa 2 dk',
+      discoveryLabel: 'Keşfedilen Oyun',
+      discoveryValue: '12 oyun',
+    });
+
+    const musicStats = getCategoryTooltipStats({
+      kind: 'music',
+      totalGameSeconds: 24 * H,
+      totalMusicSeconds: 18 * H + 15 * 60,
+      uniqueGamesCount: 12,
+      uniqueArtistsCount: -3,
+    });
+    expect(musicStats).toEqual({
+      durationLabel: 'Dinleme Süresi',
+      durationValue: '18 sa 15 dk',
+      discoveryLabel: 'Dinlenen Sanatçı',
+      discoveryValue: '0 sanatçı',
+    });
   });
 });

@@ -442,6 +442,8 @@ impl AppState {
             base.map(|(id, username, display_name, avatar_hash, banner_hash, profile_gradient, identity_key_public, signing_key_public, device_id)| {
                 let (total_game_seconds, total_music_seconds, show_activity_badges) =
                     db.get_local_activity_badges(&id).unwrap_or((0, 0, true));
+                let (unique_games_count, unique_artists_count) =
+                    db.get_local_activity_discovery_counts(&id).unwrap_or((0, 0));
                 Identity {
                     id,
                     username,
@@ -452,6 +454,8 @@ impl AppState {
                     total_game_seconds,
                     total_music_seconds,
                     show_activity_badges,
+                    unique_games_count,
+                    unique_artists_count,
                     identity_key_public,
                     signing_key_public,
                     created_at: chrono::Utc::now(),

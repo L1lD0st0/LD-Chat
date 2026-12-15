@@ -111,6 +111,20 @@ pub(crate) fn ensure_tables(db: &Database) -> VeilResult<()> {
     if !has_app_id {
         db.execute("ALTER TABLE activity_games ADD COLUMN app_id TEXT", [])?;
     }
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS activity_discovered_games (
+            game_key TEXT PRIMARY KEY,
+            first_seen_at INTEGER NOT NULL
+        )",
+        [],
+    )?;
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS activity_discovered_artists (
+            artist_key TEXT PRIMARY KEY,
+            first_seen_at INTEGER NOT NULL
+        )",
+        [],
+    )?;
     Ok(())
 }
 
@@ -161,6 +175,29 @@ pub(crate) fn clean_track_artist(raw: &str) -> String {
     }
 }
 
+/// Normalizes an artist display name for persistent discovery counting without
+/// splitting on commas (preserving names like `"Tyler, The Creator"`).
+pub(crate) fn normalize_discovered_artist_key(raw: &str) -> Option<String> {
+    let cleaned = clean_track_artist(raw).trim().to_lowercase();
+    if cleaned.is_empty()
+        || matches!(
+            cleaned.as_str(),
+            "unknown"
+                | "unknown artist"
+                | "bilinmeyen"
+                | "bilinmeyen sanatçı"
+                | "bilinmeyen sanatci"
+                | "various artists"
+                | "n/a"
+                | "none"
+                | "-"
+        )
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
 pub(crate) fn record_game_to_db(
     db: &Database,
     name: &str,
@@ -199,6 +236,10 @@ pub(crate) fn record_game_to_db(
             app_id.as_deref().map(str::trim).filter(|v| !v.is_empty())
         ],
     )?;
+    let _ = db.execute(
+        "INSERT OR IGNORE INTO activity_discovered_games (game_key, first_seen_at) VALUES (?1, unixepoch())",
+        rusqlite::params![game_key(name, None)],
+    );
     Ok(true)
 }
 
@@ -230,6 +271,12 @@ pub(crate) fn record_track_to_db(
             art_url
         ],
     )?;
+    if let Some(artist_key) = normalize_discovered_artist_key(&clean_artist) {
+        let _ = db.execute(
+            "INSERT OR IGNORE INTO activity_discovered_artists (artist_key, first_seen_at) VALUES (?1, unixepoch())",
+            rusqlite::params![artist_key],
+        );
+    }
     // Keep only the 20 newest unique tracks; the profile shows the latest 5.
     db.execute(
         "DELETE FROM activity_tracks WHERE track_key NOT IN (
@@ -384,6 +431,10 @@ pub(crate) fn merge_remote_summary_into_db(
                 resolved_appid,
             ],
         )?;
+        let _ = db.execute(
+            "INSERT OR IGNORE INTO activity_discovered_games (game_key, first_seen_at) VALUES (?1, ?2)",
+            rusqlite::params![game_key(clean_name, None), game.last_played_at.max(0)],
+        );
         touched += changed;
     }
 
@@ -415,6 +466,12 @@ pub(crate) fn merge_remote_summary_into_db(
                 track.play_count.max(1),
             ],
         )?;
+        if let Some(artist_key) = normalize_discovered_artist_key(&clean_artist) {
+            let _ = db.execute(
+                "INSERT OR IGNORE INTO activity_discovered_artists (artist_key, first_seen_at) VALUES (?1, ?2)",
+                rusqlite::params![artist_key, track.played_at.max(0)],
+            );
+        }
         touched += changed;
     }
 
@@ -496,28 +553,55 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
 
     // Monotonic max(local, remote) badge sync on login + push backfilled totals once if local > remote.
     if let Ok(uid) = uuid::Uuid::parse_str(user_id) {
-        let user_filter = format!("id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges", uid);
-        if let Ok(rows) = super::auth::select_authenticated::<serde_json::Value>(
+        let user_filter_full = format!(
+            "id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges,unique_games_count,unique_artists_count",
+            uid
+        );
+        let rows = match super::auth::select_authenticated::<serde_json::Value>(
             state,
             "users",
-            &user_filter,
+            &user_filter_full,
             None,
             Some(1),
         )
         .await
         {
+            Ok(rows) => Ok(rows),
+            Err(_) => {
+                let user_filter_fb = format!(
+                    "id=eq.{}&select=total_game_seconds,total_music_seconds,show_activity_badges",
+                    uid
+                );
+                super::auth::select_authenticated::<serde_json::Value>(
+                    state,
+                    "users",
+                    &user_filter_fb,
+                    None,
+                    Some(1),
+                )
+                .await
+            }
+        };
+        if let Ok(rows) = rows {
             if let Some(row) = rows.first() {
                 let (rg, rm, rshow) = super::auth::extract_user_badge_fields(row);
+                let (rug, rua) = super::auth::extract_user_discovery_counts(row);
                 let remote_game = rg.unwrap_or(0).max(0);
                 let remote_music = rm.unwrap_or(0).max(0);
-                let (merged_g, merged_m, merged_show) = {
+                let remote_games_cnt = rug.unwrap_or(0).max(0);
+                let remote_artists_cnt = rua.unwrap_or(0).max(0);
+                let (merged_g, merged_m, merged_show, merged_games_cnt, merged_artists_cnt) = {
                     let db = state.db.read().await;
                     let (mg, mm) = db.merge_local_activity_totals(&uid, remote_game, remote_music).unwrap_or((remote_game, remote_music));
                     if let Some(show) = rshow {
                         let _ = db.set_local_show_activity_badges(&uid, show);
                     }
+                    let _ = db.sync_local_discovery_counts(&uid);
+                    let (mg_cnt, ma_cnt) = db
+                        .merge_local_activity_discovery_counts(&uid, remote_games_cnt, remote_artists_cnt)
+                        .unwrap_or((remote_games_cnt, remote_artists_cnt));
                     let show_final = db.get_local_activity_badges(&uid).map(|v| v.2).unwrap_or(true);
-                    (mg, mm, show_final)
+                    (mg, mm, show_final, mg_cnt, ma_cnt)
                 };
                 {
                     let mut guard = state.identity.write().await;
@@ -526,6 +610,8 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
                             id_mut.total_game_seconds = merged_g;
                             id_mut.total_music_seconds = merged_m;
                             id_mut.show_activity_badges = merged_show;
+                            id_mut.unique_games_count = merged_games_cnt;
+                            id_mut.unique_artists_count = merged_artists_cnt;
                         }
                     }
                 }
@@ -537,10 +623,24 @@ pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) 
                         "totalGameSeconds": merged_g,
                         "totalMusicSeconds": merged_m,
                         "showActivityBadges": merged_show,
+                        "uniqueGamesCount": merged_games_cnt,
+                        "uniqueArtistsCount": merged_artists_cnt,
                     }),
                 );
-                if merged_g > remote_game || merged_m > remote_music {
-                    super::activity::sync_user_activity_badges_remote(state, &uid, merged_g, merged_m).await;
+                if merged_g > remote_game
+                    || merged_m > remote_music
+                    || merged_games_cnt > remote_games_cnt
+                    || merged_artists_cnt > remote_artists_cnt
+                {
+                    super::activity::sync_user_activity_badges_remote(
+                        state,
+                        &uid,
+                        merged_g,
+                        merged_m,
+                        merged_games_cnt,
+                        merged_artists_cnt,
+                    )
+                    .await;
                 }
             }
         }
@@ -1385,5 +1485,50 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn discovered_artists_survive_track_limit_20_and_ignore_unknown_or_short_skips() {
+        let path = std::env::temp_dir().join(format!("ldchat_disc_artists_{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open(&path).unwrap();
+        db.run_migrations().unwrap();
+        let uid = uuid::Uuid::new_v4();
+        db.execute(
+            "INSERT INTO local_identity (id, username, display_name, dh_public_key, signing_public_key, device_id)
+             VALUES (?1, 'u', 'U', 'pk', 'sk', ?2)",
+            rusqlite::params![uid.to_string(), uuid::Uuid::new_v4().to_string()],
+        ).unwrap();
+
+        // 25 distinct artists including comma-separated name + ignored placeholders
+        for idx in 1..=24 {
+            assert!(record_track_to_db(&db, &format!("Track {idx}"), &format!("Artist {idx} - Topic"), None, 20, 1).unwrap());
+        }
+        assert!(record_track_to_db(&db, "Earfquake", "Tyler, The Creator", None, 20, 1).unwrap());
+        assert!(record_track_to_db(&db, "Anon Track", "Unknown", None, 20, 1).unwrap());
+        assert!(record_track_to_db(&db, "Anon Track 2", "Bilinmeyen", None, 20, 1).unwrap());
+        // Short skip (< min_seconds = 15) must not write track or artist
+        assert!(!record_track_to_db(&db, "Skipped", "Skipped Artist", None, 8, 15).unwrap());
+
+        let tracks_remaining: i64 = db
+            .query_row("SELECT COUNT(*) FROM activity_tracks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tracks_remaining, 20);
+
+        let (ug, ua) = db.sync_local_discovery_counts(&uid).unwrap();
+        assert_eq!(ug, 0);
+        assert_eq!(ua, 25, "all 25 valid artists must survive LIMIT 20 track pruning");
+        let tyler_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM activity_discovered_artists WHERE artist_key = 'tyler, the creator')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(tyler_exists);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
     }
 }

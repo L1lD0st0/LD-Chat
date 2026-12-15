@@ -98,6 +98,8 @@ pub struct MemberRow {
     pub total_game_seconds: i64,
     pub total_music_seconds: i64,
     pub show_activity_badges: bool,
+    pub unique_games_count: i64,
+    pub unique_artists_count: i64,
 }
 
 pub struct BanRow {
@@ -120,6 +122,8 @@ pub struct FriendRow {
     pub total_game_seconds: i64,
     pub total_music_seconds: i64,
     pub show_activity_badges: bool,
+    pub unique_games_count: i64,
+    pub unique_artists_count: i64,
 }
 
 // ── Join bundle (one atomic local write per join) ──────────────────────────
@@ -1038,7 +1042,11 @@ impl Database {
                       CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0
                            ELSE MAX(COALESCE(p.total_music_seconds, 0), COALESCE(i.total_music_seconds, 0)) END AS total_music_seconds,
                       CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0
-                           ELSE COALESCE(i.show_activity_badges, p.show_activity_badges, 1) END AS show_activity_badges
+                           ELSE COALESCE(i.show_activity_badges, p.show_activity_badges, 1) END AS show_activity_badges,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0
+                           ELSE MAX(COALESCE(p.unique_games_count, 0), COALESCE(i.unique_games_count, 0)) END AS unique_games_count,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0
+                           ELSE MAX(COALESCE(p.unique_artists_count, 0), COALESCE(i.unique_artists_count, 0)) END AS unique_artists_count
                FROM space_members m
                LEFT JOIN user_profiles p ON p.id = m.user_id
                LEFT JOIN local_identity i ON i.id = m.user_id
@@ -1081,6 +1089,8 @@ impl Database {
                 ("total_game_seconds", "INTEGER NOT NULL DEFAULT 0"),
                 ("total_music_seconds", "INTEGER NOT NULL DEFAULT 0"),
                 ("show_activity_badges", "INTEGER NOT NULL DEFAULT 1"),
+                ("unique_games_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("unique_artists_count", "INTEGER NOT NULL DEFAULT 0"),
             ] {
                 let has_col: i64 = self.query_row(
                     &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
@@ -1592,7 +1602,9 @@ impl Database {
             r#"SELECT f.friend_id, COALESCE(p.username, 'kullanici'), COALESCE(p.display_name, 'Kullanıcı'), p.avatar_hash, f.status, COALESCE(p.online_status, 'offline'), p.profile_gradient,
                       CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.total_game_seconds, 0) END AS total_game_seconds,
                       CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.total_music_seconds, 0) END AS total_music_seconds,
-                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.show_activity_badges, 1) END AS show_activity_badges
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.show_activity_badges, 1) END AS show_activity_badges,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.unique_games_count, 0) END AS unique_games_count,
+                      CASE WHEN COALESCE(p.is_bot, 0) = 1 THEN 0 ELSE COALESCE(p.unique_artists_count, 0) END AS unique_artists_count
                FROM friends f
                LEFT JOIN user_profiles p ON p.id = f.friend_id
                WHERE f.user_id = ?1 ORDER BY p.display_name ASC"#,
@@ -2014,6 +2026,48 @@ impl Database {
         .unwrap_or((0, 0, true))
     }
 
+    pub fn set_user_profile_discovery_counts(
+        &self,
+        user_id: &Uuid,
+        unique_games: Option<i64>,
+        unique_artists: Option<i64>,
+    ) -> VeilResult<()> {
+        let _ = self.ensure_profile_activity_badge_columns();
+        let ug = unique_games.map(|v| v.max(0));
+        let ua = unique_artists.map(|v| v.max(0));
+        let _ = self.execute(
+            "UPDATE user_profiles
+             SET unique_games_count = CASE WHEN ?1 IS NOT NULL THEN MAX(COALESCE(unique_games_count, 0), ?1) ELSE unique_games_count END,
+                 unique_artists_count = CASE WHEN ?2 IS NOT NULL THEN MAX(COALESCE(unique_artists_count, 0), ?2) ELSE unique_artists_count END,
+                 updated_at = unixepoch()
+             WHERE id = ?3",
+            params![ug, ua, user_id.to_string()],
+        );
+        Ok(())
+    }
+
+    pub fn get_profile_discovery_counts(&self, user_id: &Uuid) -> (i64, i64) {
+        let _ = self.ensure_profile_activity_badge_columns();
+        self.query_row(
+            "SELECT COALESCE(p.is_bot, 0),
+                    MAX(COALESCE(p.unique_games_count, 0), COALESCE(i.unique_games_count, 0)),
+                    MAX(COALESCE(p.unique_artists_count, 0), COALESCE(i.unique_artists_count, 0))
+             FROM user_profiles p
+             LEFT JOIN local_identity i ON i.id = p.id
+             WHERE p.id = ?1",
+            params![user_id.to_string()],
+            |r| {
+                let is_bot = r.get::<_, i64>(0)? != 0;
+                if is_bot {
+                    Ok((0, 0))
+                } else {
+                    Ok((r.get::<_, i64>(1)?.max(0), r.get::<_, i64>(2)?.max(0)))
+                }
+            },
+        )
+        .unwrap_or((0, 0))
+    }
+
     pub fn update_presence(&self, user_id: &Uuid, status: &str) -> VeilResult<()> {
         self.execute(
             "UPDATE user_profiles SET online_status = ?1, updated_at = unixepoch() WHERE id = ?2",
@@ -2268,6 +2322,16 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
     } else {
         row.get::<_, Option<i64>>(11).ok().flatten().unwrap_or(1) != 0
     };
+    let unique_games_count = if is_bot {
+        0
+    } else {
+        row.get::<_, Option<i64>>(12).ok().flatten().unwrap_or(0).max(0)
+    };
+    let unique_artists_count = if is_bot {
+        0
+    } else {
+        row.get::<_, Option<i64>>(13).ok().flatten().unwrap_or(0).max(0)
+    };
 
     Ok(MemberRow {
         user_id: Uuid::parse_str(&user_id_str).unwrap_or_else(|_| Uuid::nil()),
@@ -2282,6 +2346,8 @@ fn row_to_member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRow> {
         total_game_seconds,
         total_music_seconds,
         show_activity_badges,
+        unique_games_count,
+        unique_artists_count,
     })
 }
 
@@ -2297,6 +2363,8 @@ fn row_to_friend_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FriendRow> {
         total_game_seconds: row.get::<_, Option<i64>>(7).ok().flatten().unwrap_or(0).max(0),
         total_music_seconds: row.get::<_, Option<i64>>(8).ok().flatten().unwrap_or(0).max(0),
         show_activity_badges: row.get::<_, Option<i64>>(9).ok().flatten().unwrap_or(1) != 0,
+        unique_games_count: row.get::<_, Option<i64>>(10).ok().flatten().unwrap_or(0).max(0),
+        unique_artists_count: row.get::<_, Option<i64>>(11).ok().flatten().unwrap_or(0).max(0),
     })
 }
 
@@ -2871,5 +2939,33 @@ mod tests {
 
         db.set_local_show_activity_badges(&uid, false).unwrap();
         assert!(!db.get_local_activity_badges(&uid).unwrap().2);
+
+        // Migration 0027 discovery backfill & monotonic merge
+        {
+            let guard = db.lock().unwrap();
+            guard.execute("DELETE FROM _schema_migrations WHERE name = '0027_activity_discovery_counts'", []).unwrap();
+            guard.execute(
+                "CREATE TABLE IF NOT EXISTS activity_tracks (track_key TEXT PRIMARY KEY, title TEXT NOT NULL, artist TEXT NOT NULL, art_url TEXT, played_at INTEGER NOT NULL DEFAULT 0, play_count INTEGER NOT NULL DEFAULT 1)",
+                [],
+            ).unwrap();
+            guard.execute(
+                "INSERT OR IGNORE INTO activity_tracks (track_key, title, artist, played_at, play_count) VALUES ('t1|a', 'Song', 'Tyler, The Creator', 200, 1)",
+                [],
+            ).unwrap();
+            guard.execute(
+                "INSERT OR IGNORE INTO activity_tracks (track_key, title, artist, played_at, play_count) VALUES ('t2|b', 'Track2', 'Unknown', 201, 1)",
+                [],
+            ).unwrap();
+        }
+        {
+            let mut conn = db.conn.lock().unwrap();
+            crate::db::migrations::run(&mut conn).unwrap();
+        }
+        let (ug, ua) = db.get_local_activity_discovery_counts(&uid).unwrap();
+        assert_eq!(ug, 1);
+        assert_eq!(ua, 1);
+        let (mg_cnt, ma_cnt) = db.merge_local_activity_discovery_counts(&uid, 0, 7).unwrap();
+        assert_eq!(mg_cnt, 1);
+        assert_eq!(ma_cnt, 7);
     }
 }

@@ -108,6 +108,8 @@ pub struct MemberInfo {
     pub total_game_seconds: i64,
     pub total_music_seconds: i64,
     pub show_activity_badges: bool,
+    pub unique_games_count: i64,
+    pub unique_artists_count: i64,
 }
 
 // ── Inputs (Tauri maps camelCase JS keys onto these snake_case fields) ───────
@@ -377,6 +379,8 @@ fn to_member_info(row: &MemberRow, viewer_id: Option<&Uuid>) -> MemberInfo {
         total_game_seconds: if expose_totals { row.total_game_seconds.max(0) } else { 0 },
         total_music_seconds: if expose_totals { row.total_music_seconds.max(0) } else { 0 },
         show_activity_badges: !row.is_bot && row.show_activity_badges,
+        unique_games_count: if expose_totals { row.unique_games_count.max(0) } else { 0 },
+        unique_artists_count: if expose_totals { row.unique_artists_count.max(0) } else { 0 },
     }
 }
 
@@ -3478,7 +3482,7 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                     return Ok(Vec::new());
                 }
                 let users_filter_full = format!(
-                    "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges",
+                    "id=in.({})&select=id,username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient,total_game_seconds,total_music_seconds,show_activity_badges,unique_games_count,unique_artists_count",
                     user_ids.join(",")
                 );
                 match super::auth::select_authenticated::<serde_json::Value>(
@@ -3581,6 +3585,10 @@ pub async fn members_list(space_id: String, state: State<'_, AppState>) -> Resul
                             let (bg, bm, bshow) = super::auth::extract_user_badge_fields(&u);
                             if bg.is_some() || bm.is_some() || bshow.is_some() {
                                 let _ = db.set_user_profile_activity_badges(&uid, bg, bm, bshow);
+                            }
+                            let (bug, bua) = super::auth::extract_user_discovery_counts(&u);
+                            if bug.is_some() || bua.is_some() {
+                                let _ = db.set_user_profile_discovery_counts(&uid, bug, bua);
                             }
                             let _ = db.add_space_member(&space_id, &uid);
                         }
@@ -4326,6 +4334,8 @@ mod tests {
             total_game_seconds: 0,
             total_music_seconds: 0,
             show_activity_badges: true,
+            unique_games_count: 0,
+            unique_artists_count: 0,
         };
         let info = to_member_info(&bot, None);
         assert_eq!(info.online_status, "online", "bots are always online");
@@ -4347,6 +4357,8 @@ mod tests {
             total_game_seconds: 0,
             total_music_seconds: 0,
             show_activity_badges: true,
+            unique_games_count: 0,
+            unique_artists_count: 0,
         };
         let info = to_member_info(&human, None);
         assert_eq!(info.online_status, "away");
@@ -4450,15 +4462,21 @@ mod tests {
             total_game_seconds: 42_000,
             total_music_seconds: 19_000,
             show_activity_badges: false,
+            unique_games_count: 9,
+            unique_artists_count: 14,
         };
         let foreign_view = to_member_info(&hidden_row, Some(&viewer_id));
         assert_eq!(foreign_view.total_game_seconds, 0);
         assert_eq!(foreign_view.total_music_seconds, 0);
+        assert_eq!(foreign_view.unique_games_count, 0);
+        assert_eq!(foreign_view.unique_artists_count, 0);
         assert!(!foreign_view.show_activity_badges);
 
         let self_view = to_member_info(&hidden_row, Some(&user_id));
         assert_eq!(self_view.total_game_seconds, 42_000);
         assert_eq!(self_view.total_music_seconds, 19_000);
+        assert_eq!(self_view.unique_games_count, 9);
+        assert_eq!(self_view.unique_artists_count, 14);
         assert!(!self_view.show_activity_badges);
 
         let bot_row = MemberRow {
@@ -4469,6 +4487,8 @@ mod tests {
         let bot_view = to_member_info(&bot_row, Some(&viewer_id));
         assert_eq!(bot_view.total_game_seconds, 0);
         assert_eq!(bot_view.total_music_seconds, 0);
+        assert_eq!(bot_view.unique_games_count, 0);
+        assert_eq!(bot_view.unique_artists_count, 0);
         assert!(!bot_view.show_activity_badges);
     }
 }

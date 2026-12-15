@@ -151,3 +151,37 @@ export function getVisibleActivityBadges(input: {
     music,
   };
 }
+
+export interface CategoryTooltipStats {
+  durationLabel: string;
+  durationValue: string;
+  discoveryLabel: string;
+  discoveryValue: string;
+}
+
+export function getCategoryTooltipStats(input: {
+  kind: ActivityBadgeKind;
+  totalGameSeconds?: number | null;
+  totalMusicSeconds?: number | null;
+  uniqueGamesCount?: number | null;
+  uniqueArtistsCount?: number | null;
+}): CategoryTooltipStats {
+  const safeCount = (v: number | null | undefined) =>
+    Math.max(0, Math.floor(Number.isFinite(v as number) ? Number(v) : 0));
+
+  if (input.kind === 'game') {
+    return {
+      durationLabel: 'Oyun Süresi',
+      durationValue: formatDurationHoursMinutes(input.totalGameSeconds),
+      discoveryLabel: 'Keşfedilen Oyun',
+      discoveryValue: `${safeCount(input.uniqueGamesCount)} oyun`,
+    };
+  }
+
+  return {
+    durationLabel: 'Dinleme Süresi',
+    durationValue: formatDurationHoursMinutes(input.totalMusicSeconds),
+    discoveryLabel: 'Dinlenen Sanatçı',
+    discoveryValue: `${safeCount(input.uniqueArtistsCount)} sanatçı`,
+  };
+}

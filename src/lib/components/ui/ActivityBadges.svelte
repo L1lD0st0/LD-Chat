@@ -6,6 +6,7 @@
   import { onDestroy } from 'svelte';
   import {
     formatDurationHoursMinutes,
+    getCategoryTooltipStats,
     getVisibleActivityBadges,
     type ActivityBadgeKind,
     type ActivityBadgeProgress,
@@ -17,6 +18,8 @@
   let {
     totalGameSeconds = 0,
     totalMusicSeconds = 0,
+    uniqueGamesCount = 0,
+    uniqueArtistsCount = 0,
     showActivityBadges = true,
     isBot = false,
     size = 16,
@@ -24,6 +27,8 @@
   }: {
     totalGameSeconds?: number | null;
     totalMusicSeconds?: number | null;
+    uniqueGamesCount?: number | null;
+    uniqueArtistsCount?: number | null;
     showActivityBadges?: boolean | null;
     isBot?: boolean | null;
     size?: number;
@@ -314,6 +319,13 @@
 
 {#if hovered?.current}
   {@const tier = hovered.current}
+  {@const stats = getCategoryTooltipStats({
+    kind: hovered.kind,
+    totalGameSeconds: resolved.totalGameSeconds,
+    totalMusicSeconds: resolved.totalMusicSeconds,
+    uniqueGamesCount,
+    uniqueArtistsCount,
+  })}
   <div
     class="ld-act-tooltip"
     class:below={tooltipPos.below}
@@ -329,12 +341,12 @@
     </div>
     <div class="ld-tt-stats">
       <div class="ld-tt-stat-row">
-        <span>Oyun</span>
-        <strong>{formatDurationHoursMinutes(resolved.totalGameSeconds)}</strong>
+        <span>{stats.durationLabel}</span>
+        <strong>{stats.durationValue}</strong>
       </div>
       <div class="ld-tt-stat-row">
-        <span>Müzik</span>
-        <strong>{formatDurationHoursMinutes(resolved.totalMusicSeconds)}</strong>
+        <span>{stats.discoveryLabel}</span>
+        <strong>{stats.discoveryValue}</strong>
       </div>
     </div>
     {#if hovered.next}

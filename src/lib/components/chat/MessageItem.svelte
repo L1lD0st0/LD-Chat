@@ -736,12 +736,14 @@
   const resolvedAuthorBadges = $derived.by(() => {
     void $memberCacheVersion;
     if (isBotAuthor || message.senderId === 'system') {
-      return { game: 0, music: 0, show: false, isBot: true };
+      return { game: 0, music: 0, gamesCnt: 0, artistsCnt: 0, show: false, isBot: true };
     }
     if (isOwn || message.senderId === 'self' || message.senderId === auth.identity?.id) {
       return {
         game: auth.identity?.totalGameSeconds ?? 0,
         music: auth.identity?.totalMusicSeconds ?? 0,
+        gamesCnt: auth.identity?.uniqueGamesCount ?? 0,
+        artistsCnt: auth.identity?.uniqueArtistsCount ?? 0,
         show: auth.identity?.showActivityBadges !== false,
         isBot: false,
       };
@@ -754,7 +756,7 @@
     const visible = friend?.showActivityBadges ?? member?.showActivityBadges ?? message.senderShowActivityBadges ?? true;
     const isBot = Boolean(member?.isBot);
     if (!visible || isBot) {
-      return { game: 0, music: 0, show: false, isBot };
+      return { game: 0, music: 0, gamesCnt: 0, artistsCnt: 0, show: false, isBot };
     }
     return {
       game: Math.max(
@@ -766,6 +768,16 @@
         message.senderTotalMusicSeconds ?? 0,
         friend?.totalMusicSeconds ?? 0,
         member?.totalMusicSeconds ?? 0,
+      ),
+      gamesCnt: Math.max(
+        message.senderUniqueGamesCount ?? 0,
+        friend?.uniqueGamesCount ?? 0,
+        member?.uniqueGamesCount ?? 0,
+      ),
+      artistsCnt: Math.max(
+        message.senderUniqueArtistsCount ?? 0,
+        friend?.uniqueArtistsCount ?? 0,
+        member?.uniqueArtistsCount ?? 0,
       ),
       show: true,
       isBot: false,
@@ -923,6 +935,8 @@
         <ActivityBadges
           totalGameSeconds={resolvedAuthorBadges.game}
           totalMusicSeconds={resolvedAuthorBadges.music}
+          uniqueGamesCount={resolvedAuthorBadges.gamesCnt}
+          uniqueArtistsCount={resolvedAuthorBadges.artistsCnt}
           showActivityBadges={resolvedAuthorBadges.show}
           isBot={resolvedAuthorBadges.isBot}
           size={17}
