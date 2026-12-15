@@ -678,7 +678,7 @@
                   totalMusicSeconds={m.userId === me?.id ? (me?.totalMusicSeconds ?? m.totalMusicSeconds ?? 0) : (m.totalMusicSeconds ?? 0)}
                   showActivityBadges={m.userId === me?.id ? (me?.showActivityBadges !== false) : (m.showActivityBadges ?? true)}
                   isBot={Boolean(m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot)}
-                  variant="compact"
+                  size={16}
                 />
                 {#if m.isBot || (m as MemberInfo & { is_bot?: boolean }).is_bot}
                   <span class="veil-bot-badge" title="Bot hesabı">BOT</span>

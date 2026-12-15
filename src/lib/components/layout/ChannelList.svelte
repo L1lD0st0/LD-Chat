@@ -1752,7 +1752,7 @@
                           totalMusicSeconds={pBadges.music}
                           showActivityBadges={pBadges.show}
                           isBot={pBadges.isBot}
-                          variant="compact"
+                          size={16}
                         />
                       </span>
                       {#if p.isBot || p.id.startsWith('bot-')}
@@ -1805,7 +1805,7 @@
                         totalMusicSeconds={auth.identity?.totalMusicSeconds ?? 0}
                         showActivityBadges={auth.identity?.showActivityBadges !== false}
                         isBot={false}
-                        variant="compact"
+                        size={16}
                       />
                     </span>
                     <div class="veil-voice-badges">
@@ -1850,7 +1850,7 @@
                           totalMusicSeconds={rBadges.music}
                           showActivityBadges={rBadges.show}
                           isBot={rBadges.isBot}
-                          variant="compact"
+                          size={16}
                         />
                       </span>
                       {#if user.isBot}
@@ -1982,7 +1982,7 @@
                         totalGameSeconds={meta.totalGameSeconds}
                         totalMusicSeconds={meta.totalMusicSeconds}
                         showActivityBadges={meta.showActivityBadges}
-                        variant="compact"
+                        size={16}
                       />
                     </span>
                   {/if}

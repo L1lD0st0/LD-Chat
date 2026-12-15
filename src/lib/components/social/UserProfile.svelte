@@ -41,7 +41,6 @@
   import { resolveProfileFriendStatus, shouldResetProfileState } from './profileState';
   import ActivityBadges from '../ui/ActivityBadges.svelte';
   import { getCachedMembers } from '$lib/stores/memberListCache';
-  import { getVisibleActivityBadges } from '$lib/utils/activityBadges';
 
   const ui = $derived($uiStore);
 
@@ -153,14 +152,6 @@
       show: full?.showActivityBadges ?? friend?.showActivityBadges ?? member?.showActivityBadges ?? true,
     };
   });
-  const profileBadgeVisibility = $derived(
-    getVisibleActivityBadges({
-      totalGameSeconds: badgeStats.game,
-      totalMusicSeconds: badgeStats.music,
-      showActivityBadges: badgeStats.show,
-      isBot,
-    })
-  );
   const activeProfileGradient = $derived(
     getProfileGradient(
       isSelf
@@ -792,7 +783,7 @@
           totalMusicSeconds={badgeStats.music}
           showActivityBadges={badgeStats.show}
           isBot={isBot}
-          variant="compact"
+          size={18}
         />
         <span class="ldp-presence" class:on={onlineStatus === 'online' || onlineStatus === 'dnd' || onlineStatus === 'away'}>
           {onlineStatus === 'online' ? 'Çevrimiçi' : onlineStatus === 'dnd' ? 'Rahatsız Etme' : onlineStatus === 'away' ? 'Uzakta' : 'Çevrimdışı'}
@@ -803,18 +794,6 @@
       <div class="ldp-username">@{username || profile.displayName || 'kullanıcı'}</div>
       {#if description}<p class="ldp-bio"><LinkifiedText text={description} /></p>{/if}
       </div>
-
-      {#if profileBadgeVisibility.visible && profileBadgeVisibility.hasAny}
-        <div class="ldp-activity-badges">
-          <ActivityBadges
-            totalGameSeconds={badgeStats.game}
-            totalMusicSeconds={badgeStats.music}
-            showActivityBadges={badgeStats.show}
-            isBot={isBot}
-            variant="profile"
-          />
-        </div>
-      {/if}
 
       {#if isSelf}
         <div class="ldp-activity-showcase"><ProfileActivityShowcase summary={activitySummary} /></div>
@@ -1090,7 +1069,6 @@
   }
   .ldp-content { padding: 10px 18px 18px; }
   .ldp-name-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-  .ldp-activity-badges { margin-top: 10px; }
   .ldp-name { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: #fff; }
   .ldp-presence {
     display: inline-flex; align-items: center; gap: 4px;
@@ -1358,7 +1336,6 @@
   .ldp[data-profile-tone] .ldp-act-kicker { color: var(--pf-label); font-weight: 700; }
   .ldp[data-profile-tone] .ldp-bio :global(a) { color: var(--pf-link); text-decoration: underline; text-underline-offset: 2px; }
   .ldp[data-profile-tone] .ldp-identity-block,
-  .ldp[data-profile-tone] .ldp-activity-badges,
   .ldp[data-profile-tone] .ldp-activity-showcase,
   .ldp[data-profile-tone] .ldp-section,
   .ldp[data-profile-tone] .ldp-joined-block {
@@ -1369,7 +1346,6 @@
     backdrop-filter: blur(8px);
   }
   .ldp[data-profile-tone] .ldp-identity-block { margin-top: 4px; }
-  .ldp[data-profile-tone] .ldp-activity-badges,
   .ldp[data-profile-tone] .ldp-activity-showcase,
   .ldp[data-profile-tone] .ldp-section,
   .ldp[data-profile-tone] .ldp-joined-block { margin-top: 10px; }

@@ -1,24 +1,32 @@
+<script lang="ts" module>
+  let badgeUidSeq = 0;
+</script>
+
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import {
     formatDurationHoursMinutes,
     getVisibleActivityBadges,
+    type ActivityBadgeKind,
     type ActivityBadgeProgress,
+    type ActivityBadgeTier,
   } from '$lib/utils/activityBadges';
+
+  const uid = `ab-${++badgeUidSeq}`;
 
   let {
     totalGameSeconds = 0,
     totalMusicSeconds = 0,
     showActivityBadges = true,
     isBot = false,
-    variant = 'compact',
+    size = 16,
     ignoreVisibility = false,
   }: {
     totalGameSeconds?: number | null;
     totalMusicSeconds?: number | null;
     showActivityBadges?: boolean | null;
     isBot?: boolean | null;
-    variant?: 'compact' | 'profile';
+    size?: number;
     ignoreVisibility?: boolean;
   } = $props();
 
@@ -44,9 +52,9 @@
 
   function showTooltip(item: ActivityBadgeProgress, target: HTMLElement) {
     const rect = target.getBoundingClientRect();
-    const width = 236;
+    const width = 224;
     const x = Math.max(10, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 10));
-    const preferBottom = rect.top < 150;
+    const preferBottom = rect.top < 140;
     const y = preferBottom ? rect.bottom + 8 : rect.top - 8;
     hovered = item;
     tooltipPos = { x, y, below: preferBottom };
@@ -77,128 +85,270 @@
   });
 </script>
 
+{#snippet badgeIcon(kind: ActivityBadgeKind, tier: ActivityBadgeTier, slot: string, px: number)}
+  {@const gradId = `${uid}-g-${slot}-${kind}-${tier.level}`}
+  {@const maskId = `${uid}-m-${slot}-${kind}-${tier.level}`}
+  {@const paint = tier.level === 6 ? `url(#${gradId})` : tier.accent}
+  <svg
+    viewBox="0 0 24 24"
+    width={px}
+    height={px}
+    class="ld-act-svg"
+    aria-hidden="true"
+  >
+    {#if tier.level === 6}
+      <defs>
+        <linearGradient id={gradId} x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#F26D7D" />
+          <stop offset="100%" stop-color="#B888F8" />
+        </linearGradient>
+      </defs>
+    {/if}
+
+    {#if kind === 'game'}
+      {#if tier.level === 1}
+        <!-- 5h Game: 4-piece rounded D-pad cross -->
+        <path
+          fill={paint}
+          d="M10.1 2.5C10.1 2.2 10.6 2 12 2C13.4 2 13.9 2.2 13.9 2.5V7.7L12 9.6L10.1 7.7V2.5Z
+             M10.1 21.5C10.1 21.8 10.6 22 12 22C13.4 22 13.9 21.8 13.9 21.5V16.3L12 14.4L10.1 16.3V21.5Z
+             M2.5 10.1C2.2 10.1 2 10.6 2 12C2 13.4 2.2 13.9 2.5 13.9H7.7L9.6 12L7.7 10.1H2.5Z
+             M21.5 10.1C21.8 10.1 22 10.6 22 12C22 13.4 21.8 13.9 21.5 13.9H16.3L14.4 12L16.3 10.1H21.5Z"
+        />
+      {:else if tier.level === 2}
+        <!-- 10h Game: solid gamepad silhouette with negative-space D-pad & action dots -->
+        <mask id={maskId}>
+          <path
+            fill="white"
+            d="M7.4 6.5H16.6C19.3 6.5 21.3 8.9 21.8 13.1L22.1 15.6C22.3 17.5 20.8 18.8 19.1 18.1C18.1 17.7 17.2 16.4 16.4 15.2C16 14.7 15.4 14.4 14.7 14.4H9.3C8.6 14.4 8 14.7 7.6 15.2C6.8 16.4 5.9 17.7 4.9 18.1C3.2 18.8 1.7 17.5 1.9 15.6L2.2 13.1C2.7 8.9 4.7 6.5 7.4 6.5Z"
+          />
+          <rect x="7.1" y="8.6" width="1.6" height="4.2" rx="0.6" fill="black" />
+          <rect x="5.8" y="9.9" width="4.2" height="1.6" rx="0.6" fill="black" />
+          <circle cx="16.1" cy="9.2" r="0.85" fill="black" />
+          <circle cx="16.1" cy="12.2" r="0.85" fill="black" />
+          <circle cx="14.6" cy="10.7" r="0.85" fill="black" />
+          <circle cx="17.6" cy="10.7" r="0.85" fill="black" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {:else if tier.level === 3}
+        <!-- 20h Game: emerald squircle with negative-space gamepad + inner micro detail -->
+        <mask id={maskId}>
+          <rect x="2" y="2" width="20" height="20" rx="5.5" fill="white" />
+          <path
+            fill="black"
+            d="M8.7 8.2H15.3C17.2 8.2 18.6 9.9 19 12.9L19.2 14.6C19.3 16 18.2 16.9 17 16.4C16.3 16.1 15.7 15.2 15.1 14.4C14.8 14 14.4 13.8 13.9 13.8H10.1C9.6 13.8 9.2 14 8.9 14.4C8.3 15.2 7.7 16.1 7 16.4C5.8 16.9 4.7 16 4.8 14.6L5 12.9C5.4 9.9 6.8 8.2 8.7 8.2Z"
+          />
+          <rect x="8.3" y="9.8" width="1.1" height="2.8" rx="0.4" fill="white" />
+          <rect x="7.45" y="10.65" width="2.8" height="1.1" rx="0.4" fill="white" />
+          <circle cx="14.5" cy="10.5" r="0.65" fill="white" />
+          <circle cx="15.8" cy="11.7" r="0.65" fill="white" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {:else if tier.level === 4}
+        <!-- 50h Game: 4-pointed star/diamond facet with negative-space gamepad -->
+        <mask id={maskId}>
+          <path
+            fill="white"
+            d="M12 1.8C13.2 1.8 14.4 6.1 16 7.8C17.7 9.5 22.2 10.7 22.2 12C22.2 13.3 17.7 14.5 16 16.2C14.4 17.9 13.2 22.2 12 22.2C10.8 22.2 9.6 17.9 8 16.2C6.3 14.5 1.8 13.3 1.8 12C1.8 10.7 6.3 9.5 8 7.8C9.6 6.1 10.8 1.8 12 1.8Z"
+          />
+          <path
+            fill="black"
+            d="M9.1 9.1H14.9C16.5 9.1 17.7 10.5 18 13.1L18.2 14.5C18.3 15.7 17.3 16.5 16.3 16C15.7 15.8 15.2 15 14.7 14.3C14.4 14 14.1 13.8 13.6 13.8H10.4C9.9 13.8 9.6 14 9.3 14.3C8.8 15 8.3 15.8 7.7 16C6.7 16.5 5.7 15.7 5.8 14.5L6 13.1C6.3 10.5 7.5 9.1 9.1 9.1Z"
+          />
+          <circle cx="9.8" cy="11.9" r="0.8" fill="white" />
+          <circle cx="14.2" cy="11.9" r="0.8" fill="white" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {:else if tier.level === 5}
+        <!-- 75h Game: faceted hexagon prism with radial seams + negative-space gamepad -->
+        <mask id={maskId}>
+          <polygon fill="white" points="12,1.8 20.8,6.9 20.8,17.1 12,22.2 3.2,17.1 3.2,6.9" />
+          <line x1="12" y1="1.8" x2="12" y2="22.2" stroke="black" stroke-width="1.25" />
+          <line x1="3.2" y1="6.9" x2="20.8" y2="17.1" stroke="black" stroke-width="1.25" />
+          <line x1="20.8" y1="6.9" x2="3.2" y2="17.1" stroke="black" stroke-width="1.25" />
+          <path
+            fill="black"
+            d="M8.7 8.4H15.3C17.2 8.4 18.6 10 19 12.9L19.2 14.6C19.3 16 18.2 16.9 17 16.4C16.3 16.1 15.7 15.2 15.1 14.4C14.8 14 14.4 13.8 13.9 13.8H10.1C9.6 13.8 9.2 14 8.9 14.4C8.3 15.2 7.7 16.1 7 16.4C5.8 16.9 4.7 16 4.8 14.6L5 12.9C5.4 10 6.8 8.4 8.7 8.4Z"
+          />
+          <circle cx="9.2" cy="11.4" r="0.9" fill="white" />
+          <polygon fill="white" points="14.3,10.5 16.1,11.4 14.3,12.3" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {:else}
+        <!-- 100h Game: faceted crystal hexagon frame + negative-space gamepad -->
+        <mask id={maskId}>
+          <polygon fill="white" points="12,1.8 20.8,6.9 20.8,17.1 12,22.2 3.2,17.1 3.2,6.9" />
+          <polygon
+            fill="none"
+            stroke="black"
+            stroke-width="1.25"
+            points="12,4.4 18.55,8.2 18.55,15.8 12,19.6 5.45,15.8 5.45,8.2"
+          />
+          <line x1="12" y1="1.8" x2="12" y2="4.4" stroke="black" stroke-width="1.15" />
+          <line x1="12" y1="19.6" x2="12" y2="22.2" stroke="black" stroke-width="1.15" />
+          <line x1="3.2" y1="6.9" x2="5.45" y2="8.2" stroke="black" stroke-width="1.15" />
+          <line x1="20.8" y1="6.9" x2="18.55" y2="8.2" stroke="black" stroke-width="1.15" />
+          <line x1="3.2" y1="17.1" x2="5.45" y2="15.8" stroke="black" stroke-width="1.15" />
+          <line x1="20.8" y1="17.1" x2="18.55" y2="15.8" stroke="black" stroke-width="1.15" />
+          <path
+            fill="black"
+            d="M9.1 8.8H14.9C16.5 8.8 17.7 10.2 18 12.8L18.2 14.3C18.3 15.5 17.3 16.3 16.3 15.8C15.7 15.5 15.2 14.8 14.7 14.1C14.4 13.8 14.1 13.6 13.6 13.6H10.4C9.9 13.6 9.6 13.8 9.3 14.1C8.8 14.8 8.3 15.5 7.7 15.8C6.7 16.3 5.7 15.5 5.8 14.3L6 12.8C6.3 10.2 7.5 8.8 9.1 8.8Z"
+          />
+          <rect x="8.7" y="10.2" width="1" height="2.4" rx="0.35" fill="white" />
+          <rect x="8" y="10.9" width="2.4" height="1" rx="0.35" fill="white" />
+          <circle cx="14.6" cy="10.8" r="0.55" fill="white" />
+          <circle cx="15.7" cy="11.8" r="0.55" fill="white" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {/if}
+    {:else}
+      {#if tier.level === 1}
+        <!-- 5h Music: clean single eighth note -->
+        <path
+          fill={paint}
+          d="M12.2 3.3C12.2 2.9 12.6 2.6 13 2.7C15.8 3.4 18.2 5.4 18.2 8.7C18.2 9.2 17.6 9.4 17.2 9.1C16 8 14.9 7.5 13.8 7.3V16.6C13.8 19 11.7 20.8 9 20.8C6.8 20.8 5.2 19.3 5.2 17.4C5.2 15.3 7.1 13.7 9.6 13.7C10.6 13.7 11.5 14 12.2 14.5V3.3Z"
+        />
+      {:else if tier.level === 2}
+        <!-- 10h Music: 5-bar symmetric equalizer wave -->
+        <rect x="3" y="9.6" width="2.3" height="4.8" rx="1.15" fill={paint} />
+        <rect x="6.9" y="6.8" width="2.3" height="10.4" rx="1.15" fill={paint} />
+        <rect x="10.85" y="3.2" width="2.3" height="17.6" rx="1.15" fill={paint} />
+        <rect x="14.8" y="6.8" width="2.3" height="10.4" rx="1.15" fill={paint} />
+        <rect x="18.7" y="9.6" width="2.3" height="4.8" rx="1.15" fill={paint} />
+      {:else if tier.level === 3}
+        <!-- 20h Music: vinyl record disc with groove arcs & center hole -->
+        <mask id={maskId}>
+          <circle cx="12" cy="12" r="9.6" fill="white" />
+          <circle cx="12" cy="12" r="3.4" fill="black" />
+          <circle cx="12" cy="12" r="1.4" fill="white" />
+          <path d="M6.4 8.8A6.5 6.5 0 0 1 10.8 5.7" fill="none" stroke="black" stroke-width="1.15" stroke-linecap="round" />
+          <path d="M17.6 15.2A6.5 6.5 0 0 1 13.2 18.3" fill="none" stroke="black" stroke-width="1.15" stroke-linecap="round" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {:else if tier.level === 4}
+        <!-- 50h Music: headphones silhouette with audio pulse wave -->
+        <path
+          d="M5 13.6V12A7 7 0 0 1 19 12V13.6"
+          fill="none"
+          stroke={paint}
+          stroke-width="2.4"
+          stroke-linecap="round"
+        />
+        <rect x="2.8" y="11.8" width="3.7" height="7" rx="1.85" fill={paint} />
+        <rect x="17.5" y="11.8" width="3.7" height="7" rx="1.85" fill={paint} />
+        <path
+          d="M8.1 14.8H9.5L10.8 11.2L12.3 18.4L13.7 12.9L14.7 14.8H16"
+          fill="none"
+          stroke={paint}
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      {:else if tier.level === 5}
+        <!-- 75h Music: geometric nested hexagonal acoustic resonance prism -->
+        <mask id={maskId}>
+          <polygon fill="white" points="12,1.8 20.8,6.9 20.8,17.1 12,22.2 3.2,17.1 3.2,6.9" />
+          <polygon
+            fill="none"
+            stroke="black"
+            stroke-width="1.3"
+            points="12,5.3 17.8,8.65 17.8,15.35 12,18.7 6.2,15.35 6.2,8.65"
+          />
+          <polygon
+            fill="none"
+            stroke="black"
+            stroke-width="1.3"
+            points="12,8.6 14.95,10.3 14.95,13.7 12,15.4 9.05,13.7 9.05,10.3"
+          />
+          <line x1="12" y1="1.8" x2="12" y2="8.6" stroke="black" stroke-width="1.15" />
+          <line x1="12" y1="15.4" x2="12" y2="22.2" stroke="black" stroke-width="1.15" />
+          <line x1="3.2" y1="6.9" x2="9.05" y2="10.3" stroke="black" stroke-width="1.15" />
+          <line x1="20.8" y1="6.9" x2="14.95" y2="10.3" stroke="black" stroke-width="1.15" />
+          <line x1="3.2" y1="17.1" x2="9.05" y2="13.7" stroke="black" stroke-width="1.15" />
+          <line x1="20.8" y1="17.1" x2="14.95" y2="13.7" stroke="black" stroke-width="1.15" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {:else}
+        <!-- 100h Music: crystal hexagon frame enclosing concentric acoustic arcs & dot -->
+        <mask id={maskId}>
+          <polygon fill="white" points="12,1.8 20.8,6.9 20.8,17.1 12,22.2 3.2,17.1 3.2,6.9" />
+          <polygon
+            fill="none"
+            stroke="black"
+            stroke-width="1.3"
+            points="12,4.4 18.55,8.2 18.55,15.8 12,19.6 5.45,15.8 5.45,8.2"
+          />
+          <line x1="12" y1="1.8" x2="12" y2="4.4" stroke="black" stroke-width="1.15" />
+          <line x1="12" y1="19.6" x2="12" y2="22.2" stroke="black" stroke-width="1.15" />
+          <line x1="3.2" y1="6.9" x2="5.45" y2="8.2" stroke="black" stroke-width="1.15" />
+          <line x1="20.8" y1="6.9" x2="18.55" y2="8.2" stroke="black" stroke-width="1.15" />
+          <line x1="3.2" y1="17.1" x2="5.45" y2="15.8" stroke="black" stroke-width="1.15" />
+          <line x1="20.8" y1="17.1" x2="18.55" y2="15.8" stroke="black" stroke-width="1.15" />
+          <circle cx="12" cy="12" r="5.6" fill="none" stroke="black" stroke-width="1.15" />
+          <circle cx="12" cy="12" r="3.45" fill="none" stroke="black" stroke-width="1.15" />
+          <circle cx="12" cy="12" r="1.4" fill="black" />
+        </mask>
+        <rect x="0" y="0" width="24" height="24" fill={paint} mask={`url(#${maskId})`} />
+      {/if}
+    {/if}
+  </svg>
+{/snippet}
+
 {#if resolved.visible && resolved.hasAny}
-  {#if variant === 'compact'}
-    <span class="ld-act-badges" onclick={(e) => e.stopPropagation()} role="presentation">
-      {#each unlockedList as item (item.kind)}
-        {@const tier = item.current!}
-        <span
-          class="ld-act-chip tone-{tier.tone}"
-          class:has-glow={tier.glow}
-          class:is-holo={tier.holographic}
-          role="img"
-          tabindex="-1"
-          aria-label={`${tier.hours}+ Saat • ${tier.title}`}
-          onmouseenter={(e) => showTooltip(item, e.currentTarget as HTMLElement)}
-          onmouseleave={hideTooltip}
-        >
-          <svg viewBox="0 0 24 24" class="ld-act-svg" aria-hidden="true">
-            <path
-              class="ld-shield-bg"
-              d="M12 2.2L20 5.7V11.8C20 16.9 16.6 20.9 12 22.3C7.4 20.9 4 16.9 4 11.8V5.7L12 2.2Z"
-            />
-            {#if item.kind === 'game'}
-              <path
-                class="ld-crest"
-                d="M8.4 10.2C7.4 10.2 6.7 11.1 6.9 12.2L7.3 14.3C7.4 14.9 8.1 15.2 8.6 14.8L9.8 13.7H14.2L15.4 14.8C15.9 15.2 16.6 14.9 16.7 14.3L17.1 12.2C17.3 11.1 16.6 10.2 15.6 10.2H8.4ZM9.7 11.1V12H10.6V12.7H9.7V13.6H9V12.7H8.1V12H9V11.1H9.7ZM15.2 11.6A0.65 0.65 0 1 1 13.9 11.6A0.65 0.65 0 1 1 15.2 11.6ZM13.9 12.9A0.65 0.65 0 1 1 12.6 12.9A0.65 0.65 0 1 1 13.9 12.9Z"
-              />
-            {:else}
-              <path
-                class="ld-crest"
-                d="M15.8 7.5L10.3 8.8V14.3A2 2 0 1 1 8.8 12.4V7.8C8.8 7.3 9.1 6.9 9.6 6.8L16.1 5.3C16.7 5.2 17.2 5.6 17.2 6.2V13.2A2 2 0 1 1 15.7 11.3V7.5Z"
-              />
-            {/if}
-          </svg>
-        </span>
-      {/each}
-    </span>
-  {:else}
-    <div class="ld-profile-badges">
-      {#each unlockedList as item (item.kind)}
-        {@const tier = item.current!}
-        <div
-          class="ld-profile-badge-card tone-{tier.tone}"
-          class:has-glow={tier.glow}
-          class:is-holo={tier.holographic}
-          onmouseenter={(e) => showTooltip(item, e.currentTarget as HTMLElement)}
-          onmouseleave={hideTooltip}
-          role="region"
-          aria-label={`${tier.title} (${tier.hours}+ Saat)`}
-        >
-          <div class="ld-profile-badge-emblem">
-            <svg viewBox="0 0 24 24" class="ld-act-svg lg" aria-hidden="true">
-              <path
-                class="ld-shield-bg"
-                d="M12 2.2L20 5.7V11.8C20 16.9 16.6 20.9 12 22.3C7.4 20.9 4 16.9 4 11.8V5.7L12 2.2Z"
-              />
-              {#if item.kind === 'game'}
-                <path
-                  class="ld-crest"
-                  d="M8.4 10.2C7.4 10.2 6.7 11.1 6.9 12.2L7.3 14.3C7.4 14.9 8.1 15.2 8.6 14.8L9.8 13.7H14.2L15.4 14.8C15.9 15.2 16.6 14.9 16.7 14.3L17.1 12.2C17.3 11.1 16.6 10.2 15.6 10.2H8.4ZM9.7 11.1V12H10.6V12.7H9.7V13.6H9V12.7H8.1V12H9V11.1H9.7ZM15.2 11.6A0.65 0.65 0 1 1 13.9 11.6A0.65 0.65 0 1 1 15.2 11.6ZM13.9 12.9A0.65 0.65 0 1 1 12.6 12.9A0.65 0.65 0 1 1 13.9 12.9Z"
-                />
-              {:else}
-                <path
-                  class="ld-crest"
-                  d="M15.8 7.5L10.3 8.8V14.3A2 2 0 1 1 8.8 12.4V7.8C8.8 7.3 9.1 6.9 9.6 6.8L16.1 5.3C16.7 5.2 17.2 5.6 17.2 6.2V13.2A2 2 0 1 1 15.7 11.3V7.5Z"
-                />
-              {/if}
-            </svg>
-          </div>
-          <div class="ld-profile-badge-meta">
-            <div class="ld-profile-badge-title-row">
-              <span class="ld-profile-badge-title">{tier.title}</span>
-              <span class="ld-profile-badge-tier">{tier.hours}+ sa</span>
-            </div>
-            <div class="ld-profile-badge-sub">
-              {item.kind === 'game' ? 'Oyun' : 'Müzik'}: {formatDurationHoursMinutes(item.totalSeconds)}
-              {#if item.next}
-                · Sonraki ({item.next.hours} sa): %{item.progressPct}
-              {:else}
-                · Maksimum kademe
-              {/if}
-            </div>
-            <div class="ld-profile-badge-bar" aria-hidden="true">
-              <div class="ld-profile-badge-fill" style="width: {item.progressPct}%;"></div>
-            </div>
-          </div>
-        </div>
-      {/each}
-    </div>
-  {/if}
+  <span class="ld-act-badges" onclick={(e) => e.stopPropagation()} role="presentation">
+    {#each unlockedList as item (item.kind)}
+      {@const tier = item.current!}
+      <span
+        class="ld-act-icon"
+        role="img"
+        tabindex="-1"
+        aria-label={`${tier.hours}+ Saat • ${tier.title}`}
+        onmouseenter={(e) => showTooltip(item, e.currentTarget as HTMLElement)}
+        onmouseleave={hideTooltip}
+      >
+        {@render badgeIcon(item.kind, tier, 'inline', size)}
+      </span>
+    {/each}
+  </span>
 {/if}
 
 {#if hovered?.current}
   {@const tier = hovered.current}
   <div
-    class="ld-act-tooltip tone-{tier.tone}"
+    class="ld-act-tooltip"
     class:below={tooltipPos.below}
-    style="left: {tooltipPos.x}px; top: {tooltipPos.y}px;"
+    style="left: {tooltipPos.x}px; top: {tooltipPos.y}px; --tt-accent: {tier.accent};"
     role="tooltip"
     use:portal
   >
     <div class="ld-tt-header">
-      <span class="ld-tt-tier-pill">{tier.hours}+ Saat</span>
-      <span class="ld-tt-title">{tier.title}</span>
+      <span class="ld-tt-icon-wrap">
+        {@render badgeIcon(hovered.kind, tier, 'tt', 20)}
+      </span>
+      <span class="ld-tt-title">{tier.title} · {tier.hours}+ sa</span>
     </div>
     <div class="ld-tt-stats">
       <div class="ld-tt-stat-row">
-        <span>Toplam Oyun</span>
+        <span>Oyun</span>
         <strong>{formatDurationHoursMinutes(resolved.totalGameSeconds)}</strong>
       </div>
       <div class="ld-tt-stat-row">
-        <span>Toplam Müzik</span>
+        <span>Müzik</span>
         <strong>{formatDurationHoursMinutes(resolved.totalMusicSeconds)}</strong>
       </div>
     </div>
     {#if hovered.next}
       <div class="ld-tt-next">
-        <span>Sonraki ({hovered.next.hours} sa • {hovered.next.title}): {formatDurationHoursMinutes(hovered.remainingSeconds)} kaldı</span>
+        <div class="ld-tt-next-label">
+          <span>Sonraki ({hovered.next.hours} sa)</span>
+          <span>{formatDurationHoursMinutes(hovered.remainingSeconds)} kaldı</span>
+        </div>
         <div class="ld-tt-progress">
           <div class="ld-tt-progress-fill" style="width: {hovered.progressPct}%;"></div>
         </div>
       </div>
     {:else}
-      <div class="ld-tt-next is-max">Maksimum 100 saat rozeti açıldı</div>
+      <div class="ld-tt-next is-max">Maksimum 100 sa kademesi</div>
     {/if}
   </div>
 {/if}
@@ -207,176 +357,44 @@
   .ld-act-badges {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 5px;
     flex-shrink: 0;
     vertical-align: middle;
+    line-height: 0;
   }
 
-  .ld-act-chip {
-    position: relative;
+  .ld-act-icon {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 17px;
-    height: 17px;
-    border-radius: 5px;
-    background: color-mix(in srgb, var(--badge-accent, #94a3b8) 14%, rgba(15, 23, 42, 0.72));
-    border: 1px solid color-mix(in srgb, var(--badge-accent, #94a3b8) 38%, transparent);
     cursor: default;
-    transition: transform 0.14s ease, filter 0.14s ease;
+    transition: transform 0.14s ease, opacity 0.14s ease;
   }
 
-  .ld-act-chip:hover {
-    transform: translateY(-1px) scale(1.06);
-  }
-
-  .ld-act-chip.has-glow {
-    box-shadow: 0 0 8px color-mix(in srgb, var(--badge-accent, #c084fc) 38%, transparent);
-  }
-
-  .ld-act-chip.is-holo {
-    background: linear-gradient(135deg, rgba(251, 113, 133, 0.25), rgba(251, 191, 36, 0.22), rgba(192, 132, 252, 0.25));
-    border-color: rgba(251, 113, 133, 0.65);
-    box-shadow: 0 0 10px rgba(251, 113, 133, 0.42);
+  .ld-act-icon:hover {
+    transform: scale(1.1);
   }
 
   .ld-act-svg {
-    width: 13px;
-    height: 13px;
     display: block;
-  }
-
-  .ld-act-svg.lg {
-    width: 24px;
-    height: 24px;
-  }
-
-  .ld-shield-bg {
-    fill: color-mix(in srgb, var(--badge-accent, #94a3b8) 26%, #111318);
-    stroke: var(--badge-accent, #94a3b8);
-    stroke-width: 1.5;
-  }
-
-  .ld-crest {
-    fill: var(--badge-accent, #f8fafc);
-  }
-
-  .tone-bronze { --badge-accent: #d4915d; }
-  .tone-ice { --badge-accent: #7dd3fc; }
-  .tone-emerald { --badge-accent: #34d399; }
-  .tone-amethyst { --badge-accent: #c084fc; }
-  .tone-gold { --badge-accent: #fbbf24; }
-  .tone-ruby { --badge-accent: #fb7185; }
-
-  .ld-profile-badges {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
-    gap: 8px;
-    width: 100%;
-  }
-
-  .ld-profile-badge-card {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 10px;
-    background: color-mix(in srgb, var(--badge-accent, #94a3b8) 10%, rgba(15, 18, 26, 0.72));
-    border: 1px solid color-mix(in srgb, var(--badge-accent, #94a3b8) 32%, rgba(255, 255, 255, 0.08));
-  }
-
-  .ld-profile-badge-card.has-glow {
-    box-shadow: 0 0 14px color-mix(in srgb, var(--badge-accent, #c084fc) 20%, transparent);
-  }
-
-  .ld-profile-badge-card.is-holo {
-    background: linear-gradient(135deg, rgba(251, 113, 133, 0.14), rgba(251, 191, 36, 0.1), rgba(192, 132, 252, 0.14));
-    border-color: rgba(251, 113, 133, 0.45);
-  }
-
-  .ld-profile-badge-emblem {
     flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 34px;
-    height: 34px;
-    border-radius: 8px;
-    background: rgba(0, 0, 0, 0.3);
-  }
-
-  .ld-profile-badge-meta {
-    min-width: 0;
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-
-  .ld-profile-badge-title-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-  }
-
-  .ld-profile-badge-title {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--veil-text-primary, #f8fafc);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .ld-profile-badge-tier {
-    font-size: 10px;
-    font-weight: 700;
-    padding: 1px 6px;
-    border-radius: 999px;
-    color: var(--badge-accent, #cbd5e1);
-    background: color-mix(in srgb, var(--badge-accent, #94a3b8) 18%, transparent);
-    flex-shrink: 0;
-  }
-
-  .ld-profile-badge-sub {
-    font-size: 11px;
-    color: var(--veil-text-secondary, #cbd5e1);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .ld-profile-badge-bar {
-    height: 4px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    overflow: hidden;
-    margin-top: 2px;
-  }
-
-  .ld-profile-badge-fill {
-    height: 100%;
-    border-radius: 999px;
-    background: var(--badge-accent, #7dd3fc);
   }
 
   .ld-act-tooltip {
     position: fixed;
-    width: 236px;
+    width: 224px;
     padding: 10px 12px;
     border-radius: 10px;
-    background: rgba(12, 14, 20, 0.96);
-    border: 1px solid color-mix(in srgb, var(--badge-accent, #94a3b8) 42%, rgba(255, 255, 255, 0.12));
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-    backdrop-filter: blur(12px);
+    background: #111216;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5);
     z-index: 9999;
     pointer-events: none;
     transform: translateY(-100%);
     color: #f8fafc;
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 8px;
   }
 
   .ld-act-tooltip.below {
@@ -386,34 +404,30 @@
   .ld-tt-header {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
   }
 
-  .ld-tt-tier-pill {
-    font-size: 10px;
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 999px;
-    color: var(--badge-accent, #f8fafc);
-    background: color-mix(in srgb, var(--badge-accent, #94a3b8) 20%, transparent);
-    border: 1px solid color-mix(in srgb, var(--badge-accent, #94a3b8) 38%, transparent);
+  .ld-tt-icon-wrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex-shrink: 0;
   }
 
   .ld-tt-title {
     font-size: 12.5px;
-    font-weight: 700;
+    font-weight: 600;
     color: #f8fafc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .ld-tt-stats {
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    padding: 6px 8px;
-    border-radius: 7px;
-    background: rgba(255, 255, 255, 0.04);
-    font-size: 11px;
+    gap: 4px;
+    font-size: 11.5px;
   }
 
   .ld-tt-stat-row {
@@ -436,13 +450,20 @@
     color: #94a3b8;
   }
 
+  .ld-tt-next-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
   .ld-tt-next.is-max {
-    color: var(--badge-accent, #fb7185);
+    color: var(--tt-accent, #F26D7D);
     font-weight: 600;
   }
 
   .ld-tt-progress {
-    height: 4px;
+    height: 3px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.1);
     overflow: hidden;
@@ -451,6 +472,6 @@
   .ld-tt-progress-fill {
     height: 100%;
     border-radius: 999px;
-    background: var(--badge-accent, #7dd3fc);
+    background: var(--tt-accent, #9BA8B8);
   }
 </style>

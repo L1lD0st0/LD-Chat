@@ -32,21 +32,21 @@ export interface VisibleActivityBadges {
 }
 
 export const GAME_BADGE_TIERS: readonly ActivityBadgeTier[] = [
-  { level: 1, hours: 5, thresholdSeconds: 5 * 3600, kind: 'game', title: 'Çaylak Oyuncu', tone: 'bronze', accent: '#cd7f32', glow: false, holographic: false },
-  { level: 2, hours: 10, thresholdSeconds: 10 * 3600, kind: 'game', title: 'Düzenli Oyuncu', tone: 'ice', accent: '#7dd3fc', glow: false, holographic: false },
-  { level: 3, hours: 20, thresholdSeconds: 20 * 3600, kind: 'game', title: 'Deneyimli', tone: 'emerald', accent: '#34d399', glow: false, holographic: false },
-  { level: 4, hours: 50, thresholdSeconds: 50 * 3600, kind: 'game', title: 'Veteran', tone: 'amethyst', accent: '#c084fc', glow: true, holographic: false },
-  { level: 5, hours: 75, thresholdSeconds: 75 * 3600, kind: 'game', title: 'Usta', tone: 'gold', accent: '#fbbf24', glow: true, holographic: false },
-  { level: 6, hours: 100, thresholdSeconds: 100 * 3600, kind: 'game', title: 'Efsane', tone: 'ruby', accent: '#fb7185', glow: true, holographic: true },
+  { level: 1, hours: 5, thresholdSeconds: 5 * 3600, kind: 'game', title: 'Çaylak Oyuncu', tone: 'bronze', accent: '#C48B6A', glow: false, holographic: false },
+  { level: 2, hours: 10, thresholdSeconds: 10 * 3600, kind: 'game', title: 'Düzenli Oyuncu', tone: 'ice', accent: '#9BA8B8', glow: false, holographic: false },
+  { level: 3, hours: 20, thresholdSeconds: 20 * 3600, kind: 'game', title: 'Deneyimli', tone: 'emerald', accent: '#34B88A', glow: false, holographic: false },
+  { level: 4, hours: 50, thresholdSeconds: 50 * 3600, kind: 'game', title: 'Veteran', tone: 'amethyst', accent: '#8B7BF7', glow: true, holographic: false },
+  { level: 5, hours: 75, thresholdSeconds: 75 * 3600, kind: 'game', title: 'Usta', tone: 'gold', accent: '#E6B450', glow: true, holographic: false },
+  { level: 6, hours: 100, thresholdSeconds: 100 * 3600, kind: 'game', title: 'Efsane', tone: 'ruby', accent: '#F26D7D', glow: true, holographic: true },
 ];
 
 export const MUSIC_BADGE_TIERS: readonly ActivityBadgeTier[] = [
-  { level: 1, hours: 5, thresholdSeconds: 5 * 3600, kind: 'music', title: 'Dinleyici', tone: 'bronze', accent: '#cd7f32', glow: false, holographic: false },
-  { level: 2, hours: 10, thresholdSeconds: 10 * 3600, kind: 'music', title: 'Ritim Tutkunu', tone: 'ice', accent: '#7dd3fc', glow: false, holographic: false },
-  { level: 3, hours: 20, thresholdSeconds: 20 * 3600, kind: 'music', title: 'Meloman', tone: 'emerald', accent: '#34d399', glow: false, holographic: false },
-  { level: 4, hours: 50, thresholdSeconds: 50 * 3600, kind: 'music', title: 'Odyofil', tone: 'amethyst', accent: '#c084fc', glow: true, holographic: false },
-  { level: 5, hours: 75, thresholdSeconds: 75 * 3600, kind: 'music', title: 'Ses Efsanesi', tone: 'gold', accent: '#fbbf24', glow: true, holographic: false },
-  { level: 6, hours: 100, thresholdSeconds: 100 * 3600, kind: 'music', title: 'Ölümsüz Ritim', tone: 'ruby', accent: '#fb7185', glow: true, holographic: true },
+  { level: 1, hours: 5, thresholdSeconds: 5 * 3600, kind: 'music', title: 'Dinleyici', tone: 'bronze', accent: '#C48B6A', glow: false, holographic: false },
+  { level: 2, hours: 10, thresholdSeconds: 10 * 3600, kind: 'music', title: 'Ritim Tutkunu', tone: 'ice', accent: '#9BA8B8', glow: false, holographic: false },
+  { level: 3, hours: 20, thresholdSeconds: 20 * 3600, kind: 'music', title: 'Meloman', tone: 'emerald', accent: '#34B88A', glow: false, holographic: false },
+  { level: 4, hours: 50, thresholdSeconds: 50 * 3600, kind: 'music', title: 'Odyofil', tone: 'amethyst', accent: '#8B7BF7', glow: true, holographic: false },
+  { level: 5, hours: 75, thresholdSeconds: 75 * 3600, kind: 'music', title: 'Ses Efsanesi', tone: 'gold', accent: '#E6B450', glow: true, holographic: false },
+  { level: 6, hours: 100, thresholdSeconds: 100 * 3600, kind: 'music', title: 'Ölümsüz Ritim', tone: 'ruby', accent: '#F26D7D', glow: true, holographic: true },
 ];
 
 export function formatDurationHoursMinutes(totalSeconds: number | null | undefined): string {

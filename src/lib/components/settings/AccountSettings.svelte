@@ -630,7 +630,7 @@
             totalMusicSeconds={identity?.totalMusicSeconds ?? 0}
             showActivityBadges={true}
             ignoreVisibility={true}
-            variant="compact"
+            size={18}
           />
           {#if !badgesVisible}
             <span class="veil-badges-hidden-pill">Diğer kullanıcılardan gizli</span>
@@ -641,19 +641,9 @@
           · Müzik: {formatDurationHoursMinutes(musicBadgeProgress.totalSeconds)}
         </span>
       </div>
-      {#if gameBadgeProgress.current || musicBadgeProgress.current}
-        <ActivityBadges
-          totalGameSeconds={identity?.totalGameSeconds ?? 0}
-          totalMusicSeconds={identity?.totalMusicSeconds ?? 0}
-          showActivityBadges={true}
-          ignoreVisibility={true}
-          variant="profile"
-        />
-      {:else}
-        <div class="veil-badges-empty">
-          Henüz açık rozet yok — ilk kademe (5 saat):
-          Oyun {formatDurationHoursMinutes(gameBadgeProgress.remainingSeconds)} ·
-          Müzik {formatDurationHoursMinutes(musicBadgeProgress.remainingSeconds)} kaldı.
+      {#if !gameBadgeProgress.current && !musicBadgeProgress.current}
+        <div class="veil-badges-totals">
+          İlk kademe (5 sa): Oyun {formatDurationHoursMinutes(gameBadgeProgress.remainingSeconds)} · Müzik {formatDurationHoursMinutes(musicBadgeProgress.remainingSeconds)} kaldı
         </div>
       {/if}
     </div>
@@ -1129,13 +1119,5 @@
   .veil-badges-totals {
     font-size: 11.5px;
     color: var(--veil-text-muted);
-  }
-  .veil-badges-empty {
-    font-size: 12px;
-    color: var(--veil-text-muted);
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: color-mix(in srgb, var(--veil-bg-elevated) 60%, transparent);
-    border: 1px dashed var(--veil-border-subtle);
   }
 </style>

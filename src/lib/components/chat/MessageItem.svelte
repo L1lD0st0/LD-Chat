@@ -925,7 +925,7 @@
           totalMusicSeconds={resolvedAuthorBadges.music}
           showActivityBadges={resolvedAuthorBadges.show}
           isBot={resolvedAuthorBadges.isBot}
-          variant="compact"
+          size={17}
         />
         {#if isBotAuthor}
           <span class="veil-bot-badge" title="Bot hesabı">BOT</span>

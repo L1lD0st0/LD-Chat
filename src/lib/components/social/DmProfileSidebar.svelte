@@ -27,7 +27,6 @@
   import ActivityCover from './ActivityCover.svelte';
   import ProfileActivityShowcase, { hasActivityContent } from './ProfileActivityShowcase.svelte';
   import ActivityBadges from '../ui/ActivityBadges.svelte';
-  import { getVisibleActivityBadges } from '$lib/utils/activityBadges';
 
   let { dmChannel }: { dmChannel: Channel } = $props();
 
@@ -74,14 +73,6 @@
       show: fullProfile?.showActivityBadges ?? peerFriend?.showActivityBadges ?? true,
     };
   });
-  const peerBadgeVisibility = $derived(
-    getVisibleActivityBadges({
-      totalGameSeconds: peerBadges.game,
-      totalMusicSeconds: peerBadges.music,
-      showActivityBadges: peerBadges.show,
-      isBot: false,
-    })
-  );
   const peerLiveSummary = $derived(targetUserId ? ($peerActivitySummaries.get(targetUserId) ?? null) : null);
   const shownActivitySummary = $derived(
     hasActivityContent(peerLiveSummary) ? peerLiveSummary : activitySummary,
@@ -314,7 +305,7 @@
           totalGameSeconds={peerBadges.game}
           totalMusicSeconds={peerBadges.music}
           showActivityBadges={peerBadges.show}
-          variant="compact"
+          size={18}
         />
       </div>
       {#if username}
@@ -327,18 +318,6 @@
 
     <!-- Details card -->
     <div class="veil-dmp-card">
-      {#if peerBadgeVisibility.visible && peerBadgeVisibility.hasAny}
-        <div class="veil-dmp-section">
-          <div class="veil-dmp-label">AKTİVİTE ROZETLERİ</div>
-          <ActivityBadges
-            totalGameSeconds={peerBadges.game}
-            totalMusicSeconds={peerBadges.music}
-            showActivityBadges={peerBadges.show}
-            variant="profile"
-          />
-        </div>
-        <div class="veil-dmp-divider"></div>
-      {/if}
       {#if bio}
         <div class="veil-dmp-section">
           <div class="veil-dmp-label">HAKKIMDA</div>
