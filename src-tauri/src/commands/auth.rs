@@ -2528,8 +2528,6 @@ pub async fn bind_control_plane_handles(
         }
     }
 
-    let network = network_arc.read().await;
-
     let avatar_opt: Option<String> = if remote_row_exists {
         remote_avatar
     } else {
@@ -2543,8 +2541,9 @@ pub async fn bind_control_plane_handles(
     let bio_opt: Option<String> = remote_bio.or(local_bio);
     let status_opt: Option<String> = remote_status.or(local_custom_status);
 
+    let api_snap = network_arc.read().await.api_snapshot();
     let _ = upsert_remote_user_resilient(
-        &network.api,
+        &api_snap,
         &target_user_id,
         &identity.username,
         &identity.display_name,
@@ -2555,37 +2554,61 @@ pub async fn bind_control_plane_handles(
     )
     .await;
 
-    let _ = network
-        .api
-        .upsert(
-            "devices",
-            &serde_json::json!({
-                "id": identity.device_id.to_string(),
-                "user_id": target_user_id_str,
-                "public_key": identity.identity_key_public,
-                "signing_public_key": identity.signing_key_public,
-                "name": host_name(),
-            }),
-            "id",
-        )
-        .await;
+    let device_payload = serde_json::json!({
+        "id": identity.device_id.to_string(),
+        "user_id": target_user_id_str,
+        "public_key": identity.identity_key_public,
+        "signing_public_key": identity.signing_key_public,
+        "name": host_name(),
+    });
+    let dev_res = api_snap.upsert("devices", &device_payload, "id").await;
+    if matches!(dev_res, Err(VeilError::Unauthenticated | VeilError::PermissionDenied)) {
+        let refreshed = matches!(
+            refresh_session_shared(
+                Some(identity.id),
+                &db_arc,
+                &network_arc,
+                &supabase_refresh_token_arc,
+                true,
+            )
+            .await,
+            RefreshOutcome::Refreshed(_) | RefreshOutcome::AlreadyRefreshed
+        );
+        if refreshed {
+            let api_fresh = network_arc.read().await.api_snapshot();
+            let _ = api_fresh.upsert("devices", &device_payload, "id").await;
+        }
+    }
 
     let now_iso = chrono::Utc::now().to_rfc3339();
-    let _ = network
-        .api
-        .upsert(
-            "presence",
-            &serde_json::json!({
-                "user_id": target_user_id_str,
-                "status": "online",
-                "heartbeat_at": now_iso,
-                "last_seen": now_iso,
-            }),
-            "user_id",
-        )
-        .await;
+    let pres_payload = serde_json::json!({
+        "user_id": target_user_id_str,
+        "status": "online",
+        "heartbeat_at": now_iso,
+        "last_seen": now_iso,
+    });
+    let pres_api = network_arc.read().await.api_snapshot();
+    let pres_res = pres_api.upsert("presence", &pres_payload, "user_id").await;
+    if matches!(pres_res, Err(VeilError::Unauthenticated | VeilError::PermissionDenied)) {
+        let refreshed = matches!(
+            refresh_session_shared(
+                Some(identity.id),
+                &db_arc,
+                &network_arc,
+                &supabase_refresh_token_arc,
+                true,
+            )
+            .await,
+            RefreshOutcome::Refreshed(_) | RefreshOutcome::AlreadyRefreshed
+        );
+        if refreshed {
+            let api_fresh = network_arc.read().await.api_snapshot();
+            let _ = api_fresh.upsert("presence", &pres_payload, "user_id").await;
+        }
+    }
 
-    network.realtime.broadcast(serde_json::json!({
+    let realtime = network_arc.read().await.realtime.clone();
+    realtime.broadcast(serde_json::json!({
         "type": "presence",
         "user_id": target_user_id_str,
         "status": "online",

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { get } from 'svelte/store';
 
 vi.mock('$lib/stores/media', () => ({
   mediaStore: {
@@ -8,6 +9,22 @@ vi.mock('$lib/stores/media', () => ({
     },
   },
 }));
+
+const updaterUtilsMock = vi.hoisted(() => ({
+  checkAvailableUpdate: vi.fn(async () => null),
+  downloadAndApplyUpdate: vi.fn(async () => undefined),
+  restartApplication: vi.fn(async () => undefined),
+  closeCachedUpdate: vi.fn(async () => undefined),
+  UpdateCheckError: class extends Error {
+    kind: string;
+    constructor(message: string, kind = 'unknown') {
+      super(message);
+      this.kind = kind;
+    }
+  },
+}));
+
+vi.mock('$lib/utils/updater', () => updaterUtilsMock);
 
 import { toastStore } from '$lib/stores/notifications';
 import {
@@ -84,6 +101,34 @@ describe('updaterStore pending update verification', () => {
       const [msg, duration, action] = warnSpy.mock.calls[0];
       expect(msg).toContain('Güncelleme uygulanamadı');
       expect(duration).toBe(12000);
+      expect(action?.label).toBe('Manuel İndir');
+    } finally {
+      warnSpy.mockRestore();
+      mock.restore();
+    }
+  });
+
+  it('surfaces error banner and manual-download toast instead of silently failing when install fails', async () => {
+    const warnSpy = vi.spyOn(toastStore, 'warn').mockImplementation(() => '');
+    const mock = installMockStorage();
+    updaterUtilsMock.checkAvailableUpdate.mockResolvedValueOnce({
+      version: '1.2.13',
+      currentVersion: '1.2.12',
+      body: 'Fix',
+    } as never);
+    updaterUtilsMock.downloadAndApplyUpdate.mockRejectedValueOnce(new Error('signature mismatch'));
+
+    try {
+      await updaterStore.checkForUpdates(true, false);
+      await updaterStore.startInstall();
+
+      const st = get(updaterStore);
+      expect(st.status).toBe('error');
+      expect(st.isBannerVisible).toBe(true);
+      expect(mock.store.has(PENDING_UPDATE_KEY)).toBe(false);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const [msg, , action] = warnSpy.mock.calls[0];
+      expect(msg).toContain('signature mismatch');
       expect(action?.label).toBe('Manuel İndir');
     } finally {
       warnSpy.mockRestore();

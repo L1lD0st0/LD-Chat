@@ -803,6 +803,25 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
+  !if "${INSTALLMODE}" == "currentUser"
+    StrCpy $R9 ""
+    ${If} ${FileExists} "$PROGRAMFILES64\${PRODUCTNAME}\${MAINBINARYNAME}.exe"
+      StrCpy $R9 "$PROGRAMFILES64\${PRODUCTNAME}\${MAINBINARYNAME}.exe"
+    ${ElseIf} ${FileExists} "$PROGRAMFILES\${PRODUCTNAME}\${MAINBINARYNAME}.exe"
+      StrCpy $R9 "$PROGRAMFILES\${PRODUCTNAME}\${MAINBINARYNAME}.exe"
+    ${EndIf}
+    ${If} $R9 != ""
+      WriteRegStr HKCU "Software\${PRODUCTNAME}" "LegacyMsiConflict" "$R9"
+      ${IfNot} ${Silent}
+      ${AndIf} $UpdateMode <> 1
+      ${AndIf} $PassiveMode <> 1
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Program Files altinda eski bir ${PRODUCTNAME} (.msi) kurulumu bulundu ($R9). Otomatik guncellemelerin cakismamasi icin Windows Uygulamalar menusunden eski surumu kaldirmaniz onerilir."
+      ${EndIf}
+    ${Else}
+      DeleteRegValue HKCU "Software\${PRODUCTNAME}" "LegacyMsiConflict"
+    ${EndIf}
+  !endif
+
   !insertmacro LDChatCheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Copy main executable

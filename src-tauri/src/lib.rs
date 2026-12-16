@@ -655,6 +655,7 @@ pub fn run() {
             privacy_tools::scan_urlhaus,
             privacy_tools::fetch_link_preview,
             privacy_tools::probe_local_port,
+            settings::check_legacy_msi_conflict,
             translate::translate_text,
             media_cards::fetch_media_card,
         ])

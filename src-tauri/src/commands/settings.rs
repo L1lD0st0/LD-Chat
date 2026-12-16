@@ -241,6 +241,49 @@ pub(crate) fn sync_windows_autostart_path() {
 #[cfg(not(all(target_os = "windows", not(debug_assertions))))]
 pub(crate) fn sync_windows_autostart_path() {}
 
+pub(crate) fn detect_legacy_msi_conflict(
+    current_exe: &str,
+    program_files_exe: Option<&str>,
+    program_files_x86_exe: Option<&str>,
+    local_appdata_exe_exists: bool,
+) -> Option<String> {
+    let cur = current_exe.replace('/', "\\").to_ascii_lowercase();
+    let running_from_program_files = cur.contains("\\program files\\") || cur.contains("\\program files (x86)\\");
+    if running_from_program_files {
+        if local_appdata_exe_exists {
+            return Some(current_exe.to_string());
+        }
+        return None;
+    }
+    program_files_exe
+        .or(program_files_x86_exe)
+        .map(str::to_string)
+}
+
+#[tauri::command]
+pub async fn check_legacy_msi_conflict() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe().ok()?.to_string_lossy().to_string();
+        let pf64 = std::env::var_os("ProgramFiles")
+            .map(|p| std::path::PathBuf::from(p).join("LD Chat").join("ld-chat.exe"))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string());
+        let pf86 = std::env::var_os("ProgramFiles(x86)")
+            .map(|p| std::path::PathBuf::from(p).join("LD Chat").join("ld-chat.exe"))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().to_string());
+        let local_exists = std::env::var_os("LOCALAPPDATA")
+            .map(|p| std::path::PathBuf::from(p).join("LD Chat").join("ld-chat.exe").exists())
+            .unwrap_or(false);
+        detect_legacy_msi_conflict(&exe, pf64.as_deref(), pf86.as_deref(), local_exists)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn windows_autostart_is_enabled() -> bool {
     use std::os::windows::process::CommandExt;
@@ -488,7 +531,7 @@ pub async fn clear_local_data(
 
 #[cfg(test)]
 mod tests {
-    use super::autostart_path_matches;
+    use super::{autostart_path_matches, detect_legacy_msi_conflict};
 
     #[test]
     fn autostart_path_matches_normalizes_quotes_case_and_detects_msi_vs_nsis() {
@@ -505,5 +548,36 @@ mod tests {
             r"C:\Users\Alice\AppData\Local\LD Chat\ld-chat.exe"
         ));
         assert!(!autostart_path_matches("", r"C:\LD Chat\ld-chat.exe"));
+    }
+
+    #[test]
+    fn detects_legacy_program_files_msi_conflict() {
+        assert_eq!(
+            detect_legacy_msi_conflict(
+                r"C:\Users\Alice\AppData\Local\LD Chat\ld-chat.exe",
+                Some(r"C:\Program Files\LD Chat\ld-chat.exe"),
+                None,
+                true,
+            ),
+            Some(r"C:\Program Files\LD Chat\ld-chat.exe".to_string())
+        );
+        assert_eq!(
+            detect_legacy_msi_conflict(
+                r"C:\Program Files\LD Chat\ld-chat.exe",
+                Some(r"C:\Program Files\LD Chat\ld-chat.exe"),
+                None,
+                true,
+            ),
+            Some(r"C:\Program Files\LD Chat\ld-chat.exe".to_string())
+        );
+        assert_eq!(
+            detect_legacy_msi_conflict(
+                r"C:\Users\Alice\AppData\Local\LD Chat\ld-chat.exe",
+                None,
+                None,
+                true,
+            ),
+            None
+        );
     }
 }

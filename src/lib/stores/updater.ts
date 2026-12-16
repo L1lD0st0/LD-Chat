@@ -216,9 +216,21 @@ function createUpdaterStore() {
         ...s,
         status: 'error',
         errorMessage: message || 'Güncelleme indirilemedi.',
-        isBannerVisible: false,
+        isBannerVisible: true,
         isModalOpen: false,
       }));
+      toastStore.warn(
+        message
+          ? `Güncelleme kurulamadı: ${message}`
+          : 'Güncelleme indirilemedi veya kurulamadı. Manuel olarak indirip kurabilirsin.',
+        12000,
+        {
+          label: 'Manuel İndir',
+          onClick: () => {
+            void openExternalUrl(MANUAL_DOWNLOAD_URL);
+          },
+        },
+      );
     }
   }
 
@@ -261,6 +273,19 @@ function createUpdaterStore() {
       if (!pendingUpdateVerified) {
         pendingUpdateVerified = true;
         await this.verifyPendingUpdate(version);
+        if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+          void import('@tauri-apps/api/core')
+            .then(({ invoke }) => invoke<string | null>('check_legacy_msi_conflict'))
+            .then((conflictPath) => {
+              if (conflictPath) {
+                toastStore.warn(
+                  `Program Files altında eski bir kurulum tespit edildi (${conflictPath}). Güncellemelerin sağlıklı uygulanması için Windows Ayarları → Uygulamalar’dan eski LD Chat sürümünü kaldırın.`,
+                  15000,
+                );
+              }
+            })
+            .catch(() => {});
+        }
       }
     },
 

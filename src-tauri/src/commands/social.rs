@@ -180,6 +180,143 @@ async fn select_with_auth_retry<T: for<'de> Deserialize<'de>>(
     super::auth::select_authenticated(state, table, filter, order, limit).await
 }
 
+pub(crate) fn should_retry_auth_error(err: &VeilError) -> bool {
+    matches!(err, VeilError::Unauthenticated | VeilError::PermissionDenied)
+}
+
+async fn upsert_with_auth_retry<T: Serialize>(
+    state: &AppState,
+    table: &str,
+    row: &T,
+    on_conflict: &str,
+) -> VeilResult<()> {
+    super::auth::ensure_supabase_session(state).await;
+    let first = {
+        let api = state.network.read().await.api_snapshot();
+        api.upsert(table, row, on_conflict).await
+    };
+    match first {
+        Err(ref e) if should_retry_auth_error(e) => {
+            if super::auth::force_refresh_supabase_session(state).await {
+                let api = state.network.read().await.api_snapshot();
+                api.upsert(table, row, on_conflict).await
+            } else {
+                first
+            }
+        }
+        other => other,
+    }
+}
+
+async fn rpc_void_with_auth_retry(
+    state: &AppState,
+    fn_name: &str,
+    payload: &serde_json::Value,
+) -> VeilResult<()> {
+    super::auth::ensure_supabase_session(state).await;
+    let first = {
+        let api = state.network.read().await.api_snapshot();
+        api.rpc_void(fn_name, payload).await
+    };
+    match first {
+        Err(ref e) if should_retry_auth_error(e) => {
+            if super::auth::force_refresh_supabase_session(state).await {
+                let api = state.network.read().await.api_snapshot();
+                api.rpc_void(fn_name, payload).await
+            } else {
+                first
+            }
+        }
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DmOpenPlan {
+    UseLocal(Uuid),
+    AdoptRemote(Uuid),
+    RepairLocalRemote(Uuid),
+    CreateNew,
+}
+
+pub(crate) fn plan_dm_open(
+    local_cid: Option<Uuid>,
+    remote_lookup: Result<Option<Uuid>, &str>,
+) -> Result<DmOpenPlan, String> {
+    match remote_lookup {
+        Ok(Some(remote)) => {
+            if local_cid == Some(remote) {
+                Ok(DmOpenPlan::UseLocal(remote))
+            } else {
+                Ok(DmOpenPlan::AdoptRemote(remote))
+            }
+        }
+        Ok(None) => match local_cid {
+            Some(local) => Ok(DmOpenPlan::RepairLocalRemote(local)),
+            None => Ok(DmOpenPlan::CreateNew),
+        },
+        Err(err) => match local_cid {
+            Some(local) => Ok(DmOpenPlan::UseLocal(local)),
+            None => Err(err.to_string()),
+        },
+    }
+}
+
+async fn find_remote_direct_dm(
+    state: &AppState,
+    my_id: &Uuid,
+    peer_id: &Uuid,
+) -> VeilResult<Option<Uuid>> {
+    let my_cm_filter = format!("user_id=eq.{}", my_id);
+    let my_memberships =
+        select_with_auth_retry::<serde_json::Value>(state, "channel_members", &my_cm_filter, None, Some(200))
+            .await?;
+    let mut my_cids: Vec<String> = my_memberships
+        .iter()
+        .filter_map(|m| m.get("channel_id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    my_cids.sort();
+    my_cids.dedup();
+    if my_cids.is_empty() {
+        return Ok(None);
+    }
+
+    let peer_cm_filter = format!("user_id=eq.{}&channel_id=in.({})", peer_id, my_cids.join(","));
+    let peer_memberships =
+        select_with_auth_retry::<serde_json::Value>(state, "channel_members", &peer_cm_filter, None, Some(100))
+            .await?;
+    let mut shared_cids: Vec<String> = peer_memberships
+        .iter()
+        .filter_map(|m| m.get("channel_id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    shared_cids.sort();
+    shared_cids.dedup();
+    if shared_cids.is_empty() {
+        return Ok(None);
+    }
+
+    let ch_filter = format!(
+        "id=in.({})&space_id=is.null&channel_type=in.(dm,direct_message)",
+        shared_cids.join(",")
+    );
+    let dm_channels = select_with_auth_retry::<serde_json::Value>(
+        state,
+        "channels",
+        &ch_filter,
+        Some("created_at.asc"),
+        Some(10),
+    )
+    .await?;
+    for ch in dm_channels {
+        if let Some(cid_str) = ch.get("id").and_then(|v| v.as_str()) {
+            if let Ok(cid) = Uuid::parse_str(cid_str) {
+                return Ok(Some(cid));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Authoritative remote profile lookup against Supabase `public.users`.
 /// Returns `Ok(None)` ONLY when Supabase is unconfigured or every lookup strategy
 /// succeeded with zero matching rows; auth/transport/RLS errors ALWAYS propagate
@@ -1101,9 +1238,8 @@ async fn resolve_peer_name(state: &AppState, peer_id: &Uuid) -> String {
 
     // Try fetching remotely from Supabase
     if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
         let filter = format!("id=eq.{}&select=id,username,display_name,avatar_hash", peer_id);
-        if let Ok(users) = network.api.select::<serde_json::Value>("users", &filter, None, Some(1)).await {
+        if let Ok(users) = select_with_auth_retry::<serde_json::Value>(state, "users", &filter, None, Some(1)).await {
             if let Some(u) = users.first() {
                 let disp = u.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
                 let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
@@ -1113,7 +1249,7 @@ async fn resolve_peer_name(state: &AppState, peer_id: &Uuid) -> String {
                 let dev_filter = format!("user_id=eq.{}&select=public_key,signing_public_key", peer_id);
                 let mut dh_pk: Option<String> = None;
                 let mut sig_pk: Option<String> = None;
-                if let Ok(devs) = network.api.select::<serde_json::Value>("devices", &dev_filter, Some("created_at.desc"), Some(1)).await {
+                if let Ok(devs) = select_with_auth_retry::<serde_json::Value>(state, "devices", &dev_filter, Some("created_at.desc"), Some(1)).await {
                     if let Some(d) = devs.first() {
                         dh_pk = d.get("public_key").and_then(|v| v.as_str()).map(str::to_string);
                         sig_pk = d.get("signing_public_key").and_then(|v| v.as_str()).map(str::to_string);
@@ -1158,36 +1294,32 @@ async fn ensure_remote_dm_channel(
     if !config::configured("VEILANON_SUPABASE_URL") {
         return;
     }
-    super::auth::ensure_supabase_session(state).await;
-    let network = state.network.read().await;
-    if let Err(err) = network
-        .api
-        .upsert(
-            "channels",
-            &serde_json::json!({
-                "id": channel_id.to_string(),
-                "name": name,
-                "channel_type": "dm",
-                "position": position,
-                "is_e2ee": true,
-            }),
-            "id",
-        )
-        .await
+    if let Err(err) = upsert_with_auth_retry(
+        state,
+        "channels",
+        &serde_json::json!({
+            "id": channel_id.to_string(),
+            "name": name,
+            "channel_type": "dm",
+            "position": position,
+            "is_e2ee": true,
+        }),
+        "id",
+    )
+    .await
     {
         warn!("DM channel repair failed for {}: {}", channel_id, err);
     }
-    if let Err(err) = network
-        .api
-        .rpc_void(
-            "create_dm_channel",
-            &serde_json::json!({
-                "p_channel_id": channel_id.to_string(),
-                "p_peer_user_id": peer_id.to_string(),
-                "p_caller_user_id": state.get_or_restore_identity().await.map(|i| i.id.to_string()).unwrap_or_default(),
-            }),
-        )
-        .await
+    if let Err(err) = rpc_void_with_auth_retry(
+        state,
+        "create_dm_channel",
+        &serde_json::json!({
+            "p_channel_id": channel_id.to_string(),
+            "p_peer_user_id": peer_id.to_string(),
+            "p_caller_user_id": state.get_or_restore_identity().await.map(|i| i.id.to_string()).unwrap_or_default(),
+        }),
+    )
+    .await
     {
         warn!("DM membership repair failed for {}: {}", channel_id, err);
     }
@@ -1221,13 +1353,11 @@ async fn dm_open_inner(
     drop(db);
 
     if !is_friend && config::configured("VEILANON_SUPABASE_URL") {
-        super::auth::ensure_supabase_session(state).await;
         let blk_filter = format!(
             "or=(and(user_id.eq.{},friend_id.eq.{}),and(user_id.eq.{},friend_id.eq.{}))&status=eq.blocked&select=user_id",
             identity.id, peer_id, peer_id, identity.id
         );
-        let network = state.network.read().await;
-        if let Ok(blk_rows) = network.api.select::<serde_json::Value>("friendships", &blk_filter, None, Some(1)).await {
+        if let Ok(blk_rows) = select_with_auth_retry::<serde_json::Value>(state, "friendships", &blk_filter, None, Some(1)).await {
             if !blk_rows.is_empty() {
                 return Err(VeilError::InvalidInput("Engellenen kullanıcılarla direkt mesaj başlatılamaz.".into()));
             }
@@ -1245,10 +1375,8 @@ async fn dm_open_inner(
 
         let mut target_dm_privacy = "everyone".to_string();
         if config::configured("VEILANON_SUPABASE_URL") {
-            super::auth::ensure_supabase_session(state).await;
-            let network = state.network.read().await;
             let filter = format!("id=eq.{}&select=dm_privacy", peer_id);
-            if let Ok(rows) = network.api.select::<serde_json::Value>("users", &filter, None, Some(1)).await {
+            if let Ok(rows) = select_with_auth_retry::<serde_json::Value>(state, "users", &filter, None, Some(1)).await {
                 if let Some(first) = rows.first() {
                     if let Some(priv_val) = first.get("dm_privacy").and_then(|v| v.as_str()) {
                         target_dm_privacy = priv_val.to_string();
@@ -1281,23 +1409,21 @@ async fn dm_open_inner(
     // this, opening a DM from a member/friend list could only fall back to
     // "Direkt Mesaj" because dm_open never fetched the remote users row.
     if config::configured("VEILANON_SUPABASE_URL") {
-        super::auth::ensure_supabase_session(state).await;
         let filter_full = format!(
             "id=eq.{}&select=username,display_name,avatar_hash,banner_hash,bio,custom_status,profile_gradient",
             peer_id
         );
-        let row = {
-            let network = state.network.read().await;
-            match network.api.select::<serde_json::Value>("users", &filter_full, None, Some(1)).await {
-                Ok(rows) => rows.into_iter().next(),
-                Err(_) => {
-                    let filter_fallback = format!(
-                        "id=eq.{}&select=username,display_name,avatar_hash,banner_hash,bio,custom_status",
-                        peer_id
-                    );
-                    network.api.select::<serde_json::Value>("users", &filter_fallback, None, Some(1)).await.ok()
-                        .and_then(|rows| rows.into_iter().next())
-                }
+        let row = match select_with_auth_retry::<serde_json::Value>(state, "users", &filter_full, None, Some(1)).await {
+            Ok(rows) => rows.into_iter().next(),
+            Err(_) => {
+                let filter_fallback = format!(
+                    "id=eq.{}&select=username,display_name,avatar_hash,banner_hash,bio,custom_status",
+                    peer_id
+                );
+                select_with_auth_retry::<serde_json::Value>(state, "users", &filter_fallback, None, Some(1))
+                    .await
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
             }
         };
         if let Some(row) = row {
@@ -1321,82 +1447,61 @@ async fn dm_open_inner(
 
     let peer_name = resolve_peer_name(state, &peer_id).await;
 
-    // 1. Existing strictly 1:1 DM channel in local SQLite (never matches a group_dm).
-    {
+    let local_row = {
         let db = state.db.read().await;
-        if let Some(row) = find_direct_dm_local(&db, &identity.id, &peer_id)? {
+        find_direct_dm_local(&db, &identity.id, &peer_id)?
+    };
+    let local_cid = local_row.as_ref().map(|r| r.id);
+
+    let plan = if config::configured("VEILANON_SUPABASE_URL") {
+        let remote_res = find_remote_direct_dm(state, &identity.id, &peer_id).await;
+        let err_str = remote_res.as_ref().err().map(|e| e.to_string());
+        let lookup = match remote_res {
+            Ok(v) => Ok(v),
+            Err(_) => Err(err_str.as_deref().unwrap_or("DM lookup failed")),
+        };
+        plan_dm_open(local_cid, lookup)
+    } else {
+        match local_cid {
+            Some(cid) => Ok(DmOpenPlan::UseLocal(cid)),
+            None => Ok(DmOpenPlan::CreateNew),
+        }
+    };
+
+    let plan = plan.map_err(map_fetch_error)?;
+
+    match plan {
+        DmOpenPlan::UseLocal(_) | DmOpenPlan::RepairLocalRemote(_) => {
+            let row = local_row.ok_or_else(|| VeilError::InvalidInput("DM channel missing locally".into()))?;
             let mut info = to_channel_info(&row);
             info.channel_type = "dm".into();
             info.is_e2ee = true;
-            info.name = peer_name;
+            info.name = peer_name.clone();
             info.peer_id = Some(peer_id.to_string());
-            let profile = db.get_profile_by_id(&peer_id).ok().flatten();
-            info.avatar_hash = profile.as_ref().and_then(|p| p.2.clone());
-            info.online_status = profile.map(|p| p.4);
-            drop(db);
-            ensure_remote_dm_channel(state, info.id.parse().unwrap_or_default(), peer_id, &info.name, info.position).await;
-            return Ok(info);
-        }
-    }
-
-    // 2. Existing strictly 1:1 DM channel in Supabase (filtered by space_id IS NULL and channel_type IN ('dm','direct_message')).
-    if config::configured("VEILANON_SUPABASE_URL") {
-        super::auth::ensure_supabase_session(state).await;
-        let matched_remote_cid: Option<Uuid> = {
-            let network = state.network.read().await;
-            let my_cm_filter = format!("user_id=eq.{}", identity.id);
-            let mut found = None;
-            if let Ok(my_memberships) = network.api.select::<serde_json::Value>("channel_members", &my_cm_filter, None, Some(200)).await {
-                let mut my_cids: Vec<String> = my_memberships
-                    .iter()
-                    .filter_map(|m| m.get("channel_id").and_then(|v| v.as_str()).map(str::to_string))
-                    .collect();
-                my_cids.sort();
-                my_cids.dedup();
-                if !my_cids.is_empty() {
-                    let peer_cm_filter = format!("user_id=eq.{}&channel_id=in.({})", peer_id, my_cids.join(","));
-                    if let Ok(peer_memberships) = network.api.select::<serde_json::Value>("channel_members", &peer_cm_filter, None, Some(100)).await {
-                        let mut shared_cids: Vec<String> = peer_memberships
-                            .iter()
-                            .filter_map(|m| m.get("channel_id").and_then(|v| v.as_str()).map(str::to_string))
-                            .collect();
-                        shared_cids.sort();
-                        shared_cids.dedup();
-                        if !shared_cids.is_empty() {
-                            // Strictly verify channel_type is 1:1 DM, never group_dm or space channel!
-                            let ch_filter = format!(
-                                "id=in.({})&space_id=is.null&channel_type=in.(dm,direct_message)",
-                                shared_cids.join(",")
-                            );
-                            if let Ok(dm_channels) = network.api.select::<serde_json::Value>("channels", &ch_filter, None, Some(10)).await {
-                                for ch in dm_channels {
-                                    if let Some(cid_str) = ch.get("id").and_then(|v| v.as_str()) {
-                                        if let Ok(cid) = Uuid::parse_str(cid_str) {
-                                            found = Some(cid);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            {
+                let db = state.db.read().await;
+                let profile = db.get_profile_by_id(&peer_id).ok().flatten();
+                info.avatar_hash = profile.as_ref().and_then(|p| p.2.clone());
+                info.online_status = profile.map(|p| p.4);
             }
-            found
-        };
-
-        if let Some(matched_cid) = matched_remote_cid {
-            let db = state.db.read().await;
-            // Mirror the REAL remote channel id locally and bind the pair key —
-            // never a fresh UUID, so both clients converge on one channel.
-            let row = db.adopt_remote_direct_dm(&matched_cid, &identity.id, &peer_id, &peer_name)?;
-            let profile = db.get_profile_by_id(&peer_id).ok().flatten();
-            let avatar_hash = profile.as_ref().and_then(|p| p.2.clone());
-            let online_status = profile.map(|p| p.4);
-            drop(db);
+            if matches!(plan, DmOpenPlan::RepairLocalRemote(_)) {
+                ensure_remote_dm_channel(state, row.id, peer_id, &info.name, info.position).await;
+            }
+            Ok(info)
+        }
+        DmOpenPlan::AdoptRemote(matched_cid) => {
+            let (row, avatar_hash, online_status) = {
+                let db = state.db.read().await;
+                // Re-point any forked local pair to the canonical remote channel id.
+                let row = db.adopt_remote_direct_dm(&matched_cid, &identity.id, &peer_id, &peer_name)?;
+                let profile = db.get_profile_by_id(&peer_id).ok().flatten();
+                let avatar_hash = profile.as_ref().and_then(|p| p.2.clone());
+                let online_status = profile.map(|p| p.4);
+                (row, avatar_hash, online_status)
+            };
 
             let _ = state.app.emit("channels:changed", ());
-            return Ok(ChannelInfo {
+            Ok(ChannelInfo {
                 id: matched_cid.to_string(),
                 space_id: None,
                 name: peer_name,
@@ -1416,103 +1521,103 @@ async fn dm_open_inner(
                 peer_id: Some(peer_id.to_string()),
                 online_status,
                 permission_overrides: Vec::new(),
-            });
+            })
+        }
+        DmOpenPlan::CreateNew => {
+            // Create ONE canonical 1:1 DM channel for the pair locally and on Supabase.
+            let db_key = state.get_db_key().await;
+            let (channel_id, channel_position) = {
+                let db = state.db.read().await;
+                let row = db.create_direct_dm(&identity.id, &peer_id, &peer_name, db_key.as_ref())?;
+                (row.id, row.position)
+            };
+            let (avatar_hash, online_status) = {
+                let db = state.db.read().await;
+                let profile = db.get_profile_by_id(&peer_id).ok().flatten();
+                (
+                    profile.as_ref().and_then(|p| p.2.clone()),
+                    profile.map(|p| p.4),
+                )
+            };
+
+            if config::configured("VEILANON_SUPABASE_URL") {
+                if let Err(e) = upsert_with_auth_retry(
+                    state,
+                    "channels",
+                    &serde_json::json!({
+                        "id": channel_id.to_string(),
+                        "name": peer_name,
+                        "channel_type": "dm",
+                        "position": channel_position,
+                        "is_e2ee": true,
+                    }),
+                    "id",
+                )
+                .await
+                {
+                    warn!("DM channel sync to Supabase failed: {}", e);
+                }
+
+                if let Err(e) = rpc_void_with_auth_retry(
+                    state,
+                    "create_dm_channel",
+                    &serde_json::json!({
+                        "p_channel_id": channel_id.to_string(),
+                        "p_peer_user_id": peer_id.to_string(),
+                        "p_caller_user_id": identity.id.to_string(),
+                    }),
+                )
+                .await
+                {
+                    debug!("DM channel_members RPC failed ({}), falling back to direct upsert", e);
+                    let _ = upsert_with_auth_retry(
+                        state,
+                        "channel_members",
+                        &serde_json::json!({
+                            "channel_id": channel_id.to_string(),
+                            "user_id": identity.id.to_string(),
+                        }),
+                        "channel_id,user_id",
+                    )
+                    .await;
+                    let _ = upsert_with_auth_retry(
+                        state,
+                        "channel_members",
+                        &serde_json::json!({
+                            "channel_id": channel_id.to_string(),
+                            "user_id": peer_id.to_string(),
+                        }),
+                        "channel_id,user_id",
+                    )
+                    .await;
+                }
+            }
+
+            let _ = state.app.emit("channels:changed", ());
+            info!("DM channel opened");
+            Ok(ChannelInfo {
+                id: channel_id.to_string(),
+                space_id: None,
+                name: peer_name,
+                channel_type: "dm".into(),
+                position: channel_position,
+                is_nsfw: false,
+                is_e2ee: true,
+                unread_count: 0,
+                mentioned: false,
+                mention_count: 0,
+                last_message_id: None,
+                last_read_message_id: None,
+                last_read_at: 0,
+                topic: None,
+                slow_mode_seconds: 0,
+                avatar_hash,
+                peer_id: Some(peer_id.to_string()),
+                online_status,
+                permission_overrides: Vec::new(),
+            })
         }
     }
-
-    // 3. Create ONE canonical 1:1 DM channel for the pair (channel + both member
-    //    rows + `dm_pairs` key in a single local transaction, idempotent).
-    let db_key = state.get_db_key().await;
-    let (channel_id, channel_position) = {
-        let db = state.db.read().await;
-        let row = db.create_direct_dm(&identity.id, &peer_id, &peer_name, db_key.as_ref())?;
-        (row.id, row.position)
-    };
-    let (avatar_hash, online_status) = {
-        let db = state.db.read().await;
-        let profile = db.get_profile_by_id(&peer_id).ok().flatten();
-        (
-            profile.as_ref().and_then(|p| p.2.clone()),
-            profile.map(|p| p.4),
-        )
-    };
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        super::auth::ensure_supabase_session(state).await;
-        let network = state.network.read().await;
-        let ch_result = network
-            .api
-            .upsert(
-                "channels",
-                &serde_json::json!({
-                    "id": channel_id.to_string(),
-                    "name": peer_name,
-                    "channel_type": "dm",
-                    "position": channel_position,
-                    "is_e2ee": true,
-                }),
-                "id",
-            )
-            .await;
-        if let Err(e) = &ch_result {
-            warn!("DM channel sync to Supabase failed: {}", e);
-        }
-
-        let cm_result = network
-            .api
-            .rpc_void(
-                "create_dm_channel",
-                &serde_json::json!({
-                    "p_channel_id": channel_id.to_string(),
-                    "p_peer_user_id": peer_id.to_string(),
-                    "p_caller_user_id": identity.id.to_string(),
-                }),
-            )
-            .await;
-        if let Err(e) = &cm_result {
-            debug!("DM channel_members RPC failed ({}), falling back to direct upsert", e);
-            let _ = network.api.upsert(
-                "channel_members",
-                &serde_json::json!({
-                    "channel_id": channel_id.to_string(),
-                    "user_id": identity.id.to_string(),
-                }),
-                "channel_id,user_id",
-            ).await;
-            let _ = network.api.upsert(
-                "channel_members",
-                &serde_json::json!({
-                    "channel_id": channel_id.to_string(),
-                    "user_id": peer_id.to_string(),
-                }),
-                "channel_id,user_id",
-            ).await;
-        }
-    }
-
-    let _ = state.app.emit("channels:changed", ());
-    info!("DM channel opened");
-    Ok(ChannelInfo {
-        id: channel_id.to_string(),
-        space_id: None,
-        name: peer_name,
-        channel_type: "dm".into(),
-        position: channel_position,
-        is_nsfw: false,
-        is_e2ee: true,
-        unread_count: 0,
-        mentioned: false,
-        mention_count: 0,
-        last_message_id: None,
-        last_read_message_id: None,
-        last_read_at: 0,
-        topic: None,
-        slow_mode_seconds: 0,
-        avatar_hash,
-        peer_id: Some(peer_id.to_string()),
-        online_status,
-        permission_overrides: Vec::new(),
-    })
 }
 
 /// Open (or create) a 1:1 DM channel with a user. Idempotent: an existing
@@ -3108,6 +3213,73 @@ mod tests {
         assert_ne!(base, more_music);
         assert_ne!(base, more_games_cnt);
         assert_ne!(base, more_artists_cnt);
+    }
+
+    #[test]
+    fn dm_open_plan_rejects_new_uuid_on_remote_error_and_reconciles_forked_local() {
+        let canonical = Uuid::new_v4();
+        let forked = Uuid::new_v4();
+
+        // Remote error with no local DM -> MUST return Err (never mint a fresh UUID).
+        assert!(plan_dm_open(None, Err("401 Unauthorized")).is_err());
+
+        // Remote error when local exists -> keep existing offline DM.
+        assert_eq!(
+            plan_dm_open(Some(forked), Err("offline")),
+            Ok(DmOpenPlan::UseLocal(forked))
+        );
+
+        // Remote returns canonical DM while local holds forked UUID -> AdoptRemote(canonical).
+        assert_eq!(
+            plan_dm_open(Some(forked), Ok(Some(canonical))),
+            Ok(DmOpenPlan::AdoptRemote(canonical))
+        );
+
+        // Matching canonical local + remote -> UseLocal(canonical).
+        assert_eq!(
+            plan_dm_open(Some(canonical), Ok(Some(canonical))),
+            Ok(DmOpenPlan::UseLocal(canonical))
+        );
+
+        // Remote returns None and local missing -> safe to create new DM.
+        assert_eq!(plan_dm_open(None, Ok(None)), Ok(DmOpenPlan::CreateNew));
+    }
+
+    #[test]
+    fn adopt_remote_direct_dm_reconciles_forked_local_pair_to_canonical() {
+        let mut db_path = std::env::temp_dir();
+        db_path.push(format!("ldchat-dm-reconcile-{}.db", Uuid::new_v4()));
+        let db = crate::db::Database::open(&db_path).expect("open temp db");
+        db.run_migrations().expect("migrate temp db");
+        let me = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let canonical = Uuid::new_v4();
+
+        let forked_row = db
+            .create_direct_dm(&me, &peer, "Peer", None)
+            .expect("create forked dm");
+        assert_ne!(forked_row.id, canonical);
+
+        let adopted = db
+            .adopt_remote_direct_dm(&canonical, &me, &peer, "Peer")
+            .expect("adopt canonical dm");
+        assert_eq!(adopted.id, canonical);
+
+        let resolved = db
+            .find_direct_dm(&me, &peer)
+            .expect("find dm")
+            .expect("resolved dm row");
+        assert_eq!(resolved.id, canonical);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn auth_retry_predicate_detects_401_and_403_only() {
+        assert!(should_retry_auth_error(&VeilError::Unauthenticated));
+        assert!(should_retry_auth_error(&VeilError::PermissionDenied));
+        assert!(!should_retry_auth_error(&VeilError::Network("timeout".into())));
+        assert!(!should_retry_auth_error(&VeilError::InvalidInput("bad".into())));
     }
 }
 

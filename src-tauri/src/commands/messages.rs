@@ -4073,9 +4073,16 @@ pub(crate) async fn sync_messages_inner(
         drop(db);
 
         if !has_channel {
-            let api = state.network.read().await.api_snapshot();
             let ch_filter = format!("id=eq.{}", channel_uuid);
-            if let Ok(ch_rows) = api.select::<serde_json::Value>("channels", &ch_filter, None, Some(1)).await {
+            if let Ok(ch_rows) = super::auth::select_authenticated::<serde_json::Value>(
+                app,
+                "channels",
+                &ch_filter,
+                None,
+                Some(1),
+            )
+            .await
+            {
                 if let Some(ch) = ch_rows.first() {
                     let cname = ch.get("name").and_then(|v| v.as_str()).unwrap_or("Sohbet");
                     let ctype_str = ch.get("channel_type").and_then(|v| v.as_str()).unwrap_or("dm");
@@ -4119,7 +4126,15 @@ pub(crate) async fn sync_messages_inner(
             }
 
             let cm_filter = format!("channel_id=eq.{}", channel_uuid);
-            if let Ok(cm_rows) = api.select::<serde_json::Value>("channel_members", &cm_filter, None, Some(50)).await {
+            if let Ok(cm_rows) = super::auth::select_authenticated::<serde_json::Value>(
+                app,
+                "channel_members",
+                &cm_filter,
+                None,
+                Some(50),
+            )
+            .await
+            {
                 let db = state.db.read().await;
                 for m in cm_rows {
                     if let Some(uid_str) = m.get("user_id").and_then(|v| v.as_str()) {
@@ -4131,14 +4146,21 @@ pub(crate) async fn sync_messages_inner(
             }
 
             if let Some(identity) = state.get_or_restore_identity().await.as_ref() {
-                let _ = api.upsert(
-                    "channel_members",
-                    &serde_json::json!({
-                        "channel_id": channel_uuid.to_string(),
-                        "user_id": identity.id.to_string(),
-                    }),
-                    "channel_id,user_id",
-                ).await;
+                super::auth::ensure_supabase_session(app).await;
+                let member_row = serde_json::json!({
+                    "channel_id": channel_uuid.to_string(),
+                    "user_id": identity.id.to_string(),
+                });
+                let first = {
+                    let api = state.network.read().await.api_snapshot();
+                    api.upsert("channel_members", &member_row, "channel_id,user_id").await
+                };
+                if matches!(first, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+                    && super::auth::force_refresh_supabase_session(app).await
+                {
+                    let api = state.network.read().await.api_snapshot();
+                    let _ = api.upsert("channel_members", &member_row, "channel_id,user_id").await;
+                }
             }
         }
     }

@@ -828,16 +828,16 @@ pub(crate) async fn ensure_key_packages_published(state: &AppState) -> VeilResul
         ids.into_iter().collect()
     };
 
-    // 2. Fetch remote unused KeyPackages for current user.
+    // 2. Fetch remote unused KeyPackages for current user (with 401 refresh retry).
     let filter = format!("user_id=eq.{}&consumed=eq.false&select=id", identity.id);
-    let remote_rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("mls_key_packages", &filter, None, Some(50))
-            .await
-            .unwrap_or_default()
-    };
+    let remote_rows = super::auth::select_authenticated::<serde_json::Value>(
+        state,
+        "mls_key_packages",
+        &filter,
+        None,
+        Some(50),
+    )
+    .await?;
 
     let mut valid_remote_count = 0usize;
     let mut orphaned_remote_ids: Vec<String> = Vec::new();
@@ -854,13 +854,21 @@ pub(crate) async fn ensure_key_packages_published(state: &AppState) -> VeilResul
     // 3. Clean up orphaned remote unused KPs (e.g., after local DB wipe/reinstall)
     //    so peers never encrypt a Welcome to a KP whose private key is lost.
     if !orphaned_remote_ids.is_empty() {
-        let network = state.network.read().await;
         let del_filter = format!(
             "user_id=eq.{}&id=in.({})",
             identity.id,
             orphaned_remote_ids.join(",")
         );
-        let _ = network.api.delete("mls_key_packages", &del_filter).await;
+        let first_del = {
+            let api = state.network.read().await.api_snapshot();
+            api.delete("mls_key_packages", &del_filter).await
+        };
+        if matches!(first_del, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+            && super::auth::force_refresh_supabase_session(state).await
+        {
+            let api = state.network.read().await.api_snapshot();
+            let _ = api.delete("mls_key_packages", &del_filter).await;
+        }
         info!(
             "Cleaned up {} orphaned remote MLS KeyPackage(s)",
             orphaned_remote_ids.len()
@@ -893,21 +901,22 @@ pub(crate) async fn ensure_key_packages_published(state: &AppState) -> VeilResul
         // Persist encrypted private bundle locally FIRST before publishing public KP.
         store_local_key_package(state, &kp_id, &identity.id, &kp_b64, &signer_b64, storage).await?;
 
-        let insert_res = {
-            let network = state.network.read().await;
-            network
-                .api
-                .insert(
-                    "mls_key_packages",
-                    &serde_json::json!({
-                        "id": kp_id.to_string(),
-                        "user_id": identity.id.to_string(),
-                        "key_package": kp_b64,
-                        "consumed": false,
-                    }),
-                )
-                .await
+        let kp_payload = serde_json::json!({
+            "id": kp_id.to_string(),
+            "user_id": identity.id.to_string(),
+            "key_package": kp_b64,
+            "consumed": false,
+        });
+        let mut insert_res = {
+            let api = state.network.read().await.api_snapshot();
+            api.insert("mls_key_packages", &kp_payload).await
         };
+        if matches!(insert_res, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+            && super::auth::force_refresh_supabase_session(state).await
+        {
+            let api = state.network.read().await.api_snapshot();
+            insert_res = api.insert("mls_key_packages", &kp_payload).await;
+        }
 
         match insert_res {
             Ok(()) => {
