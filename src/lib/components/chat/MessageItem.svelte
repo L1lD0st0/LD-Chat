@@ -689,8 +689,7 @@
 
   async function openDm() {
     try {
-      const channel = await dmApi.open(message.senderId);
-      await spaceStore.loadDms();
+      const channel = await spaceStore.openDirectMessage(message.senderId);
       uiStore.navigateDm(channel.id);
     } catch {
       toastStore.error('DM kanalı açılamadı.');

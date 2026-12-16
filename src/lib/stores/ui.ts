@@ -1,11 +1,13 @@
 /**
  * UI state store — panels, modals, themes
  */
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 import { spaceStore } from './spaces';
 import { presenceApi } from '$lib/api/tauri';
 import { applyThemeTokensToDom, applyCustomCssNode } from '$lib/utils/theme-apply';
 import { sanitizeCss } from '$lib/utils/css-sanitizer';
+
+let navGen = 0;
 
 export type Theme = 'dark' | 'light' | 'system';
 export type Presence = 'online' | 'away' | 'dnd' | 'offline' | 'invisible';
@@ -610,6 +612,7 @@ function createUiStore() {
     },
 
     navigate(spaceId: string | null, channelId: string | null) {
+      navGen += 1;
       if (spaceId && channelId) {
         try {
           localStorage.setItem(`veil_last_channel_${spaceId}`, channelId);
@@ -624,18 +627,14 @@ function createUiStore() {
     },
 
     async navigateSpace(spaceId: string) {
+      const myGen = ++navGen;
       let targetChannelId: string | null = null;
       try {
         targetChannelId = localStorage.getItem(`veil_last_channel_${spaceId}`);
       } catch { /* ignored */ }
 
       // Synchronously pick existing channels if already loaded in memory to prevent <Home /> flash
-      let inMemoryChannels: any[] = [];
-      try {
-        const { get } = await import('svelte/store');
-        const spState = get(spaceStore);
-        inMemoryChannels = spState.channelsBySpace[spaceId] ?? [];
-      } catch { /* ignored */ }
+      const inMemoryChannels = get(spaceStore).channelsBySpace[spaceId] ?? [];
 
       if (!targetChannelId && inMemoryChannels.length > 0) {
         const defaultText = inMemoryChannels.find(c => c.channelType === 'text' && (c.name.toLowerCase() === 'genel' || c.name.toLowerCase() === 'general'))
@@ -652,6 +651,7 @@ function createUiStore() {
       }));
 
       const channels = await spaceStore.loadChannels(spaceId);
+      if (myGen !== navGen) return;
       if (channels && channels.length > 0) {
         if (!targetChannelId || !channels.some(c => c.id === targetChannelId)) {
           const defaultText = channels.find(c => c.channelType === 'text' && (c.name.toLowerCase() === 'genel' || c.name.toLowerCase() === 'general' || c.name.toLowerCase() === 'welcome' || c.name.toLowerCase() === 'hosgeldiniz'))
@@ -663,15 +663,21 @@ function createUiStore() {
               localStorage.setItem(`veil_last_channel_${spaceId}`, targetChannelId);
             } catch { /* ignored */ }
           }
-          update(s => ({
-            ...s,
-            activeChannelId: targetChannelId,
-          }));
+          update(s => {
+            if (myGen !== navGen || s.activeSpaceId !== spaceId || s.activeDmId !== null) {
+              return s;
+            }
+            return {
+              ...s,
+              activeChannelId: targetChannelId,
+            };
+          });
         }
       }
     },
 
     navigateDm(dmId: string) {
+      navGen += 1;
       update(s => ({
         ...s,
         activeSpaceId: null,

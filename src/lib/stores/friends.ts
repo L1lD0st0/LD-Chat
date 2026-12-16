@@ -16,7 +16,7 @@ interface FriendsState {
  */
 export function normalizeFriendInput(input: string): string {
   let clean = input.trim();
-  const lower = clean.toLowerCase();
+  const lower = clean.replace(/[A-Z]/g, (c) => c.toLowerCase());
   for (const marker of ['/u/', '/user/', '/profile/', '/friend-request/', '/add-friend/', '/friend/']) {
     const idx = lower.indexOf(marker);
     if (idx !== -1) {
@@ -261,11 +261,18 @@ function createFriendsStore() {
         if (!p || p.type !== 'friend_request') return;
 
         const myId = currentUserIdGetter();
-        const isTarget = !p.target_id || (Boolean(myId) && p.target_id === myId);
+        const isTarget = Boolean(myId) && Boolean(p.target_id) && p.target_id === myId;
         const isSender = Boolean(myId) && p.sender_id === myId;
         if (!isTarget && !isSender) return;
 
-        if (isTarget && p.action === 'incoming' && p.sender_username) {
+        const isBlockedSender = Boolean(
+          p.sender_id &&
+            get({ subscribe }).friends.some(
+              (f) => f.userId === p.sender_id && f.status === 'blocked'
+            )
+        );
+
+        if (isTarget && p.action === 'incoming' && p.sender_username && !isBlockedSender) {
           const senderId = p.sender_id;
           if (!senderId || !knownIncomingIds.has(senderId)) {
             if (senderId) knownIncomingIds.add(senderId);
@@ -276,7 +283,7 @@ function createFriendsStore() {
               userId: senderId,
             });
           }
-        } else if (isTarget && p.action === 'accepted' && p.sender_username) {
+        } else if (isTarget && p.action === 'accepted' && p.sender_username && !isBlockedSender) {
           toastStore.success(`@${p.sender_username} arkadaşlık isteğini kabul etti! 🎉`);
         }
 

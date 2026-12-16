@@ -191,14 +191,15 @@ async fn refresh_peer_device_key(
     if !config::configured("VEILANON_SUPABASE_URL") {
         return Ok(None);
     }
-    let rows = {
-        let network = state.network.read().await;
-        let filter = format!("user_id=eq.{}&select=public_key,signing_public_key", peer);
-        network
-            .api
-            .select::<serde_json::Value>("devices", &filter, Some("created_at.desc"), Some(1))
-            .await
-    };
+    let filter = format!("user_id=eq.{}&select=public_key,signing_public_key", peer);
+    let rows = super::auth::select_authenticated::<serde_json::Value>(
+        state,
+        "devices",
+        &filter,
+        Some("created_at.desc"),
+        Some(1),
+    )
+    .await;
     let Ok(rows) = rows else { return Ok(None) };
     let Some(pk) = rows
         .first()
@@ -221,6 +222,18 @@ async fn refresh_peer_device_key(
         warn!("Could not cache device key for peer {}: {}", peer, e);
     }
     Ok(Some(pk.to_string()))
+}
+
+fn resolve_peer_dh_key(cached_dh: Option<String>, remote_dh: Option<String>) -> VeilResult<String> {
+    remote_dh
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            cached_dh
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+        })
+        .ok_or(VeilError::PeerKeyMissing)
 }
 
 /// Drop a DM ratchet session that can no longer work (wrong key pairing, stale
@@ -344,14 +357,15 @@ async fn load_or_create_ratchet(
 
     if peer_opt.is_none() && config::configured("VEILANON_SUPABASE_URL") {
         let cm_filter = format!("channel_id=eq.{}", channel_id);
-        let cm_rows = {
-            let network = state.network.read().await;
-            network
-                .api
-                .select::<serde_json::Value>("channel_members", &cm_filter, None, Some(10))
-                .await
-                .unwrap_or_default()
-        };
+        let cm_rows = super::auth::select_authenticated::<serde_json::Value>(
+            state,
+            "channel_members",
+            &cm_filter,
+            None,
+            Some(10),
+        )
+        .await
+        .unwrap_or_default();
         for r in cm_rows {
             if let Some(uid_str) = r.get("user_id").and_then(|v| v.as_str()) {
                 if let Ok(uid) = Uuid::parse_str(uid_str) {
@@ -365,22 +379,24 @@ async fn load_or_create_ratchet(
     }
     let peer = peer_opt.ok_or_else(|| VeilError::InvalidInput("DM channel has no peer member".into()))?;
 
-    let mut peer_dh = {
+    let cached_dh = {
         let db = state.db.read().await;
         db.get_profile_dh_public(&peer)?
     };
-    if peer_dh.as_deref().unwrap_or("").is_empty() {
+    let mut remote_dh = None;
+    if cached_dh.as_deref().unwrap_or("").is_empty() {
         if config::configured("VEILANON_SUPABASE_URL") {
             // 1. Fetch user profile from users table (display data only).
             let u_filter = format!("id=eq.{}&select=id,username,display_name,avatar_hash", peer);
-            let u_rows = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .select::<serde_json::Value>("users", &u_filter, None, Some(1))
-                    .await
-                    .unwrap_or_default()
-            };
+            let u_rows = super::auth::select_authenticated::<serde_json::Value>(
+                state,
+                "users",
+                &u_filter,
+                None,
+                Some(1),
+            )
+            .await
+            .unwrap_or_default();
             if let Some(u) = u_rows.first() {
                 let uname = u.get("username").and_then(|v| v.as_str()).unwrap_or("");
                 let disp = u.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
@@ -391,26 +407,17 @@ async fn load_or_create_ratchet(
 
             // 2. The peer's DEVICE DH public key — the only key the peer's
             //    ratchet header can carry (`devices.public_key`, never the
-            //    identity/signing key).
-            peer_dh = refresh_peer_device_key(state, &peer).await.unwrap_or(None);
+            //    identity/signing key or encrypted bio).
+            remote_dh = refresh_peer_device_key(state, &peer).await.unwrap_or(None);
         }
     }
-    let peer_dh = match peer_dh.filter(|k| !k.is_empty()) {
-        Some(key) => key,
-        None => {
-            // Fallback: peer'in DH key'i hala yoksa, yerel profil önbelleğine bak
-            // (peer henüz cihaz anahtarı kaydetmemiş olabilir).
-            let db = state.db.read().await;
-            let profile = db.get_profile_by_id(&peer).ok().flatten();
-            drop(db);
-
-            if let Some((_uname, _disp, _av, Some(dh_key), _spk)) = profile {
-                dh_key
-            } else {
-                info!("DM peer {} has no public key yet; message will be queued", peer);
-                return Err(VeilError::PeerKeyMissing);
-            }
+    let peer_dh = match resolve_peer_dh_key(cached_dh, remote_dh) {
+        Ok(key) => key,
+        Err(VeilError::PeerKeyMissing) => {
+            info!("DM peer {} has no public key yet; message will be queued", peer);
+            return Err(VeilError::PeerKeyMissing);
         }
+        Err(e) => return Err(e),
     };
 
     let shared = device.dh_agree(&peer_dh)?;
@@ -653,6 +660,52 @@ fn dm_failure_needs_rebuild(
     behind.is_none() && (same_chain || peer_restart)
 }
 
+/// True when a foreign DH header looks like the first message from a peer that
+/// rotated its device key (e.g. `recover_identity` / new device passphrase).
+fn is_foreign_restart_candidate(header: &MessageHeader, state: &RatchetState) -> bool {
+    header.message_count == 0
+        && header.prev_chain_count == 0
+        && !header.dh_public.eq_ignore_ascii_case(&state.peer_device_public)
+}
+
+/// True when a behind message sits on the initial peer device DH chain (count/prev 0
+/// origin) and may be decrypted non-destructively via a fresh initial-chain probe
+/// after a DB wipe or multi-device restart without disturbing the live ratchet.
+fn can_attempt_initial_chain_recovery(header: &MessageHeader, state: &RatchetState) -> bool {
+    header.prev_chain_count == 0
+        && header.message_count <= 32
+        && header.message_count < state.recv_count
+        && header.dh_public.eq_ignore_ascii_case(&state.peer_device_public)
+}
+
+fn try_initial_chain_recovery_decrypt(
+    db: &crate::db::Database,
+    db_key: &[u8; 32],
+    device: &crate::crypto::identity::DeviceIdentity,
+    own_id: &uuid::Uuid,
+    peer_id: &uuid::Uuid,
+    state: &RatchetState,
+    msg: &Message,
+) -> Option<String> {
+    let header = msg
+        .crypto_meta
+        .as_deref()
+        .and_then(|meta| serde_json::from_str::<MessageHeader>(meta).ok())?;
+    if !can_attempt_initial_chain_recovery(&header, state) {
+        return None;
+    }
+    let shared = device.dh_agree(&state.peer_device_public).ok()?;
+    let root = derive_dm_root_key(&shared, own_id, peer_id).ok()?;
+    let mut probe = RatchetState::new(
+        device.dh_private_bytes(),
+        &device.dh_public_hex(),
+        &state.peer_device_public,
+        root,
+    )
+    .ok()?;
+    ratchet_decrypt(db, db_key, &mut probe, msg).ok()
+}
+
 fn populate_attachment_names(
     db: &crate::db::Database,
     db_key: Option<&[u8; 32]>,
@@ -849,6 +902,7 @@ async fn decrypt_batch_tracked(
     let db_key = state.get_db_key().await.ok_or(VeilError::Unauthenticated)?;
     let identity = state.get_or_restore_identity().await.clone();
     let self_id = identity.as_ref().map(|i| i.id);
+    let device_opt = state.device_identity.read().await.clone();
 
     let (is_dm, is_e2ee) = {
         let db = state.db.read().await;
@@ -897,6 +951,7 @@ async fn decrypt_batch_tracked(
     // Peer messages that could not be decrypted, with the reason class. Only
     // `Live` failures (the live chain should have opened them) may rebuild.
     let mut dm_failures: Vec<(usize, DmFailureKind)> = Vec::new();
+    let mut foreign_restart_candidates: Vec<(usize, String)> = Vec::new();
     let mut ratchet_advanced = false;
     let mut decrypted: Vec<Option<String>> = Vec::with_capacity(messages.len());
     // Parallel to `decrypted`: a bot/plaintext row must never be treated as a
@@ -959,15 +1014,30 @@ async fn decrypt_batch_tracked(
                     let key_available =
                         dm_key_available(&db_guard, &db_key, msg, ratchet.as_ref());
                     if let (Some((header_count, recv_count)), false) = (behind, key_available) {
-                        // No cached/skipped key and the live chain moved past
-                        // this counter: the row predates the session. Keep the
-                        // session exactly as it is (no reset, no counter bump).
-                        debug!(
-                            "DM_DECRYPT_BEHIND channel={} message={} header_count={} recv_count={} action=keep_session",
-                            channel_id, msg.id, header_count, recv_count
-                        );
-                        dm_failures.push((idx, DmFailureKind::Behind));
-                        None
+                        // Before classifying as permanently `Behind`, test whether
+                        // this sits on the initial device-key chain (e.g. peer DB
+                        // wipe / second device replay) using a non-destructive probe.
+                        let recovered_initial = match (ratchet.as_ref(), device_opt.as_ref(), self_id) {
+                            (Some((r, peer_id, _)), Some(dev), Some(own_uid)) => {
+                                try_initial_chain_recovery_decrypt(
+                                    &db_guard, &db_key, dev, &own_uid, peer_id, r, msg,
+                                )
+                            }
+                            _ => None,
+                        };
+                        if let Some(plaintext) = recovered_initial {
+                            Some(plaintext)
+                        } else {
+                            // No cached/skipped key and the live chain moved past
+                            // this counter: the row predates the session. Keep the
+                            // session exactly as it is (no reset, no counter bump).
+                            debug!(
+                                "DM_DECRYPT_BEHIND channel={} message={} header_count={} recv_count={} action=keep_session",
+                                channel_id, msg.id, header_count, recv_count
+                            );
+                            dm_failures.push((idx, DmFailureKind::Behind));
+                            None
+                        }
                     } else {
                         match ratchet.as_mut() {
                             Some((r, _, _)) => match ratchet_decrypt(&db_guard, &db_key, r, msg) {
@@ -985,10 +1055,18 @@ async fn decrypt_batch_tracked(
                                     // - same DH chain, counter not behind, or
                                     // - a peer session restart (device-key first
                                     //   row with count/prev 0).
-                                    // An old/foreign chain or a stale cached key
-                                    // is NOT fixable by a rebuild and must never
-                                    // reset the live session.
+                                    // If a foreign count=0/prev=0 header arrived, it may
+                                    // reflect a peer DH key rotation — record it so we
+                                    // can verify against Supabase `devices` below.
                                     if !dm_failure_needs_rebuild(behind, same_chain, peer_restart) {
+                                        if behind.is_none() {
+                                            if let Some(ref h) = header {
+                                                if is_foreign_restart_candidate(h, r) {
+                                                    foreign_restart_candidates
+                                                        .push((idx, h.dh_public.clone()));
+                                                }
+                                            }
+                                        }
                                         debug!(
                                             "DM_DECRYPT_BEHIND channel={} message={} reason={} same_chain={} peer_restart={} action=keep_session",
                                             channel_id, msg.id, reason, same_chain, peer_restart
@@ -1036,12 +1114,24 @@ async fn decrypt_batch_tracked(
     let mut session_reset = false;
     let mut recovered_after_rebuild = 0usize;
     if is_dm {
-        let live_failed: Vec<usize> = dm_failures
+        let mut live_failed: Vec<usize> = dm_failures
             .iter()
             .filter_map(|(idx, kind)| matches!(kind, DmFailureKind::Live(_)).then_some(*idx))
             .collect();
-        // Only a live in-chain failure justifies a rebuild; own unreadable rows
-        // (lost send key) and `Behind` rows are not fixed by a rebuild.
+        // If no same-chain failure occurred yet, check whether a foreign count=0/prev=0
+        // row matches the peer's newly rotated Supabase `devices` DH key.
+        if !foreign_restart_candidates.is_empty() {
+            if let Some(peer) = ratchet.as_ref().map(|(_, peer, _)| *peer) {
+                if let Ok(Some(fresh_pk)) = refresh_peer_device_key(state, &peer).await {
+                    for (idx, cand_pk) in &foreign_restart_candidates {
+                        if cand_pk.eq_ignore_ascii_case(&fresh_pk) && !live_failed.contains(idx) {
+                            live_failed.push(*idx);
+                        }
+                    }
+                }
+            }
+        }
+        // Only a live in-chain failure (or confirmed peer key rotation) justifies a rebuild.
         if !live_failed.is_empty() {
             if let Some(peer) = ratchet.as_ref().map(|(_, peer, _)| *peer) {
                 let reasons: Vec<&str> = dm_failures
@@ -1372,12 +1462,17 @@ fn is_offline_error(e: &VeilError) -> bool {
     }
 }
 
-/// PostgREST answers a duplicate primary key with 409. For a retry of an
-/// already-encrypted message (same bubble id) that means "the first attempt
-/// actually landed", so it must be treated as success, not as a permanent
-/// rejection.
+/// PostgREST answers a duplicate primary key (SQLSTATE `23505`) with 409. For
+/// a retry of an already-encrypted message (same bubble id) that means "the
+/// first attempt actually landed", so it must be treated as success, never as
+/// a permanent rejection — whereas `23503` (missing channel FK) must NOT be
+/// swallowed as sent.
 fn is_duplicate_insert(e: &VeilError) -> bool {
-    matches!(e, VeilError::ServerError { code: 409 })
+    matches!(e, VeilError::DuplicateConflict)
+}
+
+fn should_fallthrough_to_channel_repair(e: &VeilError) -> bool {
+    matches!(e, VeilError::PermissionDenied | VeilError::ForeignKeyViolation)
 }
 
 /// True when the MLS group for this channel cannot encrypt yet (no Welcome
@@ -1392,6 +1487,7 @@ fn http_status_of(e: &VeilError) -> u16 {
         VeilError::InvalidInput(_) => 400,
         VeilError::Unauthenticated => 401,
         VeilError::PermissionDenied => 403,
+        VeilError::DuplicateConflict | VeilError::ForeignKeyViolation => 409,
         VeilError::RateLimitError => 429,
         VeilError::ServerError { code } => *code,
         _ => 0,
@@ -1554,6 +1650,77 @@ fn message_payload(
     }
 }
 
+async fn update_authenticated(
+    state: &AppState,
+    table: &str,
+    filter: &str,
+    payload: &serde_json::Value,
+) -> VeilResult<()> {
+    super::auth::ensure_supabase_session(state).await;
+    let first = {
+        let api = state.network.read().await.api_snapshot();
+        api.update(table, filter, payload).await
+    };
+    match first {
+        Err(VeilError::Unauthenticated | VeilError::PermissionDenied) => {
+            if super::auth::force_refresh_supabase_session(state).await {
+                let api = state.network.read().await.api_snapshot();
+                api.update(table, filter, payload).await
+            } else {
+                first
+            }
+        }
+        other => other,
+    }
+}
+
+async fn upsert_authenticated(
+    state: &AppState,
+    table: &str,
+    payload: &serde_json::Value,
+    on_conflict: &str,
+) -> VeilResult<()> {
+    super::auth::ensure_supabase_session(state).await;
+    let first = {
+        let api = state.network.read().await.api_snapshot();
+        api.upsert(table, payload, on_conflict).await
+    };
+    match first {
+        Err(VeilError::Unauthenticated | VeilError::PermissionDenied) => {
+            if super::auth::force_refresh_supabase_session(state).await {
+                let api = state.network.read().await.api_snapshot();
+                api.upsert(table, payload, on_conflict).await
+            } else {
+                first
+            }
+        }
+        other => other,
+    }
+}
+
+async fn rpc_authenticated(
+    state: &AppState,
+    fn_name: &str,
+    payload: &serde_json::Value,
+) -> VeilResult<serde_json::Value> {
+    super::auth::ensure_supabase_session(state).await;
+    let first = {
+        let api = state.network.read().await.api_snapshot();
+        api.rpc::<serde_json::Value>(fn_name, payload).await
+    };
+    match first {
+        Err(VeilError::Unauthenticated | VeilError::PermissionDenied) => {
+            if super::auth::force_refresh_supabase_session(state).await {
+                let api = state.network.read().await.api_snapshot();
+                api.rpc::<serde_json::Value>(fn_name, payload).await
+            } else {
+                first
+            }
+        }
+        other => other,
+    }
+}
+
 /// Remember the sender as a channel member so Supabase Realtime keeps delivering
 /// this channel's rows to them.
 async fn remember_sender_membership(
@@ -1561,18 +1728,16 @@ async fn remember_sender_membership(
     channel_id: &uuid::Uuid,
     identity_id: &uuid::Uuid,
 ) {
-    let network = state.network.read().await;
-    if let Err(e) = network
-        .api
-        .upsert(
-            "channel_members",
-            &serde_json::json!({
-                "channel_id": channel_id.to_string(),
-                "user_id": identity_id.to_string(),
-            }),
-            "channel_id,user_id",
-        )
-        .await
+    if let Err(e) = upsert_authenticated(
+        state,
+        "channel_members",
+        &serde_json::json!({
+            "channel_id": channel_id.to_string(),
+            "user_id": identity_id.to_string(),
+        }),
+        "channel_id,user_id",
+    )
+    .await
     {
         warn!("Could not ensure sender channel_members row for {}: {}", channel_id, e);
     }
@@ -1658,8 +1823,11 @@ async fn insert_message_remote_inner(
             return Ok(());
         }
         Ok(_) => {} // 0 rows: PostgREST accepted the request but wrote nothing
-        Err(e) if is_offline_error(&e) => return Err(e),
-        Err(VeilError::Unauthenticated) | Err(VeilError::PermissionDenied) => {
+        Err(e) if is_offline_error(&e) || is_duplicate_insert(&e) => return Err(e),
+        Err(VeilError::ForeignKeyViolation) => {
+            // Missing channel/membership remotely: fall through to Step 2 repair.
+        }
+        Err(VeilError::Unauthenticated) => {
             // Token expired mid-session: refresh once, then retry.
             if !super::auth::force_refresh_supabase_session(state).await {
                 return Err(VeilError::Unauthenticated);
@@ -1674,8 +1842,27 @@ async fn insert_message_remote_inner(
                     return Ok(());
                 }
                 Ok(_) => {}
-                Err(e) if is_offline_error(&e) => return Err(e),
+                Err(e) if should_fallthrough_to_channel_repair(&e) => {}
                 Err(e) => return Err(e),
+            }
+        }
+        Err(VeilError::PermissionDenied) => {
+            // 403 can mean either an expired JWT or missing remote channel/membership.
+            // Refresh if possible, retry, and still allow Step-2 repair on 403 / 23503.
+            if super::auth::force_refresh_supabase_session(state).await {
+                let retry = {
+                    let api = state.network.read().await.api_snapshot();
+                    api.insert_checked("messages", payload).await
+                };
+                match retry {
+                    Ok(n) if n > 0 => {
+                        remember_sender_membership(state, channel_id, identity_id).await;
+                        return Ok(());
+                    }
+                    Ok(_) => {}
+                    Err(e) if should_fallthrough_to_channel_repair(&e) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Err(e) => return Err(e),
@@ -2479,14 +2666,15 @@ async fn backfill_plaintext_content(state: &AppState, messages: &mut [Message]) 
         .collect::<Vec<_>>()
         .join(",");
     let filter = format!("id=in.({id_list})&select=id,content,embed,components");
-    let rows = {
-        let network = state.network.read().await;
-        network
-            .api
-            .select::<serde_json::Value>("messages", &filter, None, Some(stale.len() as u32))
-            .await
-            .unwrap_or_default()
-    };
+    let rows = super::auth::select_authenticated::<serde_json::Value>(
+        state,
+        "messages",
+        &filter,
+        None,
+        Some(stale.len() as u32),
+    )
+    .await
+    .unwrap_or_default();
     for row in rows {
         let Some(id) = row
             .get("id")
@@ -2639,10 +2827,16 @@ pub async fn edit_message(
 
     // DM channels re-encrypt through the ratchet (chain advances); E2EE group
     // channels re-encrypt through MLS; others use channel message key.
-    let (is_dm, is_e2ee, payload_bytes) = {
+    let (is_dm, is_e2ee, payload_bytes, prev_msg_key, prev_dm_session) = {
         let db = state.db.read().await;
         let is_dm = channel_is_dm(&db, &msg.channel_id)?;
         let is_e2ee = !is_dm && channel_is_e2ee(&db, &msg.channel_id)?;
+        let prev_msg_key = db.get_message_key(&msg_uuid, Some(&db_key)).ok().flatten();
+        let prev_dm_session = if is_dm {
+            db.load_dm_session(&msg.channel_id, Some(&db_key)).ok().flatten()
+        } else {
+            None
+        };
         // Preserve the E2EE attachment-key envelope when editing an attachment caption.
         let payload_bytes =
             envelope_plaintext_with_db(Some(&db), Some(&db_key), &new_content, &msg.attachments);
@@ -2650,7 +2844,7 @@ pub async fn edit_message(
         // caches the new send-chain key under this id, and deleting afterwards would
         // throw that fresh key away.
         let _ = db.delete_message_key(&msg_uuid);
-        (is_dm, is_e2ee, payload_bytes)
+        (is_dm, is_e2ee, payload_bytes, prev_msg_key, prev_dm_session)
     };
     let (ciphertext_b64, iv_b64, crypto_meta) = if is_dm {
         let (ct, nonce, meta) = ratchet_encrypt(&state, &msg.channel_id, &msg_uuid, &payload_bytes).await?;
@@ -2666,6 +2860,39 @@ pub async fn edit_message(
     };
     let now = Utc::now();
 
+    if config::configured("VEILANON_SUPABASE_URL") {
+        let mut payload = serde_json::json!({
+            "ciphertext": ciphertext_b64,
+            "iv": iv_b64,
+            "edited_at": now.to_rfc3339(),
+        });
+        if let Some(ref meta) = crypto_meta {
+            payload["crypto_meta"] = serde_json::json!(meta);
+        }
+        if let Err(err) = update_authenticated(
+            &state,
+            "messages",
+            &format!("id=eq.{}", message_id),
+            &payload,
+        )
+        .await
+        {
+            // Roll back local crypto/ratchet state so local DB matches server on failure.
+            let db = state.db.read().await;
+            if let Some(ref key) = prev_msg_key {
+                let _ = db.save_message_key(&msg_uuid, key, Some(&db_key));
+            } else {
+                let _ = db.delete_message_key(&msg_uuid);
+            }
+            if is_dm {
+                if let Some((peer_id, prev_json, _, _)) = prev_dm_session {
+                    let _ = db.save_dm_session(&msg.channel_id, &peer_id, &prev_json, Some(&db_key));
+                }
+            }
+            return Err(err);
+        }
+    }
+
     {
         let db = state.db.read().await;
         db.update_message_ciphertext(&msg_uuid, &ciphertext_b64, &iv_b64, now.timestamp())?;
@@ -2675,25 +2902,6 @@ pub async fn edit_message(
                 rusqlite::params![meta, msg_uuid.to_string()],
             )?;
         }
-    }
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let api = state.network.read().await.api_snapshot();
-        let mut payload = serde_json::json!({
-            "ciphertext": ciphertext_b64,
-            "iv": iv_b64,
-            "edited_at": now.to_rfc3339(),
-        });
-        if let Some(ref meta) = crypto_meta {
-            payload["crypto_meta"] = serde_json::json!(meta);
-        }
-        let _ = api
-            .update(
-                "messages",
-                &format!("id=eq.{}", message_id),
-                &payload,
-            )
-            .await;
     }
 
     let (sender, attachments) = {
@@ -2768,21 +2976,18 @@ pub async fn delete_message(
 
     // Remote first: never tombstone locally if the server write is rejected.
     if config::configured("VEILANON_SUPABASE_URL") {
-        super::auth::ensure_supabase_session(&state).await;
-        let network = state.network.read().await;
-        network
-            .api
-            .update(
-                "messages",
-                &format!("id=eq.{}", message_id),
-                &serde_json::json!({
-                    "deleted_at": Utc::now().to_rfc3339(),
-                    "content": null,
-                    "embed": null,
-                    "components": null,
-                }),
-            )
-            .await?;
+        update_authenticated(
+            &state,
+            "messages",
+            &format!("id=eq.{}", message_id),
+            &serde_json::json!({
+                "deleted_at": Utc::now().to_rfc3339(),
+                "content": null,
+                "embed": null,
+                "components": null,
+            }),
+        )
+        .await?;
     }
 
     {
@@ -2811,21 +3016,17 @@ async fn purge_channel_impl(
             if take == 0 {
                 break;
             }
-            let rows = {
-                let network = state.network.read().await;
-                network
-                    .api
-                    .select::<serde_json::Value>(
-                        "messages",
-                        &format!(
-                            "channel_id=eq.{}&deleted_at=is.null&select=id&order=server_received_at.desc",
-                            ch_uuid
-                        ),
-                        None,
-                        Some(take),
-                    )
-                    .await?
-            };
+            let rows = super::auth::select_authenticated::<serde_json::Value>(
+                state,
+                "messages",
+                &format!(
+                    "channel_id=eq.{}&deleted_at=is.null&select=id&order=server_received_at.desc",
+                    ch_uuid
+                ),
+                None,
+                Some(take),
+            )
+            .await?;
             let batch_ids: Vec<String> = rows
                 .into_iter()
                 .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(str::to_string))
@@ -2840,20 +3041,18 @@ async fn purge_channel_impl(
                     ch_uuid,
                     chunk.join(",")
                 );
-                let network = state.network.read().await;
-                network
-                    .api
-                    .update(
-                        "messages",
-                        &filter,
-                        &serde_json::json!({
-                            "deleted_at": deleted_iso,
-                            "content": null,
-                            "embed": null,
-                            "components": null,
-                        }),
-                    )
-                    .await?;
+                update_authenticated(
+                    state,
+                    "messages",
+                    &filter,
+                    &serde_json::json!({
+                        "deleted_at": deleted_iso,
+                        "content": null,
+                        "embed": null,
+                        "components": null,
+                    }),
+                )
+                .await?;
             }
             ids.extend(batch_ids.iter().cloned());
             if limit != 0 {
@@ -2973,35 +3172,28 @@ async fn set_reaction_remote(
     if !config::configured("VEILANON_SUPABASE_URL") {
         return Ok(None);
     }
-    super::auth::ensure_supabase_session(state).await;
-    let res: VeilResult<serde_json::Value> = {
-        let network = state.network.read().await;
-        network
-            .api
-            .rpc(
-                "set_message_reaction",
-                &serde_json::json!({
-                    "p_message_id": msg_uuid.to_string(),
-                    "p_emoji": emoji,
-                    "p_add": add,
-                }),
-            )
-            .await
-    };
+    let res = rpc_authenticated(
+        state,
+        "set_message_reaction",
+        &serde_json::json!({
+            "p_message_id": msg_uuid.to_string(),
+            "p_emoji": emoji,
+            "p_add": add,
+        }),
+    )
+    .await;
     let value = match res {
         Ok(v) => v,
         Err(e) if e.to_string().contains("set_message_reaction") => {
-            let network = state.network.read().await;
-            network
-                .api
-                .rpc(
-                    "toggle_message_reaction",
-                    &serde_json::json!({
-                        "p_message_id": msg_uuid.to_string(),
-                        "p_emoji": emoji,
-                    }),
-                )
-                .await?
+            rpc_authenticated(
+                state,
+                "toggle_message_reaction",
+                &serde_json::json!({
+                    "p_message_id": msg_uuid.to_string(),
+                    "p_emoji": emoji,
+                }),
+            )
+            .await?
         }
         Err(e) => return Err(e),
     };
@@ -3114,25 +3306,22 @@ pub async fn pin_message(
 ) -> Result<(), VeilError> {
     Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
-    
+
+    if config::configured("VEILANON_SUPABASE_URL") {
+        update_authenticated(
+            &state,
+            "messages",
+            &format!("id=eq.{}", message_id),
+            &serde_json::json!({ "pinned": true }),
+        )
+        .await?;
+    }
+
     let db = state.db.read().await;
     db.execute(
         "UPDATE messages SET pinned = 1 WHERE id = ?1",
         rusqlite::params![message_id],
     )?;
-    drop(db);
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .update(
-                "messages",
-                &format!("id=eq.{}", message_id),
-                &serde_json::json!({ "pinned": true }),
-            )
-            .await;
-    }
 
     Ok(())
 }
@@ -3145,25 +3334,22 @@ pub async fn unpin_message(
 ) -> Result<(), VeilError> {
     Uuid::parse_str(&message_id)
         .map_err(|_| VeilError::InvalidInput("Invalid message ID".into()))?;
-    
+
+    if config::configured("VEILANON_SUPABASE_URL") {
+        update_authenticated(
+            &state,
+            "messages",
+            &format!("id=eq.{}", message_id),
+            &serde_json::json!({ "pinned": false }),
+        )
+        .await?;
+    }
+
     let db = state.db.read().await;
     db.execute(
         "UPDATE messages SET pinned = 0 WHERE id = ?1",
         rusqlite::params![message_id],
     )?;
-    drop(db);
-
-    if config::configured("VEILANON_SUPABASE_URL") {
-        let network = state.network.read().await;
-        let _ = network
-            .api
-            .update(
-                "messages",
-                &format!("id=eq.{}", message_id),
-                &serde_json::json!({ "pinned": false }),
-            )
-            .await;
-    }
 
     Ok(())
 }
@@ -3240,15 +3426,18 @@ pub async fn sync_read_states(state: State<'_, AppState>) -> Result<u32, VeilErr
     if !config::configured("VEILANON_SUPABASE_URL") {
         return Ok(0);
     }
-    super::auth::ensure_supabase_session(&state).await;
-    let api = state.network.read().await.api_snapshot();
     let filter = format!(
         "user_id=eq.{}&select=channel_id,last_read_message_id,last_read_at",
         identity.id
     );
-    let rows = match api
-        .select::<serde_json::Value>("channel_read_states", &filter, None, Some(500))
-        .await
+    let rows = match super::auth::select_authenticated::<serde_json::Value>(
+        &state,
+        "channel_read_states",
+        &filter,
+        None,
+        Some(500),
+    )
+    .await
     {
         Ok(rows) => rows,
         Err(e) => {
@@ -4022,6 +4211,14 @@ fn sync_channel_lock(channel_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+fn should_emit_tombstone_to_ui(
+    newly_tombstoned_locally: bool,
+    deleted_ts: i64,
+    recent_cutoff_ts: i64,
+) -> bool {
+    newly_tombstoned_locally || deleted_ts >= recent_cutoff_ts
+}
+
 /// Pull remote ciphertext rows for a channel and merge them into the local
 /// store (idempotent by message id). Returns the freshly inserted rows,
 /// decrypted, so the UI can render them without a full reload.
@@ -4067,12 +4264,14 @@ pub(crate) async fn sync_messages_inner(
     let app: &AppState = state;
 
     // Ensure channel and its members exist locally in SQLite
+    let mut hydrated_is_dm = false;
     {
         let db = state.db.read().await;
         let has_channel = db.channel_type_of(&channel_uuid)?.is_some();
         drop(db);
 
         if !has_channel {
+            let mut hydrated_space_id: Option<Uuid> = None;
             let ch_filter = format!("id=eq.{}", channel_uuid);
             if let Ok(ch_rows) = super::auth::select_authenticated::<serde_json::Value>(
                 app,
@@ -4103,6 +4302,9 @@ pub(crate) async fn sync_messages_inner(
                     let is_nsfw = ch.get("is_nsfw").and_then(|v| v.as_bool()).unwrap_or(false);
                     let is_e2ee = ch.get("is_e2ee").and_then(|v| v.as_bool()).unwrap_or(true);
                     let space_id = ch.get("space_id").and_then(|v| v.as_str()).and_then(|s| Uuid::parse_str(s).ok());
+                    hydrated_space_id = space_id;
+                    hydrated_is_dm = space_id.is_none()
+                        && matches!(ctype, ChannelType::DirectMessage | ChannelType::GroupDirectMessage);
                     let channel = crate::models::channel::Channel {
                         id: channel_uuid,
                         space_id,
@@ -4125,6 +4327,8 @@ pub(crate) async fn sync_messages_inner(
                 }
             }
 
+            let mut already_member = false;
+            let self_uid = state.get_or_restore_identity().await.map(|i| i.id);
             let cm_filter = format!("channel_id=eq.{}", channel_uuid);
             if let Ok(cm_rows) = super::auth::select_authenticated::<serde_json::Value>(
                 app,
@@ -4139,28 +4343,42 @@ pub(crate) async fn sync_messages_inner(
                 for m in cm_rows {
                     if let Some(uid_str) = m.get("user_id").and_then(|v| v.as_str()) {
                         if let Ok(uid) = Uuid::parse_str(uid_str) {
+                            if Some(uid) == self_uid {
+                                already_member = true;
+                            }
                             let _ = db.add_channel_member(&channel_uuid, &uid);
                         }
                     }
                 }
             }
 
-            if let Some(identity) = state.get_or_restore_identity().await.as_ref() {
-                super::auth::ensure_supabase_session(app).await;
-                let member_row = serde_json::json!({
-                    "channel_id": channel_uuid.to_string(),
-                    "user_id": identity.id.to_string(),
-                });
-                let first = {
-                    let api = state.network.read().await.api_snapshot();
-                    api.upsert("channel_members", &member_row, "channel_id,user_id").await
-                };
-                if matches!(first, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
-                    && super::auth::force_refresh_supabase_session(app).await
-                {
-                    let api = state.network.read().await.api_snapshot();
-                    let _ = api.upsert("channel_members", &member_row, "channel_id,user_id").await;
+            // Never attempt client-side `channel_members` upsert on server channels
+            // (triggers 403 RLS for non-managers); only repair missing DM membership.
+            if hydrated_space_id.is_none() && !already_member {
+                if let Some(identity) = state.get_or_restore_identity().await.as_ref() {
+                    super::auth::ensure_supabase_session(app).await;
+                    let member_row = serde_json::json!({
+                        "channel_id": channel_uuid.to_string(),
+                        "user_id": identity.id.to_string(),
+                    });
+                    let first = {
+                        let api = state.network.read().await.api_snapshot();
+                        api.upsert("channel_members", &member_row, "channel_id,user_id").await
+                    };
+                    if matches!(first, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+                        && super::auth::force_refresh_supabase_session(app).await
+                    {
+                        let api = state.network.read().await.api_snapshot();
+                        let _ = api.upsert("channel_members", &member_row, "channel_id,user_id").await;
+                    }
                 }
+            }
+
+            if hydrated_is_dm {
+                let _ = state.app.emit(
+                    "channels:changed",
+                    serde_json::json!({ "channelId": channel_uuid.to_string() }),
+                );
             }
         }
     }
@@ -4359,6 +4577,8 @@ pub(crate) async fn sync_messages_inner(
     // only real differences. Edits/deletes carry timestamps and are also pulled
     // by range so an old row is still corrected.
     if reconcile_due {
+        let mut recent_ok = false;
+        let mut edited_ok = false;
         let recent_filter =
             format!("channel_id=eq.{channel_uuid}&deleted_at=is.null&select={SYNC_SELECT}");
         match fetch_remote_rows(
@@ -4370,6 +4590,7 @@ pub(crate) async fn sync_messages_inner(
         .await
         {
             Ok(rows) => {
+                recent_ok = true;
                 for row in rows.iter() {
                     let _ = merge_remote_row(
                         app,
@@ -4402,6 +4623,7 @@ pub(crate) async fn sync_messages_inner(
         if let Ok(rows) =
             fetch_remote_rows(app, &edited_filter, Some("edited_at.asc"), SYNC_PAGE_SIZE).await
         {
+            edited_ok = true;
             for row in rows.iter() {
                 let _ = merge_remote_row(
                     app,
@@ -4417,16 +4639,34 @@ pub(crate) async fn sync_messages_inner(
             }
         }
 
-        reconcile_at = Some(now_ts);
+        if recent_ok && edited_ok {
+            reconcile_at = Some(now_ts);
+        }
     }
 
-    // Tombstones are cheap, idempotent and the only way a `/clear` survives a
-    // missed realtime UPDATE: re-read the newest deleted rows on EVERY sync (not
-    // just when the 60 s reconcile window opens), so the immediate post-purge
-    // refresh sees `deleted_at` even when the socket lagged.
-    let deleted_filter = format!(
-        "channel_id=eq.{channel_uuid}&deleted_at=not.is.null&select=id,deleted_at"
-    );
+    // Scope deleted-row polling to recent deletes after initial sync so we don't
+    // re-fetch and replay 200 historical tombstones on every 30 s sync.
+    let deleted_since_ts = last_reconcile
+        .or_else(|| {
+            cursor
+                .as_deref()
+                .and_then(parse_rfc3339)
+                .map(|dt| dt.timestamp())
+        })
+        .map(|ts| ts.saturating_sub(30));
+    let deleted_filter = match deleted_since_ts {
+        Some(ts) => {
+            let since_iso = rfc3339_utc(
+                chrono::DateTime::from_timestamp(ts, 0).unwrap_or_else(Utc::now),
+            );
+            format!(
+                "channel_id=eq.{channel_uuid}&deleted_at=not.is.null&deleted_at=gte.{since_iso}&select=id,deleted_at"
+            )
+        }
+        None => format!(
+            "channel_id=eq.{channel_uuid}&deleted_at=not.is.null&select=id,deleted_at"
+        ),
+    };
     if let Ok(rows) =
         fetch_remote_rows(app, &deleted_filter, Some("deleted_at.desc"), SYNC_PAGE_SIZE).await
     {
@@ -4450,9 +4690,9 @@ pub(crate) async fn sync_messages_inner(
     }
 
     // Apply tombstones before decrypting: a deleted row must not be re-decrypted
-    // (its ciphertext is gone) nor returned as a fresh bubble. Every fetched
-    // tombstone also travels back to the UI (even when the local row was
-    // already deleted) so an in-memory bubble from a stale cache disappears.
+    // (its ciphertext is gone) nor returned as a fresh bubble. Only forward newly
+    // tombstoned or recent deletes to the UI so old tombstones don't flood caches.
+    let tombstone_recent_cutoff = now_ts - 120;
     let mut tombstone_ui: Vec<(Uuid, i64)> = Vec::new();
     let mut tombstone_seen: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     for (id, deleted_ts) in tombstones {
@@ -4463,10 +4703,12 @@ pub(crate) async fn sync_messages_inner(
             let db = state.db.read().await;
             db.apply_remote_tombstone(&id, deleted_ts)
         };
+        let mut newly_tombstoned = false;
         match result {
             Ok(true) => {
                 merged.retain(|m| m.id != id);
                 tombstoned += 1;
+                newly_tombstoned = true;
             }
             Ok(false) => {}
             Err(e) => warn!(
@@ -4474,7 +4716,9 @@ pub(crate) async fn sync_messages_inner(
                 id, channel_uuid, e
             ),
         }
-        tombstone_ui.push((id, deleted_ts));
+        if should_emit_tombstone_to_ui(newly_tombstoned, deleted_ts, tombstone_recent_cutoff) {
+            tombstone_ui.push((id, deleted_ts));
+        }
     }
 
     // Retry local rows that arrived before their key/session did: they were
@@ -4771,14 +5015,15 @@ pub(crate) async fn flush_pending_dm_messages(state: &AppState) {
                                 let _ = db.update_message_status(&msg_id, &MessageStatus::Sent);
                                 let _ = (*db).delete_pending_dm(&msg_id);
                             }
-                            // Explicit status event: the bubble must leave
-                            // `waiting_key`/`queued` even if no reload happens.
+                            // Explicit status + plaintext event: the bubble must leave
+                            // `waiting_key`/`queued` (and never render blank) even if no reload happens.
                             let _ = state.app.emit(
                                 "veilanon:message-status",
                                 serde_json::json!({
                                     "channelId": channel_id.to_string(),
                                     "messageId": msg_id.to_string(),
                                     "status": "sent",
+                                    "content": message.content,
                                 }),
                             );
                             let _ = state.app.emit("veilanon:realtime-message", serde_json::json!({
@@ -5833,5 +6078,129 @@ mod dm_crypto_tests {
         let _ = std::fs::remove_file(&tmp_path);
         let _ = std::fs::remove_file(tmp_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(tmp_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn resolve_peer_dh_key_requires_device_key_never_bio_fallback() {
+        assert!(matches!(
+            resolve_peer_dh_key(None, None),
+            Err(VeilError::PeerKeyMissing)
+        ));
+        assert!(matches!(
+            resolve_peer_dh_key(Some("".into()), Some("   ".into())),
+            Err(VeilError::PeerKeyMissing)
+        ));
+        assert_eq!(
+            resolve_peer_dh_key(Some(" cached_key ".into()), None).unwrap(),
+            "cached_key"
+        );
+        assert_eq!(
+            resolve_peer_dh_key(None, Some("  remote_key  ".into())).unwrap(),
+            "remote_key"
+        );
+    }
+
+    #[test]
+    fn foreign_restart_and_initial_chain_recovery_decrypts_without_corrupting_live_state() {
+        use crate::crypto::identity::DeviceIdentity;
+
+        let db = crate::db::Database::open(&std::path::PathBuf::from(":memory:")).unwrap();
+        db.run_migrations().unwrap();
+        let db_key = [0x5Au8; 32];
+
+        let own_id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+        let ch_id = Uuid::new_v4();
+
+        let own_dev = DeviceIdentity::from_seeds([31u8; 32], [32u8; 32]);
+        let peer_dev = DeviceIdentity::from_seeds([41u8; 32], [42u8; 32]);
+
+        let shared_own = own_dev.dh_agree(&peer_dev.dh_public_hex()).unwrap();
+        let shared_peer = peer_dev.dh_agree(&own_dev.dh_public_hex()).unwrap();
+        let root_own = derive_dm_root_key(&shared_own, &own_id, &peer_id).unwrap();
+        let root_peer = derive_dm_root_key(&shared_peer, &own_id, &peer_id).unwrap();
+
+        let mut peer_ratchet = RatchetState::new(
+            peer_dev.dh_private_bytes(),
+            &peer_dev.dh_public_hex(),
+            &own_dev.dh_public_hex(),
+            root_peer,
+        )
+        .unwrap();
+        let mut own_ratchet = RatchetState::new(
+            own_dev.dh_private_bytes(),
+            &own_dev.dh_public_hex(),
+            &peer_dev.dh_public_hex(),
+            root_own,
+        )
+        .unwrap();
+        own_ratchet.recv_count = 3;
+
+        let (header0, ct0, nonce0, _) = peer_ratchet.encrypt(b"merhaba ilk mesaj").unwrap();
+        let msg0 = Message {
+            id: Uuid::new_v4(),
+            channel_id: ch_id,
+            sender_id: peer_id,
+            sender_device_id: Uuid::new_v4(),
+            content: None,
+            ciphertext: B64.encode(&ct0),
+            iv: B64.encode(&nonce0),
+            crypto_meta: Some(serde_json::to_string(&header0).unwrap()),
+            message_type: MessageType::Text,
+            status: MessageStatus::Sent,
+            reply_to_id: None,
+            pinned: false,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            edited_at: None,
+            created_at: Utc::now(),
+            deleted_at: None,
+            disappears_at: None,
+            schema_version: 1,
+        };
+
+        assert!(can_attempt_initial_chain_recovery(&header0, &own_ratchet));
+        assert!(!is_foreign_restart_candidate(&header0, &own_ratchet));
+
+        let rotated_header = MessageHeader {
+            dh_public: "ff".repeat(32),
+            prev_chain_count: 0,
+            message_count: 0,
+        };
+        assert!(is_foreign_restart_candidate(&rotated_header, &own_ratchet));
+
+        let recovered = try_initial_chain_recovery_decrypt(
+            &db,
+            &db_key,
+            &own_dev,
+            &own_id,
+            &peer_id,
+            &own_ratchet,
+            &msg0,
+        );
+        assert_eq!(recovered.as_deref(), Some("merhaba ilk mesaj"));
+        assert_eq!(own_ratchet.recv_count, 3);
+        assert_eq!(own_ratchet.send_count, 0);
+    }
+
+    #[test]
+    fn http_409_duplicate_vs_fk_and_tombstone_ui_filter() {
+        assert!(is_duplicate_insert(&VeilError::DuplicateConflict));
+        assert!(!is_duplicate_insert(&VeilError::ForeignKeyViolation));
+        assert!(!is_duplicate_insert(&VeilError::ServerError { code: 409 }));
+
+        assert!(should_fallthrough_to_channel_repair(&VeilError::ForeignKeyViolation));
+        assert!(should_fallthrough_to_channel_repair(&VeilError::PermissionDenied));
+        assert!(!should_fallthrough_to_channel_repair(&VeilError::DuplicateConflict));
+
+        assert_eq!(http_status_of(&VeilError::DuplicateConflict), 409);
+        assert_eq!(http_status_of(&VeilError::ForeignKeyViolation), 409);
+
+        // Old already-applied tombstones must not flood UI caches every 30 s.
+        let cutoff = 1_700_000_000;
+        assert!(!should_emit_tombstone_to_ui(false, cutoff - 300, cutoff));
+        // Newly tombstoned locally or very recent deletions are forwarded.
+        assert!(should_emit_tombstone_to_ui(true, cutoff - 300, cutoff));
+        assert!(should_emit_tombstone_to_ui(false, cutoff + 90, cutoff));
     }
 }

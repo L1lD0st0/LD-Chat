@@ -17,9 +17,13 @@ describe('UserProfile state helpers', () => {
     expect(resolveProfileFriendStatus(null, friends, 'u-stranger')).toBe('none');
   });
 
-  it('prefers authoritative full.friendStatus once loaded', () => {
-    const friends = [{ userId: 'u-1', status: 'pending_outgoing' }];
+  it('prefers authoritative full.friendStatus once loaded, but falls back when stale none', () => {
+    const friends = [
+      { userId: 'u-1', status: 'pending_outgoing' },
+      { userId: 'u-2', status: 'friends' },
+    ];
     expect(resolveProfileFriendStatus('friends', friends, 'u-1')).toBe('friends');
+    expect(resolveProfileFriendStatus('none', friends, 'u-2')).toBe('friends');
   });
 
   it('resets profile state only when switching to a different userId', () => {
@@ -36,6 +40,7 @@ describe('UserProfile state helpers', () => {
     );
     expect(source).toContain('untrack(() => {');
     expect(source).toContain('resolveProfileFriendStatus(');
+    expect(source).toContain("listen('friends:changed'");
 
     const loadRolesMatch = source.match(/async function loadServerRoles[\s\S]*?^  \}/m);
     expect(loadRolesMatch).not.toBeNull();

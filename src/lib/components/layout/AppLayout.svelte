@@ -10,6 +10,7 @@
   import { mlsApi, messageApi, notificationApi } from '$lib/api/tauri';
   import { permissionsStore } from '$lib/stores/permissions';
   import { handleDeepLink } from '$lib/utils/deeplink';
+  import { shouldHandleMlsWelcomeEvent, type MlsWelcomeEventPayload } from '$lib/utils/mlsEvents';
   import { streamerMode } from '$lib/stores/streamerMode';
   import { initNotificationListeners, syncNotificationUiStateToRust } from '$lib/stores/notifications';
   import Sidebar from './Sidebar.svelte';
@@ -51,13 +52,14 @@
   const ui = $derived($uiStore);
   const media = $derived($mediaStore);
   const spaces = $derived($spaceStore);
+  const activeChatId = $derived(ui.activeChannelId ?? ui.activeDmId ?? null);
   const activeMlsPendingMessage = $derived(
-    ui.activeChannelId ? ($messageStore.mlsPending[ui.activeChannelId] ?? null) : null
+    activeChatId ? ($messageStore.mlsPending[activeChatId] ?? null) : null
   );
   let retryingMls = $state(false);
 
   async function retryActiveMlsHandshake() {
-    const cid = ui.activeChannelId;
+    const cid = activeChatId;
     if (!cid || retryingMls) return;
     retryingMls = true;
     try {
@@ -367,7 +369,7 @@
       messageStore.setMlsPending(st.channelId, st.pendingHandshake && !st.ready ? st.statusMessage : null);
       if (st.ready && (st.consumedWelcome || st.appliedCommits > 0 || st.addedMembers > 0)) {
         void mediaStore.refreshE2eeKey(channelId);
-        if ($uiStore.activeChannelId === channelId) {
+        if (($uiStore.activeChannelId ?? $uiStore.activeDmId) === channelId) {
           void messageStore.loadMessages(channelId);
         }
       }
@@ -398,6 +400,10 @@
         uiStore.navigate(target.spaceId!, target.channelId!);
       });
     } else {
+      spaceStore.unhideDm(target.channelId);
+      if (!$spaceStore.dmChannels.some((c) => c.id === target.channelId)) {
+        void spaceStore.loadDms();
+      }
       uiStore.navigateDm(target.channelId);
     }
   }
@@ -521,10 +527,8 @@
       mlsAllSyncer.schedule(320);
     });
 
-    addRealtimeListener<{ channel_id?: string; user_id?: string }>('mls:welcome', (e) => {
-      const selfId = $authStore.identity?.id;
-      const targetUser = e.payload?.user_id;
-      if (targetUser && selfId && targetUser !== selfId) return;
+    addRealtimeListener<MlsWelcomeEventPayload>('mls:welcome', (e) => {
+      if (!shouldHandleMlsWelcomeEvent(e.payload, $authStore.identity?.id)) return;
       void syncMlsChannelReactive(e.payload?.channel_id ?? null);
     });
 
@@ -655,7 +659,7 @@
 
   <!-- Main content area -->
   <main class="veil-main">
-    {#if ui.activeChannelId && activeMlsPendingMessage}
+    {#if activeChatId && activeMlsPendingMessage}
       <div class="veil-mls-pending-banner" role="status" aria-live="polite">
         <div class="veil-mls-pending-dot" aria-hidden="true"></div>
         <span class="veil-mls-pending-text">{activeMlsPendingMessage}</span>

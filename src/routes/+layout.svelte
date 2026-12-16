@@ -3,7 +3,10 @@
   import { onMount, onDestroy } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { get } from 'svelte/store';
   import { authStore } from '$lib/stores/auth';
+  import { spaceStore } from '$lib/stores/spaces';
+  import { shouldApplyServerVoiceModeration } from '$lib/stores/media';
   import { uiStore } from '$lib/stores/ui';
   import { streamerMode } from '$lib/stores/streamerMode';
   import { privacyShield, isShieldActive, isScreenShareActive } from '$lib/stores/privacyShield';
@@ -343,7 +346,12 @@
       trackUnlisten(listen('tray:leave-voice', async () => {
         try {
           const ms = await getMediaStore();
-          await ms.leaveVoice();
+          if (get(ms).callMode === 'direct_call' || ms.getDirectCallInfo()) {
+            const { callStore: cs } = await import('$lib/stores/call');
+            cs.end();
+          } else {
+            await ms.leaveVoice();
+          }
         } catch { /* ignored */ }
       }));
 
@@ -363,8 +371,9 @@
         if (p.type === 'voice:moderate_member') {
           const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
           const action = typeof p.action === 'string' ? p.action : '';
-          if (targetUserId !== myId || !action) return;
-          const modKey = `${action}:${String(p.sentAt ?? '')}`;
+          const spaceId = typeof p.spaceId === 'string' ? p.spaceId.trim() : '';
+          if (targetUserId !== myId || !action || !spaceId) return;
+          const modKey = `${spaceId}:${action}:${String(p.sentAt ?? '')}`;
           if (modKey === lastModerateEventKey) return;
           lastModerateEventKey = modKey;
           const actorName = typeof p.actorName === 'string' && p.actorName.trim()
@@ -372,9 +381,14 @@
             : 'Bir yönetici';
           try {
             const ms = await getMediaStore();
+            const snap = get(ms);
+            if (!shouldApplyServerVoiceModeration(snap, get(spaceStore).channelsBySpace, spaceId)) {
+              return;
+            }
             await ms.applyServerVoiceModeration(
               action as 'server_mute' | 'server_unmute' | 'server_deafen' | 'server_undeafen' | 'disconnect',
               actorName,
+              spaceId,
             );
           } catch { /* ignored */ }
           return;
@@ -383,17 +397,20 @@
         if (p.type !== 'voice:move_member') return;
         const targetUserId = typeof p.targetUserId === 'string' ? p.targetUserId : '';
         const targetChannelId = typeof p.targetChannelId === 'string' ? p.targetChannelId : '';
-        if (targetUserId !== myId || !targetChannelId) return;
+        const spaceId = typeof p.spaceId === 'string' ? p.spaceId.trim() : '';
+        if (targetUserId !== myId || !targetChannelId || !spaceId) return;
 
-        const dedupeKey = `${targetChannelId}:${String(p.sentAt ?? '')}`;
+        const dedupeKey = `${spaceId}:${targetChannelId}:${String(p.sentAt ?? '')}`;
         if (dedupeKey === lastMoveEventKey) return;
         lastMoveEventKey = dedupeKey;
 
         try {
           const ms = await getMediaStore();
-          let snap: { isInCall?: boolean; channelId?: string | null; isCameraOn?: boolean } = {};
-          ms.subscribe((v) => { snap = v; })();
-          if (!snap.isInCall || snap.channelId === targetChannelId) return;
+          const snap = get(ms);
+          if (!shouldApplyServerVoiceModeration(snap, get(spaceStore).channelsBySpace, spaceId)) {
+            return;
+          }
+          if (snap.channelId === targetChannelId) return;
 
           const moverName = typeof p.movedByName === 'string' && p.movedByName.trim()
             ? p.movedByName.trim()
@@ -401,10 +418,6 @@
           const targetName = typeof p.targetChannelName === 'string' && p.targetChannelName.trim()
             ? p.targetChannelName.trim()
             : 'Ses Kanalı';
-
-          const spaceId = typeof p.spaceId === 'string' && p.spaceId.trim()
-            ? p.spaceId
-            : $uiStore.activeSpaceId;
 
           void import('$lib/utils/soundEngine').then(({ playSound }) => playSound('userMoved')).catch(() => {});
           toastStore.info(`${moverName} seni ${targetName} kanalına taşıdı`);
@@ -457,9 +470,41 @@
       window.removeEventListener('veilanon:settings-updated', onSettingsUpdated);
     };
 
+    let lastHiddenAt = 0;
+    let lastWakeResyncAt = 0;
+
+    function triggerWakeResync(reason: 'online' | 'visibility') {
+      if (!get(authStore).isAuthenticated) return;
+      const now = Date.now();
+      if (reason === 'visibility' && now - lastWakeResyncAt < 15_000) {
+        return;
+      }
+      lastWakeResyncAt = now;
+      if ('__TAURI_INTERNALS__' in window) {
+        void invoke('resume_realtime_session').catch(() => {});
+      }
+      void import('$lib/stores/messages')
+        .then(({ messageStore }) => messageStore.resyncActive(reason))
+        .catch(() => {});
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAt = Date.now();
+        return;
+      }
+      if (document.visibilityState === 'visible') {
+        const hiddenMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
+        if (hiddenMs >= 10_000) {
+          triggerWakeResync('visibility');
+        }
+      }
+    };
+
     const handleOnline = () => {
       isOffline = false;
       toastStore.success('İnternet bağlantısı yeniden kuruldu.');
+      triggerWakeResync('online');
     };
     const handleOffline = () => {
       isOffline = true;
@@ -468,6 +513,7 @@
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     // Rust (`ActivityEngine` + 30s presence heartbeat) owns background
     // activity scanning, playtime persistence, and presence tracking;
@@ -526,6 +572,7 @@
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   });
 

@@ -215,6 +215,16 @@ const LOCAL_UNCONFIRMED_STATUSES: ReadonlySet<Message['status']> = new Set([
   'waiting_key',
 ]);
 
+/** Only truly in-flight optimistic bubbles without a confirmed server id may match by content. */
+const CONTENT_FALLBACK_STATUSES: ReadonlySet<Message['status']> = new Set([
+  'sending',
+  'queued',
+]);
+
+export function isAmbiguousSendTimeout(err: unknown): boolean {
+  return /zaman aşımı|timed?\s*out|SEND_TIMEOUT/i.test(String(err ?? ''));
+}
+
 /** A sent bubble keeps its local plaintext for this window even if a slower
  *  server sync later returns a locked/waiting_key placeholder for the id. */
 const RECENT_SENT_PIN_SECONDS = 30;
@@ -282,7 +292,7 @@ export function mergeMessages(
       let bestDelta = Number.POSITIVE_INFINITY;
       for (const candidate of local) {
         if (usedLocalIds.has(candidate.id)) continue;
-        if (!LOCAL_UNCONFIRMED_STATUSES.has(candidate.status) && !isRecentLocallySent(candidate)) continue;
+        if (!CONTENT_FALLBACK_STATUSES.has(candidate.status)) continue;
         if (!isSameAuthor(candidate)) continue;
         // Do not "confirm" a bubble with a row the server could not decrypt.
         if (remote.status === 'locked') continue;
@@ -499,6 +509,9 @@ function createMessageStore() {
   /** One in-flight `loadMessages` per channel+page: ChatView can call it twice
    *  (mount effect + onMount), and racing two IPC loads merged stale pages. */
   const loadInFlight = new Map<string, Promise<void>>();
+  /** Channels whose first SQLite transcript page has been loaded into memory. */
+  const loadedChannels = new Set<string>();
+  let activeChannelGetter: (() => string | null) | undefined;
 
   // ── Admin /clear ────────────────────────────────────────────────────────
   // Runs through the permission-gated Rust purge command: no bot dependency and
@@ -530,14 +543,22 @@ function createMessageStore() {
   function applySyncedRowsToChannel(channelId: string, fresh: Message[]) {
     if (!fresh.length) return;
     const state = get({ subscribe });
-    const existing = state.byChannel[channelId] ?? [];
+    const memoryList = state.byChannel[channelId];
+    const hasMemoryList = Array.isArray(memoryList) && memoryList.length > 0;
+    const isLoaded = loadedChannels.has(channelId);
+    const baseList = hasMemoryList
+      ? memoryList
+      : !isLoaded
+        ? loadChannelCache(channelId)
+        : [];
 
     let currentUserId: string | null = null;
     try {
       currentUserId = get(authStore).identity?.id ?? null;
     } catch { /* ignored */ }
 
-    const merged = mergeMessages(existing, fresh, {
+    const freshLive = fresh.filter((m) => !m.deletedAt);
+    const merged = mergeMessages(baseList, freshLive, {
       keepAllLocal: true,
       currentUserId,
     });
@@ -551,15 +572,14 @@ function createMessageStore() {
           deletedAt: row.deletedAt,
           authorIsBot: merged[idx].authorIsBot ?? row.authorIsBot,
         };
-      } else {
-        merged.push({ ...row, status: 'sent' });
       }
     }
 
+    const existingForCompare = hasMemoryList ? memoryList : baseList;
     const changed =
-      merged.length !== existing.length ||
+      merged.length !== existingForCompare.length ||
       merged.some((m, i) => {
-        const prev = existing[i];
+        const prev = existingForCompare[i];
         return (
           !prev ||
           prev.id !== m.id ||
@@ -574,14 +594,27 @@ function createMessageStore() {
           JSON.stringify(prev.components ?? null) !== JSON.stringify(m.components ?? null)
         );
       });
-    if (!changed) return;
+    const liveCount = merged.filter((m) => !m.deletedAt).length;
+    const nextHasMore = Boolean(state.hasMore[channelId]) || liveCount >= 50;
+    if (!changed && hasMemoryList && nextHasMore === Boolean(state.hasMore[channelId])) {
+      return;
+    }
 
-    scheduleChannelCacheSave(channelId, merged);
+    if (isLoaded || hasMemoryList || baseList.length > 0) {
+      scheduleChannelCacheSave(channelId, merged);
+    }
+    if (!hasMemoryList && !isLoaded) {
+      return;
+    }
     update(s => ({
       ...s,
       byChannel: {
         ...s.byChannel,
         [channelId]: merged,
+      },
+      hasMore: {
+        ...s.hasMore,
+        [channelId]: Boolean(s.hasMore[channelId]) || liveCount >= 50,
       },
     }));
   }
@@ -682,6 +715,7 @@ function createMessageStore() {
     /** Wire the Supabase realtime bridge + polling fallback (Tauri only).
      *  `activeChannel` returns the currently open channel (if any). */
     async initRealtime(activeChannel: () => string | null) {
+      activeChannelGetter = activeChannel;
       scrubLegacyAttachmentKeysFromStorage();
       if (!('__TAURI_INTERNALS__' in window)) return;
       // Every listener is installed independently: a partial/failed first init
@@ -854,12 +888,22 @@ function createMessageStore() {
         try {
           // Backend confirmed a send after the UI watchdog already gave up:
           // reconcile the same bubble by id instead of leaving it failed.
-          messageStatusUnlisten = await listen<{ channelId?: string; messageId?: string; status?: Message['status'] }>(
+          messageStatusUnlisten = await listen<{
+            channelId?: string;
+            messageId?: string;
+            status?: Message['status'];
+            content?: string | null;
+          }>(
             'veilanon:message-status',
             (event) => {
-              const { channelId, messageId, status } = event.payload ?? {};
+              const { channelId, messageId, status, content } = event.payload ?? {};
               if (channelId && messageId && status) {
-                this.patchMessage(channelId, messageId, { status, sendError: null });
+                const existing = get({ subscribe }).byChannel[channelId]?.find((m) => m.id === messageId);
+                const patch: Partial<Message> = { status, sendError: null };
+                if (typeof content === 'string' && content.length > 0 && !existing?.content) {
+                  patch.content = content;
+                }
+                this.patchMessage(channelId, messageId, patch);
               }
             }
           );
@@ -996,6 +1040,10 @@ function createMessageStore() {
      * Channel/DM/space lists are re-pulled too, because their events were lost
      * the same way.
      */
+    resyncActive(reason = 'manual') {
+      this.handleRealtimeResync(activeChannelGetter, reason);
+    },
+
     handleRealtimeResync(activeChannel?: () => string | null, reason?: string) {
       syncInFlight.clear();
       loadInFlight.clear();
@@ -1004,25 +1052,55 @@ function createMessageStore() {
         activeId = activeChannel?.() ?? null;
       } catch { /* activeChannel() may throw during teardown */ }
 
-      const others: string[] = [];
+      const targetSet = new Set<string>();
+      const cachedOthers: string[] = [];
       for (const channelId of Object.keys(get({ subscribe }).byChannel)) {
-        if (!channelId || channelId === activeId) continue;
-        if (others.length >= 9) break;
-        others.push(channelId);
+        if (!channelId || channelId === activeId || targetSet.has(channelId)) continue;
+        targetSet.add(channelId);
+        cachedOthers.push(channelId);
       }
+
+      const prioritizedRemote: string[] = [];
+      const secondaryRemote: string[] = [];
+      try {
+        const spaces = get(spaceStore);
+        for (const dm of spaces.dmChannels) {
+          if (!dm?.id || dm.id === activeId || targetSet.has(dm.id)) continue;
+          targetSet.add(dm.id);
+          prioritizedRemote.push(dm.id);
+        }
+        for (const list of Object.values(spaces.channelsBySpace)) {
+          for (const ch of list) {
+            if (!ch?.id || ch.channelType === 'category' || ch.id === activeId || targetSet.has(ch.id)) {
+              continue;
+            }
+            targetSet.add(ch.id);
+            if ((ch.unreadCount || 0) > 0 || (ch.mentionCount || 0) > 0 || ch.mentioned) {
+              prioritizedRemote.push(ch.id);
+            } else {
+              secondaryRemote.push(ch.id);
+            }
+          }
+        }
+      } catch { /* ignored */ }
+
+      const others = [...cachedOthers, ...prioritizedRemote, ...secondaryRemote].slice(0, 40);
 
       if (activeId) {
         void this.syncChannel(activeId);
       }
       if (others.length > 0) {
-        // Stagger remaining cached channels with max 3 concurrent syncs to prevent HTTP/IPC burst.
+        // Stagger remaining channels with max 2 paced workers to prevent HTTP/IPC burst.
         const queue = [...others];
-        const workerCount = Math.min(3, queue.length);
+        const workerCount = Math.min(2, queue.length);
         for (let i = 0; i < workerCount; i++) {
           void (async () => {
             while (queue.length > 0) {
               const cid = queue.shift();
               if (cid) await this.syncChannel(cid);
+              if (queue.length > 0) {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+              }
             }
           })();
         }
@@ -1545,20 +1623,32 @@ function createMessageStore() {
             scheduleChannelCacheSave(channelId, finalMessages);
           }
 
+          if (!beforeId) {
+            loadedChannels.add(channelId);
+          }
+
           return {
             ...s,
             byChannel: {
               ...s.byChannel,
               [channelId]: finalMessages,
             },
-            hasMore: { ...s.hasMore, [channelId]: messages.length === 50 },
+            hasMore: {
+              ...s.hasMore,
+              [channelId]: beforeId
+                ? messages.length === 50
+                : Boolean(s.hasMore[channelId]) ||
+                  messages.length === 50 ||
+                  finalMessages.filter((m) => !m.deletedAt).length >= 50,
+            },
             loading: { ...s.loading, [channelId]: false },
           };
         });
 
-        // Trigger background sync to guarantee latest messages from Supabase
+        // Await bounded remote sync so ChatView's markRead and `hasMore` see fresh
+        // Supabase rows on initial channel open without stalling offline.
         if (!beforeId) {
-          void this.syncChannel(channelId);
+          await withTimeout(this.syncChannel(channelId), 4000, 'sync_timeout').catch(() => {});
         }
       } catch {
         update(s => ({ ...s, loading: { ...s.loading, [channelId]: false } }));
@@ -1780,6 +1870,8 @@ function createMessageStore() {
       syncInFlight.clear();
       loadInFlight.clear();
       mlsSyncInFlight.clear();
+      loadedChannels.clear();
+      activeChannelGetter = undefined;
       if (typeof window !== 'undefined') {
         try {
           const keysToRemove: string[] = [];

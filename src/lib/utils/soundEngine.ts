@@ -794,6 +794,7 @@ function playFallback(
 
   const mp3Name = SOUND_FILES[event];
   const playWav = () => {
+    if (ring && expectedRingGen !== undefined && expectedRingGen !== ringGen) return;
     try {
       el.src = wavUrl(note.f);
       el.loop = false;
@@ -826,6 +827,7 @@ function playFallback(
       sinkId,
     });
     void el.play().catch((err) => {
+      if (ring && expectedRingGen !== undefined && expectedRingGen !== ringGen) return;
       if (mp3Name) {
         console.warn('[sfx] HTMLAudio MP3 çalınamadı, WAV yedeğine düşülüyor', event, err);
         playWav();
@@ -838,9 +840,12 @@ function playFallback(
   }
 }
 
-async function play(event: SoundEvent, design: EventDesign, opts?: PlaySoundOptions): Promise<void> {
-  const ring = isRingEvent(event);
-  const myRingGen = ring ? ++ringGen : undefined;
+async function play(
+  event: SoundEvent,
+  design: EventDesign,
+  opts?: PlaySoundOptions,
+  myRingGen?: number,
+): Promise<void> {
   // A 0% volume is a legitimate setting: produce no sound, but never throw and
   // never create an AudioContext only to schedule silence.
   const relVol = clampVolume(opts?.volume ?? 1);
@@ -906,9 +911,10 @@ export function playSound(event: SoundEvent, opts?: PlaySoundOptions): void {
     console.warn('[sfx] bilinmeyen olay', event);
     return;
   }
-  void play(event, design, opts).catch((err: unknown) => {
+  const myRingGen = isRingEvent(event) ? ++ringGen : undefined;
+  void play(event, design, opts, myRingGen).catch((err: unknown) => {
     console.error('[sfx] çalınamadı', event, err);
-    playFallback(event, design, opts, appliedSink);
+    playFallback(event, design, opts, appliedSink, myRingGen);
   });
 }
 

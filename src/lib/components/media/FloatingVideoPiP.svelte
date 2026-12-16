@@ -3,6 +3,7 @@
   import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
   import type { Participant, RemoteTrackPublication, Room, Track as TrackType, TrackPublication } from 'livekit-client';
   import { mediaStore } from '$lib/stores/media';
+  import { callStore } from '$lib/stores/call';
   import { resolveSubscriberVideoQuality } from '$lib/utils/mediaAdaptation';
   import { uiStore } from '$lib/stores/ui';
   import { spaceStore } from '$lib/stores/spaces';
@@ -375,6 +376,10 @@
     if (justDragged) return;
     const cid = media.channelId;
     if (!cid) return;
+    if (media.callMode === 'direct_call') {
+      uiStore.navigateDm(cid);
+      return;
+    }
     const dm = spaces.dmChannels.find((c) => c.id === cid);
     if (dm) {
       uiStore.navigateDm(cid);
@@ -475,11 +480,11 @@
         <button
           type="button"
           class="veil-pip-return-btn"
-          title="Ses kanalına dön"
+          title={media.callMode === 'direct_call' ? 'Aramaya dön' : 'Ses kanalına dön'}
           onclick={returnToVoiceChannel}
         >
           <Icon name="maximize-2" size={12} />
-          <span>Ses Kanalına Dön</span>
+          <span>{media.callMode === 'direct_call' ? 'Aramaya Dön' : 'Ses Kanalına Dön'}</span>
         </button>
 
         <div class="veil-pip-call-actions">
@@ -496,9 +501,15 @@
           <button
             type="button"
             class="veil-pip-icon-btn leave"
-            title="Ses kanalından ayrıl"
-            aria-label="Ses kanalından ayrıl"
-            onclick={() => void mediaStore.leaveVoice()}
+            title={media.callMode === 'direct_call' ? 'Aramayı sonlandır' : 'Ses kanalından ayrıl'}
+            aria-label={media.callMode === 'direct_call' ? 'Aramayı sonlandır' : 'Ses kanalından ayrıl'}
+            onclick={() => {
+              if (media.callMode === 'direct_call' || media.directCallPeerId || mediaStore.getCallPeerId() || callStore.hasActiveDirectCall()) {
+                callStore.end();
+              } else {
+                void mediaStore.leaveVoice();
+              }
+            }}
           >
             <Icon name="phone-off" size={13} />
           </button>

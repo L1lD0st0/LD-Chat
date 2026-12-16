@@ -56,6 +56,8 @@ const HIDDEN_DMS_STORAGE_KEY = 'veil_hidden_dm_ids';
 const pendingUnreadByChannel = new Map<string, { unreadCount: number; mentionCount: number; mentioned: boolean }>();
 let loadSpacesInFlight: Promise<void> | null = null;
 let loadDmsInFlight: Promise<void> | null = null;
+let loadDmsPending = false;
+const recentlyOpenedDms = new Map<string, Channel>();
 const loadChannelsInFlight = new Map<string, Promise<any[]>>();
 
 function loadHiddenDmIds(): string[] {
@@ -297,7 +299,10 @@ function createSpaceStore() {
     },
 
     async loadDms() {
-      if (loadDmsInFlight) return loadDmsInFlight;
+      if (loadDmsInFlight) {
+        loadDmsPending = true;
+        return loadDmsInFlight;
+      }
       loadDmsInFlight = (async () => {
         try {
           const dms = await dmApi.list();
@@ -306,6 +311,10 @@ function createSpaceStore() {
           // Ignore — UI keeps previous state.
         } finally {
           loadDmsInFlight = null;
+          if (loadDmsPending) {
+            loadDmsPending = false;
+            void this.loadDms();
+          }
         }
       })();
       return loadDmsInFlight;
@@ -353,8 +362,14 @@ function createSpaceStore() {
         isE2ee: true,
         peerId: channel.peerId ?? userId,
       };
+      const peerId = normalized.peerId ?? userId;
+      for (const [id, ch] of recentlyOpenedDms) {
+        if (id !== normalized.id && (ch.peerId ?? ch.id) === peerId) {
+          recentlyOpenedDms.delete(id);
+        }
+      }
+      recentlyOpenedDms.set(normalized.id, normalized);
       update(s => {
-        const peerId = normalized.peerId ?? userId;
         const existing = s.dmChannels.find(c => c.id === normalized.id);
         const dmChannels = existing
           ? s.dmChannels
@@ -506,12 +521,25 @@ function createSpaceStore() {
     },
 
     setDmChannels(channels: Channel[]) {
+      const remoteIds = new Set(channels.map(c => c.id));
+      const remotePeers = new Set(
+        channels.map(c => c.peerId).filter((p): p is string => Boolean(p))
+      );
+      for (const [id, ch] of recentlyOpenedDms) {
+        if (remoteIds.has(id) || (ch.peerId && remotePeers.has(ch.peerId))) {
+          recentlyOpenedDms.delete(id);
+        }
+      }
+      const mergedChannels =
+        recentlyOpenedDms.size > 0
+          ? [...recentlyOpenedDms.values(), ...channels]
+          : channels;
       const current = get({ subscribe });
-      const nextDmChannels = normalizeDmChannels(current.dmChannels, channels);
+      const nextDmChannels = normalizeDmChannels(current.dmChannels, mergedChannels);
       if (sameChannelList(current.dmChannels, nextDmChannels)) return;
 
       update(s => {
-        const dmChannels = normalizeDmChannels(s.dmChannels, channels);
+        const dmChannels = normalizeDmChannels(s.dmChannels, mergedChannels);
         return sameChannelList(s.dmChannels, dmChannels) ? s : { ...s, dmChannels };
       });
     },
@@ -587,22 +615,24 @@ function createSpaceStore() {
       } else {
         pendingUnreadByChannel.delete(channelId);
       }
+      let foundInAnyList = false;
       update(s => {
         const nextBySpace: Record<string, Channel[]> = {};
         for (const spaceId in s.channelsBySpace) {
-          nextBySpace[spaceId] = s.channelsBySpace[spaceId].map(ch =>
-            ch.id === channelId
-              ? {
-                  ...ch,
-                  unreadCount: normalizedUnread,
-                  mentionCount: normalizedMentions,
-                  mentioned: isMentioned,
-                  lastMessageId: lastMessageId ?? ch.lastMessageId,
-                }
-              : ch
-          );
+          nextBySpace[spaceId] = s.channelsBySpace[spaceId].map(ch => {
+            if (ch.id !== channelId) return ch;
+            foundInAnyList = true;
+            return {
+              ...ch,
+              unreadCount: normalizedUnread,
+              mentionCount: normalizedMentions,
+              mentioned: isMentioned,
+              lastMessageId: lastMessageId ?? ch.lastMessageId,
+            };
+          });
         }
         const dmMatch = s.dmChannels.some(ch => ch.id === channelId);
+        if (dmMatch) foundInAnyList = true;
         const dmChannels = s.dmChannels.map(ch =>
           ch.id === channelId
             ? {
@@ -615,12 +645,15 @@ function createSpaceStore() {
             : ch
         );
         let hiddenDmIds = s.hiddenDmIds;
-        if (dmMatch && (normalizedUnread > 0 || normalizedMentions > 0) && hiddenDmIds.includes(channelId)) {
+        if ((normalizedUnread > 0 || normalizedMentions > 0) && hiddenDmIds.includes(channelId)) {
           hiddenDmIds = hiddenDmIds.filter(id => id !== channelId);
           saveHiddenDmIds(hiddenDmIds);
         }
         return { ...s, channelsBySpace: nextBySpace, dmChannels, hiddenDmIds };
       });
+      if (!foundInAnyList && (normalizedUnread > 0 || normalizedMentions > 0)) {
+        void this.loadDms();
+      }
     },
 
     incrementUnread(channelId: string, isMention = false) {
@@ -668,6 +701,8 @@ function createSpaceStore() {
       pendingUnreadByChannel.clear();
       loadSpacesInFlight = null;
       loadDmsInFlight = null;
+      loadDmsPending = false;
+      recentlyOpenedDms.clear();
       loadChannelsInFlight.clear();
       set({
         spaces: [],

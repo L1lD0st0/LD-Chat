@@ -5,8 +5,10 @@
   import { mediaStore } from '$lib/stores/media';
   import { authStore } from '$lib/stores/auth';
   import { spaceStore } from '$lib/stores/spaces';
+  import { friendsStore } from '$lib/stores/friends';
   import { uiStore } from '$lib/stores/ui';
   import { channelNameFor } from '$lib/utils/channel';
+  import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
   import ParticipantGrid, { type ScreenShareEntry } from './ParticipantGrid.svelte';
   import DevicePopover from './DevicePopover.svelte';
@@ -30,9 +32,26 @@
   const media = $derived($mediaStore);
   const spaces = $derived($spaceStore);
   const ui = $derived($uiStore);
+  const auth = $derived($authStore);
+  const friendsState = $derived($friendsStore);
+  const isDirectCall = $derived(media.callMode === 'direct_call');
+
+  const directPeer = $derived.by(() => {
+    const dm = media.channelId ? spaces.dmChannels.find((d) => d.id === media.channelId) : undefined;
+    const peerId = media.directCallPeerId ?? dm?.peerId ?? null;
+    const friend = peerId ? friendsState.friends.find((f) => f.userId === peerId) : undefined;
+    const selfId = auth.identity?.id ?? null;
+    const remoteParticipant = media.participants.find((p) => (p.userId ?? p.id) !== selfId);
+    const dmName = dm?.name && !(dm.name.length === 36 && dm.name.includes('-')) ? dm.name : '';
+    return {
+      name: friend?.displayName || friend?.username || dmName || remoteParticipant?.name || '1:1 Arama',
+      avatarHash: friend?.avatarHash ?? dm?.avatarHash ?? remoteParticipant?.avatarHash ?? null,
+    };
+  });
 
   const resolvedChannelName = $derived(
     (function() {
+      if (isDirectCall) return directPeer.name;
       const name = channelNameFor(spaces.channelsBySpace, spaces.dmChannels, ui.activeSpaceId, media.channelId);
       if (name && name.length === 36 && name.includes('-')) return 'Ses Kanalı';
       return name || 'Ses Kanalı';
@@ -421,10 +440,11 @@
   }
 
   async function pickDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string) {
+    const normalizedId = deviceId && deviceId !== 'default' ? deviceId : null;
     deviceIds = {
-      input: kind === 'audioinput' ? deviceId : deviceIds.input,
-      output: kind === 'audiooutput' ? deviceId : deviceIds.output,
-      video: kind === 'videoinput' ? deviceId : deviceIds.video,
+      input: kind === 'audioinput' ? normalizedId : deviceIds.input,
+      output: kind === 'audiooutput' ? normalizedId : deviceIds.output,
+      video: kind === 'videoinput' ? normalizedId : deviceIds.video,
     };
     // Persist FIRST: mediaStore.switchActiveDevice re-reads settings through
     // loadAudioOpts(), so switching before the save made it read the old device
@@ -433,15 +453,15 @@
       const s = await settingsApi.get();
       const patch =
         kind === 'audioinput'
-          ? { inputDeviceId: deviceId }
+          ? { inputDeviceId: normalizedId }
           : kind === 'audiooutput'
-            ? { outputDeviceId: deviceId }
-            : { videoDeviceId: deviceId };
+            ? { outputDeviceId: normalizedId }
+            : { videoDeviceId: normalizedId };
       await settingsApi.update({ ...s, ...patch });
       window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
     } catch { /* persistence best effort */ }
     try {
-      await mediaStore.switchActiveDevice(kind, deviceId);
+      await mediaStore.switchActiveDevice(kind, normalizedId);
     } catch { /* best effort */ }
   }
 
@@ -489,8 +509,16 @@
     <header class="veil-vc-topbar">
       <div class="veil-vc-topbar-left">
         <span class="veil-vc-room">
-          <Icon name="volume" size={14} />
-          <span class="veil-vc-room-title">{resolvedChannelName}</span>
+          {#if isDirectCall}
+            <Avatar name={directPeer.name} hash={directPeer.avatarHash} size="sm" />
+            <span class="veil-vc-room-title">{resolvedChannelName}</span>
+            <span class="veil-vc-direct-pill">
+              {media.directCallPhase === 'ringing' ? 'Aranıyor…' : '1:1 Arama'}
+            </span>
+          {:else}
+            <Icon name="volume" size={14} />
+            <span class="veil-vc-room-title">{resolvedChannelName}</span>
+          {/if}
         </span>
         <span
           class="veil-vc-e2ee-lock"
@@ -902,11 +930,14 @@
         type="button"
         class="ld-dock-disconnect"
         onclick={() => {
-          if (mediaStore.getCallPeerId()) void callStore.end();
-          else void mediaStore.leaveVoice();
+          if (isDirectCall || media.directCallPeerId || mediaStore.getCallPeerId() || callStore.hasActiveDirectCall()) {
+            callStore.end();
+          } else {
+            void mediaStore.leaveVoice();
+          }
         }}
-        title="Bağlantıyı Kes"
-        aria-label="Sesli aramadan ayrıl"
+        title={isDirectCall ? 'Aramayı Sonlandır' : 'Bağlantıyı Kes'}
+        aria-label={isDirectCall ? 'Aramayı sonlandır' : 'Sesli aramadan ayrıl'}
       >
         <Icon name="phone-off" size={19} />
       </button>
@@ -1079,6 +1110,19 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .veil-vc-direct-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    color: #6ee7b7;
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
   }
 
   .veil-vc-e2ee-lock {

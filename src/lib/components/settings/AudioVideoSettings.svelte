@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
+  import { get } from 'svelte/store';
   import Toggle from '../ui/Toggle.svelte';
   import VeilSelect from '../ui/VeilSelect.svelte';
   import Icon from '../ui/Icon.svelte';
@@ -208,19 +209,22 @@
   }
 
   async function setAudio(deviceId: string) {
-    const nextId = deviceId || null;
+    const nextId = deviceId && deviceId !== 'default' ? deviceId : null;
     const ok = await save({ inputDeviceId: nextId });
     if (ok) {
+      let switched = true;
       try {
         await voiceApi.setAudioDevice({ deviceId: nextId, deviceType: 'input' });
-        if (nextId) void mediaStore.switchActiveDevice('audioinput', nextId);
+        switched = await mediaStore.switchActiveDevice('audioinput', nextId);
       } catch {
         // Best-effort.
       }
       if (testing) {
         await restartMicTest();
       }
-      toastStore.success('Mikrofon seçildi.');
+      if (!get(mediaStore).isInCall || switched !== false) {
+        toastStore.success('Mikrofon seçildi.');
+      }
     }
   }
 

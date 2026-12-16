@@ -39,6 +39,8 @@ pub struct JoinVoiceInput {
     pub channel_id: String,
     pub with_camera: bool,
     pub with_screen: bool,
+    #[serde(default)]
+    pub is_direct_call: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +73,17 @@ struct EdgeLiveKitTokenResponse {
 fn validate_channel_id(channel_id: &str) -> VeilResult<Uuid> {
     Uuid::parse_str(channel_id)
         .map_err(|_| VeilError::InvalidInput("Invalid channel ID".into()))
+}
+
+fn should_broadcast_voice_presence(is_direct_call: bool, is_dm_1to1: bool) -> bool {
+    !is_direct_call && !is_dm_1to1
+}
+
+fn is_valid_call_signal_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "call_invite" | "call_accept" | "call_decline" | "call_end"
+    )
 }
 
 /// Request a short-lived, room-scoped LiveKit token from the server-side
@@ -183,14 +196,14 @@ pub async fn join_voice_channel(
 
     let accent_color = state.settings.read().await.accent_color.clone();
     // Kanala ait MLS/DM E2EE oturumu varsa (veya DM kanalıysa) token ile paralel olarak oda anahtarı türet.
-    let (e2ee, is_dm_like): (i64, bool) = {
+    let (e2ee, is_dm_like, is_dm_1to1): (i64, bool, bool) = {
         let db = state.db.read().await;
         db.query_row(
-            "SELECT is_e2ee, CASE WHEN space_id IS NULL OR channel_type IN ('dm','group_dm') THEN 1 ELSE 0 END FROM channels WHERE id = ?1",
+            "SELECT is_e2ee, CASE WHEN space_id IS NULL OR channel_type IN ('dm','group_dm') THEN 1 ELSE 0 END, CASE WHEN channel_type = 'dm' THEN 1 ELSE 0 END FROM channels WHERE id = ?1",
             rusqlite::params![input.channel_id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0, r.get::<_, i64>(2)? != 0)),
         )
-        .unwrap_or((1, true))
+        .unwrap_or((1, true, input.is_direct_call))
     };
     let needs_e2ee_key = e2ee != 0 || is_dm_like;
     let app_state = state.inner();
@@ -232,17 +245,20 @@ pub async fn join_voice_channel(
         }
     }
 
-    // Ephemeral signal over realtime so non-connected users in the space can see who is in the voice channel
-    let realtime = state.network.read().await.realtime.clone();
-    realtime.broadcast(serde_json::json!({
-        "type": "voice_presence",
-        "action": "join",
-        "channel_id": input.channel_id,
-        "user_id": identity.id.to_string(),
-        "username": identity.username,
-        "display_name": identity.display_name,
-        "avatar_hash": identity.avatar_hash,
-    }));
+    // Ephemeral signal over realtime so non-connected users in the space can see who is in the voice channel.
+    // Never broadcast global voice_presence for 1:1 DM calls.
+    if should_broadcast_voice_presence(input.is_direct_call, is_dm_1to1) {
+        let realtime = state.network.read().await.realtime.clone();
+        realtime.broadcast(serde_json::json!({
+            "type": "voice_presence",
+            "action": "join",
+            "channel_id": input.channel_id,
+            "user_id": identity.id.to_string(),
+            "username": identity.username,
+            "display_name": identity.display_name,
+            "avatar_hash": identity.avatar_hash,
+        }));
+    }
 
     Ok(LiveKitTokenResponse {
         token: edge.token,
@@ -281,14 +297,14 @@ pub async fn get_livekit_token(
     ensure_voice_channel_access(&state, &input.channel_id, &identity.id).await?;
 
     let accent_color = state.settings.read().await.accent_color.clone();
-    let e2ee: i64 = {
+    let (e2ee, is_dm_1to1): (i64, bool) = {
         let db = state.db.read().await;
         db.query_row(
-            "SELECT is_e2ee FROM channels WHERE id = ?1",
+            "SELECT is_e2ee, CASE WHEN channel_type = 'dm' THEN 1 ELSE 0 END FROM channels WHERE id = ?1",
             rusqlite::params![input.channel_id],
-            |r| r.get(0),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0)),
         )
-        .unwrap_or(0)
+        .unwrap_or((0, false))
     };
     let app_state = state.inner();
     let (edge_res, key_res) = tokio::join!(
@@ -313,16 +329,18 @@ pub async fn get_livekit_token(
     }
 
     // Ephemeral signal over realtime so non-connected users in the space can see who is in the voice channel
-    let realtime = state.network.read().await.realtime.clone();
-    realtime.broadcast(serde_json::json!({
-        "type": "voice_presence",
-        "action": "join",
-        "channel_id": input.channel_id,
-        "user_id": identity.id.to_string(),
-        "username": identity.username,
-        "display_name": identity.display_name,
-        "avatar_hash": identity.avatar_hash,
-    }));
+    if should_broadcast_voice_presence(false, is_dm_1to1) {
+        let realtime = state.network.read().await.realtime.clone();
+        realtime.broadcast(serde_json::json!({
+            "type": "voice_presence",
+            "action": "join",
+            "channel_id": input.channel_id,
+            "user_id": identity.id.to_string(),
+            "username": identity.username,
+            "display_name": identity.display_name,
+            "avatar_hash": identity.avatar_hash,
+        }));
+    }
 
     Ok(LiveKitTokenResponse {
         token: edge.token,
@@ -384,9 +402,23 @@ pub async fn broadcast_voice_state(
     input: BroadcastVoiceStateInput,
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
+    if !input.channel_id.is_empty() {
+        let is_dm_1to1: bool = {
+            let db = state.db.read().await;
+            db.query_row(
+                "SELECT CASE WHEN channel_type = 'dm' THEN 1 ELSE 0 END FROM channels WHERE id = ?1",
+                rusqlite::params![input.channel_id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .unwrap_or(false)
+        };
+        if is_dm_1to1 {
+            return Ok(());
+        }
+    }
     if let Some(identity) = state.get_or_restore_identity().await {
-        let network = state.network.read().await;
-        network.realtime.broadcast(serde_json::json!({
+        let realtime = state.network.read().await.realtime.clone();
+        realtime.broadcast(serde_json::json!({
             "type": "voice_presence",
             "action": "state",
             "channel_id": input.channel_id,
@@ -404,7 +436,7 @@ pub async fn broadcast_voice_state(
     Ok(())
 }
 
-/// 1:1 çağrı sinyali (`call_invite` / `call_decline` / `call_end`).
+/// 1:1 çağrı sinyali (`call_invite` / `call_accept` / `call_decline` / `call_end`).
 /// Ephemeral: realtime broadcast kanalından gider, veritabanına yazılmaz.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -413,6 +445,8 @@ pub struct CallSignalInput {
     pub channel_id: String,
     pub peer_id: String,
     pub video: bool,
+    #[serde(default)]
+    pub call_id: Option<String>,
 }
 
 #[tauri::command]
@@ -420,15 +454,15 @@ pub async fn broadcast_call_signal(
     input: CallSignalInput,
     state: State<'_, AppState>,
 ) -> Result<(), VeilError> {
-    let kind = match input.kind.as_str() {
-        "call_invite" | "call_decline" | "call_end" => input.kind.as_str(),
-        _ => return Err(VeilError::InvalidInput("invalid call signal kind".into())),
-    };
+    if !is_valid_call_signal_kind(&input.kind) {
+        return Err(VeilError::InvalidInput("invalid call signal kind".into()));
+    }
+    let kind = input.kind.as_str();
     let Some(identity) = state.get_or_restore_identity().await else {
         return Ok(());
     };
     let realtime = state.network.read().await.realtime.clone();
-    realtime.broadcast(serde_json::json!({
+    let mut payload = serde_json::json!({
         "type": kind,
         "channelId": input.channel_id,
         "targetId": input.peer_id,
@@ -438,7 +472,13 @@ pub async fn broadcast_call_signal(
         "fromAvatarHash": identity.avatar_hash,
         "video": input.video,
         "sentAt": chrono::Utc::now().timestamp_millis(),
-    }));
+    });
+    if let Some(ref call_id) = input.call_id {
+        if !call_id.is_empty() {
+            payload["callId"] = serde_json::Value::String(call_id.clone());
+        }
+    }
+    realtime.broadcast(payload);
     Ok(())
 }
 
@@ -665,5 +705,40 @@ mod tests {
         assert_eq!(decoded, source);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_call_signal_kinds_include_call_accept_and_reject_unknown() {
+        assert!(is_valid_call_signal_kind("call_invite"));
+        assert!(is_valid_call_signal_kind("call_accept"));
+        assert!(is_valid_call_signal_kind("call_decline"));
+        assert!(is_valid_call_signal_kind("call_end"));
+        assert!(!is_valid_call_signal_kind("call_unknown"));
+        assert!(!is_valid_call_signal_kind(""));
+    }
+
+    #[test]
+    fn direct_call_suppresses_global_voice_presence_broadcast() {
+        assert!(!should_broadcast_voice_presence(true, false));
+        assert!(!should_broadcast_voice_presence(false, true));
+        assert!(!should_broadcast_voice_presence(true, true));
+        assert!(should_broadcast_voice_presence(false, false));
+    }
+
+    #[test]
+    fn call_signal_input_deserializes_call_accept_and_optional_call_id() {
+        let with_id: CallSignalInput = serde_json::from_str(
+            r#"{"kind":"call_accept","channelId":"c1","peerId":"p1","video":true,"callId":"call-42"}"#,
+        )
+        .expect("must deserialize with callId");
+        assert_eq!(with_id.kind, "call_accept");
+        assert_eq!(with_id.call_id.as_deref(), Some("call-42"));
+
+        let legacy: CallSignalInput = serde_json::from_str(
+            r#"{"kind":"call_invite","channelId":"c1","peerId":"p1","video":false}"#,
+        )
+        .expect("must deserialize legacy payload without callId");
+        assert_eq!(legacy.kind, "call_invite");
+        assert!(legacy.call_id.is_none());
     }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeMessages, saveChannelCache, scrubLegacyAttachmentKeysFromStorage, shouldSurfaceIncomingMessage, type Message } from './messages';
+import { mergeMessages, saveChannelCache, scrubLegacyAttachmentKeysFromStorage, shouldSurfaceIncomingMessage, isAmbiguousSendTimeout, type Message } from './messages';
 
 const now = Date.now() / 1000;
 function msg(overrides: Partial<Message>): Message {
@@ -101,5 +101,58 @@ describe('attachment key scrubbing from localStorage', () => {
       Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
       Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true });
     }
+  });
+});
+
+describe('mergeMessages duplicate text safety and send timeout detection', () => {
+  it('never collapses two distinct confirmed messages with identical text like ok', () => {
+    const first = msg({
+      id: 'srv-1',
+      localKey: 'temp-1',
+      content: 'ok',
+      status: 'sent',
+      createdAt: now - 10,
+      clientSentAt: now - 10,
+    });
+    const second = msg({
+      id: 'srv-2',
+      localKey: undefined,
+      content: 'ok',
+      status: 'sent',
+      createdAt: now - 5,
+      clientSentAt: undefined,
+    });
+
+    const out = mergeMessages([first], [second], { keepAllLocal: true, currentUserId: 'me' });
+    expect(out.map((m) => m.id)).toEqual(['srv-1', 'srv-2']);
+    expect(out).toHaveLength(2);
+  });
+
+  it('keeps content matching active only for sending/queued optimistic messages', () => {
+    const queued = msg({
+      id: 'temp-q',
+      content: 'ok',
+      status: 'queued',
+      createdAt: now - 5,
+      clientSentAt: undefined,
+    });
+    const confirmed = msg({
+      id: 'srv-q',
+      localKey: undefined,
+      content: 'ok',
+      status: 'sent',
+      createdAt: now - 4,
+      clientSentAt: undefined,
+    });
+    const out = mergeMessages([queued], [confirmed], { keepAllLocal: false, currentUserId: 'me' });
+    expect(out).toHaveLength(1);
+    expect(out[0].id).toBe('srv-q');
+    expect(out[0].status).toBe('sent');
+  });
+
+  it('identifies ambiguous backend send timeouts cleanly', () => {
+    expect(isAmbiguousSendTimeout(new Error('Mesaj gönderilirken sunucu yanıt vermedi (zaman aşımı).'))).toBe(true);
+    expect(isAmbiguousSendTimeout('SEND_TIMEOUT')).toBe(true);
+    expect(isAmbiguousSendTimeout(new Error('İzin yok'))).toBe(false);
   });
 });

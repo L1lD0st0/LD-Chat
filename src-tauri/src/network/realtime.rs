@@ -31,6 +31,11 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, warn};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const WATCHDOG_TICK: Duration = Duration::from_secs(2);
 const RECONNECT_BASE: Duration = Duration::from_secs(2);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
 /// Shared topic for client→client broadcasts (typing, ephemeral signals).
@@ -104,6 +109,8 @@ pub struct RealtimeManager {
     /// Signals that the next reconnect should happen immediately (e.g. after login/token refresh)
     /// rather than waiting for exponential backoff.
     immediate_reconnect: Arc<AtomicBool>,
+    /// Forces a Supabase token refresh before opening the next WebSocket session.
+    refresh_token_on_next_connect: Arc<AtomicBool>,
     /// Wakes the reconnect sleep loop immediately when `force_reconnect()` is called.
     reconnect_notify: Arc<tokio::sync::Notify>,
     /// Join attempts per topic on the current socket. Drives the re-subscribe
@@ -134,6 +141,7 @@ impl RealtimeManager {
             outbound: Arc::new(Mutex::new(None)),
             access_token: Arc::new(Mutex::new(None)),
             immediate_reconnect: Arc::new(AtomicBool::new(false)),
+            refresh_token_on_next_connect: Arc::new(AtomicBool::new(false)),
             reconnect_notify: Arc::new(tokio::sync::Notify::new()),
             join_attempts: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(AtomicU32::new(0)),
@@ -208,6 +216,13 @@ impl RealtimeManager {
     #[allow(dead_code)] // surfaced by the connection-status UI in a later iteration
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn current_token(&self) -> Option<String> {
+        self.access_token
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Whether a realtime endpoint is configured at all.
@@ -298,6 +313,7 @@ impl RealtimeManager {
                 topic,
                 attempt - 1
             );
+            self.refresh_token_on_next_connect.store(true, Ordering::SeqCst);
             self.force_reconnect();
             return;
         }
@@ -444,7 +460,31 @@ impl RealtimeManager {
     }
 
     async fn run_once(&self, app: &AppHandle) -> anyhow::Result<()> {
-        let token = self.access_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let force_refresh = self.refresh_token_on_next_connect.swap(false, Ordering::SeqCst);
+        let initial_token = self.current_token();
+        let needs_refresh = force_refresh
+            || initial_token
+                .as_deref()
+                .map(|jwt| jwt_is_expired_or_expiring(jwt, 60))
+                .unwrap_or(false);
+        if needs_refresh {
+            if let Some(state) = app.try_state::<AppState>() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    crate::commands::auth::force_refresh_supabase_session(&state),
+                )
+                .await;
+            }
+        } else if initial_token.is_none() {
+            if let Some(state) = app.try_state::<AppState>() {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    crate::commands::auth::ensure_supabase_session(&state),
+                )
+                .await;
+            }
+        }
+        let token = self.current_token();
         let url = format!(
             "{}?apikey={}&vsn=1.0.0",
             self.ws_url, self.apikey
@@ -464,7 +504,10 @@ impl RealtimeManager {
             }
         }
         debug!("Realtime request: {} {:?}", request.method(), request.headers());
-        let (mut socket, _resp) = match connect_ws(request).await {
+        let connect_res = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_ws(request))
+            .await
+            .map_err(|_| anyhow::anyhow!("realtime handshake timed out"))?;
+        let (mut socket, _resp) = match connect_res {
             Ok(pair) => pair,
             Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
                 let body = resp.body().clone().unwrap_or_default();
@@ -475,6 +518,16 @@ impl RealtimeManager {
                     status,
                     body_str.chars().take(300).collect::<String>()
                 );
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    self.refresh_token_on_next_connect.store(true, Ordering::SeqCst);
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            crate::commands::auth::force_refresh_supabase_session(&state),
+                        )
+                        .await;
+                    }
+                }
                 return Err(anyhow::anyhow!("handshake rejected with {}", status));
             }
             Err(e) => return Err(e.into()),
@@ -492,8 +545,9 @@ impl RealtimeManager {
             let Some(payload) = Self::join_payload(topic, token.as_deref()) else {
                 continue;
             };
-            socket
-                .send(WsMessage::Text(
+            tokio::time::timeout(
+                WS_SEND_TIMEOUT,
+                socket.send(WsMessage::Text(
                     json!({
                         "topic": topic,
                         "event": "phx_join",
@@ -501,8 +555,10 @@ impl RealtimeManager {
                         "ref": next_ref()
                     })
                     .to_string(),
-                ))
-                .await?;
+                )),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("realtime join send timed out"))??;
         }
 
         self.connected.store(true, Ordering::Relaxed);
@@ -529,30 +585,77 @@ impl RealtimeManager {
 
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        heartbeat.reset();
+        let mut watchdog_tick = tokio::time::interval(WATCHDOG_TICK);
+        watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watchdog = HeartbeatWatchdog::new(std::time::Instant::now());
 
         loop {
             tokio::select! {
                 _ = heartbeat.tick() => {
-                    sink.send(WsMessage::Text(
-                        json!({"topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": next_ref()})
+                    let hb_ref = next_ref();
+                    if let Err(reason) = watchdog.on_heartbeat_sent(hb_ref.clone(), std::time::Instant::now()) {
+                        warn!("Realtime heartbeat watchdog triggered: {}", reason);
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
+                        return Err(anyhow::anyhow!("realtime heartbeat timeout: {}", reason));
+                    }
+                    let hb_frame = WsMessage::Text(
+                        json!({"topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": hb_ref})
                             .to_string()
-                    )).await?;
+                    );
+                    if tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(hb_frame))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("realtime heartbeat send timed out"))?
+                        .is_err()
+                    {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
+                        return Err(anyhow::anyhow!("realtime heartbeat send failed"));
+                    }
+                }
+                _ = watchdog_tick.tick() => {
+                    if let Err(reason) = watchdog.check_timeout(std::time::Instant::now()) {
+                        warn!("Realtime watchdog closing unresponsive socket: {}", reason);
+                        let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
+                        return Err(anyhow::anyhow!("realtime watchdog: {}", reason));
+                    }
                 }
                 outbound = rx.recv() => {
                     match outbound {
-                        Some(msg) => sink.send(msg).await?,
+                        Some(msg) => {
+                            tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(msg))
+                                .await
+                                .map_err(|_| anyhow::anyhow!("realtime outbound send timed out"))??;
+                        }
                         None => return Err(anyhow::anyhow!("broadcast pipe closed")),
                     }
                 }
                 msg = stream.next() => {
                     match msg {
                         Some(Ok(WsMessage::Text(text))) => {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
+                                let topic = parsed.get("topic").and_then(|v| v.as_str()).unwrap_or("");
+                                let event = parsed.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                                let reply_ref = parsed.get("ref").and_then(|v| v.as_str());
+                                watchdog.on_frame_received(
+                                    topic,
+                                    event,
+                                    reply_ref,
+                                    std::time::Instant::now(),
+                                );
+                            } else {
+                                watchdog.on_inbound_activity(std::time::Instant::now());
+                            }
                             self.handle_frame(app, &text).await;
                         }
                         Some(Ok(WsMessage::Ping(payload))) => {
-                            sink.send(WsMessage::Pong(payload)).await?;
+                            watchdog.on_inbound_activity(std::time::Instant::now());
+                            tokio::time::timeout(WS_SEND_TIMEOUT, sink.send(WsMessage::Pong(payload)))
+                                .await
+                                .map_err(|_| anyhow::anyhow!("realtime pong send timed out"))??;
                         }
-                        Some(Ok(_)) => {}
+                        Some(Ok(_)) => {
+                            watchdog.on_inbound_activity(std::time::Instant::now());
+                        }
                         Some(Err(e)) => return Err(e.into()),
                         None => return Err(anyhow::anyhow!("connection closed by server")),
                     }
@@ -589,6 +692,22 @@ impl RealtimeManager {
                     "Realtime {} join rejected (status=error): {}",
                     topic, detail
                 );
+                if is_auth_rejection_detail(&detail) {
+                    self.refresh_token_on_next_connect.store(true, Ordering::SeqCst);
+                    let app_clone = app.clone();
+                    let rt = self.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(state) = app_clone.try_state::<AppState>() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                crate::commands::auth::force_refresh_supabase_session(&state),
+                            )
+                            .await;
+                        }
+                        rt.force_reconnect();
+                    });
+                    return;
+                }
                 self.resubscribe(topic);
                 if topic.starts_with("realtime:postgres_changes") {
                     // The stores may have missed changes while the channel was
@@ -846,6 +965,105 @@ pub(crate) fn should_trigger_reconnect_on_phx_reply(topic: &str, reply_ref: Opti
     topic == BROADCAST_TOPIC && reply_ref != Some("tok")
 }
 
+#[derive(Debug)]
+pub(crate) struct HeartbeatWatchdog {
+    pending_ref: Option<String>,
+    sent_at: Option<std::time::Instant>,
+    last_inbound_at: std::time::Instant,
+}
+
+impl HeartbeatWatchdog {
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self {
+            pending_ref: None,
+            sent_at: None,
+            last_inbound_at: now,
+        }
+    }
+
+    pub(crate) fn on_heartbeat_sent(
+        &mut self,
+        ref_id: String,
+        now: std::time::Instant,
+    ) -> Result<(), &'static str> {
+        if self.pending_ref.is_some() {
+            return Err("previous heartbeat unacknowledged");
+        }
+        self.pending_ref = Some(ref_id);
+        self.sent_at = Some(now);
+        Ok(())
+    }
+
+    pub(crate) fn on_inbound_activity(&mut self, now: std::time::Instant) {
+        self.last_inbound_at = now;
+    }
+
+    pub(crate) fn on_frame_received(
+        &mut self,
+        topic: &str,
+        event: &str,
+        reply_ref: Option<&str>,
+        now: std::time::Instant,
+    ) {
+        self.last_inbound_at = now;
+        if topic == "phoenix" && event == "phx_reply" {
+            let matches = match (self.pending_ref.as_deref(), reply_ref) {
+                (Some(expected), Some(actual)) => expected == actual,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if matches {
+                self.pending_ref = None;
+                self.sent_at = None;
+            }
+        }
+    }
+
+    pub(crate) fn check_timeout(&self, now: std::time::Instant) -> Result<(), &'static str> {
+        if let (Some(_), Some(sent_at)) = (&self.pending_ref, self.sent_at) {
+            if now.saturating_duration_since(sent_at) >= HEARTBEAT_ACK_TIMEOUT {
+                return Err("heartbeat ACK timed out");
+            }
+        }
+        if now.saturating_duration_since(self.last_inbound_at) >= WS_IDLE_READ_TIMEOUT {
+            return Err("websocket inbound idle timeout");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn jwt_is_expired_or_expiring(jwt: &str, leeway_secs: i64) -> bool {
+    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
+
+    let Some(payload_b64) = jwt.split('.').nth(1) else {
+        return false;
+    };
+    let decoded = URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .or_else(|_| URL_SAFE.decode(payload_b64))
+        .ok();
+    let Some(bytes) = decoded else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(exp) = val.get("exp").and_then(|v| v.as_i64()) else {
+        return false;
+    };
+    chrono::Utc::now().timestamp().saturating_add(leeway_secs) >= exp
+}
+
+fn is_auth_rejection_detail(detail: &Value) -> bool {
+    let text = detail.to_string().to_ascii_lowercase();
+    text.contains("expired")
+        || text.contains("jwt")
+        || text.contains("unauthorized")
+        || text.contains("invalid token")
+        || text.contains("token")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{postgres_table_events, should_trigger_reconnect_on_phx_reply, BROADCAST_TOPIC};
@@ -865,6 +1083,56 @@ mod tests {
         assert!(should_trigger_reconnect_on_phx_reply(BROADCAST_TOPIC, Some("4")));
         assert!(should_trigger_reconnect_on_phx_reply(BROADCAST_TOPIC, None));
         assert!(!should_trigger_reconnect_on_phx_reply("realtime:postgres_changes", Some("4")));
+    }
+
+    #[test]
+    fn heartbeat_watchdog_detects_missing_ack_and_idle_socket() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut wd = super::HeartbeatWatchdog::new(start);
+
+        // Sending a heartbeat and receiving its phx_reply ACK clears pending state.
+        assert!(wd.on_heartbeat_sent("hb-1".into(), start).is_ok());
+        assert!(wd.check_timeout(start + Duration::from_secs(5)).is_ok());
+        wd.on_frame_received("phoenix", "phx_reply", Some("hb-1"), start + Duration::from_secs(6));
+        assert!(wd.check_timeout(start + Duration::from_secs(20)).is_ok());
+
+        // Missing ACK hits HEARTBEAT_ACK_TIMEOUT (10 s).
+        let t2 = start + Duration::from_secs(21);
+        assert!(wd.on_heartbeat_sent("hb-2".into(), t2).is_ok());
+        assert!(wd.check_timeout(t2 + Duration::from_secs(9)).is_ok());
+        assert!(wd.check_timeout(t2 + Duration::from_secs(10)).is_err());
+
+        // Sending a second heartbeat while previous ACK is still missing fails immediately.
+        assert!(wd.on_heartbeat_sent("hb-3".into(), t2 + Duration::from_secs(2)).is_err());
+
+        // Idle socket with no inbound frames hits WS_IDLE_READ_TIMEOUT (45 s).
+        let wd_idle = super::HeartbeatWatchdog::new(start);
+        assert!(wd_idle.check_timeout(start + Duration::from_secs(44)).is_ok());
+        assert!(wd_idle.check_timeout(start + Duration::from_secs(45)).is_err());
+    }
+
+    #[test]
+    fn jwt_expiry_detector_catches_expired_tokens() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+        let expired_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({ "exp": chrono::Utc::now().timestamp() - 30 }).to_string(),
+        );
+        let fresh_payload = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({ "exp": chrono::Utc::now().timestamp() + 1800 }).to_string(),
+        );
+        assert!(super::jwt_is_expired_or_expiring(
+            &format!("{header}.{expired_payload}.sig"),
+            0
+        ));
+        assert!(!super::jwt_is_expired_or_expiring(
+            &format!("{header}.{fresh_payload}.sig"),
+            60
+        ));
     }
 }
 

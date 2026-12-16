@@ -394,18 +394,21 @@
     joiningVoice = true;
     callStageMode = 'split';
     try {
+      let started = true;
       if (isDm && !isGroupDm) {
         if (!peerUserId) {
           toastStore.error('Arama yapılacak kullanıcı bulunamadı.');
           return;
         }
-        await mediaStore.startDirectCall(peerUserId, channelId, { video: withCamera });
+        started = await mediaStore.startDirectCall(peerUserId, channelId, { video: withCamera });
       } else if (media.isInCall) {
-        await mediaStore.switchVoiceChannel(channelId, withCamera);
+        started = await mediaStore.switchVoiceChannel(channelId, withCamera);
       } else {
-        await mediaStore.joinVoice(channelId, withCamera);
+        started = await mediaStore.joinVoice(channelId, withCamera);
       }
-      toastStore.success(withCamera ? 'Görüntülü arama başlatıldı.' : 'Sesli arama başlatıldı.');
+      if (started) {
+        toastStore.success(withCamera ? 'Görüntülü arama başlatıldı.' : 'Sesli arama başlatıldı.');
+      }
     } catch (err) {
       const msg = String(err);
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {

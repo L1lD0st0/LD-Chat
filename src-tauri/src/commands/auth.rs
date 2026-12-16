@@ -3579,6 +3579,53 @@ pub async fn revoke_session(device_id: String, state: State<'_, AppState>) -> Re
     Ok(())
 }
 
+/// Ensures the realtime WebSocket carries a non-expired JWT and forces a clean
+/// reconnect if the socket dropped or became stale across sleep/offline windows.
+#[tauri::command]
+pub async fn resume_realtime_session(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, VeilError> {
+    if state.get_or_restore_identity().await.is_none() {
+        return Ok(serde_json::json!({ "connected": false, "refreshed": false }));
+    }
+    let (token, realtime) = {
+        let network = state.network.read().await;
+        (network.realtime.current_token(), network.realtime.clone())
+    };
+    let has_refresh = state.supabase_refresh_token.read().await.is_some();
+    let needs_refresh = token
+        .as_deref()
+        .map(|jwt| crate::network::realtime::jwt_is_expired_or_expiring(jwt, 120))
+        .unwrap_or(true);
+
+    let mut refreshed = false;
+    if needs_refresh {
+        refreshed = if has_refresh {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                force_refresh_supabase_session(&state),
+            )
+            .await
+            .unwrap_or(false)
+        } else {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                ensure_supabase_session(&state),
+            )
+            .await
+            .unwrap_or(false)
+        };
+    }
+
+    if !realtime.is_connected() {
+        realtime.force_reconnect();
+    }
+    Ok(serde_json::json!({
+        "connected": realtime.is_connected(),
+        "refreshed": refreshed,
+    }))
+}
+
 
 
 #[cfg(test)]

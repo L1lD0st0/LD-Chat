@@ -6,7 +6,6 @@
   import { uiStore } from '$lib/stores/ui';
   import { friendsStore } from '$lib/stores/friends';
   import { mediaStore } from '$lib/stores/media';
-  import { dmApi } from '$lib/api/tauri';
   import { toastStore, mutedChannelsStore } from '$lib/stores/notifications';
   import { humanizeError } from '$lib/utils/humanizeError';
 
@@ -232,7 +231,10 @@
   async function selectEntry(entry: SwitcherEntry) {
     onClose();
     if (entry.kind === 'dm' || entry.kind === 'group_dm') {
-      if (entry.channel) uiStore.navigateDm(entry.channel.id);
+      if (entry.channel) {
+        spaceStore.unhideDm(entry.channel.id);
+        uiStore.navigateDm(entry.channel.id);
+      }
       return;
     }
     if (entry.kind === 'text' && entry.spaceId && entry.channel) {
@@ -252,8 +254,7 @@
     }
     if (entry.kind === 'friend' && entry.userId) {
       try {
-        const dm = await dmApi.open(entry.userId);
-        await spaceStore.loadDms();
+        const dm = await spaceStore.openDirectMessage(entry.userId);
         uiStore.navigateDm(dm.id);
       } catch (err) {
         toastStore.error(humanizeError(err, 'Sohbet açılamadı.'));

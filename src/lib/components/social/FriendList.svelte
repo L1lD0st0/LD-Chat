@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { get } from 'svelte/store';
   import { friendsStore, normalizeFriendInput } from '$lib/stores/friends';
   import { spaceStore } from '$lib/stores/spaces';
   import { uiStore } from '$lib/stores/ui';
@@ -30,6 +31,7 @@
   let refreshing = $state(false);
   let busyUserId = $state<string | null>(null);
   let openingDmUserId = $state<string | null>(null);
+  let dmOpenSeq = 0;
 
   let menuOpen = $state(false);
   let menuX = $state(0);
@@ -82,7 +84,12 @@
     refreshing = true;
     try {
       await friendsStore.load(true);
-      toastStore.success('Arkadaş listesi güncellendi.');
+      const loadErr = get(friendsStore).error;
+      if (loadErr) {
+        toastStore.error(loadErr);
+      } else {
+        toastStore.success('Arkadaş listesi güncellendi.');
+      }
     } catch {
       toastStore.error('Güncelleme başarısız oldu.');
     } finally {
@@ -202,42 +209,42 @@
 
   async function openDm(f: FriendInfo) {
     if (openingDmUserId === f.userId) return;
+    const seq = ++dmOpenSeq;
     openingDmUserId = f.userId;
     try {
       const channel = await spaceStore.openDirectMessage(f.userId);
+      if (seq !== dmOpenSeq) return;
       uiStore.navigateDm(channel.id);
     } catch (err) {
-      const msg = formatErr(err, 'Özel sohbet açılamadı.');
-      toastStore.error(msg);
+      if (seq === dmOpenSeq) {
+        const msg = formatErr(err, 'Özel sohbet açılamadı.');
+        toastStore.error(msg);
+      }
     } finally {
-      openingDmUserId = null;
+      if (seq === dmOpenSeq) {
+        openingDmUserId = null;
+      }
     }
   }
 
   async function callFriend(f: FriendInfo, withCamera = false) {
     if (openingDmUserId === f.userId) return;
+    const seq = ++dmOpenSeq;
     openingDmUserId = f.userId;
     try {
       const channel = await spaceStore.openDirectMessage(f.userId);
+      if (seq !== dmOpenSeq) return;
       uiStore.navigateDm(channel.id);
-      if (media.isInCall && media.channelId === channel.id) {
-        if (withCamera && !media.isCameraOn) {
-          await mediaStore.toggleCamera();
-        }
-        return;
-      }
-      if (media.isInCall) {
-        await mediaStore.switchVoiceChannel(channel.id, withCamera);
-      } else {
-        await mediaStore.joinVoice(channel.id, withCamera);
-      }
+      await mediaStore.startDirectCall(f.userId, channel.id, { video: withCamera });
     } catch (err) {
       const msg = formatErr(err, 'Arama başlatılamadı.');
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {
         toastStore.error(msg);
       }
     } finally {
-      openingDmUserId = null;
+      if (seq === dmOpenSeq) {
+        openingDmUserId = null;
+      }
     }
   }
 

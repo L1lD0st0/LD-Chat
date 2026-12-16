@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { uiStore } from '$lib/stores/ui';
   import { friendsStore } from '$lib/stores/friends';
   import { authStore } from '$lib/stores/auth';
@@ -57,6 +57,7 @@
   let mutualSpacesCount = $state(0);
   let mutualFriendsCount = $state(0);
   let loading = $state(false);
+  let loadedUserId = '';
 
   const isSelf = $derived(Boolean(targetUserId && targetUserId === $authStore.identity?.id));
   const peerBadges = $derived.by(() => {
@@ -142,72 +143,82 @@
   $effect(() => {
     const uid = targetUserId;
     const self = isSelf;
-    fullProfile = null;
-    mutualSpacesCount = 0;
-    mutualFriendsCount = 0;
-    if (!uid) {
-      activitySummary = null;
-      return;
-    }
-
     let cancelled = false;
-    loading = true;
-    const refreshPeer = () => {
-      Promise.all([
-        socialApi.getUserProfile(uid).catch(() => null),
-        invoke<Array<{ id: string }>>('get_mutual_spaces', { userId: uid }).catch(() => []),
-        invoke<Array<{ userId: string }>>('get_mutual_friends', { userId: uid }).catch(() => []),
-      ])
-        .then(([profile, spaces, mFriends]) => {
-          if (cancelled) return;
-          fullProfile = profile;
-          mutualSpacesCount = Array.isArray(spaces) ? spaces.length : 0;
-          mutualFriendsCount = Array.isArray(mFriends) ? mFriends.length : 0;
-        })
-        .finally(() => {
-          if (!cancelled) loading = false;
-        });
-    };
-    refreshPeer();
-
-    const cachedSummary = self ? null : getCachedPeerActivitySummary(uid);
-    const staleSummary = !self && !cachedSummary ? getCachedPeerActivitySummary(uid, true) : null;
-    activitySummary = cachedSummary ?? staleSummary;
-    if (!cachedSummary) {
-      void invoke<ActivitySummary>('get_activity_summary', { userId: uid })
-        .then((summary) => {
-          if (cancelled) return;
-          activitySummary = summary;
-          if (!self) cachePeerActivitySummary(uid, summary);
-        })
-        .catch(() => {});
-    }
-
     let unlistenUser: (() => void) | null = null;
-    void listen<{ id?: string; userId?: string; user_id?: string }>('user:updated', (e) => {
-      const evId = e.payload?.id ?? e.payload?.userId ?? e.payload?.user_id;
-      if (!cancelled && evId === uid) {
-        socialApi.getUserProfile(uid).then((profile) => {
-          if (!cancelled && profile) fullProfile = profile;
-        }).catch(() => {});
-      }
-    }).then((fn) => {
-      if (cancelled) fn();
-      else unlistenUser = fn;
-    }).catch(() => {});
-
     let unlistenHist: (() => void) | null = null;
-    void listen('veilanon:activity-history-updated', () => {
-      if (cancelled || !self) return;
-      void invoke<ActivitySummary>('get_activity_summary', { userId: uid })
-        .then((summary) => {
-          if (!cancelled) activitySummary = summary;
-        })
-        .catch(() => {});
-    }).then((fn) => {
-      if (cancelled) fn();
-      else unlistenHist = fn;
-    }).catch(() => {});
+
+    untrack(() => {
+      const userChanged = uid !== loadedUserId;
+      loadedUserId = uid;
+      if (userChanged) {
+        fullProfile = null;
+        mutualSpacesCount = 0;
+        mutualFriendsCount = 0;
+      }
+      if (!uid) {
+        activitySummary = null;
+        loading = false;
+        return;
+      }
+
+      loading = !fullProfile || userChanged;
+      const refreshPeer = () => {
+        Promise.all([
+          socialApi.getUserProfile(uid).catch(() => null),
+          invoke<Array<{ id: string }>>('get_mutual_spaces', { userId: uid }).catch(() => []),
+          invoke<Array<{ userId: string }>>('get_mutual_friends', { userId: uid }).catch(() => []),
+        ])
+          .then(([profile, spaces, mFriends]) => {
+            if (cancelled) return;
+            if (profile || userChanged) fullProfile = profile;
+            mutualSpacesCount = Array.isArray(spaces) ? spaces.length : 0;
+            mutualFriendsCount = Array.isArray(mFriends) ? mFriends.length : 0;
+          })
+          .finally(() => {
+            if (!cancelled) loading = false;
+          });
+      };
+      refreshPeer();
+
+      const cachedSummary = self ? null : getCachedPeerActivitySummary(uid);
+      const staleSummary = !self && !cachedSummary ? getCachedPeerActivitySummary(uid, true) : null;
+      if (cachedSummary || staleSummary || userChanged) {
+        activitySummary = cachedSummary ?? staleSummary;
+      }
+      if (!cachedSummary) {
+        void invoke<ActivitySummary>('get_activity_summary', { userId: uid })
+          .then((summary) => {
+            if (cancelled) return;
+            activitySummary = summary;
+            if (!self) cachePeerActivitySummary(uid, summary);
+          })
+          .catch(() => {});
+      }
+
+      void listen<{ id?: string; userId?: string; user_id?: string }>('user:updated', (e) => {
+        const evId = e.payload?.id ?? e.payload?.userId ?? e.payload?.user_id;
+        if (!cancelled && evId === uid) {
+          socialApi.getUserProfile(uid).then((profile) => {
+            if (!cancelled && profile) fullProfile = profile;
+          }).catch(() => {});
+        }
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlistenUser = fn;
+      }).catch(() => {});
+
+      void listen('veilanon:activity-history-updated', () => {
+        if (cancelled || !self) return;
+        void invoke<ActivitySummary>('get_activity_summary', { userId: uid })
+          .then((summary) => {
+            if (!cancelled) activitySummary = summary;
+          })
+          .catch(() => {});
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlistenHist = fn;
+      }).catch(() => {});
+    });
 
     return () => {
       cancelled = true;

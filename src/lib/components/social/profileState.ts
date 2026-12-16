@@ -12,7 +12,7 @@ export function resolveProfileFriendStatus(
   friends: ReadonlyArray<FriendStatusEntry>,
   targetUserId: string | null | undefined,
 ): string {
-  if (fullStatus) return fullStatus;
+  if (fullStatus && fullStatus !== 'none') return fullStatus;
   if (targetUserId) {
     const match = friends.find((f) => f.userId === targetUserId);
     if (match?.status) return match.status;

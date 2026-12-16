@@ -343,7 +343,18 @@
 
   async function startCallInDm(dmId: string, withCamera: boolean) {
     uiStore.navigateDm(dmId);
+    const dm = spaces.dmChannels.find((d) => d.id === dmId);
+    const isOneToOne = dm ? dm.channelType !== 'group_dm' : true;
     try {
+      if (isOneToOne) {
+        const peerId = dm ? (resolveDmMeta(dm).peerId ?? dm.peerId ?? null) : null;
+        if (!peerId) {
+          toastStore.error('Arama yapılacak kullanıcı bulunamadı.');
+          return;
+        }
+        await mediaStore.startDirectCall(peerId, dmId, { video: withCamera });
+        return;
+      }
       if (media.isInCall && media.channelId === dmId) {
         if (withCamera && !media.isCameraOn) {
           await mediaStore.toggleCamera();
@@ -475,8 +486,10 @@
       const p = e.payload;
 
       if (isVoicePresenceRequest(p)) {
-        // Someone switched space / opened a voice channel: answer with our state.
-        if (media.isInCall && media.channelId) broadcastVoiceState(media.channelId);
+        // Someone switched space / opened a voice channel: answer only for server/group voice channels.
+        if (media.isInCall && media.callMode === 'voice_channel' && media.channelId) {
+          broadcastVoiceState(media.channelId);
+        }
         return;
       }
 
@@ -540,8 +553,10 @@
     }, VOICE_PRESENCE_HEARTBEAT_MS);
     presenceHeartbeatTimer = setInterval(() => {
       if (destroyed) return;
-      // Keep our own entry fresh for peers while we are connected.
-      if (media.isInCall && media.channelId) broadcastVoiceState(media.channelId);
+      // Keep our own entry fresh for peers while connected to a server/group voice channel.
+      if (media.isInCall && media.callMode === 'voice_channel' && media.channelId) {
+        broadcastVoiceState(media.channelId);
+      }
     }, VOICE_PRESENCE_HEARTBEAT_MS);
 
     return () => {
@@ -573,11 +588,11 @@
     requestVoicePresence();
   });
 
-  // Also query when we subscribe to a voice channel, so we learn about peers who
-  // joined before us and never re-announced their state.
+  // Also query when we subscribe to a server voice channel, so we learn about peers
+  // who joined before us and never re-announced their state.
   let presenceChannelId: string | null = null;
   $effect(() => {
-    const inCall = media.isInCall;
+    const inCall = media.isInCall && media.callMode === 'voice_channel';
     const channelId = media.channelId;
     if (!inCall || !channelId) {
       presenceChannelId = null;
@@ -588,10 +603,10 @@
     requestVoicePresence();
   });
 
-  // Broadcast local voice state to space members when active in a channel
+  // Broadcast local voice state to space members when active in a server/group voice channel
   // (exclude `media.isSpeaking` so VAD ticks do not flood Realtime broadcasts).
   $effect(() => {
-    const inCall = media.isInCall;
+    const inCall = media.isInCall && media.callMode === 'voice_channel';
     const cid = media.channelId;
     const isMuted = media.isMuted;
     const isDeafened = media.isDeafened;

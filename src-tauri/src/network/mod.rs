@@ -33,13 +33,14 @@ impl NetworkManager {
     /// Offline-queue flush that owns its API client snapshot and therefore
     /// never blocks `network.write()` (token refresh) or holds `state.db` across HTTP awaits.
     pub async fn flush_offline_queue_locked(
-        api: ApiClient,
-        db_lock: &std::sync::Arc<tokio::sync::RwLock<Database>>,
+        state: &crate::state::AppState,
         sender_device_id: Uuid,
         sender_id: Uuid,
     ) -> usize {
+        use tauri::Emitter;
+
         let pending: Vec<QueuedMessage> = {
-            let db = db_lock.read().await;
+            let db = state.db.read().await;
             match db.get_pending_queue(25) {
                 Ok(p) => p,
                 Err(e) => {
@@ -48,6 +49,12 @@ impl NetworkManager {
                 }
             }
         };
+        if pending.is_empty() {
+            return 0;
+        }
+
+        crate::commands::auth::ensure_supabase_session(state).await;
+        let mut api = state.network.read().await.api_snapshot();
 
         let mut flushed = 0;
         for queued in pending {
@@ -81,13 +88,28 @@ impl NetworkManager {
                 other => other,
             };
 
-            let delivered = match api.insert_checked("messages", &payload).await {
+            let first = api.insert_checked("messages", &payload).await;
+            let insert_res = match first {
+                Err(
+                    crate::error::VeilError::Unauthenticated
+                    | crate::error::VeilError::PermissionDenied,
+                ) => {
+                    if crate::commands::auth::force_refresh_supabase_session(state).await {
+                        api = state.network.read().await.api_snapshot();
+                        api.insert_checked("messages", &payload).await
+                    } else {
+                        first
+                    }
+                }
+                other => other,
+            };
+            let delivered = match insert_res {
                 Ok(n) if n > 0 => true,
-                Err(crate::error::VeilError::ServerError { code: 409 }) => true,
+                Err(crate::error::VeilError::DuplicateConflict) => true,
                 _ => false,
             };
             {
-                let db = db_lock.read().await;
+                let db = state.db.read().await;
                 if delivered {
                     if db.update_message_status(&msg.id, &MessageStatus::Sent).is_ok() {
                         let _ = db.dequeue_message(&queued.id);
@@ -96,6 +118,16 @@ impl NetworkManager {
                 } else {
                     let _ = db.increment_retry_count(&queued.id);
                 }
+            }
+            if delivered {
+                let _ = state.app.emit(
+                    "veilanon:message-status",
+                    serde_json::json!({
+                        "channelId": msg.channel_id.to_string(),
+                        "messageId": msg.id.to_string(),
+                        "status": "sent",
+                    }),
+                );
             }
         }
 
@@ -153,7 +185,7 @@ impl NetworkManager {
 
             let delivered = match api.insert_checked("messages", &payload).await {
                 Ok(n) if n > 0 => true,
-                Err(crate::error::VeilError::ServerError { code: 409 }) => true,
+                Err(crate::error::VeilError::DuplicateConflict) => true,
                 _ => false,
             };
             if delivered {

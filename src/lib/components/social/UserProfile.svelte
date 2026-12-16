@@ -312,6 +312,7 @@
     let cancelled = false;
     let unlistenProfile: (() => void) | null = null;
     let unlistenHistory: (() => void) | null = null;
+    let unlistenFriends: (() => void) | null = null;
 
     untrack(() => {
       const myId = get(authStore).identity?.id ?? '';
@@ -404,12 +405,28 @@
           else unlistenHistory = fn;
         })
         .catch(() => {});
+
+      void listen('friends:changed', () => {
+        if (cancelled || targetIsSelf) return;
+        void socialApi
+          .getUserProfile(userId)
+          .then((next) => {
+            if (!cancelled && next) full = next;
+          })
+          .catch(() => {});
+      })
+        .then((fn) => {
+          if (cancelled) fn();
+          else unlistenFriends = fn;
+        })
+        .catch(() => {});
     });
 
     return () => {
       cancelled = true;
       unlistenProfile?.();
       unlistenHistory?.();
+      unlistenFriends?.();
     };
   });
 
@@ -521,11 +538,14 @@
   async function addFriend() {
     if (!profile || isSelf || profile.userId === $authStore.identity?.id) return;
     try {
-      await friendsStore.add(username);
-      full = full ? { ...full, friendStatus: 'pending_outgoing' } : full;
-      toastStore.success('Arkadaşlık isteği gönderildi.');
-    } catch {
-      toastStore.error('İstek gönderilemedi.');
+      const added = await friendsStore.add(username);
+      const nextStatus = added?.status ?? 'pending_outgoing';
+      full = full ? { ...full, friendStatus: nextStatus } : full;
+      toastStore.success(
+        nextStatus === 'friends' ? 'Arkadaşlık isteği kabul edildi.' : 'Arkadaşlık isteği gönderildi.'
+      );
+    } catch (err) {
+      toastStore.error(humanizeError(err, 'İstek gönderilemedi.'));
     }
   }
 
@@ -549,12 +569,12 @@
     });
     if (!ok) return;
     try {
-      await invoke('friends_remove', { userId: profile.userId });
-      await friendsStore.load(true).catch(() => {});
+      await friendsStore.remove(profile.userId);
+      full = full ? { ...full, friendStatus: 'none' } : full;
       toastStore.success('Arkadaş listenden çıkarıldı.');
       uiStore.closeModal();
     } catch (err) {
-      toastStore.error(humanizeError(err, 'Üye topluluktan çıkarılamadı.'));
+      toastStore.error(humanizeError(err, 'Arkadaş çıkarılamadı.'));
     }
   }
 
@@ -608,35 +628,32 @@
     }
   }
 
+  let dmOpenSeq = 0;
+
   async function startDm() {
     if (!profile) return;
+    const seq = ++dmOpenSeq;
     try {
       const channel = await spaceStore.openDirectMessage(profile.userId);
+      if (seq !== dmOpenSeq) return;
       uiStore.closeModal();
       uiStore.navigateDm(channel.id);
     } catch (err) {
-      toastStore.error(humanizeError(err, 'Özel sohbet açılamadı.'));
+      if (seq === dmOpenSeq) {
+        toastStore.error(humanizeError(err, 'Özel sohbet açılamadı.'));
+      }
     }
   }
 
   async function startCall(withCamera = false) {
     if (!profile) return;
+    const seq = ++dmOpenSeq;
     try {
       const channel = await spaceStore.openDirectMessage(profile.userId);
+      if (seq !== dmOpenSeq) return;
       uiStore.closeModal();
       uiStore.navigateDm(channel.id);
-      const currentMedia = $mediaStore;
-      if (currentMedia.isInCall && currentMedia.channelId === channel.id) {
-        if (withCamera && !currentMedia.isCameraOn) {
-          await mediaStore.toggleCamera();
-        }
-        return;
-      }
-      if (currentMedia.isInCall) {
-        await mediaStore.switchVoiceChannel(channel.id, withCamera);
-      } else {
-        await mediaStore.joinVoice(channel.id, withCamera);
-      }
+      await mediaStore.startDirectCall(profile.userId, channel.id, { video: withCamera });
     } catch (err) {
       const msg = String(err);
       if (!msg.includes('Client initiated disconnect') && !msg.includes('cancelled')) {

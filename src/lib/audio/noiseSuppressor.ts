@@ -58,12 +58,13 @@ export function buildMicrophoneCaptureOptions(
   const aiActive = isAiNoiseSuppressionMode(mode);
   const aec = settings?.echoCancellation ?? true;
   const agc = settings?.autoGainControl ?? true;
-  const rawDeviceId = settings?.inputDeviceId || undefined;
-  const deviceId = rawDeviceId
-    ? options?.exactDevice === false
-      ? { ideal: rawDeviceId }
-      : { exact: rawDeviceId }
-    : undefined;
+  const rawDeviceId = settings?.inputDeviceId?.trim() || undefined;
+  const deviceId =
+    rawDeviceId && rawDeviceId !== 'default'
+      ? options?.exactDevice === false
+        ? { ideal: rawDeviceId }
+        : { exact: rawDeviceId }
+      : { ideal: 'default' };
 
   if (aiActive) {
     return {

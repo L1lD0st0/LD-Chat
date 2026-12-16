@@ -241,11 +241,8 @@ pub fn run() {
                     }) else {
                         continue;
                     };
-                    // Snapshot the API client and drop the network read guard before
-                    // the HTTP loop; never hold `state.db` across HTTP awaits either.
-                    let api = state.network.read().await.api_snapshot();
                     let _ = crate::network::NetworkManager::flush_offline_queue_locked(
-                        api, &state.db, device_id, sender_id,
+                        &state, device_id, sender_id,
                     )
                     .await;
                     messages::flush_pending_dm_messages(&state).await;
@@ -262,10 +259,13 @@ pub fn run() {
                 let _ = realtime.run(rt_handle).await;
             });
 
-            // Token refresh loop: refresh Supabase JWT every 50 minutes
+            // Token refresh loop: wake every 60 s and check wall-clock elapsed time
+            // + JWT expiry so Windows sleep/hibernate jumps never leave an expired token.
             let refresh_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(50 * 60));
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut last_refresh = chrono::Utc::now();
                 loop {
                     interval.tick().await;
                     let Some(state) = refresh_handle.try_state::<AppState>() else {
@@ -274,13 +274,26 @@ pub fn run() {
                     if state.supabase_refresh_token.read().await.is_none() {
                         continue;
                     }
+                    let token = state.network.read().await.api.current_access_token();
+                    let elapsed_secs = (chrono::Utc::now() - last_refresh).num_seconds();
+                    let token_expiring = token
+                        .as_deref()
+                        .map(|jwt| crate::network::realtime::jwt_is_expired_or_expiring(jwt, 300))
+                        .unwrap_or(true);
+                    if elapsed_secs < 45 * 60 && !token_expiring {
+                        continue;
+                    }
                     // Process-wide single-flight: never race a 401-driven refresh
                     // for the same one-time refresh token.
-                    let _ = tokio::time::timeout(
+                    let refreshed = tokio::time::timeout(
                         std::time::Duration::from_secs(15),
                         crate::commands::auth::force_refresh_supabase_session(&state),
                     )
-                    .await;
+                    .await
+                    .unwrap_or(false);
+                    if refreshed {
+                        last_refresh = chrono::Utc::now();
+                    }
                 }
             });
 
@@ -502,6 +515,7 @@ pub fn run() {
             auth::set_banner,
             auth::get_avatar,
             auth::reset_identity,
+            auth::resume_realtime_session,
             // Crypto
             crypto_cmd::fingerprint,
             // Messages

@@ -1,9 +1,11 @@
 <script lang="ts">
   import { incomingCall, callStore } from '$lib/stores/call';
+  import { mediaStore } from '$lib/stores/media';
   import Avatar from '../ui/Avatar.svelte';
   import Icon from '../ui/Icon.svelte';
 
   const call = $derived($incomingCall);
+  const inServerVoice = $derived($mediaStore.isInCall && $mediaStore.callMode === 'voice_channel');
   let busy = $state(false);
 
   async function accept() {
@@ -34,6 +36,9 @@
         <Icon name={call.video ? 'video' : 'phone'} size={12} />
         {call.video ? 'Görüntülü arama' : 'Sesli arama'}
       </span>
+      {#if inServerVoice}
+        <span class="veil-ic-hint">Mevcut ses kanalından ayrılacaksın</span>
+      {/if}
     </div>
 
     <div class="veil-ic-actions">
@@ -42,11 +47,11 @@
         class="veil-ic-btn accept"
         onclick={accept}
         disabled={busy}
-        title="Kabul Et"
-        aria-label="Aramayı kabul et"
+        title={inServerVoice ? 'Mevcut sesten ayrılıp kabul et' : 'Kabul Et'}
+        aria-label={inServerVoice ? 'Mevcut sesten ayrılıp kabul et' : 'Aramayı kabul et'}
       >
         <Icon name="phone" size={16} />
-        <span>Kabul Et</span>
+        <span>{inServerVoice ? 'Mevcut sesten ayrılıp kabul et' : 'Kabul Et'}</span>
       </button>
       <button
         type="button"
@@ -73,7 +78,7 @@
     align-items: center;
     gap: 12px;
     min-width: 320px;
-    max-width: min(460px, calc(100vw - 24px));
+    max-width: min(580px, calc(100vw - 24px));
     padding: 10px 12px;
     background: #14181f;
     border: 1px solid #252b36;
@@ -144,6 +149,11 @@
     font-size: 11.5px;
     font-weight: 500;
     color: #9ca3af;
+  }
+
+  .veil-ic-hint {
+    font-size: 11px;
+    color: #fbbf24;
   }
 
   .veil-ic-actions {

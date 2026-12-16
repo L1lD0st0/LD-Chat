@@ -1647,7 +1647,7 @@ async fn publish_add(
                     );
                     Ok(PublishOutcome::Lost { epoch: new_epoch })
                 }
-                Ok(None) if matches!(e, VeilError::ServerError { code: 409 }) => {
+                Ok(None) if matches!(e, VeilError::ServerError { code: 409 } | VeilError::DuplicateConflict) => {
                     // 409 but the winning row is not readable yet: keep everything.
                     Ok(PublishOutcome::Deferred { epoch: new_epoch, reason: e.to_string() })
                 }
@@ -2347,17 +2347,15 @@ async fn sync_channel_inner(
     }
 
     if session_opt.is_none() {
+        // Strict lexicographically smallest UUID across all Group DM members is
+        // the single deterministic epoch-0 creator (never fall back to unsorted first()).
         let lowest_group_member = if ctx.space_id.is_none() {
-            let mut sorted = all_members.clone();
-            sorted.sort();
-            sorted.first().copied()
+            all_members.iter().min().copied()
         } else {
             None
         };
         let is_owner = ctx.owner_id == Some(identity.id)
-            || (ctx.space_id.is_none()
-                && (lowest_group_member == Some(identity.id)
-                    || all_members.first().copied() == Some(identity.id)));
+            || (ctx.space_id.is_none() && lowest_group_member == Some(identity.id));
         if is_owner {
             // Split-brain guard: only ever create the epoch-0 group when the server
             // positively confirms there is no group yet AND the membership response

@@ -294,7 +294,7 @@ impl Database {
                                  edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                           FROM messages
                           WHERE channel_id = ?1 AND deleted_at IS NULL AND id < ?2
-                          ORDER BY created_at DESC LIMIT ?3"#,
+                          ORDER BY created_at DESC, id DESC LIMIT ?3"#,
                 params![channel_str, before.to_string(), limit],
                 row_to_message,
             );
@@ -306,7 +306,7 @@ impl Database {
                               edited_at, created_at, deleted_at, disappears_at, schema_version, crypto_meta, content
                        FROM messages
                        WHERE channel_id = ?1 AND deleted_at IS NULL
-                       ORDER BY created_at DESC LIMIT ?2"#,
+                       ORDER BY created_at DESC, id DESC LIMIT ?2"#,
             params![channel_str, limit],
             row_to_message,
         )
@@ -1435,5 +1435,40 @@ mod tests {
         assert_eq!(pending[0].5.len(), 1);
         assert_eq!(pending[0].5[0].file_id, file_id);
         assert_eq!(pending[0].5[0].file_name.as_deref(), Some("gizli.png"));
+    }
+
+    #[test]
+    fn get_messages_pagination_uses_id_tie_breaker_for_same_second_rows() {
+        let db = test_db();
+        let channel = Uuid::new_v4();
+        seed_channel(&db, &channel);
+
+        let same_ts = chrono::DateTime::from_timestamp(1_750_000_000, 0).unwrap();
+        let mut expected_ids = Vec::new();
+        for i in 0..6u8 {
+            // Craft deterministic UUIDs whose string ordering spans across the page split.
+            let id = Uuid::from_bytes([i + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i + 1]);
+            let mut m = encrypted_message(&DB_KEY, id, channel, &format!("msg-{i}"));
+            m.created_at = same_ts;
+            db.insert_message(&m).unwrap();
+            expected_ids.push(id);
+        }
+
+        let page1 = db.get_messages(&channel, None, 3).unwrap();
+        assert_eq!(page1.len(), 3);
+        let page2 = db
+            .get_messages(&channel, Some(&page1.last().unwrap().id), 3)
+            .unwrap();
+        assert_eq!(page2.len(), 3);
+
+        let mut combined: std::collections::HashSet<Uuid> =
+            page1.iter().map(|m| m.id).collect();
+        for m in &page2 {
+            assert!(combined.insert(m.id), "duplicate boundary message returned");
+        }
+        assert_eq!(combined.len(), 6, "same-second boundary message skipped");
+        for id in expected_ids {
+            assert!(combined.contains(&id), "missing message {id}");
+        }
     }
 }

@@ -1,5 +1,9 @@
+<script module lang="ts">
+  const profileGradientCache = new Map<string, string | null>();
+</script>
+
 <script lang="ts">
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { ParticipantEvent, RoomEvent, Track } from 'livekit-client';
   import type {
@@ -52,6 +56,8 @@
   let memberGradients = $state<Record<string, string | null>>({});
   let memberGradientsByName = $state<Record<string, string | null>>({});
   let remoteProfileGradient = $state<string | null>(null);
+  const remoteUid = $derived(isLocal ? '' : (participant?.identity ?? '').replace(/^bot-/, ''));
+  let loadedGradientUid = '';
   let volumePopOpen = $state(false);
   let userVolume = $state(100);
   let isMirrored = $state(true);
@@ -168,40 +174,59 @@
   });
 
   $effect(() => {
-    if (isLocal) {
-      remoteProfileGradient = null;
+    const uid = remoteUid;
+    if (isLocal || !uid) {
+      untrack(() => {
+        loadedGradientUid = '';
+        if (remoteProfileGradient !== null) remoteProfileGradient = null;
+      });
       return;
     }
-    const uid = (participant?.identity ?? '').replace(/^bot-/, '');
-    if (!uid) {
-      remoteProfileGradient = null;
-      return;
-    }
-    let cancelled = false;
-    remoteProfileGradient = null;
-    void socialApi.getUserProfile(uid).then((prof) => {
-      if (!cancelled && prof) {
-        remoteProfileGradient = prof.profileGradient ?? null;
-      }
-    }).catch(() => {});
 
+    let cancelled = false;
     let unlistenUser: (() => void) | null = null;
-    void listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>('user:updated', (e) => {
-      const evId = e.payload?.id ?? e.payload?.userId ?? e.payload?.user_id;
-      if (cancelled || evId !== uid) return;
-      if (e.payload?.profile_gradient !== undefined) {
-        remoteProfileGradient = e.payload.profile_gradient ?? null;
+
+    untrack(() => {
+      const uidChanged = uid !== loadedGradientUid;
+      loadedGradientUid = uid;
+
+      if (profileGradientCache.has(uid)) {
+        const cached = profileGradientCache.get(uid) ?? null;
+        if (remoteProfileGradient !== cached) remoteProfileGradient = cached;
       } else {
+        if (uidChanged) {
+          remoteProfileGradient = null;
+        }
         void socialApi.getUserProfile(uid).then((prof) => {
           if (!cancelled && prof) {
-            remoteProfileGradient = prof.profileGradient ?? null;
+            const grad = prof.profileGradient ?? null;
+            profileGradientCache.set(uid, grad);
+            remoteProfileGradient = grad;
           }
         }).catch(() => {});
       }
-    }).then((fn) => {
-      if (cancelled) fn();
-      else unlistenUser = fn;
-    }).catch(() => {});
+
+      void listen<{ id?: string; userId?: string; user_id?: string; profile_gradient?: string | null }>('user:updated', (e) => {
+        const evId = e.payload?.id ?? e.payload?.userId ?? e.payload?.user_id;
+        if (cancelled || evId !== uid) return;
+        if (e.payload?.profile_gradient !== undefined) {
+          const grad = e.payload.profile_gradient ?? null;
+          profileGradientCache.set(uid, grad);
+          remoteProfileGradient = grad;
+        } else {
+          void socialApi.getUserProfile(uid).then((prof) => {
+            if (!cancelled && prof) {
+              const grad = prof.profileGradient ?? null;
+              profileGradientCache.set(uid, grad);
+              remoteProfileGradient = grad;
+            }
+          }).catch(() => {});
+        }
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlistenUser = fn;
+      }).catch(() => {});
+    });
 
     return () => {
       cancelled = true;
@@ -416,10 +441,9 @@
     const node = videoEl;
     const currentRoom = room;
     const p = participant;
-    // React to the store's camera flag (local preview) and to participant
-    // updates (mute/speaking/video changes pushed by mediaStore).
+    // React to the store's camera flag (local preview); participant track/speaking
+    // updates arrive directly via ParticipantEvent/RoomEvent listeners below.
     void media.isCameraOn;
-    void media.participants;
 
     if (!node) return;
 
@@ -758,7 +782,8 @@
     border-radius: 12px;
     background: #131720;
     overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    contain: paint;
+    border: 2px solid rgba(255, 255, 255, 0.08);
     transition: border-color 0.15s ease;
     width: 100%;
     height: 100%;
@@ -792,7 +817,7 @@
   }
 
   .veil-participant-tile.speaking {
-    border: 2px solid #10b981;
+    border-color: #10b981;
     box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.45);
   }
 
@@ -862,9 +887,7 @@
     right: auto;
     max-width: calc(100% - 56px);
     padding: 3px 9px;
-    background: rgba(9, 11, 14, 0.78);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(9, 11, 14, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 6px;
     font-size: 12px;
@@ -881,9 +904,7 @@
     height: 28px;
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 6px;
-    background: rgba(9, 11, 14, 0.72);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(9, 11, 14, 0.84);
     color: #e5e7eb;
     display: inline-flex;
     align-items: center;

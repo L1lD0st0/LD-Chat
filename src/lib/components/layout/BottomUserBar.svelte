@@ -5,8 +5,10 @@
   import { mediaStore } from '$lib/stores/media';
   import { callStore } from '$lib/stores/call';
   import { spaceStore } from '$lib/stores/spaces';
+  import { friendsStore } from '$lib/stores/friends';
   import { settingsApi } from '$lib/api/tauri';
   import UserStatusMenu from '../ui/UserStatusMenu.svelte';
+  import Avatar from '$lib/components/ui/Avatar.svelte';
   import Icon from '$lib/components/ui/Icon.svelte';
   import DevicePopover from '$lib/components/media/DevicePopover.svelte';
   import AudioProcessingControls from '$lib/components/media/AudioProcessingControls.svelte';
@@ -20,6 +22,7 @@
   const ui = $derived($uiStore);
   const media = $derived($mediaStore);
   const spaces = $derived($spaceStore);
+  const friendsState = $derived($friendsStore);
 
   let openMenu = $state<MenuKind>(null);
   let screenQuality = $state<ScreenShareQuality>(loadScreenShareQuality());
@@ -34,9 +37,24 @@
   });
 
   const noiseOn = $derived(media.activeNoiseSuppression !== 'off');
+  const isDirectCall = $derived(media.callMode === 'direct_call');
+
+  const directPeer = $derived.by(() => {
+    const dm = media.channelId ? spaces.dmChannels.find((d) => d.id === media.channelId) : undefined;
+    const peerId = media.directCallPeerId ?? dm?.peerId ?? null;
+    const friend = peerId ? friendsState.friends.find((f) => f.userId === peerId) : undefined;
+    const selfId = auth.identity?.id ?? null;
+    const remoteParticipant = media.participants.find((p) => (p.userId ?? p.id) !== selfId);
+    const dmName = dm?.name && !(dm.name.length === 36 && dm.name.includes('-')) ? dm.name : '';
+    return {
+      name: friend?.displayName || friend?.username || dmName || remoteParticipant?.name || '1:1 Arama',
+      avatarHash: friend?.avatarHash ?? dm?.avatarHash ?? remoteParticipant?.avatarHash ?? null,
+    };
+  });
 
   const callSubtitle = $derived.by(() => {
-    if (!media.channelId) return 'Ses Kanalı';
+    if (!media.channelId) return isDirectCall ? '1:1 Arama' : 'Ses Kanalı';
+    if (isDirectCall) return directPeer.name;
     const dm = spaces.dmChannels.find(d => d.id === media.channelId);
     if (dm) {
       return dm.name && !(dm.name.length === 36 && dm.name.includes('-')) ? dm.name : 'Direkt Arama';
@@ -104,24 +122,25 @@
   }
 
   async function pickDevice(kind: 'audioinput' | 'audiooutput' | 'videoinput', deviceId: string) {
+    const normalizedId = deviceId && deviceId !== 'default' ? deviceId : null;
     deviceIds = {
-      input: kind === 'audioinput' ? deviceId : deviceIds.input,
-      output: kind === 'audiooutput' ? deviceId : deviceIds.output,
-      video: kind === 'videoinput' ? deviceId : deviceIds.video,
+      input: kind === 'audioinput' ? normalizedId : deviceIds.input,
+      output: kind === 'audiooutput' ? normalizedId : deviceIds.output,
+      video: kind === 'videoinput' ? normalizedId : deviceIds.video,
     };
     try {
       const s = await settingsApi.get();
       const patch =
         kind === 'audioinput'
-          ? { inputDeviceId: deviceId }
+          ? { inputDeviceId: normalizedId }
           : kind === 'audiooutput'
-            ? { outputDeviceId: deviceId }
-            : { videoDeviceId: deviceId };
+            ? { outputDeviceId: normalizedId }
+            : { videoDeviceId: normalizedId };
       await settingsApi.update({ ...s, ...patch });
       window.dispatchEvent(new CustomEvent('veilanon:settings-updated'));
     } catch { /* persistence is best effort */ }
     try {
-      await mediaStore.switchActiveDevice(kind, deviceId);
+      await mediaStore.switchActiveDevice(kind, normalizedId);
     } catch { /* live switch is best effort */ }
   }
 
@@ -131,6 +150,10 @@
 
   function navigateToCallChannel() {
     if (!media.channelId) return;
+    if (isDirectCall) {
+      uiStore.navigateDm(media.channelId);
+      return;
+    }
     const dm = spaces.dmChannels.find(d => d.id === media.channelId);
     if (dm) {
       uiStore.navigateDm(dm.id);
@@ -158,8 +181,11 @@
   }
 
   function disconnectCall() {
-    if (mediaStore.getCallPeerId()) void callStore.end();
-    else void mediaStore.leaveVoice();
+    if (isDirectCall || media.directCallPeerId || mediaStore.getCallPeerId() || callStore.hasActiveDirectCall()) {
+      callStore.end();
+    } else {
+      void mediaStore.leaveVoice();
+    }
   }
 </script>
 
@@ -174,20 +200,30 @@
             onclick={navigateToCallChannel}
             title="{pingLabel} • {media.isE2ee ? 'E2EE Aktif' : 'E2EE Kapalı'}"
           >
-            <span class="veil-dock-signal-badge" style="color: {signalColor};" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
-                <line x1="6" y1="18" x2="6" y2="14" />
-                <line x1="12" y1="18" x2="12" y2="9" />
-                <line x1="18" y1="18" x2="18" y2="5" />
-              </svg>
-            </span>
+            {#if isDirectCall}
+              <span class="veil-dock-peer-avatar" aria-hidden="true">
+                <Avatar name={directPeer.name} hash={directPeer.avatarHash} size="sm" />
+              </span>
+            {:else}
+              <span class="veil-dock-signal-badge" style="color: {signalColor};" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                  <line x1="6" y1="18" x2="6" y2="14" />
+                  <line x1="12" y1="18" x2="12" y2="9" />
+                  <line x1="18" y1="18" x2="18" y2="5" />
+                </svg>
+              </span>
+            {/if}
             <span class="veil-dock-conn-text">
               <span class="veil-dock-conn-title">
                 {media.connectionState === 'connecting'
                   ? 'Bağlanıyor…'
                   : media.connectionState === 'reconnecting'
                     ? 'Yeniden Bağlanıyor…'
-                    : 'Ses Bağlantısı Kuruldu'}
+                    : isDirectCall
+                      ? media.directCallPhase === 'ringing'
+                        ? 'Aranıyor…'
+                        : '1:1 Arama'
+                      : 'Ses Bağlantısı Kuruldu'}
               </span>
               <span class="veil-dock-conn-sub">{callSubtitle}</span>
             </span>
@@ -221,8 +257,8 @@
             <button
               type="button"
               class="veil-dock-top-btn danger"
-              title="Bağlantıyı Kes"
-              aria-label="Ses kanalından ayrıl"
+              title={isDirectCall ? 'Aramayı Sonlandır' : 'Bağlantıyı Kes'}
+              aria-label={isDirectCall ? 'Aramayı sonlandır' : 'Ses kanalından ayrıl'}
               onclick={disconnectCall}
             >
               <Icon name="phone-off" size={16} />
@@ -495,6 +531,15 @@
     justify-content: space-between;
     gap: 4px;
     padding: 8px 8px 6px;
+  }
+
+  .veil-dock-peer-avatar {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    transform: scale(0.75);
+    transform-origin: center left;
+    margin-right: -4px;
   }
 
   .veil-dock-conn {

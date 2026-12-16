@@ -65,6 +65,12 @@ pub enum VeilError {
     #[error("rate limit exceeded — please wait before retrying")]
     RateLimitError,
 
+    #[error("duplicate conflict (23505)")]
+    DuplicateConflict,
+
+    #[error("foreign key violation (23503)")]
+    ForeignKeyViolation,
+
     #[error("not authenticated")]
     Unauthenticated,
 

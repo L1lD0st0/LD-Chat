@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, onDestroy, onMount } from 'svelte';
-  import { messageStore } from '$lib/stores/messages';
+  import { messageStore, isAmbiguousSendTimeout } from '$lib/stores/messages';
   import { authStore } from '$lib/stores/auth';
   import { toastStore } from '$lib/stores/notifications';
   import { uiStore } from '$lib/stores/ui';
@@ -468,26 +468,32 @@
       draftStore.clearDraft(channelId);
       uiStore.setReplyTo(null);
     } catch (err) {
-      // A failed send must not overwrite text the user typed after pressing
-      // Enter. Restore the previous draft only while the composer is still
-      // empty (the state right after a send), never over new input.
-      const draftUnchanged = content.trim() === '' && pendingFiles.length === 0;
-      if (draftUnchanged) {
-        content = prev;
-        pendingFiles = files;
-        syncDraft();
-      }
       const errorMsg = String(err);
-      if (errorMsg.includes('Kullanıcının genel anahtarı henüz kayıtlı değil')) {
-        toastStore.error('Karşının anahtarı henüz senkronize edilmemiş. Karşı taraf uygulamayı açtığında otomatik düzelecek.');
-      } else if (errorMsg.includes('Mesaj çok uzun')) {
-        toastStore.error('Mesaj çok uzun. En fazla 4000 karakter gönderebilirsiniz.');
-      } else if (errorMsg.includes('Mesaj içeriği veya dosya eklenmelidir')) {
-        toastStore.error('Mesaj içeriği boş olamaz.');
+      if (isAmbiguousSendTimeout(err)) {
+        // Backend may still have delivered the encrypted row before the HTTP response
+        // arrived. Never re-fill the composer and trigger a duplicate send; sync instead.
+        toastStore.warn(
+          'Sunucu yanıtı gecikti — mesaj iletilmiş olabilir. Çift gönderimi önlemek için sohbeti yenileyin veya baloncuktan yeniden deneyin.'
+        );
+        void messageStore.syncChannel(channelId);
       } else {
-        toastStore.error('Mesaj gönderilemedi. Yeniden deneniyor...');
-        // No delayed re-restore here: a timer would clobber whatever the user
-        // typed during the next two seconds, which was the original bug.
+        // A definite failure restores the previous draft ONLY while the composer is
+        // still empty, never overwriting text typed after pressing Enter.
+        const draftUnchanged = content.trim() === '' && pendingFiles.length === 0;
+        if (draftUnchanged) {
+          content = prev;
+          pendingFiles = files;
+          syncDraft();
+        }
+        if (errorMsg.includes('Kullanıcının genel anahtarı henüz kayıtlı değil')) {
+          toastStore.error('Karşının anahtarı henüz senkronize edilmemiş. Karşı taraf uygulamayı açtığında otomatik düzelecek.');
+        } else if (errorMsg.includes('Mesaj çok uzun')) {
+          toastStore.error('Mesaj çok uzun. En fazla 4000 karakter gönderebilirsiniz.');
+        } else if (errorMsg.includes('Mesaj içeriği veya dosya eklenmelidir')) {
+          toastStore.error('Mesaj içeriği boş olamaz.');
+        } else {
+          toastStore.error('Mesaj gönderilemedi. Yeniden deneniyor...');
+        }
       }
     } finally {
       sending = false;
@@ -500,7 +506,9 @@
   async function editLastOwnMessage() {
     const list = $messageStore.byChannel[channelId] ?? [];
     const myId = auth.identity?.id;
-    const lastOwn = [...list].reverse().find(m => m.senderId === myId || m.isOwn || m.senderId === 'self');
+    const lastOwn = [...list]
+      .reverse()
+      .find(m => !m.deletedAt && (m.senderId === myId || m.isOwn || m.senderId === 'self'));
     const hasAtt = !!(lastOwn && Array.isArray((lastOwn as any).attachments) && (lastOwn as any).attachments.length > 0);
     if (!lastOwn || (!lastOwn.content && !hasAtt)) return;
     try {

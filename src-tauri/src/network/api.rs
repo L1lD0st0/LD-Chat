@@ -129,6 +129,10 @@ impl ApiClient {
         self.access_token.is_some()
     }
 
+    pub fn current_access_token(&self) -> Option<String> {
+        self.access_token.clone()
+    }
+
     fn auth_header(&self) -> String {
         if let Some(token) = &self.access_token {
             format!("Bearer {}", token)
@@ -719,7 +723,7 @@ impl ApiClient {
 ///
 /// `details` is deliberately dropped: for a check violation PostgREST echoes
 /// the whole failing row, which contains ciphertext — logs must never carry it.
-fn postgrest_reason(body: &str) -> String {
+pub(crate) fn postgrest_reason(body: &str) -> String {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return String::new();
     };
@@ -744,7 +748,7 @@ fn storage_write_fallback(status: u16) -> bool {
 
 /// Same mapping as [`ApiClient::check_status`], but carries the server's own
 /// explanation into the 400 (validation/constraint) case.
-fn status_error(status: u16, reason: &str) -> VeilError {
+pub(crate) fn status_error(status: u16, reason: &str) -> VeilError {
     match status {
         400 if !reason.is_empty() => {
             VeilError::InvalidInput(format!("Sunucu isteği reddetti (400): {reason}"))
@@ -752,6 +756,8 @@ fn status_error(status: u16, reason: &str) -> VeilError {
         400 => VeilError::InvalidInput("Geçersiz istek veya hatalı giriş bilgileri.".into()),
         401 => VeilError::Unauthenticated,
         403 => VeilError::PermissionDenied,
+        409 if reason.starts_with("23505") => VeilError::DuplicateConflict,
+        409 if reason.starts_with("23503") => VeilError::ForeignKeyViolation,
         429 => VeilError::RateLimitError,
         s => VeilError::ServerError { code: s },
     }
@@ -786,5 +792,29 @@ mod tests {
         assert_eq!(API_REQUEST_TIMEOUT, std::time::Duration::from_secs(10));
         assert_eq!(API_CONNECT_TIMEOUT, std::time::Duration::from_secs(5));
         assert_eq!(STORAGE_TRANSFER_TIMEOUT, std::time::Duration::from_secs(120));
+    }
+
+    #[test]
+    fn status_409_distinguishes_23505_duplicate_from_23503_fk() {
+        let dup_reason = postgrest_reason(
+            r#"{"code":"23505","message":"duplicate key value violates unique constraint"}"#,
+        );
+        assert!(matches!(
+            status_error(409, &dup_reason),
+            VeilError::DuplicateConflict
+        ));
+
+        let fk_reason = postgrest_reason(
+            r#"{"code":"23503","message":"insert or update on table \"messages\" violates foreign key constraint"}"#,
+        );
+        assert!(matches!(
+            status_error(409, &fk_reason),
+            VeilError::ForeignKeyViolation
+        ));
+
+        assert!(matches!(
+            status_error(409, ""),
+            VeilError::ServerError { code: 409 }
+        ));
     }
 }
