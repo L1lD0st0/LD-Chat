@@ -145,17 +145,25 @@ pub(crate) async fn sync_user_activity_badges_remote(
     if !config::configured("VEILANON_SUPABASE_URL") {
         return false;
     }
-    let api = state.network.read().await.api_snapshot();
+    super::auth::ensure_supabase_session(state).await;
+    let filter = format!("id=eq.{}", user_id);
     let payload = serde_json::json!({
         "total_game_seconds": game_seconds.max(0),
         "total_music_seconds": music_seconds.max(0),
         "unique_games_count": unique_games_count.max(0),
         "unique_artists_count": unique_artists_count.max(0),
     });
-    match api
-        .update("users", &format!("id=eq.{}", user_id), &payload)
-        .await
+    let mut res = {
+        let api = state.network.read().await.api_snapshot();
+        api.update("users", &filter, &payload).await
+    };
+    if matches!(res, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+        && super::auth::force_refresh_supabase_session(state).await
     {
+        let api = state.network.read().await.api_snapshot();
+        res = api.update("users", &filter, &payload).await;
+    }
+    match res {
         Ok(_) => {
             record_badge_remote_baseline(game_seconds, music_seconds);
             true
@@ -165,10 +173,17 @@ pub(crate) async fn sync_user_activity_badges_remote(
                 "total_game_seconds": game_seconds.max(0),
                 "total_music_seconds": music_seconds.max(0),
             });
-            match api
-                .update("users", &format!("id=eq.{}", user_id), &fallback_payload)
-                .await
+            let mut fb_res = {
+                let api = state.network.read().await.api_snapshot();
+                api.update("users", &filter, &fallback_payload).await
+            };
+            if matches!(fb_res, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+                && super::auth::force_refresh_supabase_session(state).await
             {
+                let api = state.network.read().await.api_snapshot();
+                fb_res = api.update("users", &filter, &fallback_payload).await;
+            }
+            match fb_res {
                 Ok(_) => {
                     record_badge_remote_baseline(game_seconds, music_seconds);
                     true
@@ -265,6 +280,15 @@ fn should_sync_summary(
     }
 }
 
+fn should_skip_empty_summary_persist(
+    summary_is_empty: bool,
+    is_public: bool,
+    merged_user_id: Option<&str>,
+    user_id: &str,
+) -> bool {
+    is_public && summary_is_empty && merged_user_id != Some(user_id)
+}
+
 fn summary_sync_payload(
     user_id: &str,
     summary: &activity_history::ActivitySummary,
@@ -278,6 +302,14 @@ fn summary_sync_payload(
     })
 }
 
+/// Privacy-off patch: preserves the remote `summary` JSON while setting `is_public = false`.
+fn summary_privacy_patch_payload() -> serde_json::Value {
+    serde_json::json!({
+        "is_public": false,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+    })
+}
+
 pub(crate) async fn persist_activity_summary(
     state: &AppState,
     user_id: &str,
@@ -285,6 +317,14 @@ pub(crate) async fn persist_activity_summary(
     is_public: bool,
 ) {
     if !config::configured("VEILANON_SUPABASE_URL") {
+        return;
+    }
+    let merged_uid = ENGINE_STATE
+        .lock()
+        .ok()
+        .and_then(|st| st.merged_user_id.clone());
+    if should_skip_empty_summary_persist(summary.is_empty(), is_public, merged_uid.as_deref(), user_id)
+    {
         return;
     }
     let next_hash = format!("{user_id}|{}", summary_hash(summary));
@@ -295,9 +335,36 @@ pub(crate) async fn persist_activity_summary(
     if !should_write {
         return;
     }
-    let payload = summary_sync_payload(user_id, summary, is_public);
-    let api = state.network.read().await.api_snapshot();
-    match api.upsert("activity_summaries", &payload, "user_id").await {
+    super::auth::ensure_supabase_session(state).await;
+    let res = if is_public {
+        let payload = summary_sync_payload(user_id, summary, true);
+        let mut r = {
+            let api = state.network.read().await.api_snapshot();
+            api.upsert("activity_summaries", &payload, "user_id").await
+        };
+        if matches!(r, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+            && super::auth::force_refresh_supabase_session(state).await
+        {
+            let api = state.network.read().await.api_snapshot();
+            r = api.upsert("activity_summaries", &payload, "user_id").await;
+        }
+        r
+    } else {
+        let patch = summary_privacy_patch_payload();
+        let filter = format!("user_id=eq.{}", user_id);
+        let mut r = {
+            let api = state.network.read().await.api_snapshot();
+            api.update("activity_summaries", &filter, &patch).await
+        };
+        if matches!(r, Err(VeilError::Unauthenticated | VeilError::PermissionDenied))
+            && super::auth::force_refresh_supabase_session(state).await
+        {
+            let api = state.network.read().await.api_snapshot();
+            r = api.update("activity_summaries", &filter, &patch).await;
+        }
+        r
+    };
+    match res {
         Ok(()) => {
             if let Ok(mut guard) = LAST_ACTIVITY_SYNC.lock() {
                 *guard = Some((next_hash, is_public, Instant::now()));
@@ -2754,6 +2821,7 @@ pub(crate) fn build_presence_activity_payload(
     serde_json::json!({
         "type": "presence_activity",
         "user_id": user_id,
+        "is_public": is_public,
         "activity": activity_val,
         "game": game_val,
         "music": music_val,
@@ -3422,6 +3490,24 @@ mod tests {
     }
 
     #[test]
+    fn privacy_patch_payload_sets_private_without_wiping_summary() {
+        let patch = summary_privacy_patch_payload();
+        let obj = patch.as_object().expect("patch must be JSON object");
+        assert_eq!(obj.get("is_public"), Some(&serde_json::json!(false)));
+        assert!(!obj.contains_key("summary"), "privacy PATCH must not overwrite remote summary");
+        assert!(obj.contains_key("updated_at"));
+    }
+
+    #[test]
+    fn empty_summary_persist_is_skipped_before_login_merge_completes() {
+        assert!(should_skip_empty_summary_persist(true, true, None, "u1"));
+        assert!(should_skip_empty_summary_persist(true, true, Some("u2"), "u1"));
+        assert!(!should_skip_empty_summary_persist(true, true, Some("u1"), "u1"));
+        assert!(!should_skip_empty_summary_persist(false, true, None, "u1"));
+        assert!(!should_skip_empty_summary_persist(true, false, None, "u1"));
+    }
+
+    #[test]
     fn session_tracker_accumulates_checkpoints_flushes_on_end_and_tracks_music_independently() {
         let mut tracker = SessionTracker::default();
         let t0 = Instant::now();
@@ -4064,6 +4150,7 @@ mod tests {
         let empty = LocalActivities::default();
         let payload = build_presence_activity_payload("user-1", &empty, &summary, true);
         let obj = payload.as_object().expect("payload must be an object");
+        assert_eq!(obj.get("is_public"), Some(&serde_json::json!(true)));
         assert!(obj.get("activity").is_some_and(|v| v.is_null()));
         assert!(obj.get("game").is_some_and(|v| v.is_null()));
         assert!(obj.get("music").is_some_and(|v| v.is_null()));
@@ -4071,6 +4158,10 @@ mod tests {
         assert!(serialized.contains("\"activity\":null"));
         assert!(serialized.contains("\"game\":null"));
         assert!(serialized.contains("\"music\":null"));
+        assert_eq!(
+            build_presence_activity_payload("user-1", &empty, &summary, false)["is_public"],
+            serde_json::json!(false)
+        );
     }
 
     #[test]

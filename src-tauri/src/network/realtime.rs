@@ -578,6 +578,7 @@ impl RealtimeManager {
                 .pointer("/payload/status")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let reply_ref = parsed.get("ref").and_then(|v| v.as_str());
             let response = parsed.pointer("/payload/response");
             if status == "error" {
                 let detail = response
@@ -624,7 +625,7 @@ impl RealtimeManager {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(topic);
-                    if topic == BROADCAST_TOPIC {
+                    if should_trigger_reconnect_on_phx_reply(topic, reply_ref) {
                         let activity_app = app.clone();
                         tauri::async_runtime::spawn(async move {
                             if let Some(state) = activity_app.try_state::<AppState>() {
@@ -841,9 +842,13 @@ pub(crate) fn postgres_table_events(table: &str) -> &'static [&'static str] {
     }
 }
 
+pub(crate) fn should_trigger_reconnect_on_phx_reply(topic: &str, reply_ref: Option<&str>) -> bool {
+    topic == BROADCAST_TOPIC && reply_ref != Some("tok")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::postgres_table_events;
+    use super::{postgres_table_events, should_trigger_reconnect_on_phx_reply, BROADCAST_TOPIC};
 
     #[test]
     fn presence_table_does_not_emit_members_changed() {
@@ -852,6 +857,14 @@ mod tests {
         assert!(!events.contains(&"members:changed"));
         assert!(postgres_table_events("memberships").contains(&"members:changed"));
         assert!(postgres_table_events("roles").contains(&"members:changed"));
+    }
+
+    #[test]
+    fn phx_reply_tok_does_not_trigger_reconnect() {
+        assert!(!should_trigger_reconnect_on_phx_reply(BROADCAST_TOPIC, Some("tok")));
+        assert!(should_trigger_reconnect_on_phx_reply(BROADCAST_TOPIC, Some("4")));
+        assert!(should_trigger_reconnect_on_phx_reply(BROADCAST_TOPIC, None));
+        assert!(!should_trigger_reconnect_on_phx_reply("realtime:postgres_changes", Some("4")));
     }
 }
 

@@ -353,7 +353,12 @@
       if (cached) {
         activitySummary = cached;
       } else {
-        if (userChanged) activitySummary = null;
+        const staleCached = targetIsSelf ? null : getCachedPeerActivitySummary(userId, true);
+        if (staleCached) {
+          activitySummary = staleCached;
+        } else if (userChanged) {
+          activitySummary = null;
+        }
         void invoke<ActivitySummary>('get_activity_summary', { userId })
           .then((summary) => {
             if (cancelled) return;

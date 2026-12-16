@@ -69,6 +69,15 @@ pub struct ActivitySummary {
     pub top_tracks: Vec<TrackStat>,
 }
 
+impl ActivitySummary {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.recent_games.is_empty()
+            && self.top_games.is_empty()
+            && self.recent_tracks.is_empty()
+            && self.top_tracks.is_empty()
+    }
+}
+
 pub(crate) fn ensure_tables(db: &Database) -> VeilResult<()> {
     db.execute(
         "CREATE TABLE IF NOT EXISTS activity_games (
@@ -517,11 +526,15 @@ pub(crate) fn purge_blacklisted_games(db: &Database) -> VeilResult<usize> {
 /// monotonically (`MAX`), run cleanup/cover backfill, and sync the combined state.
 /// Returns `true` when remote user badge/discovery merge succeeded (or remote is not configured).
 pub(crate) async fn sync_remote_merge_on_login(state: &AppState, user_id: &str) -> bool {
-    let api = state.network.read().await.api_snapshot();
     let filter = format!("user_id=eq.{}", user_id);
-    if let Ok(rows) = api
-        .select::<RemoteActivityRow>("activity_summaries", &filter, None, Some(1))
-        .await
+    if let Ok(rows) = super::auth::select_authenticated::<RemoteActivityRow>(
+        state,
+        "activity_summaries",
+        &filter,
+        None,
+        Some(1),
+    )
+    .await
     {
         if let Some(remote_summary) = rows.into_iter().next().and_then(|r| r.summary) {
             let merged = {
@@ -920,11 +933,15 @@ pub async fn get_activity_summary(
         return Ok(ActivitySummary::default());
     };
     // The peer's history must never fall back to this device's local snapshot.
-    let api = state.network.read().await.api_snapshot();
     let filter = format!("user_id=eq.{}", target);
-    match api
-        .select::<RemoteActivityRow>("activity_summaries", &filter, None, Some(1))
-        .await
+    match super::auth::select_authenticated::<RemoteActivityRow>(
+        state.inner(),
+        "activity_summaries",
+        &filter,
+        None,
+        Some(1),
+    )
+    .await
     {
         Ok(rows) => {
             let mut summary = rows
@@ -942,7 +959,7 @@ pub async fn get_activity_summary(
             resolve_summary_covers(&mut summary).await;
             Ok(summary)
         }
-        Err(_) => Ok(ActivitySummary::default()),
+        Err(err) => Err(format!("activity summary fetch failed: {err}")),
     }
 }
 

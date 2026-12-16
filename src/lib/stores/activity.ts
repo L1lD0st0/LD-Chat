@@ -42,11 +42,10 @@ function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, limit = MAX_ACTIVIT
   map.set(key, val);
 }
 
-export function getCachedPeerActivitySummary(userId: string): ActivitySummary | null {
+export function getCachedPeerActivitySummary(userId: string, allowStale = false): ActivitySummary | null {
   const entry = peerHistoryCache.get(userId);
   if (!entry) return null;
-  if (Date.now() - entry.at > 60_000) {
-    peerHistoryCache.delete(userId);
+  if (!allowStale && Date.now() - entry.at > 60_000) {
     return null;
   }
   return entry.summary;
@@ -215,21 +214,21 @@ export function setPeerActivity(
   summary?: ActivitySummary | null,
   dual?: { game?: LocalActivity | null; music?: LocalActivity | null },
   nowMs = Date.now(),
+  isPublic?: boolean,
 ): void {
-  if (summary !== undefined) {
-    if (summary && summaryHasContent(summary)) {
-      peerSummaries.update((map) => new Map(map).set(userId, summary));
-      cachePeerActivitySummary(userId, summary);
-    } else {
-      // Explicit empty/private summary: drop cached history immediately so a
-      // privacy switch cannot leave the old activity visible.
-      peerSummaries.update((map) => {
-        const next = new Map(map);
-        next.delete(userId);
-        return next;
-      });
-      peerHistoryCache.delete(userId);
-    }
+  if (isPublic === false) {
+    // Explicit privacy turn-off: drop cached history immediately so a
+    // privacy switch cannot leave the old activity visible.
+    peerSummaries.update((map) => {
+      if (!map.has(userId)) return map;
+      const next = new Map(map);
+      next.delete(userId);
+      return next;
+    });
+    peerHistoryCache.delete(userId);
+  } else if (summary && summaryHasContent(summary)) {
+    peerSummaries.update((map) => new Map(map).set(userId, summary));
+    cachePeerActivitySummary(userId, summary);
   }
   const incoming = normalizeIncomingPair(dual !== undefined ? dual : activity);
   peerPairs.update((map) => {
@@ -333,6 +332,7 @@ export function initPeerActivityListener(): void {
       type?: string;
       user_id?: string;
       status?: string;
+      is_public?: boolean;
       activity?: LocalActivity | null;
       game?: LocalActivity | null;
       music?: LocalActivity | null;
@@ -345,9 +345,9 @@ export function initPeerActivityListener(): void {
           setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary, {
             game: payload.game ?? null,
             music: payload.music ?? null,
-          });
+          }, Date.now(), payload.is_public);
         } else {
-          setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary);
+          setPeerActivity(payload.user_id, payload.activity ?? null, payload.summary, undefined, Date.now(), payload.is_public);
         }
       } else if (payload.type === 'presence') {
         handlePeerPresenceStatus(payload.user_id, payload.status);

@@ -118,4 +118,26 @@ describe('peer activity history', () => {
     pruneStalePeerActivities(50_000 + 35_001);
     expect(get(peerActivities).has('u10')).toBe(false);
   });
+
+  it('preserves existing summary on empty public payload and wipes only on explicit isPublic=false', () => {
+    resetActivityStore();
+    const emptySummary = { recentGames: [], topGames: [], recentTracks: [], topTracks: [] };
+
+    setPeerActivity('u11', null, summary, { game: null, music: null }, 1_000, true);
+    expect(get(peerActivitySummaries).get('u11')?.recentGames[0].name).toBe('Stardew Valley');
+    expect(getCachedPeerActivitySummary('u11', true)?.recentGames[0].name).toBe('Stardew Valley');
+
+    // Empty summary while is_public is true (or omitted) must NOT overwrite existing history
+    setPeerActivity('u11', null, emptySummary, { game: null, music: null }, 2_000, true);
+    expect(get(peerActivitySummaries).get('u11')?.recentGames[0].name).toBe('Stardew Valley');
+    expect(getCachedPeerActivitySummary('u11', true)?.recentGames[0].name).toBe('Stardew Valley');
+
+    setPeerActivity('u11', null, emptySummary, { game: null, music: null }, 3_000, undefined);
+    expect(get(peerActivitySummaries).get('u11')?.recentGames[0].name).toBe('Stardew Valley');
+
+    // Explicit isPublic === false clears both live store and cached summary
+    setPeerActivity('u11', null, emptySummary, { game: null, music: null }, 4_000, false);
+    expect(get(peerActivitySummaries).has('u11')).toBe(false);
+    expect(getCachedPeerActivitySummary('u11', true)).toBeNull();
+  });
 });

@@ -171,7 +171,8 @@
     refreshPeer();
 
     const cachedSummary = self ? null : getCachedPeerActivitySummary(uid);
-    activitySummary = cachedSummary;
+    const staleSummary = !self && !cachedSummary ? getCachedPeerActivitySummary(uid, true) : null;
+    activitySummary = cachedSummary ?? staleSummary;
     if (!cachedSummary) {
       void invoke<ActivitySummary>('get_activity_summary', { userId: uid })
         .then((summary) => {
